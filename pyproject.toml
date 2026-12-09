@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-agent"
+version = "0.1.0"
+description = "Headless Personal AI Assistant with Local LLM, Hybrid Multilingual RAG, and Pre-LLM Access Control"
+readme = "AI_AGENT_PLAN.md"
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "agent-framework-core==1.26.0",
+    "agent-framework-openai==1.18.2",
+    "agent-framework-orchestrations==1.4.2",
+    "openai>=1.108.1",
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "pydantic-settings>=2.6.0",
+    "httpx>=0.27.0",
+    "chromadb>=0.5.0",
+    "pypdf>=5.0.0",
+    "mcp[cli]==2.3.0",
+    "pynacl>=1.5.0",
+    "jcs>=0.2.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.24.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+markers = [
+    "live_llm: requires local Ollama server running with ai-agent-llm and bge-m3",
+]
+addopts = "-m 'not live_llm'"

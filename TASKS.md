@@ -34,7 +34,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 1: Môi trường Python 3.13, Ollama CPU Runtime & MAF Client Adapter
 
-### - [ ] `P1-T01` — Khởi tạo khung thư mục phẳng, `.gitignore` & `pyproject.toml` trên Python 3.13
+### - [x] `P1-T01` — Khởi tạo khung thư mục phẳng, `.gitignore` & `pyproject.toml` trên Python 3.13
 - **Phụ thuộc**: Không có.
 - **Files chạm tới**: `.gitignore`, `pyproject.toml`, `app/__init__.py`, `app/core/__init__.py`, `tests/__init__.py`.
 - **Chi tiết thực hiện**:
@@ -54,7 +54,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P1-T02` — Cài đặt Ollama, tải `qwen2.5:3b` + `bge-m3` & đóng gói `Modelfile.ai-agent`
+### - [x] `P1-T02` — Cài đặt Ollama, tải `qwen2.5:3b` + `bge-m3` & đóng gói `Modelfile.ai-agent`
 - **Phụ thuộc**: Không có (có thể chạy song song với `P1-T01`).
 - **Files chạm tới**: `Modelfile.ai-agent`.
 - **Chi tiết thực hiện**:
@@ -79,7 +79,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P1-T03` — Quản lý cấu hình tập trung `Settings` & mẫu `.env.example`
+### - [x] `P1-T03` — Quản lý cấu hình tập trung `Settings` & mẫu `.env.example`
 - **Phụ thuộc**: `P1-T01`.
 - **Files chạm tới**: `.env.example`, `app/core/config.py`, `tests/test_config.py`.
 - **Chi tiết thực hiện**:
@@ -101,7 +101,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P1-T04` — Xây dựng MAF Local Chat Client, Healthcheck & Ollama Embedding Client
+### - [x] `P1-T04` — Xây dựng MAF Local Chat Client, Healthcheck & Ollama Embedding Client
 - **Phụ thuộc**: `P1-T03`.
 - **Files chạm tới**: `app/core/llm_client.py`, `tests/test_llm_client.py`.
 - **Chi tiết thực hiện**:
@@ -120,7 +120,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P1-T05` — Kiểm chứng khói (Live Smoke Test) giữa MAF v1.26 và Ollama thật
+### - [x] `P1-T05` — Kiểm chứng khói (Live Smoke Test) giữa MAF v1.26 và Ollama thật
 - **Phụ thuộc**: `P1-T02`, `P1-T04`.
 - **Files chạm tới**: `tests/test_live_smoke.py`.
 - **Chi tiết thực hiện**:

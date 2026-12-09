@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ChatRequest(BaseModel):
@@ -70,3 +70,32 @@ class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     sqlite_ready: bool
     llm: dict[str, Any]
+
+
+class MemoryFactDTO(BaseModel):
+    id: int
+    category: str
+    fact: str
+    created_at: str
+
+
+class MemoryOverviewDTO(BaseModel):
+    profile: str
+    facts: list[MemoryFactDTO] = Field(default_factory=list)
+
+
+class MemoryUpsertRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    fact: str | None = Field(default=None, max_length=1000)
+    category: str = Field(default="general", max_length=64)
+    profile: str | None = Field(default=None, max_length=2000)
+
+    @model_validator(mode="after")
+    def _require_fact_or_profile(self) -> MemoryUpsertRequest:
+        has_fact = self.fact is not None and bool(self.fact.strip())
+        has_profile = self.profile is not None
+        if not has_fact and not has_profile:
+            raise ValueError("Phải cung cấp ít nhất 'fact' (khác rỗng) hoặc 'profile'.")
+        return self
+

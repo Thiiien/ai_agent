@@ -157,8 +157,8 @@ def test_fullstack_chaining_3_tools_and_blocking_traversal(tmp_path: Path) -> No
         ]
         assert [t["risk_tier"] for t in data["tool_calls"]] == ["low", "medium", "medium"]
 
-        # Verify all 6 core tools were sent to LLM without exposing user_id
-        assert len(observed_tool_schemas) == 6
+        # Verify all 9 core tools (4 notes + 2 tasks/time + 3 memory) were sent without exposing user_id
+        assert len(observed_tool_schemas) == 9
         for spec in observed_tool_schemas:
             props = spec["function"]["parameters"].get("properties", {})
             assert "user_id" not in props

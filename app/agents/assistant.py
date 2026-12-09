@@ -10,6 +10,7 @@ from agent_framework import FunctionInvocationContext, FunctionMiddleware
 
 from app.api.schemas import ToolCallDTO
 from app.core.config import Settings
+from app.memory.memory_store import MemoryStore, build_memory_tools
 from app.security.access_policy import Principal
 from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
@@ -92,15 +93,25 @@ async def assistant_session_tools(
     user: Principal,
     settings: Settings,
     *,
+    memory_store: MemoryStore | None = None,
     on_note_changed: NoteChangedHook | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
+    resolved_mem = memory_store or MemoryStore(db_path)
     core_tools = [
         *build_notes_tools(user, settings, on_note_changed=on_note_changed),
         *build_tasks_time_tools(user, db_path),
+        *build_memory_tools(user, resolved_mem),
     ]
     async with owner_mcp_tools_context(user, settings) as mcp_tools:
         yield [*core_tools, *mcp_tools]
+
+
+def format_profile_context(profile_text: str) -> str:
+    clean = profile_text.strip()
+    if not clean:
+        return ""
+    return f"## Hồ sơ cốt lõi của User hiện tại\n{clean}"
 
 
 def create_personal_assistant(

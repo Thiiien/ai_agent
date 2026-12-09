@@ -8,6 +8,7 @@ from fastapi import Depends, Header, HTTPException, Request, status
 
 from app.core.config import Settings
 from app.core.llm_client import build_local_chat_client
+from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.security.access_policy import OWNER_USER_ID, Principal
 
@@ -72,6 +73,18 @@ def get_session_store(
         return store
     store = SessionStore(settings.data_dir / "ai_agent.db")
     request.app.state.session_store = store
+    return store
+
+
+def get_memory_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> MemoryStore:
+    store = getattr(request.app.state, "memory_store", None)
+    if isinstance(store, MemoryStore):
+        return store
+    store = MemoryStore(settings.data_dir / "ai_agent.db")
+    request.app.state.memory_store = store
     return store
 
 

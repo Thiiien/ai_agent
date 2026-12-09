@@ -12,11 +12,24 @@ from app.agents.assistant import (
     TurnToolTracker,
     assistant_session_tools,
     create_personal_assistant,
+    format_profile_context,
 )
-from app.api.deps import get_chat_client, get_current_user, get_session_store, get_settings
+from app.api.deps import (
+    get_chat_client,
+    get_current_user,
+    get_memory_store,
+    get_session_store,
+    get_settings,
+)
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse
 from app.core.config import Settings
-from app.memory.session_store import LoadedSession, SessionStore
+from app.memory.memory_store import MemoryStore
+from app.memory.session_store import (
+    LoadedSession,
+    RollingContextMiddleware,
+    SessionStore,
+    compact_agent_session_history,
+)
 from app.security.access_policy import Principal
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
@@ -53,25 +66,34 @@ async def chat_sync(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse:
     started = time.perf_counter()
+    probe_agent = create_personal_assistant(chat_client)
+    loaded = await _prepare_session(req, user, store, probe_agent)
+    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+
     tracker = TurnToolTracker()
-    async with assistant_session_tools(user, settings) as tools:
+    rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+    async with assistant_session_tools(user, settings, memory_store=memory_store) as tools:
         agent = create_personal_assistant(
             chat_client,
+            instructions_extra=profile_ctx,
             tools=tools,
-            middleware=[tracker],
+            middleware=[rolling_mw, tracker],
         )
-        loaded = await _prepare_session(req, user, store, agent)
         resp = await agent.run(req.message, session=loaded.session)
+
+    if rolling_mw.compacted:
+        compact_agent_session_history(loaded.session)
 
     await store.save(
         session_id=loaded.session_id,
         user_id=user.user_id,
         session=loaded.session,
         title=_derive_title(loaded.title, req.message),
-        summary=loaded.summary,
+        summary=rolling_mw.summary,
         turn_count=loaded.turn_count + 1,
     )
     latency_ms = int((time.perf_counter() - started) * 1000)
@@ -91,19 +113,23 @@ async def chat_stream(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
     started = time.perf_counter()
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
+    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
 
     async def _event_stream() -> AsyncIterator[str]:
         tracker = TurnToolTracker()
-        async with assistant_session_tools(user, settings) as tools:
+        rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+        async with assistant_session_tools(user, settings, memory_store=memory_store) as tools:
             agent = create_personal_assistant(
                 chat_client,
+                instructions_extra=profile_ctx,
                 tools=tools,
-                middleware=[tracker],
+                middleware=[rolling_mw, tracker],
             )
             async for update in agent.run(req.message, session=loaded.session, stream=True):
                 while tracker.sse_events:
@@ -117,12 +143,15 @@ async def chat_stream(
                 ev_name, ev_data = tracker.sse_events.pop(0)
                 yield _format_sse(ev_name, ev_data)
 
+        if rolling_mw.compacted:
+            compact_agent_session_history(loaded.session)
+
         await store.save(
             session_id=loaded.session_id,
             user_id=user.user_id,
             session=loaded.session,
             title=_derive_title(loaded.title, req.message),
-            summary=loaded.summary,
+            summary=rolling_mw.summary,
             turn_count=loaded.turn_count + 1,
         )
         latency_ms = int((time.perf_counter() - started) * 1000)

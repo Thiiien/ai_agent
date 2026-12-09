@@ -337,7 +337,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 4: Bộ nhớ 3 Tầng Cô lập theo `User` & Kỹ thuật Nén Ngữ cảnh 8K (`3.500 tokens`)
 
-### - [ ] `P4-T01` — Kho Lưu trữ `Memory` (Tầng 1 `Profile` + Tầng 2 `Episodic Facts` FTS5) theo `user_id` (`app/memory/memory_store.py`)
+### - [x] `P4-T01` — Kho Lưu trữ `Memory` (Tầng 1 `Profile` + Tầng 2 `Episodic Facts` FTS5) theo `user_id` (`app/memory/memory_store.py`)
 - **Phụ thuộc**: `P2-T03`.
 - **Files chạm tới**: `app/memory/db.py`, `app/memory/memory_store.py`, `tests/test_memory_store.py`.
 - **Chi tiết thực hiện**:
@@ -371,7 +371,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P4-T02` — Công cụ `@tool` Bộ nhớ Cá nhân & Ghép Tầng 1 `Profile` vào `Assistant`
+### - [x] `P4-T02` — Công cụ `@tool` Bộ nhớ Cá nhân & Ghép Tầng 1 `Profile` vào `Assistant`
 - **Phụ thuộc**: `P4-T01`, `P3-T05`.
 - **Files chạm tới**: `app/memory/memory_store.py`, `app/agents/assistant.py`, `tests/test_memory_tools.py`.
 - **Chi tiết thực hiện**:
@@ -385,7 +385,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P4-T03` — Tầng 3 Working Memory: Nén Ngữ cảnh Cuốn chiếu ở ngưỡng `3.500 tokens / 8 lượt`
+### - [x] `P4-T03` — Tầng 3 Working Memory: Nén Ngữ cảnh Cuốn chiếu ở ngưỡng `3.500 tokens / 8 lượt`
 - **Phụ thuộc**: `P2-T04`, `P4-T02`.
 - **Files chạm tới**: `app/memory/session_store.py`, `app/agents/assistant.py`, `tests/test_context_summarization.py`.
 - **Chi tiết thực hiện**:
@@ -399,7 +399,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P4-T04` — Mở Endpoints Quản trị Trí nhớ `/api/v1/memory` (`app/api/routes_memory.py`)
+### - [x] `P4-T04` — Mở Endpoints Quản trị Trí nhớ `/api/v1/memory` (`app/api/routes_memory.py`)
 - **Phụ thuộc**: `P4-T01`, `P2-T06`.
 - **Files chạm tới**: `app/api/routes_memory.py`, `app/api/schemas.py`, `app/main.py`, `tests/test_routes_memory.py`.
 - **Chi tiết thực hiện**:

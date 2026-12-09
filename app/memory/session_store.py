@@ -2,17 +2,23 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
-from agent_framework import AgentSession
+from agent_framework import AgentSession, ChatContext, ChatMiddleware, Message
 
 from app.memory.db import connect_db, run_db
 
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
+MAX_HISTORY_APPROX_TOKENS = 3500
+TARGET_POST_COMPACT_TOKENS = 2000
+MAX_HISTORY_MESSAGES = 16
+RETAIN_TAIL_MESSAGES = 6
+MAX_SUMMARY_CHARS = 1200
 
 
 def _utc_now_iso() -> str:
@@ -58,6 +64,162 @@ def extract_readable_messages(state_dict: dict[str, Any]) -> list[dict[str, str]
         if role and text:
             readable.append({"role": role, "text": text})
     return readable
+
+
+def _message_char_len(msg: Message) -> int:
+    total = len(msg.text or "")
+    for item in msg.contents or []:
+        for attr in ("arguments", "result"):
+            val = getattr(item, attr, None)
+            if val:
+                total += len(str(val))
+    return total
+
+
+def estimate_messages_tokens(messages: Sequence[Message]) -> int:
+    return sum(_message_char_len(m) for m in messages) // 3
+
+
+def find_safe_user_cut_index(
+    convo: Sequence[Message],
+    retain_tail: int = RETAIN_TAIL_MESSAGES,
+    max_tail_tokens: int = TARGET_POST_COMPACT_TOKENS,
+) -> int:
+    """Pick a cut index so the retained tail starts on 'user' and fits the token budget."""
+    user_indices = [i for i, m in enumerate(convo) if m.role == "user"]
+    if len(user_indices) <= 1:
+        return 0
+
+    target_start = max(1, len(convo) - retain_tail)
+    candidates = [i for i in user_indices if i > 0]
+    chosen = candidates[0]
+    for idx in candidates:
+        if idx <= target_start:
+            chosen = idx
+        else:
+            break
+
+    # Advance forward across user turn boundaries until tail fits max_tail_tokens
+    for idx in candidates:
+        if idx < chosen:
+            continue
+        chosen = idx
+        if estimate_messages_tokens(convo[chosen:]) <= max_tail_tokens:
+            break
+    return chosen
+
+
+def _format_messages_for_summary(messages: Sequence[Message]) -> str:
+    lines: list[str] = []
+    for msg in messages:
+        text = (msg.text or "").strip()
+        if text:
+            lines.append(f"{msg.role}: {text[:400]}")
+    return "\n".join(lines)
+
+
+async def summarize_history_slice(
+    chat_client: Any,
+    existing_summary: str,
+    older_messages: Sequence[Message],
+) -> str:
+    transcript = _format_messages_for_summary(older_messages)
+    if not transcript:
+        return existing_summary[:MAX_SUMMARY_CHARS]
+
+    prompt_parts = []
+    if existing_summary.strip():
+        prompt_parts.append(f"Tóm tắt cũ:\n{existing_summary.strip()}")
+    prompt_parts.append(f"Các lượt hội thoại cần gộp thêm:\n{transcript}")
+    prompt = "\n\n".join(prompt_parts)
+
+    try:
+        summarizer = chat_client.as_agent(
+            name="ContextSummarizer",
+            instructions=(
+                "Tóm tắt ngắn gọn bối cảnh hội thoại dưới dạng gạch đầu dòng súc tích "
+                "(mục tiêu của người dùng, quyết định đã chốt, dữ kiện/tệp quan trọng). "
+                "Tối đa 8 dòng, giữ nguyên ngôn ngữ của hội thoại."
+            ),
+        )
+        resp = await summarizer.run(prompt)
+        summary_text = (resp.text or "").strip()
+        if summary_text:
+            return summary_text[:MAX_SUMMARY_CHARS]
+    except Exception:  # noqa: BLE001
+        pass
+
+    fallback = (
+        f"{existing_summary.strip()}\n{transcript}".strip()
+        if existing_summary.strip()
+        else transcript
+    )
+    return fallback[-MAX_SUMMARY_CHARS:]
+
+
+def compact_agent_session_history(
+    session: AgentSession,
+    max_tail_tokens: int = TARGET_POST_COMPACT_TOKENS,
+) -> None:
+    """Trim already-summarized older turns from AgentSession state on a safe user boundary."""
+    in_mem = session.state.get("in_memory")
+    if not isinstance(in_mem, dict):
+        return
+    messages = in_mem.get("messages")
+    if not isinstance(messages, list) or len(messages) <= 2:
+        return
+    cut_idx = find_safe_user_cut_index(
+        messages,
+        retain_tail=RETAIN_TAIL_MESSAGES + 2,
+        max_tail_tokens=max_tail_tokens,
+    )
+    if cut_idx > 0:
+        in_mem["messages"] = messages[cut_idx:]
+
+
+class RollingContextMiddleware(ChatMiddleware):
+    """MAF chat middleware keeping conversation history within the 8K CPU budget."""
+
+    def __init__(self, chat_client: Any, initial_summary: str = "") -> None:
+        self.chat_client = chat_client
+        self.summary = initial_summary
+        self.compacted = False
+
+    async def process(
+        self,
+        context: ChatContext,
+        call_next: Callable[[], Awaitable[None]],
+    ) -> None:
+        system_msgs = [m for m in context.messages if m.role == "system"]
+        convo = [m for m in context.messages if m.role != "system"]
+
+        if (
+            not self.compacted
+            and (
+                estimate_messages_tokens(convo) > MAX_HISTORY_APPROX_TOKENS
+                or len(convo) > MAX_HISTORY_MESSAGES
+            )
+        ):
+            cut_idx = find_safe_user_cut_index(convo)
+            if cut_idx > 0:
+                self.summary = await summarize_history_slice(
+                    self.chat_client,
+                    self.summary,
+                    convo[:cut_idx],
+                )
+                convo = list(convo[cut_idx:])
+                self.compacted = True
+
+        if self.summary.strip():
+            summary_msg = Message(
+                role="system",
+                contents=[f"[Tóm tắt hội thoại trước đó]\n{self.summary.strip()}"],
+            )
+            context.messages = [*system_msgs, summary_msg, *convo]
+        else:
+            context.messages = [*system_msgs, *convo]
+
+        await call_next()
 
 
 @dataclass(slots=True)

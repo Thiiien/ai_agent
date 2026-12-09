@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 from pathlib import Path
+from typing import Any
 
 from pydantic import AliasChoices, Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -41,6 +43,14 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("api_tokens_raw", "API_TOKENS"),
     )
+    mcp_http_servers_raw: str = Field(
+        default="",
+        validation_alias=AliasChoices("mcp_http_servers_raw", "MCP_HTTP_SERVERS"),
+    )
+    mcp_stdio_servers_json: str = Field(
+        default="",
+        validation_alias=AliasChoices("mcp_stdio_servers_json", "MCP_STDIO_SERVERS"),
+    )
 
     @property
     def allowed_ingest_dirs(self) -> list[Path]:
@@ -67,9 +77,47 @@ class Settings(BaseSettings):
             mapping[token] = user_id
         return mapping
 
+    @property
+    def mcp_http_servers(self) -> dict[str, str]:
+        raw = self.mcp_http_servers_raw.strip()
+        if not raw:
+            return {}
+        servers: dict[str, str] = {}
+        for entry in raw.split(","):
+            item = entry.strip()
+            if not item:
+                continue
+            if "=" not in item:
+                raise ValueError("Invalid MCP_HTTP_SERVERS entry: expected 'name=url'")
+            name, url = item.split("=", 1)
+            clean_name = validate_user_id(name.strip())
+            clean_url = url.strip()
+            if not clean_url.startswith(("http://", "https://")):
+                raise ValueError(f"Invalid MCP HTTP URL '{clean_url}'")
+            servers[clean_name] = clean_url
+        return servers
+
+    @property
+    def mcp_stdio_servers(self) -> dict[str, dict[str, Any]]:
+        raw = self.mcp_stdio_servers_json.strip()
+        if not raw:
+            return {}
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict):
+            raise ValueError("MCP_STDIO_SERVERS must be a JSON object")
+        validated: dict[str, dict[str, Any]] = {}
+        for name, spec in parsed.items():
+            clean_name = validate_user_id(str(name))
+            if not isinstance(spec, dict) or not isinstance(spec.get("command"), str):
+                raise ValueError(f"MCP stdio server '{clean_name}' requires string 'command'")
+            validated[clean_name] = spec
+        return validated
+
     @model_validator(mode="after")
     def _validate_trust_boundaries(self) -> Settings:
         _ = self.api_tokens
+        _ = self.mcp_http_servers
+        _ = self.mcp_stdio_servers
         return self
 
     def ensure_data_dirs(self) -> None:

@@ -247,7 +247,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 3: Phân vùng `Sandbox` theo `User`, Công cụ Cá nhân (`Sandbox Note`, `Task`) & `Owner`-Only MCP
 
-### - [ ] `P3-T01` — Bộ khóa Đường dẫn Phân vùng `Sandbox` & Whitelist Tệp An toàn (`app/tools/sandbox.py`)
+### - [x] `P3-T01` — Bộ khóa Đường dẫn Phân vùng `Sandbox` & Whitelist Tệp An toàn (`app/tools/sandbox.py`)
 - **Phụ thuộc**: `P1-T03`.
 - **Files chạm tới**: `app/tools/__init__.py`, `app/tools/sandbox.py`, `tests/test_sandbox.py`.
 - **Chi tiết thực hiện**:
@@ -267,7 +267,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P3-T02` — Bộ công cụ `Sandbox Note` với Trần `1.500 ký tự` & Hook Đồng bộ (`app/tools/notes_files.py`)
+### - [x] `P3-T02` — Bộ công cụ `Sandbox Note` với Trần `1.500 ký tự` & Hook Đồng bộ (`app/tools/notes_files.py`)
 - **Phụ thuộc**: `P3-T01`.
 - **Files chạm tới**: `app/tools/notes_files.py`, `tests/test_notes_tools.py`.
 - **Chi tiết thực hiện**:
@@ -283,7 +283,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P3-T03` — Bảng `tasks` SQLite & Công cụ `Task` Thụ động + Thời gian (`app/tools/tasks_time.py`)
+### - [x] `P3-T03` — Bảng `tasks` SQLite & Công cụ `Task` Thụ động + Thời gian (`app/tools/tasks_time.py`)
 - **Phụ thuộc**: `P2-T03`.
 - **Files chạm tới**: `app/memory/db.py`, `app/tools/tasks_time.py`, `tests/test_tasks_tools.py`.
 - **Chi tiết thực hiện**:
@@ -309,7 +309,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P3-T04` — Cầu nối Local MCP Khóa Độc quyền cho `Owner` (`app/tools/mcp_bridge.py`)
+### - [x] `P3-T04` — Cầu nối Local MCP Khóa Độc quyền cho `Owner` (`app/tools/mcp_bridge.py`)
 - **Phụ thuộc**: `P2-T02`, `P3-T02`.
 - **Files chạm tới**: `app/core/config.py`, `app/tools/mcp_bridge.py`, `tests/test_mcp_bridge.py`.
 - **Chi tiết thực hiện**:
@@ -324,7 +324,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P3-T05` — Kết nối Công cụ Phase 3 vào `Assistant` & Ghi vết `tool_calls` trên REST + SSE
+### - [x] `P3-T05` — Kết nối Công cụ Phase 3 vào `Assistant` & Ghi vết `tool_calls` trên REST + SSE
 - **Phụ thuộc**: `P2-T06`, `P3-T02`, `P3-T03`, `P3-T04`.
 - **Files chạm tới**: `app/agents/assistant.py`, `app/api/routes_chat.py`, `tests/test_chat_tools_integration.py`.
 - **Chi tiết thực hiện**:

@@ -8,7 +8,11 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from fastapi.responses import StreamingResponse
 
-from app.agents.assistant import create_personal_assistant
+from app.agents.assistant import (
+    TurnToolTracker,
+    assistant_session_tools,
+    create_personal_assistant,
+)
 from app.api.deps import get_chat_client, get_current_user, get_session_store, get_settings
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse
 from app.core.config import Settings
@@ -52,10 +56,16 @@ async def chat_sync(
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse:
     started = time.perf_counter()
-    agent = create_personal_assistant(chat_client)
-    loaded = await _prepare_session(req, user, store, agent)
+    tracker = TurnToolTracker()
+    async with assistant_session_tools(user, settings) as tools:
+        agent = create_personal_assistant(
+            chat_client,
+            tools=tools,
+            middleware=[tracker],
+        )
+        loaded = await _prepare_session(req, user, store, agent)
+        resp = await agent.run(req.message, session=loaded.session)
 
-    resp = await agent.run(req.message, session=loaded.session)
     await store.save(
         session_id=loaded.session_id,
         user_id=user.user_id,
@@ -70,6 +80,7 @@ async def chat_sync(
         status="completed",
         reply=resp.text,
         execution_mode="fast",
+        tool_calls=tracker.calls,
         metrics=ChatMetricsDTO(latency_ms=latency_ms, model=settings.local_llm_model_id),
     )
 
@@ -83,14 +94,28 @@ async def chat_stream(
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
     started = time.perf_counter()
-    agent = create_personal_assistant(chat_client)
-    loaded = await _prepare_session(req, user, store, agent)
+    probe_agent = create_personal_assistant(chat_client)
+    loaded = await _prepare_session(req, user, store, probe_agent)
 
     async def _event_stream() -> AsyncIterator[str]:
-        async for update in agent.run(req.message, session=loaded.session, stream=True):
-            chunk = update.text
-            if chunk:
-                yield _format_sse("token", {"text": chunk})
+        tracker = TurnToolTracker()
+        async with assistant_session_tools(user, settings) as tools:
+            agent = create_personal_assistant(
+                chat_client,
+                tools=tools,
+                middleware=[tracker],
+            )
+            async for update in agent.run(req.message, session=loaded.session, stream=True):
+                while tracker.sse_events:
+                    ev_name, ev_data = tracker.sse_events.pop(0)
+                    yield _format_sse(ev_name, ev_data)
+                chunk = update.text
+                if chunk:
+                    yield _format_sse("token", {"text": chunk})
+
+            while tracker.sse_events:
+                ev_name, ev_data = tracker.sse_events.pop(0)
+                yield _format_sse(ev_name, ev_data)
 
         await store.save(
             session_id=loaded.session_id,
@@ -107,6 +132,7 @@ async def chat_stream(
                 "session_id": loaded.session_id,
                 "status": "completed",
                 "execution_mode": "fast",
+                "tool_calls": [c.model_dump() for c in tracker.calls],
                 "metrics": {
                     "latency_ms": latency_ms,
                     "model": settings.local_llm_model_id,

@@ -1,15 +1,106 @@
 from __future__ import annotations
 
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
+
+from agent_framework import FunctionInvocationContext, FunctionMiddleware
+
+from app.api.schemas import ToolCallDTO
+from app.core.config import Settings
+from app.security.access_policy import Principal
+from app.tools.mcp_bridge import owner_mcp_tools_context
+from app.tools.notes_files import NoteChangedHook, build_notes_tools
+from app.tools.tasks_time import build_tasks_time_tools
 
 _PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
+
+RiskTier = Literal["low", "medium", "high"]
+
+TOOL_RISK_TIERS: dict[str, RiskTier] = {
+    "get_current_datetime": "low",
+    "list_sandbox_files": "low",
+    "read_sandbox_file": "low",
+    "search_personal_knowledge": "low",
+    "recall_user_facts": "low",
+    "write_personal_note": "medium",
+    "manage_todo_task": "medium",
+    "remember_user_fact": "medium",
+    "forget_user_fact": "medium",
+    "delete_sandbox_file": "high",
+}
+
+
+def get_tool_risk_tier(tool_name: str, tool_obj: Any = None) -> RiskTier:
+    extra = getattr(tool_obj, "additional_properties", None)
+    if isinstance(extra, dict) and extra.get("risk_tier") in ("low", "medium", "high"):
+        return extra["risk_tier"]
+    return TOOL_RISK_TIERS.get(tool_name, "high")
+
+
+class TurnToolTracker(FunctionMiddleware):
+    """Per-turn MAF function middleware recording tool calls and catching boundary errors."""
+
+    def __init__(self) -> None:
+        self.calls: list[ToolCallDTO] = []
+        self.sse_events: list[tuple[str, dict[str, Any]]] = []
+
+    async def process(
+        self,
+        context: FunctionInvocationContext,
+        call_next: Callable[[], Awaitable[None]],
+    ) -> None:
+        fn_name = context.function.name
+        tier = get_tool_risk_tier(fn_name, context.function)
+        record = ToolCallDTO(tool_name=fn_name, risk_tier=tier)
+        self.calls.append(record)
+        self.sse_events.append(
+            ("tool_call", {"tool_name": fn_name, "risk_tier": tier, "phase": "start"})
+        )
+        status_label = "ok"
+        try:
+            await call_next()
+        except PermissionError as exc:
+            status_label = "denied"
+            context.result = f"AccessDenied: {exc}"
+        except (FileNotFoundError, ValueError) as exc:
+            status_label = "error"
+            context.result = f"ToolError: {exc}"
+        finally:
+            self.sse_events.append(
+                (
+                    "tool_call",
+                    {
+                        "tool_name": fn_name,
+                        "risk_tier": tier,
+                        "phase": "end",
+                        "outcome": status_label,
+                    },
+                )
+            )
 
 
 @lru_cache(maxsize=8)
 def load_prompt_file(filename: str) -> str:
     return (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+
+
+@asynccontextmanager
+async def assistant_session_tools(
+    user: Principal,
+    settings: Settings,
+    *,
+    on_note_changed: NoteChangedHook | None = None,
+) -> AsyncIterator[list[Any]]:
+    db_path = settings.data_dir / "ai_agent.db"
+    core_tools = [
+        *build_notes_tools(user, settings, on_note_changed=on_note_changed),
+        *build_tasks_time_tools(user, db_path),
+    ]
+    async with owner_mcp_tools_context(user, settings) as mcp_tools:
+        yield [*core_tools, *mcp_tools]
 
 
 def create_personal_assistant(

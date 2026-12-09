@@ -8,6 +8,7 @@ from fastapi import FastAPI
 
 from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
+from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
 from app.api.routes_sessions import router as sessions_router
 from app.core.config import Settings
@@ -15,15 +16,20 @@ from app.core.llm_client import build_local_chat_client
 from app.memory.db import init_db, run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
+from app.rag.ingestor import EmbedFn, KnowledgeIngestor
+from app.rag.retriever import KnowledgeRetriever
 
 
 def create_app(
     settings: Settings | None = None,
     chat_client: Any | None = None,
+    *,
+    chroma_client: Any | None = None,
+    embed_fn: EmbedFn | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
 
-    # Initialize directories, SQLite WAL tables, and local LLM adapter once on startup.
+    # Initialize directories, SQLite WAL tables, ChromaDB index, and LLM adapter on startup.
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved_settings.ensure_data_dirs()
@@ -31,6 +37,16 @@ def create_app(
         await run_db(init_db, db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
+        if getattr(app.state, "knowledge_ingestor", None) is None:
+            ingestor = await run_db(
+                lambda: KnowledgeIngestor(
+                    resolved_settings,
+                    chroma_client=chroma_client,
+                    embed_fn=embed_fn,
+                )
+            )
+            app.state.knowledge_ingestor = ingestor
+            app.state.knowledge_retriever = KnowledgeRetriever(ingestor)
         if getattr(app.state, "chat_client", None) is None:
             app.state.chat_client = build_local_chat_client(resolved_settings)
         yield
@@ -45,11 +61,20 @@ def create_app(
     application.state.chat_client = chat_client
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
+    if chroma_client is not None or embed_fn is not None:
+        ingestor = KnowledgeIngestor(
+            resolved_settings,
+            chroma_client=chroma_client,
+            embed_fn=embed_fn,
+        )
+        application.state.knowledge_ingestor = ingestor
+        application.state.knowledge_retriever = KnowledgeRetriever(ingestor)
 
     application.include_router(health_router)
     application.include_router(chat_router)
     application.include_router(sessions_router)
     application.include_router(memory_router)
+    application.include_router(knowledge_router)
     return application
 
 

@@ -99,3 +99,32 @@ class MemoryUpsertRequest(BaseModel):
             raise ValueError("Phải cung cấp ít nhất 'fact' (khác rỗng) hoặc 'profile'.")
         return self
 
+
+class KnowledgeIngestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    path: str = Field(min_length=1, max_length=1024)
+    visibility: Literal["private", "restricted", "public"] = "private"
+    allowed_users: list[str] = Field(default_factory=list)
+
+
+class KnowledgeSearchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    query: str = Field(min_length=1, max_length=1000)
+    top_k: int = Field(default=4, ge=1, le=20)
+
+
+class KnowledgeHitDTO(BaseModel):
+    chunk_id: str
+    source: str
+    section: str
+    citation_id: str
+    content: str
+    score: float
+
+
+class KnowledgeSearchResponse(BaseModel):
+    hits: list[KnowledgeHitDTO] = Field(default_factory=list)
+
+

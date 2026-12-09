@@ -10,6 +10,8 @@ from app.core.config import Settings
 from app.core.llm_client import build_local_chat_client
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
+from app.rag.ingestor import KnowledgeIngestor
+from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import OWNER_USER_ID, Principal
 
 
@@ -86,6 +88,30 @@ def get_memory_store(
     store = MemoryStore(settings.data_dir / "ai_agent.db")
     request.app.state.memory_store = store
     return store
+
+
+def get_knowledge_ingestor(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> KnowledgeIngestor:
+    ingestor = getattr(request.app.state, "knowledge_ingestor", None)
+    if isinstance(ingestor, KnowledgeIngestor):
+        return ingestor
+    ingestor = KnowledgeIngestor(settings)
+    request.app.state.knowledge_ingestor = ingestor
+    return ingestor
+
+
+def get_knowledge_retriever(
+    request: Request,
+    ingestor: KnowledgeIngestor = Depends(get_knowledge_ingestor),
+) -> KnowledgeRetriever:
+    retriever = getattr(request.app.state, "knowledge_retriever", None)
+    if isinstance(retriever, KnowledgeRetriever):
+        return retriever
+    retriever = KnowledgeRetriever(ingestor)
+    request.app.state.knowledge_retriever = retriever
+    return retriever
 
 
 def get_chat_client(

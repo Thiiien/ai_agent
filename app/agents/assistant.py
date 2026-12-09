@@ -8,9 +8,14 @@ from typing import Any, Literal
 
 from agent_framework import FunctionInvocationContext, FunctionMiddleware
 
-from app.api.schemas import ToolCallDTO
+from app.api.schemas import CitationDTO, ToolCallDTO
 from app.core.config import Settings
 from app.memory.memory_store import MemoryStore, build_memory_tools
+from app.rag.retriever import (
+    KnowledgeRetriever,
+    build_knowledge_tools,
+    make_sandbox_sync_hook,
+)
 from app.security.access_policy import Principal
 from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
@@ -94,15 +99,25 @@ async def assistant_session_tools(
     settings: Settings,
     *,
     memory_store: MemoryStore | None = None,
+    knowledge_retriever: KnowledgeRetriever | None = None,
+    citations_sink: list[CitationDTO] | None = None,
     on_note_changed: NoteChangedHook | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
+    resolved_hook = on_note_changed
+    if resolved_hook is None and knowledge_retriever is not None:
+        resolved_hook = make_sandbox_sync_hook(knowledge_retriever.ingestor)
+
     core_tools = [
-        *build_notes_tools(user, settings, on_note_changed=on_note_changed),
+        *build_notes_tools(user, settings, on_note_changed=resolved_hook),
         *build_tasks_time_tools(user, db_path),
         *build_memory_tools(user, resolved_mem),
     ]
+    if knowledge_retriever is not None:
+        core_tools.extend(
+            build_knowledge_tools(user, knowledge_retriever, citations_sink=citations_sink)
+        )
     async with owner_mcp_tools_context(user, settings) as mcp_tools:
         yield [*core_tools, *mcp_tools]
 

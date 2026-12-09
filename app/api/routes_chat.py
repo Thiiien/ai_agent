@@ -17,11 +17,12 @@ from app.agents.assistant import (
 from app.api.deps import (
     get_chat_client,
     get_current_user,
+    get_knowledge_retriever,
     get_memory_store,
     get_session_store,
     get_settings,
 )
-from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse
+from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.core.config import Settings
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import (
@@ -30,6 +31,7 @@ from app.memory.session_store import (
     SessionStore,
     compact_agent_session_history,
 )
+from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
@@ -67,6 +69,7 @@ async def chat_sync(
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse:
     started = time.perf_counter()
@@ -75,8 +78,15 @@ async def chat_sync(
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
 
     tracker = TurnToolTracker()
+    citations: list[CitationDTO] = []
     rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
-    async with assistant_session_tools(user, settings, memory_store=memory_store) as tools:
+    async with assistant_session_tools(
+        user,
+        settings,
+        memory_store=memory_store,
+        knowledge_retriever=retriever,
+        citations_sink=citations,
+    ) as tools:
         agent = create_personal_assistant(
             chat_client,
             instructions_extra=profile_ctx,
@@ -103,6 +113,7 @@ async def chat_sync(
         reply=resp.text,
         execution_mode="fast",
         tool_calls=tracker.calls,
+        citations=citations,
         metrics=ChatMetricsDTO(latency_ms=latency_ms, model=settings.local_llm_model_id),
     )
 
@@ -114,6 +125,7 @@ async def chat_stream(
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
     started = time.perf_counter()
@@ -123,8 +135,15 @@ async def chat_stream(
 
     async def _event_stream() -> AsyncIterator[str]:
         tracker = TurnToolTracker()
+        citations: list[CitationDTO] = []
         rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
-        async with assistant_session_tools(user, settings, memory_store=memory_store) as tools:
+        async with assistant_session_tools(
+            user,
+            settings,
+            memory_store=memory_store,
+            knowledge_retriever=retriever,
+            citations_sink=citations,
+        ) as tools:
             agent = create_personal_assistant(
                 chat_client,
                 instructions_extra=profile_ctx,
@@ -162,6 +181,7 @@ async def chat_stream(
                 "status": "completed",
                 "execution_mode": "fast",
                 "tool_calls": [c.model_dump() for c in tracker.calls],
+                "citations": [c.model_dump() for c in citations],
                 "metrics": {
                     "latency_ms": latency_ms,
                     "model": settings.local_llm_model_id,

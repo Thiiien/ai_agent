@@ -413,7 +413,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 5: Kho Tri thức Đa ngôn ngữ Hybrid RAG (`bge-m3` + `ChromaDB` + `SQLite FTS5`) & Phân quyền Trước LLM
 
-### - [ ] `P5-T01` — Luật Kiểm tra `Access Policy` Tất định Trước LLM (`app/security/access_policy.py`)
+### - [x] `P5-T01` — Luật Kiểm tra `Access Policy` Tất định Trước LLM (`app/security/access_policy.py`)
 - **Phụ thuộc**: `P2-T02`.
 - **Files chạm tới**: `app/security/access_policy.py`, `tests/test_access_policy.py`.
 - **Chi tiết thực hiện**:
@@ -426,7 +426,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P5-T02` — Bộ nạp `.md`/`.txt`/`.pdf` vào ChromaDB (`embedding_function=None`) + SQLite FTS5 (`app/rag/ingestor.py`)
+### - [x] `P5-T02` — Bộ nạp `.md`/`.txt`/`.pdf` vào ChromaDB (`embedding_function=None`) + SQLite FTS5 (`app/rag/ingestor.py`)
 - **Phụ thuộc**: `P1-T04`, `P3-T01`, `P5-T01`.
 - **Files chạm tới**: `app/rag/__init__.py`, `app/rag/ingestor.py`, `app/memory/db.py`, `tests/test_rag_ingestor.py`.
 - **Chi tiết thực hiện**:
@@ -469,7 +469,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P5-T03` — Bộ Truy xuất Hybrid Search (Vector + FTS5 RRF) Lọc `Access Policy` Trước LLM (`app/rag/retriever.py`)
+### - [x] `P5-T03` — Bộ Truy xuất Hybrid Search (Vector + FTS5 RRF) Lọc `Access Policy` Trước LLM (`app/rag/retriever.py`)
 - **Phụ thuộc**: `P5-T02`.
 - **Files chạm tới**: `app/rag/retriever.py`, `tests/test_rag_retriever.py`.
 - **Chi tiết thực hiện**:
@@ -486,7 +486,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P5-T04` — Tự động Đồng bộ `Sandbox Note` vào `Knowledge Base`
+### - [x] `P5-T04` — Tự động Đồng bộ `Sandbox Note` vào `Knowledge Base`
 - **Phụ thuộc**: `P3-T02`, `P5-T03`.
 - **Files chạm tới**: `app/agents/assistant.py`, `tests/test_sandbox_rag_sync.py`.
 - **Chi tiết thực hiện**:
@@ -499,7 +499,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P5-T05` — Mở Endpoints `/api/v1/knowledge/ingest` (`Owner`-Only) & `/api/v1/knowledge/search` (`app/api/routes_knowledge.py`)
+### - [x] `P5-T05` — Mở Endpoints `/api/v1/knowledge/ingest` (`Owner`-Only) & `/api/v1/knowledge/search` (`app/api/routes_knowledge.py`)
 - **Phụ thuộc**: `P5-T03`, `P2-T06`.
 - **Files chạm tới**: `app/api/routes_knowledge.py`, `app/api/schemas.py`, `app/main.py`, `tests/test_routes_knowledge.py`.
 - **Chi tiết thực hiện**:

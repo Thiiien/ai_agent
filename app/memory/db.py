@@ -74,6 +74,54 @@ CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE ON memories BEGIN
     INSERT INTO memories_fts(rowid, fact, category)
     VALUES (new.id, new.fact, new.category);
 END;
+
+CREATE TABLE IF NOT EXISTS knowledge_documents (
+    doc_id TEXT PRIMARY KEY,
+    source_path TEXT NOT NULL,
+    display_source TEXT NOT NULL,
+    owner_id TEXT NOT NULL,
+    visibility TEXT NOT NULL DEFAULT 'private',
+    allowed_users_json TEXT NOT NULL DEFAULT '[]',
+    content_hash TEXT NOT NULL,
+    chunk_count INTEGER NOT NULL DEFAULT 0,
+    ingested_at TEXT NOT NULL,
+    UNIQUE(owner_id, source_path)
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    chunk_id TEXT NOT NULL UNIQUE,
+    doc_id TEXT NOT NULL REFERENCES knowledge_documents(doc_id) ON DELETE CASCADE,
+    section TEXT NOT NULL,
+    content TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_doc
+    ON knowledge_chunks(doc_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_chunks_fts USING fts5(
+    content,
+    section,
+    content='knowledge_chunks',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ai AFTER INSERT ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(rowid, content, section)
+    VALUES (new.id, new.content, new.section);
+END;
+
+CREATE TRIGGER IF NOT EXISTS knowledge_chunks_ad AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, section)
+    VALUES ('delete', old.id, old.content, old.section);
+END;
+
+CREATE TRIGGER IF NOT EXISTS knowledge_chunks_au AFTER UPDATE ON knowledge_chunks BEGIN
+    INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts, rowid, content, section)
+    VALUES ('delete', old.id, old.content, old.section);
+    INSERT INTO knowledge_chunks_fts(rowid, content, section)
+    VALUES (new.id, new.content, new.section);
+END;
 """
 
 

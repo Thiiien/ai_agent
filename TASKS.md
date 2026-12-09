@@ -133,7 +133,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 2: FastAPI Backend, Đường nối Danh tính `User`, SQLite `Session` & `SOUL.md` *(Cột mốc MVP)*
 
-### - [ ] `P2-T01` — Biên soạn Persona cốt lõi `prompts/SOUL.md`
+### - [x] `P2-T01` — Biên soạn Persona cốt lõi `prompts/SOUL.md`
 - **Phụ thuộc**: `P1-T01`.
 - **Files chạm tới**: `prompts/SOUL.md`.
 - **Chi tiết thực hiện**:
@@ -147,7 +147,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P2-T02` — Xây dựng Đường nối Danh tính `Principal` & Dependency Xác thực (`app/security/access_policy.py`, `app/api/deps.py`)
+### - [x] `P2-T02` — Xây dựng Đường nối Danh tính `Principal` & Dependency Xác thực (`app/security/access_policy.py`, `app/api/deps.py`)
 - **Phụ thuộc**: `P1-T03`.
 - **Files chạm tới**: `app/security/__init__.py`, `app/security/access_policy.py`, `app/api/__init__.py`, `app/api/deps.py`, `tests/test_auth_deps.py`.
 - **Chi tiết thực hiện**:
@@ -163,7 +163,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P2-T03` — Khởi tạo Tầng SQLite (`app/memory/db.py`) với WAL Mode & Bảng `sessions`
+### - [x] `P2-T03` — Khởi tạo Tầng SQLite (`app/memory/db.py`) với WAL Mode & Bảng `sessions`
 - **Phụ thuộc**: `P1-T03`.
 - **Files chạm tới**: `app/memory/__init__.py`, `app/memory/db.py`, `tests/test_db.py`.
 - **Chi tiết thực hiện**:
@@ -188,7 +188,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P2-T04` — Lưu trữ & Cô lập `AgentSession` theo `user_id` (`app/memory/session_store.py`)
+### - [x] `P2-T04` — Lưu trữ & Cô lập `AgentSession` theo `user_id` (`app/memory/session_store.py`)
 - **Phụ thuộc**: `P2-T03`.
 - **Files chạm tới**: `app/memory/session_store.py`, `tests/test_session_store.py`.
 - **Chi tiết thực hiện**:
@@ -209,7 +209,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P2-T05` — Định nghĩa DTOs Chuẩn & Nhà máy Khởi tạo `Assistant` (`app/api/schemas.py`, `app/agents/assistant.py`)
+### - [x] `P2-T05` — Định nghĩa DTOs Chuẩn & Nhà máy Khởi tạo `Assistant` (`app/api/schemas.py`, `app/agents/assistant.py`)
 - **Phụ thuộc**: `P2-T01`, `P2-T02`.
 - **Files chạm tới**: `app/agents/__init__.py`, `app/agents/assistant.py`, `app/api/schemas.py`.
 - **Chi tiết thực hiện**:
@@ -229,7 +229,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P2-T06` — Mở Endpoints MVP (`/health`, `/api/v1/sessions`, `/api/v1/chat`, `/api/v1/chat/stream`) & Bộ Test Hợp đồng MVP
+### - [x] `P2-T06` — Mở Endpoints MVP (`/health`, `/api/v1/sessions`, `/api/v1/chat`, `/api/v1/chat/stream`) & Bộ Test Hợp đồng MVP
 - **Phụ thuộc**: `P1-T04`, `P2-T02`, `P2-T04`, `P2-T05`.
 - **Files chạm tới**: `app/api/routes_health.py`, `app/api/routes_sessions.py`, `app/api/routes_chat.py`, `app/main.py`, `tests/test_api_mvp.py`.
 - **Chi tiết thực hiện**:

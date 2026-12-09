@@ -1,0 +1,88 @@
+from __future__ import annotations
+
+import hmac
+from functools import lru_cache
+from typing import Annotated, Any
+
+from fastapi import Depends, Header, HTTPException, Request, status
+
+from app.core.config import Settings
+from app.core.llm_client import build_local_chat_client
+from app.memory.session_store import SessionStore
+from app.security.access_policy import OWNER_USER_ID, Principal
+
+
+@lru_cache(maxsize=1)
+def _default_settings() -> Settings:
+    return Settings()
+
+
+def get_settings(request: Request) -> Settings:
+    app_settings = getattr(request.app.state, "settings", None)
+    if isinstance(app_settings, Settings):
+        return app_settings
+    return _default_settings()
+
+
+def _extract_bearer_token(authorization: str | None) -> str | None:
+    if not authorization:
+        return None
+    scheme, _, token = authorization.strip().partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        return None
+    return token.strip()
+
+
+def get_current_user(
+    authorization: Annotated[str | None, Header()] = None,
+    settings: Settings = Depends(get_settings),
+) -> Principal:
+    token_map = settings.api_tokens
+    if not token_map:
+        return Principal.from_user_id(OWNER_USER_ID)
+
+    provided = _extract_bearer_token(authorization)
+    if provided is not None:
+        for expected_token, mapped_user_id in token_map.items():
+            if hmac.compare_digest(provided, expected_token):
+                return Principal.from_user_id(mapped_user_id)
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="Invalid or missing Bearer token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+def require_owner(user: Principal = Depends(get_current_user)) -> Principal:
+    if not user.is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Owner privilege required",
+        )
+    return user
+
+
+def get_session_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> SessionStore:
+    store = getattr(request.app.state, "session_store", None)
+    if isinstance(store, SessionStore):
+        return store
+    store = SessionStore(settings.data_dir / "ai_agent.db")
+    request.app.state.session_store = store
+    return store
+
+
+def get_chat_client(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> Any:
+    client = getattr(request.app.state, "chat_client", None)
+    if client is not None:
+        return client
+    client = build_local_chat_client(settings)
+    request.app.state.chat_client = client
+    return client
+

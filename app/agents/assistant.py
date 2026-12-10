@@ -10,6 +10,7 @@ from app.api.schemas import CitationDTO
 from app.core.config import Settings
 from app.memory.memory_store import MemoryStore, build_memory_tools
 from app.rag.retriever import (
+    GroundedKnowledgeMiddleware,
     KnowledgeRetriever,
     build_knowledge_tools,
     make_sandbox_sync_hook,
@@ -43,9 +44,15 @@ __all__ = [
 ]
 
 
-@lru_cache(maxsize=8)
+@lru_cache(maxsize=16)
+def _read_prompt_cached(path_str: str, mtime_ns: int) -> str:
+    _ = mtime_ns
+    return Path(path_str).read_text(encoding="utf-8").strip()
+
+
 def load_prompt_file(filename: str) -> str:
-    return (_PROMPTS_DIR / filename).read_text(encoding="utf-8").strip()
+    target = _PROMPTS_DIR / filename
+    return _read_prompt_cached(str(target), target.stat().st_mtime_ns)
 
 
 @asynccontextmanager
@@ -93,9 +100,12 @@ def create_personal_assistant(
 ) -> Any:
     soul = load_prompt_file("SOUL.md")
     instructions = f"{soul}\n\n{instructions_extra.strip()}" if instructions_extra.strip() else soul
+    mw_list = list(middleware or [])
+    if not any(isinstance(m, GroundedKnowledgeMiddleware) for m in mw_list):
+        mw_list.append(GroundedKnowledgeMiddleware(chat_client))
     return chat_client.as_agent(
         name="PersonalAssistant",
         instructions=instructions,
         tools=tools or [],
-        middleware=middleware or [],
+        middleware=mw_list,
     )

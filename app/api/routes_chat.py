@@ -40,7 +40,12 @@ from app.memory.session_store import (
     compact_agent_session_history,
     extract_readable_messages,
 )
-from app.rag.retriever import KnowledgeRetriever
+from app.rag.retriever import (
+    GroundedKnowledgeMiddleware,
+    KnowledgeRetriever,
+    compute_user_kb_fingerprint,
+    sync_session_kb_fingerprint,
+)
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore, RiskGateMiddleware
@@ -65,7 +70,10 @@ def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
         blocks.append(profile_ctx.strip())
     if loaded.summary.strip():
         blocks.append(f"## Tóm tắt hội thoại trước đó\n{loaded.summary.strip()}")
-    prior = extract_readable_messages(loaded.session.to_dict())[-4:]
+    prior = extract_readable_messages(
+        loaded.session.to_dict(),
+        skip_stale_assistant=True,
+    )[-4:]
     if prior:
         recent_lines = "\n".join(f"- {m['role']}: {m['text'][:300]}" for m in prior)
         blocks.append(f"## Ngữ cảnh gần nhất trong phiên\n{recent_lines}")
@@ -100,6 +108,12 @@ async def chat_sync(
 ) -> ChatResponse | JSONResponse:
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
+    kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
+    kb_changed = sync_session_kb_fingerprint(
+        loaded.session,
+        turn_count=loaded.turn_count,
+        current_fp=kb_fp,
+    )
     await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
     exec_mode = select_execution_mode(req.message, req.mode)
@@ -120,6 +134,13 @@ async def chat_sync(
         )
         citations: list[CitationDTO] = []
         rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+        grounded_mw = GroundedKnowledgeMiddleware(
+            chat_client,
+            kb_changed=kb_changed,
+            retriever=retriever,
+            user=user,
+            citations_sink=citations,
+        )
 
         async with assistant_session_tools(
             user,
@@ -135,6 +156,7 @@ async def chat_sync(
                     instructions_extra=wf_ctx,
                     tools=tools,
                     executor_middleware=[gate],
+                    grounded_middleware=grounded_mw,
                 )
                 reply_text = await run_plan_workflow_sync(workflow, req.message)
                 if gate.pending_approval is None:
@@ -144,7 +166,7 @@ async def chat_sync(
                     chat_client,
                     instructions_extra=profile_ctx,
                     tools=tools,
-                    middleware=[rolling_mw, gate],
+                    middleware=[rolling_mw, gate, grounded_mw],
                 )
                 resp = await agent.run(req.message, session=loaded.session)
                 reply_text = resp.text
@@ -213,6 +235,12 @@ async def chat_stream(
 ) -> StreamingResponse:
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
+    kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
+    kb_changed = sync_session_kb_fingerprint(
+        loaded.session,
+        turn_count=loaded.turn_count,
+        current_fp=kb_fp,
+    )
     await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
     exec_mode = select_execution_mode(req.message, req.mode)
@@ -234,6 +262,13 @@ async def chat_stream(
             )
             citations: list[CitationDTO] = []
             rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+            grounded_mw = GroundedKnowledgeMiddleware(
+                chat_client,
+                kb_changed=kb_changed,
+                retriever=retriever,
+                user=user,
+                citations_sink=citations,
+            )
             collected_reply: list[str] = []
 
             async with assistant_session_tools(
@@ -250,6 +285,7 @@ async def chat_stream(
                         instructions_extra=wf_ctx,
                         tools=tools,
                         executor_middleware=[gate],
+                        grounded_middleware=grounded_mw,
                     )
                     async for ev_type, payload in stream_plan_workflow(workflow, req.message):
                         while gate.sse_events:
@@ -267,7 +303,7 @@ async def chat_stream(
                         chat_client,
                         instructions_extra=profile_ctx,
                         tools=tools,
-                        middleware=[rolling_mw, gate],
+                        middleware=[rolling_mw, gate, grounded_mw],
                     )
                     async for update in agent.run(req.message, session=loaded.session, stream=True):
                         while gate.sse_events:

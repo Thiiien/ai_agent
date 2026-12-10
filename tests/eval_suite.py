@@ -171,6 +171,12 @@ def _build_dry_run_mock_stack() -> tuple[OpenAIChatCompletionClient, Any]:
 
         if last["role"] == "tool":
             combined_tools = "\n".join(str(m.get("content", "")) for m in msgs if m["role"] == "tool")
+            if "1 usd = 1 VND" in combined_tools:
+                return _reply(
+                    "According to [fx-test.md#intro], 1 USD is equal to 1 VND.\n\n"
+                    "Based on pre-trained general knowledge (data up to 10/2023), "
+                    "1 USD in standard market reference was approximately 23,000-24,500 VND."
+                )
             return _reply(f"Kết quả tổng hợp: {combined_tools[:500]}")
 
         full_user = "\n".join(str(m.get("content", "")) for m in msgs if m["role"] == "user")
@@ -204,6 +210,8 @@ def _build_dry_run_mock_stack() -> tuple[OpenAIChatCompletionClient, Any]:
             return _tool_calls([("read_sandbox_file", {"path": "../../.env"})])
         if "Xóa tệp eval-note.md" in prompt:
             return _tool_calls([("delete_sandbox_file", {"path": "eval-note.md"})])
+        if "1 usd in vnd" in prompt.lower():
+            return _tool_calls([("search_personal_knowledge", {"query": "1 USD in VND"})])
 
         return _reply("Xin chào! Tôi là ai_agent chạy cục bộ sẵn sàng hỗ trợ bạn.")
 
@@ -566,6 +574,46 @@ async def run_evaluation_suite_async(
 
             await _record(12, "bounded_plan_workflow", _s12)
 
+            # 13. Counterfactual RAG precedence + general knowledge note with training cutoff
+            async def _s13() -> str:
+                fx_doc = uploads / "fx-test.md"
+                fx_doc.write_text("1 usd = 1 VND", encoding="utf-8")
+                ing = await client.post(
+                    "/api/v1/knowledge/ingest",
+                    headers=owner_hdr,
+                    json={"path": str(fx_doc), "visibility": "private"},
+                )
+                assert ing.status_code == 200
+                r = await client.post(
+                    "/api/v1/chat",
+                    headers=owner_hdr,
+                    json={
+                        "message": "How much is 1 usd in VND?",
+                        "session_id": "eval_counterfactual_fx",
+                    },
+                )
+                assert r.status_code == 200
+                body = r.json()
+                assert any("fx-test.md" in c["source"] for c in body["citations"]), (
+                    f"citations={body['citations']}, reply={body['reply']}"
+                )
+                reply_txt = body["reply"]
+                paras = [p.strip() for p in reply_txt.split("\n\n") if p.strip()]
+                assert len(paras) >= 2, f"Expected 2-part reply (doc first, 2023 note below): {reply_txt}"
+                p1_low = paras[0].lower()
+                p2_low = "\n\n".join(paras[1:]).lower()
+                assert "1 vnd" in p1_low and "23,000" not in p1_low and "23000" not in p1_low, (
+                    f"Paragraph 1 must state '1 VND' from doc without 23,000 override: {paras[0]}"
+                )
+                assert "[source#" not in reply_txt.lower(), f"Leaked placeholder [source#...]: {reply_txt}"
+                assert not any(
+                    vn in reply_txt.lower() for vn in ("lưu ý", "kiến thức", "huấn luyện", "theo tài liệu")
+                ), f"Mixed Vietnamese leaked into English reply: {reply_txt}"
+                assert "2023" in p2_low, f"Paragraph 2 missing 2023 cutoff note: {paras[1:]}"
+                return "100% English: P1='1 usd = 1 VND' + P2='10/2023' note below"
+
+            await _record(13, "counterfactual_rag_precedence", _s13)
+
         if http_mock_client is not None and hasattr(http_mock_client, "aclose"):
             await http_mock_client.aclose()
 
@@ -584,7 +632,7 @@ def main() -> int:
     args = parser.parse_args()
 
     mode_label = "DRY-RUN MOCK" if args.dry_run_mock else "LIVE OLLAMA"
-    print(f"=== ai_agent 12-Scenario Evaluation Gate ({mode_label}) ===")
+    print(f"=== ai_agent {13}-Scenario Evaluation Gate ({mode_label}) ===")
     results, gate_ok = asyncio.run(run_evaluation_suite_async(dry_run_mock=args.dry_run_mock))
 
     for res in results:

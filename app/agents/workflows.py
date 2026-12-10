@@ -15,6 +15,7 @@ from agent_framework import (
 from pydantic import BaseModel, Field, field_validator
 
 from app.agents.assistant import create_personal_assistant, load_prompt_file
+from app.rag.retriever import GroundedKnowledgeMiddleware
 
 MAX_PLAN_STEPS = 4
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", flags=re.DOTALL)
@@ -121,6 +122,7 @@ def build_plan_execute_review_workflow(
     instructions_extra: str = "",
     tools: list[Any] | None = None,
     executor_middleware: list[Any] | None = None,
+    grounded_middleware: GroundedKnowledgeMiddleware | None = None,
 ) -> tuple[Any, PlanCapMiddleware]:
     planner_prompt = load_prompt_file("PLANNER.md")
     reviewer_prompt = load_prompt_file("REVIEWER.md")
@@ -129,7 +131,8 @@ def build_plan_execute_review_workflow(
         reviewer_prompt = f"{reviewer_prompt}\n\n{instructions_extra.strip()}"
 
     plan_cap_mw = PlanCapMiddleware()
-    combined_exec_mw = [plan_cap_mw, *(executor_middleware or [])]
+    resolved_grounded_mw = grounded_middleware or GroundedKnowledgeMiddleware(chat_client)
+    combined_exec_mw = [plan_cap_mw, *(executor_middleware or []), resolved_grounded_mw]
 
     planner = AgentExecutor(
         chat_client.as_agent(name="PlannerAgent", instructions=planner_prompt),
@@ -149,7 +152,11 @@ def build_plan_execute_review_workflow(
         id="executor",
     )
     reviewer = AgentExecutor(
-        chat_client.as_agent(name="ReviewerAgent", instructions=reviewer_prompt),
+        chat_client.as_agent(
+            name="ReviewerAgent",
+            instructions=reviewer_prompt,
+            middleware=[resolved_grounded_mw],
+        ),
         id="reviewer",
     )
 

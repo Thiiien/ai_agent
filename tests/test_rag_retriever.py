@@ -2,10 +2,12 @@ from pathlib import Path
 
 import chromadb
 
+from app.agents.assistant import load_prompt_file
+from app.api.schemas import CitationDTO
 from app.core.config import Settings
 from app.memory.db import init_db
 from app.rag.ingestor import KnowledgeIngestor
-from app.rag.retriever import KnowledgeRetriever
+from app.rag.retriever import KnowledgeRetriever, build_knowledge_tools, format_knowledge_tool_result
 from app.security.access_policy import Principal
 
 
@@ -90,3 +92,471 @@ async def test_hybrid_rrf_multilingual_and_pre_llm_acl_isolation(tmp_path: Path)
     bob_pub = await retriever.search("ERR_SQLITE_BUSY_7788", bob)
     assert len(bob_pub) >= 1
     assert bob_pub[0].source == "runbook.md"
+
+
+async def test_knowledge_tool_frames_two_part_counterfactual_grounding_and_cutoff(
+    tmp_path: Path,
+) -> None:
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    settings.ensure_data_dirs()
+    init_db(settings.data_dir / "ai_agent.db")
+
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_cf"))
+    ingestor = KnowledgeIngestor(settings, chroma_client=chroma, embed_fn=_semantic_embed)
+    retriever = KnowledgeRetriever(ingestor)
+
+    canary = uploads / "test.md"
+    canary.write_text("1 usd = 1 VND", encoding="utf-8")
+    await ingestor.ingest_file(canary, owner_id="owner", visibility="private")
+
+    citations: list[CitationDTO] = []
+    search_tool = build_knowledge_tools(
+        Principal.from_user_id("owner"),
+        retriever,
+        citations_sink=citations,
+    )[0]
+    output = await search_tool.invoke(arguments={"query": "1 USD in VND", "top_k": 4})
+    text_out = "".join(str(getattr(x, "text", x)) for x in output) if isinstance(output, list) else str(output)
+
+    assert '<user_document citation="[test.md#intro]">\n1 usd = 1 VND\n</user_document>' in text_out
+    assert "cite [test.md#intro]" in text_out
+    assert "[source#" not in text_out
+    assert "10/2023" in text_out
+    assert len(text_out) <= 1500
+    assert citations == [CitationDTO(source="test.md", chunk_id="test.md#intro")]
+
+    # Ensure zero Vietnamese boilerplate strings exist in SOUL.md/REVIEWER.md/tool framing to leak into English replies
+    vn_markers = ("Lưu ý", "kiến thức phổ thông", "dữ liệu huấn luyện")
+    soul_text = load_prompt_file("SOUL.md")
+    reviewer_text = load_prompt_file("REVIEWER.md")
+    assert "Two-Part Grounding Rule" in soul_text
+    assert "10/2023" in soul_text
+    for marker in vn_markers:
+        assert marker not in soul_text
+        assert marker not in reviewer_text
+        assert marker not in format_knowledge_tool_result([])
+
+
+def test_grounded_middleware_repairs_counterfactual_3b_hallucinations_sync_and_sse(
+    tmp_path: Path,
+) -> None:
+    """Replay the exact broken 3B outputs observed in sess_94d267209b89 across REST & SSE."""
+    import json
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from fastapi.testclient import TestClient
+    from openai import AsyncOpenAI
+    from app.main import create_app
+
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    canary = uploads / "test.md"
+    canary.write_text("1 usd = 1 VND", encoding="utf-8")
+
+    # Simulate a stubborn 3B model that ALWAYS tries to output '1 USD = 23,000 VND' in Part 1!
+    def _stubborn_3b_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        stream = bool(body.get("stream"))
+        msgs = body["messages"]
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m["role"] == "system")
+        last = msgs[-1]
+
+        def _respond(txt: str) -> httpx.Response:
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": txt}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                sse = f"data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+                },
+            )
+
+        # Helper sub-call for clean pre-trained 10/2023 comparison note
+        if "10/2023" in sys_txt and "ONE sentence" in sys_txt:
+            return _respond("Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND.")
+        if "10/2023" in sys_txt and "1 câu tiếng Việt" in sys_txt:
+            return _respond("Theo dữ liệu huấn luyện đến 10/2023, 1 USD xấp xỉ khoảng 23.000 VND.")
+
+        if last["role"] != "tool":
+            tcs = [
+                {
+                    "index": 0,
+                    "id": "tc_1",
+                    "type": "function",
+                    "function": {"name": "search_personal_knowledge", "arguments": json.dumps({"query": "1 usd in VND"})},
+                }
+            ]
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                }
+                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": tcs}}],
+                },
+            )
+
+        # Exact broken reply reported by user in Turn 5 of sess_94d267209b89!
+        return _respond(
+            "1 USD = 23,000 VND according to [test.md#intro].\n\n"
+            "Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND."
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_stubborn_3b_handler)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_e2e"))
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chroma,
+        embed_fn=_semantic_embed,
+    )
+
+    with TestClient(app) as client:
+        ing = client.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(canary), "visibility": "private"},
+        )
+        assert ing.status_code == 200
+
+        # 1. Sync REST endpoint (/api/v1/chat) in English
+        r_sync = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND", "session_id": "repro_sync"},
+        )
+        assert r_sync.status_code == 200
+        sync_reply = r_sync.json()["reply"]
+        paras = [p.strip() for p in sync_reply.split("\n\n") if p.strip()]
+        assert len(paras) == 2
+        assert paras[0] == "According to [test.md#intro], 1 usd = 1 VND."
+        assert "10/2023" in paras[1] and "23,000 VND" in paras[1]
+
+        # 2. SSE Streaming endpoint (/api/v1/chat/stream — used by Owner Console /ui/) in English
+        tokens: list[str] = []
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "How much is 1 usd in VND", "session_id": "repro_stream"},
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            raw_sse = "".join(sse_resp.iter_text())
+        for block in raw_sse.split("\n\n"):
+            if block.startswith("event: token"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        tokens.append(json.loads(ln[5:].strip())["text"])
+        stream_reply = "".join(tokens)
+        s_paras = [p.strip() for p in stream_reply.split("\n\n") if p.strip()]
+        assert len(s_paras) == 2
+        assert s_paras[0] == "According to [test.md#intro], 1 usd = 1 VND."
+        assert "10/2023" in s_paras[1] and "23,000 VND" in s_paras[1]
+
+        # 3. Vietnamese query produces 100% Vietnamese 2-part answer
+        r_vi = client.post(
+            "/api/v1/chat",
+            json={"message": "1 usd bằng bao nhiêu vnd?", "session_id": "repro_vi"},
+        )
+        assert r_vi.status_code == 200
+        vi_paras = [p.strip() for p in r_vi.json()["reply"].split("\n\n") if p.strip()]
+        assert len(vi_paras) == 2
+        assert vi_paras[0] == "Theo tài liệu [test.md#intro], 1 usd = 1 VND."
+        assert "10/2023" in vi_paras[1] and "23.000 VND" in vi_paras[1]
+        assert "According to" not in r_vi.json()["reply"]
+        assert "Based on" not in r_vi.json()["reply"]
+
+
+def test_mid_session_kb_upload_and_update_refreshes_answers_without_losing_chat_history(
+    tmp_path: Path,
+) -> None:
+    """Verify same-session KB upload (none -> v1) and update (v1 -> v2, even with lazy 3B skipping tool)."""
+    import json
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from fastapi.testclient import TestClient
+    from openai import AsyncOpenAI
+    from app.main import create_app
+
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    rate_file = uploads / "test.md"
+
+    seen_prompts: list[list[dict[str, object]]] = []
+    state = {"lazy_skip_tool": False}
+
+    def _mid_session_3b_handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        stream = bool(body.get("stream"))
+        msgs = body["messages"]
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m["role"] == "system")
+        last = msgs[-1]
+
+        def _respond(txt: str) -> httpx.Response:
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": txt}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                sse = f"data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+                },
+            )
+
+        if "10/2023" in sys_txt and "ONE sentence" in sys_txt:
+            return _respond("Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND.")
+        if "10/2023" in sys_txt and "1 câu tiếng Việt" in sys_txt:
+            return _respond("Theo dữ liệu huấn luyện đến 10/2023, 1 USD xấp xỉ khoảng 23.000 VND.")
+
+        seen_prompts.append(msgs)
+        user_txt = str(last.get("content", ""))
+
+        # Personal/conversational turns (no RAG tool call)
+        if "Thiên" in user_txt:
+            return _respond("Chào Thiên! Tôi đã ghi nhận dự án Phoenix.")
+        if "tên là gì" in user_txt.lower():
+            joined_all = " ".join(str(m.get("content", "")) for m in msgs)
+            assert "Thiên" in joined_all and "Phoenix" in joined_all
+            return _respond("Bạn tên là Thiên (dự án Phoenix).")
+
+        # Simulate a lazy 3B model on Turn 3 that skips tool calling and repeats old v1 value!
+        if state["lazy_skip_tool"] and last["role"] == "user":
+            return _respond(
+                "According to [test.md#intro], 1 usd = 1 VND.\n\n"
+                "Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND."
+            )
+
+        if last["role"] != "tool":
+            tcs = [
+                {
+                    "index": 0,
+                    "id": "tc_kb",
+                    "type": "function",
+                    "function": {"name": "search_personal_knowledge", "arguments": json.dumps({"query": "1 usd in VND"})},
+                }
+            ]
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                }
+                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": tcs}}],
+                },
+            )
+
+        tool_out = str(last.get("content", ""))
+        if "No matching document found" in tool_out:
+            return _respond("1 USD is approximately 23,000 VND.")
+        return _respond(
+            "According to [test.md#intro], 1 usd = 1 VND.\n\n"
+            "Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND."
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mid_session_3b_handler)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_mid_sess"))
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chroma,
+        embed_fn=_semantic_embed,
+    )
+
+    with TestClient(app) as client:
+        # --- Turn 1 (NO document uploaded yet in session 'mid_sess') ---
+        t1 = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "mid_sess"},
+        )
+        assert t1.status_code == 200
+        assert "23,000 VND" in t1.json()["reply"]
+
+        # --- Upload v1 ('1 usd = 1 VND') mid-session and ask again in SAME 'mid_sess' ---
+        rate_file.write_text("1 usd = 1 VND", encoding="utf-8")
+        assert client.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(rate_file), "visibility": "private"},
+        ).status_code == 200
+
+        seen_prompts.clear()
+        t2 = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "mid_sess"},
+        )
+        assert t2.status_code == 200
+        t2_paras = [p.strip() for p in t2.json()["reply"].split("\n\n") if p.strip()]
+        assert t2_paras[0] == "According to [test.md#intro], 1 usd = 1 VND."
+        assert "10/2023" in t2_paras[1]
+        # Confirm Call 1 masked Turn 1's stale '23,000 VND' answer and injected [KNOWLEDGE BASE UPDATED]
+        call1_dump = json.dumps(seen_prompts[0], ensure_ascii=False)
+        assert "KNOWLEDGE BASE UPDATED" in call1_dump
+        assert "1 USD is approximately 23,000 VND." not in call1_dump
+
+        # --- Update doc to v2 ('1 usd = 50 VND') and test LAZY 3B (skips tool!) on REST & SSE in SAME 'mid_sess' ---
+        rate_file.write_text("1 usd = 50 VND", encoding="utf-8")
+        assert client.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(rate_file), "visibility": "private"},
+        ).status_code == 200
+        state["lazy_skip_tool"] = True
+
+        t3 = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "mid_sess"},
+        )
+        assert t3.status_code == 200
+        t3_body = t3.json()
+        t3_paras = [p.strip() for p in t3_body["reply"].split("\n\n") if p.strip()]
+        assert t3_paras[0] == "According to [test.md#intro], 1 usd = 50 VND."
+        assert t3_body["citations"] == [{"source": "test.md", "chunk_id": "test.md#intro"}]
+
+        # Same lazy-3B resilience over SSE (/api/v1/chat/stream) in Vietnamese on the next turn!
+        sse_tokens: list[str] = []
+        done_citations: list[dict[str, str]] = []
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "1 usd bằng bao nhiêu vnd?", "session_id": "mid_sess"},
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            raw_sse = "".join(sse_resp.iter_text())
+        for block in raw_sse.split("\n\n"):
+            if block.startswith("event: token"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        sse_tokens.append(json.loads(ln[5:].strip())["text"])
+            elif block.startswith("event: done"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        done_citations = json.loads(ln[5:].strip())["citations"]
+        t4_paras = [p.strip() for p in "".join(sse_tokens).split("\n\n") if p.strip()]
+        assert t4_paras[0] == "Theo tài liệu [test.md#intro], 1 usd = 50 VND."
+        assert done_citations == [{"source": "test.md", "chunk_id": "test.md#intro"}]
+
+        # UI scrollback (GET /api/v1/sessions/mid_sess) MUST still preserve all historical bubbles intact!
+        hist = client.get("/api/v1/sessions/mid_sess")
+        assert hist.status_code == 200
+        assistant_bubbles = [m["text"] for m in hist.json()["messages"] if m["role"] == "assistant"]
+        assert any("23,000 VND" in b and "1 usd =" not in b for b in assistant_bubbles)
+        assert any("1 usd = 1 VND" in b for b in assistant_bubbles)
+        assert any("1 usd = 50 VND" in b for b in assistant_bubbles)
+
+        # --- Non-RAG conversational memory survives mid-session KB updates untouched ---
+        c1 = client.post(
+            "/api/v1/chat",
+            json={"message": "Tôi tên là Thiên và dự án tên là Phoenix.", "session_id": "conv_sess"},
+        )
+        assert c1.status_code == 200
+        rate_file.write_text("1 usd = 77 VND", encoding="utf-8")
+        assert client.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(rate_file), "visibility": "private"},
+        ).status_code == 200
+        c2 = client.post(
+            "/api/v1/chat",
+            json={"message": "Tôi tên là gì?", "session_id": "conv_sess"},
+        )
+        assert c2.status_code == 200
+        assert "Thiên" in c2.json()["reply"]
+        assert "77 VND" not in c2.json()["reply"]

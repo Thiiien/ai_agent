@@ -40,7 +40,11 @@ def deserialize_session(raw_json: str) -> AgentSession:
     return AgentSession.from_dict(json.loads(raw_json))
 
 
-def extract_readable_messages(state_dict: dict[str, Any]) -> list[dict[str, str]]:
+def extract_readable_messages(
+    state_dict: dict[str, Any],
+    *,
+    skip_stale_assistant: bool = False,
+) -> list[dict[str, str]]:
     state = state_dict.get("state", {})
     raw_messages = (
         state.get("in_memory", {}).get("messages")
@@ -55,6 +59,10 @@ def extract_readable_messages(state_dict: dict[str, Any]) -> list[dict[str, str]
         if not isinstance(msg, dict):
             continue
         role = str(msg.get("role", ""))
+        if skip_stale_assistant and role != "user":
+            props = msg.get("additional_properties")
+            if isinstance(props, dict) and props.get("kb_stale"):
+                continue
         parts = [
             str(item.get("text", ""))
             for item in msg.get("contents", [])
@@ -112,6 +120,8 @@ def find_safe_user_cut_index(
 def _format_messages_for_summary(messages: Sequence[Message]) -> str:
     lines: list[str] = []
     for msg in messages:
+        if msg.additional_properties.get("kb_stale") and msg.role != "user":
+            continue
         text = (msg.text or "").strip()
         if text:
             lines.append(f"{msg.role}: {text[:400]}")

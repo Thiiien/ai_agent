@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from agent_framework import FunctionInvocationContext, FunctionMiddleware
+from pydantic import ValidationError
 
 from app.api.schemas import CitationDTO, ToolCallDTO
 from app.core.config import Settings
@@ -47,11 +48,12 @@ def get_tool_risk_tier(tool_name: str, tool_obj: Any = None) -> RiskTier:
 
 
 class TurnToolTracker(FunctionMiddleware):
-    """Per-turn MAF function middleware recording tool calls and catching boundary errors."""
+    """Per-turn MAF function middleware recording tool calls and bounding tool self-healing to 1 retry."""
 
     def __init__(self) -> None:
         self.calls: list[ToolCallDTO] = []
         self.sse_events: list[tuple[str, dict[str, Any]]] = []
+        self._failure_counts: dict[str, int] = {}
 
     async def process(
         self,
@@ -67,13 +69,31 @@ class TurnToolTracker(FunctionMiddleware):
         )
         status_label = "ok"
         try:
-            await call_next()
+            if self._failure_counts.get(fn_name, 0) >= 2:
+                status_label = "error_final"
+                context.result = (
+                    f"ToolError (Final): Công cụ '{fn_name}' đã vượt quá giới hạn 1 lần thử lại. "
+                    "Dừng gọi lại công cụ này và thông báo rõ giới hạn cho người dùng."
+                )
+            else:
+                await call_next()
         except PermissionError as exc:
             status_label = "denied"
             context.result = f"AccessDenied: {exc}"
-        except (FileNotFoundError, ValueError) as exc:
-            status_label = "error"
-            context.result = f"ToolError: {exc}"
+        except (FileNotFoundError, ValueError, ValidationError, RuntimeError) as exc:
+            count = self._failure_counts.get(fn_name, 0) + 1
+            self._failure_counts[fn_name] = count
+            if count == 1:
+                status_label = "error"
+                context.result = (
+                    f"ToolError: {exc} Hãy kiểm tra lại tham số và thử lại đúng 1 lần."
+                )
+            else:
+                status_label = "error_final"
+                context.result = (
+                    f"ToolError (Final): Công cụ '{fn_name}' vẫn lỗi ({exc}). "
+                    "Dừng thử lại và thông báo rõ cho người dùng."
+                )
         finally:
             self.sse_events.append(
                 (

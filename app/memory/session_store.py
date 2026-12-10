@@ -177,6 +177,23 @@ def compact_agent_session_history(
         in_mem["messages"] = messages[cut_idx:]
 
 
+def append_turn_to_session(
+    session: AgentSession,
+    user_message: str,
+    assistant_reply: str,
+) -> None:
+    """Record a completed workflow turn into AgentSession history for cross-mode continuity."""
+    in_mem = session.state.setdefault("in_memory", {})
+    if not isinstance(in_mem, dict):
+        return
+    messages = in_mem.setdefault("messages", [])
+    if isinstance(messages, list):
+        messages.append(Message(role="user", contents=[user_message]))
+        messages.append(
+            Message(role="assistant", contents=[assistant_reply], author_name="PersonalAssistant")
+        )
+
+
 class RollingContextMiddleware(ChatMiddleware):
     """MAF chat middleware keeping conversation history within the 8K CPU budget."""
 

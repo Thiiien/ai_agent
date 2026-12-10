@@ -1,0 +1,189 @@
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any
+
+from agent_framework import (
+    AgentContext,
+    AgentExecutor,
+    AgentMiddleware,
+    Message,
+    WorkflowBuilder,
+)
+from pydantic import BaseModel, Field, field_validator
+
+from app.agents.assistant import create_personal_assistant, load_prompt_file
+
+MAX_PLAN_STEPS = 4
+_JSON_BLOCK_RE = re.compile(r"\{.*\}", flags=re.DOTALL)
+
+STAGE_BY_EXECUTOR_ID: dict[str, str] = {
+    "planner": "planning",
+    "executor": "executing",
+    "reviewer": "reviewing",
+}
+
+
+class PlanStep(BaseModel):
+    step_id: int
+    action: str
+
+
+class AssistantPlan(BaseModel):
+    goal: str
+    steps: list[PlanStep] = Field(default_factory=list)
+
+    @field_validator("steps")
+    @classmethod
+    def _cap_max_steps(cls, value: list[PlanStep]) -> list[PlanStep]:
+        capped = value[:MAX_PLAN_STEPS]
+        return [
+            PlanStep(step_id=idx, action=step.action.strip())
+            for idx, step in enumerate(capped, start=1)
+            if step.action.strip()
+        ]
+
+
+def parse_and_cap_plan(raw_text: str, fallback_goal: str = "") -> AssistantPlan:
+    """Parse structured or fenced JSON plan output from a 3B LLM and enforce <= 4 steps."""
+    clean = raw_text.strip()
+    match = _JSON_BLOCK_RE.search(clean)
+    if match:
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, dict):
+                raw_steps = parsed.get("steps") or []
+                norm_steps: list[PlanStep] = []
+                for idx, item in enumerate(raw_steps, start=1):
+                    if isinstance(item, dict):
+                        act = str(item.get("action") or item.get("instruction") or "").strip()
+                    else:
+                        act = str(item).strip()
+                    if act:
+                        norm_steps.append(PlanStep(step_id=idx, action=act))
+                goal = str(parsed.get("goal") or fallback_goal or clean[:120]).strip()
+                if norm_steps:
+                    return AssistantPlan(goal=goal, steps=norm_steps)
+        except (json.JSONDecodeError, ValueError):
+            pass
+
+    lines = [
+        re.sub(r"^[\d\.\-\*\)\s]+", "", ln).strip()
+        for ln in clean.splitlines()
+        if ln.strip() and not ln.strip().startswith("```")
+    ]
+    steps = [PlanStep(step_id=i, action=ln) for i, ln in enumerate(lines[:MAX_PLAN_STEPS], start=1)]
+    if not steps:
+        steps = [PlanStep(step_id=1, action=fallback_goal or "Thực hiện yêu cầu của người dùng")]
+    return AssistantPlan(goal=fallback_goal or steps[0].action, steps=steps)
+
+
+def format_plan_for_executor(plan: AssistantPlan) -> str:
+    step_lines = "\n".join(f"{s.step_id}. {s.action}" for s in plan.steps)
+    return (
+        f"[Kế hoạch thực thi đã duyệt (tối đa {MAX_PLAN_STEPS} bước)]\n"
+        f"Mục tiêu: {plan.goal}\n"
+        f"Các bước cần lần lượt thực hiện bằng công cụ:\n{step_lines}"
+    )
+
+
+class PlanCapMiddleware(AgentMiddleware):
+    """Sanitizes PlannerAgent output to <= 4 steps before ExecutorAgent runs."""
+
+    def __init__(self) -> None:
+        self.last_plan: AssistantPlan | None = None
+
+    async def process(
+        self,
+        context: AgentContext,
+        call_next: Callable[[], Awaitable[None]],
+    ) -> None:
+        msgs = list(context.messages)
+        user_goal = next((m.text for m in msgs if m.role == "user" and m.text), "")
+        for idx in range(len(msgs) - 1, -1, -1):
+            if msgs[idx].role == "assistant" and msgs[idx].text:
+                plan = parse_and_cap_plan(msgs[idx].text, fallback_goal=user_goal)
+                self.last_plan = plan
+                msgs[idx] = Message(
+                    role="user",
+                    contents=[format_plan_for_executor(plan)],
+                )
+                context.messages = msgs
+                break
+        await call_next()
+
+
+def build_plan_execute_review_workflow(
+    chat_client: Any,
+    *,
+    instructions_extra: str = "",
+    tools: list[Any] | None = None,
+    executor_middleware: list[Any] | None = None,
+) -> tuple[Any, PlanCapMiddleware]:
+    planner_prompt = load_prompt_file("PLANNER.md")
+    reviewer_prompt = load_prompt_file("REVIEWER.md")
+    if instructions_extra.strip():
+        planner_prompt = f"{planner_prompt}\n\n{instructions_extra.strip()}"
+        reviewer_prompt = f"{reviewer_prompt}\n\n{instructions_extra.strip()}"
+
+    plan_cap_mw = PlanCapMiddleware()
+    combined_exec_mw = [plan_cap_mw, *(executor_middleware or [])]
+
+    planner = AgentExecutor(
+        chat_client.as_agent(name="PlannerAgent", instructions=planner_prompt),
+        id="planner",
+    )
+    executor_node = AgentExecutor(
+        create_personal_assistant(
+            chat_client,
+            instructions_extra=(
+                f"{instructions_extra}\n\n"
+                "Hãy thực thi đầy đủ từng bước trong kế hoạch được giao (tối đa 4 bước) "
+                "và báo cáo chi tiết dữ kiện cùng nguồn trích dẫn cho bước kiểm định."
+            ).strip(),
+            tools=tools or [],
+            middleware=combined_exec_mw,
+        ),
+        id="executor",
+    )
+    reviewer = AgentExecutor(
+        chat_client.as_agent(name="ReviewerAgent", instructions=reviewer_prompt),
+        id="reviewer",
+    )
+
+    workflow = (
+        WorkflowBuilder(start_executor=planner, output_from=[reviewer])
+        .add_chain([planner, executor_node, reviewer])
+        .build()
+    )
+    return workflow, plan_cap_mw
+
+
+async def run_plan_workflow_sync(workflow: Any, prompt: str) -> str:
+    chunks: list[str] = []
+    async for ev_type, payload in stream_plan_workflow(workflow, prompt):
+        if ev_type == "token":
+            chunks.append(str(payload.get("text", "")))
+    return "".join(chunks).strip()
+
+
+async def stream_plan_workflow(
+    workflow: Any,
+    prompt: str,
+) -> AsyncIterator[tuple[str, dict[str, Any]]]:
+    emitted_stages: set[str] = set()
+    async for event in workflow.run(prompt, stream=True):
+        if event.type == "executor_invoked":
+            stage = STAGE_BY_EXECUTOR_ID.get(str(getattr(event, "executor_id", "")))
+            if stage and stage not in emitted_stages:
+                emitted_stages.add(stage)
+                yield ("stage", {"stage": stage})
+        elif event.type == "output" and getattr(event, "executor_id", "") == "reviewer":
+            data = getattr(event, "data", None)
+            text = getattr(data, "text", None)
+            if text is None and isinstance(data, str):
+                text = data
+            if text:
+                yield ("token", {"text": str(text)})

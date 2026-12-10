@@ -14,6 +14,12 @@ from app.agents.assistant import (
     create_personal_assistant,
     format_profile_context,
 )
+from app.agents.router import select_execution_mode
+from app.agents.workflows import (
+    build_plan_execute_review_workflow,
+    run_plan_workflow_sync,
+    stream_plan_workflow,
+)
 from app.api.deps import (
     get_chat_client,
     get_current_user,
@@ -29,7 +35,9 @@ from app.memory.session_store import (
     LoadedSession,
     RollingContextMiddleware,
     SessionStore,
+    append_turn_to_session,
     compact_agent_session_history,
+    extract_readable_messages,
 )
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
@@ -46,6 +54,19 @@ def _derive_title(existing_title: str, message: str) -> str:
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
+    blocks: list[str] = []
+    if profile_ctx.strip():
+        blocks.append(profile_ctx.strip())
+    if loaded.summary.strip():
+        blocks.append(f"## Tóm tắt hội thoại trước đó\n{loaded.summary.strip()}")
+    prior = extract_readable_messages(loaded.session.to_dict())[-4:]
+    if prior:
+        recent_lines = "\n".join(f"- {m['role']}: {m['text'][:300]}" for m in prior)
+        blocks.append(f"## Ngữ cảnh gần nhất trong phiên\n{recent_lines}")
+    return "\n\n".join(blocks)
 
 
 async def _prepare_session(
@@ -76,10 +97,12 @@ async def chat_sync(
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    exec_mode = select_execution_mode(req.message, req.mode)
 
     tracker = TurnToolTracker()
     citations: list[CitationDTO] = []
     rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+
     async with assistant_session_tools(
         user,
         settings,
@@ -87,13 +110,25 @@ async def chat_sync(
         knowledge_retriever=retriever,
         citations_sink=citations,
     ) as tools:
-        agent = create_personal_assistant(
-            chat_client,
-            instructions_extra=profile_ctx,
-            tools=tools,
-            middleware=[rolling_mw, tracker],
-        )
-        resp = await agent.run(req.message, session=loaded.session)
+        if exec_mode == "workflow_plan":
+            wf_ctx = _build_workflow_context(loaded, profile_ctx)
+            workflow, _ = build_plan_execute_review_workflow(
+                chat_client,
+                instructions_extra=wf_ctx,
+                tools=tools,
+                executor_middleware=[tracker],
+            )
+            reply_text = await run_plan_workflow_sync(workflow, req.message)
+            append_turn_to_session(loaded.session, req.message, reply_text)
+        else:
+            agent = create_personal_assistant(
+                chat_client,
+                instructions_extra=profile_ctx,
+                tools=tools,
+                middleware=[rolling_mw, tracker],
+            )
+            resp = await agent.run(req.message, session=loaded.session)
+            reply_text = resp.text
 
     if rolling_mw.compacted:
         compact_agent_session_history(loaded.session)
@@ -110,8 +145,8 @@ async def chat_sync(
     return ChatResponse(
         session_id=loaded.session_id,
         status="completed",
-        reply=resp.text,
-        execution_mode="fast",
+        reply=reply_text,
+        execution_mode=exec_mode,
         tool_calls=tracker.calls,
         citations=citations,
         metrics=ChatMetricsDTO(latency_ms=latency_ms, model=settings.local_llm_model_id),
@@ -132,11 +167,14 @@ async def chat_stream(
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    exec_mode = select_execution_mode(req.message, req.mode)
 
     async def _event_stream() -> AsyncIterator[str]:
         tracker = TurnToolTracker()
         citations: list[CitationDTO] = []
         rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+        collected_reply: list[str] = []
+
         async with assistant_session_tools(
             user,
             settings,
@@ -144,19 +182,36 @@ async def chat_stream(
             knowledge_retriever=retriever,
             citations_sink=citations,
         ) as tools:
-            agent = create_personal_assistant(
-                chat_client,
-                instructions_extra=profile_ctx,
-                tools=tools,
-                middleware=[rolling_mw, tracker],
-            )
-            async for update in agent.run(req.message, session=loaded.session, stream=True):
-                while tracker.sse_events:
-                    ev_name, ev_data = tracker.sse_events.pop(0)
-                    yield _format_sse(ev_name, ev_data)
-                chunk = update.text
-                if chunk:
-                    yield _format_sse("token", {"text": chunk})
+            if exec_mode == "workflow_plan":
+                wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                workflow, _ = build_plan_execute_review_workflow(
+                    chat_client,
+                    instructions_extra=wf_ctx,
+                    tools=tools,
+                    executor_middleware=[tracker],
+                )
+                async for ev_type, payload in stream_plan_workflow(workflow, req.message):
+                    while tracker.sse_events:
+                        ev_name, ev_data = tracker.sse_events.pop(0)
+                        yield _format_sse(ev_name, ev_data)
+                    if ev_type == "token":
+                        collected_reply.append(str(payload.get("text", "")))
+                    yield _format_sse(ev_type, payload)
+                append_turn_to_session(loaded.session, req.message, "".join(collected_reply))
+            else:
+                agent = create_personal_assistant(
+                    chat_client,
+                    instructions_extra=profile_ctx,
+                    tools=tools,
+                    middleware=[rolling_mw, tracker],
+                )
+                async for update in agent.run(req.message, session=loaded.session, stream=True):
+                    while tracker.sse_events:
+                        ev_name, ev_data = tracker.sse_events.pop(0)
+                        yield _format_sse(ev_name, ev_data)
+                    chunk = update.text
+                    if chunk:
+                        yield _format_sse("token", {"text": chunk})
 
             while tracker.sse_events:
                 ev_name, ev_data = tracker.sse_events.pop(0)
@@ -179,7 +234,7 @@ async def chat_stream(
             {
                 "session_id": loaded.session_id,
                 "status": "completed",
-                "execution_mode": "fast",
+                "execution_mode": exec_mode,
                 "tool_calls": [c.model_dump() for c in tracker.calls],
                 "citations": [c.model_dump() for c in citations],
                 "metrics": {

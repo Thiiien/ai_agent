@@ -513,7 +513,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 6: Định tuyến Tiết kiệm CPU, Đồ thị 3 Tác tử Có Trần (`≤ 4 bước`) & Tự sửa lỗi Tool
 
-### - [ ] `P6-T01` — Bộ Định tuyến Tiết kiệm CPU (`app/agents/router.py`)
+### - [x] `P6-T01` — Bộ Định tuyến Tiết kiệm CPU (`app/agents/router.py`)
 - **Phụ thuộc**: `P2-T05`.
 - **Files chạm tới**: `app/agents/router.py`, `tests/test_router.py`.
 - **Chi tiết thực hiện**:
@@ -526,7 +526,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P6-T02` — Middleware Tự Phục hồi Lỗi Công cụ Giới hạn `1 Retry`
+### - [x] `P6-T02` — Middleware Tự Phục hồi Lỗi Công cụ Giới hạn `1 Retry`
 - **Phụ thuộc**: `P3-T05`.
 - **Files chạm tới**: `app/agents/assistant.py`, `tests/test_tool_self_healing.py`.
 - **Chi tiết thực hiện**:
@@ -541,7 +541,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P6-T03` — Prompts `PLANNER.md`, `REVIEWER.md` & Đồ thị `WorkflowBuilder` Có Trần 4 Bước (`app/agents/workflows.py`)
+### - [x] `P6-T03` — Prompts `PLANNER.md`, `REVIEWER.md` & Đồ thị `WorkflowBuilder` Có Trần 4 Bước (`app/agents/workflows.py`)
 - **Phụ thuộc**: `P5-T04`, `P6-T02`.
 - **Files chạm tới**: `prompts/PLANNER.md`, `prompts/REVIEWER.md`, `app/agents/workflows.py`, `tests/test_workflows.py`.
 - **Chi tiết thực hiện**:
@@ -558,7 +558,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P6-T04` — Kết nối `Router` & Sự kiện Tiến độ SSE (`planning` / `executing` / `reviewing`) vào `/api/v1/chat*`
+### - [x] `P6-T04` — Kết nối `Router` & Sự kiện Tiến độ SSE (`planning` / `executing` / `reviewing`) vào `/api/v1/chat*`
 - **Phụ thuộc**: `P6-T01`, `P6-T03`.
 - **Files chạm tới**: `app/api/routes_chat.py`, `tests/test_routes_workflow.py`.
 - **Chi tiết thực hiện**:

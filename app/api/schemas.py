@@ -210,4 +210,12 @@ class OwnerSelectModelRequest(BaseModel):
     model_id: str = Field(min_length=1, max_length=128)
 
 
+class OwnerWebPolicyUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enable_web_search: bool
+    allowed_web_domains: list[str] = Field(default_factory=list)
+
+
+
 

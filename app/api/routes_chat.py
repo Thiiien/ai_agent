@@ -48,7 +48,15 @@ from app.rag.retriever import (
 )
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
-from app.security.risk_gate import ApprovalStore, RiskGateMiddleware
+from app.security.risk_gate import (
+    ApprovalStore,
+    RiskGateMiddleware,
+    session_has_private_history,
+)
+from app.security.secret_guard import (
+    contains_secret_or_connection_string,
+    redact_inline_secrets,
+)
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
@@ -116,7 +124,9 @@ async def chat_sync(
     )
     await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
-    exec_mode = select_execution_mode(req.message, req.mode)
+    secret_in_msg = contains_secret_or_connection_string(req.message)
+    safe_message = redact_inline_secrets(req.message)
+    exec_mode = select_execution_mode(safe_message, req.mode)
 
     with trace_chat_turn(
         session_id=loaded.session_id,
@@ -128,6 +138,9 @@ async def chat_sync(
             user=user,
             session_id=loaded.session_id,
             sandbox_dir=settings.sandbox_dir,
+            settings=settings,
+            session_has_private_data=session_has_private_history(loaded.session),
+            secret_input_detected=secret_in_msg,
             ledger=ledger,
             approval_store=approval_store,
             telemetry=telemetry,
@@ -140,6 +153,8 @@ async def chat_sync(
             retriever=retriever,
             user=user,
             citations_sink=citations,
+            settings=settings,
+            risk_gate=gate,
         )
 
         async with assistant_session_tools(
@@ -158,9 +173,9 @@ async def chat_sync(
                     executor_middleware=[gate],
                     grounded_middleware=grounded_mw,
                 )
-                reply_text = await run_plan_workflow_sync(workflow, req.message)
+                reply_text = await run_plan_workflow_sync(workflow, safe_message)
                 if gate.pending_approval is None:
-                    append_turn_to_session(loaded.session, req.message, reply_text)
+                    append_turn_to_session(loaded.session, safe_message, reply_text)
             else:
                 agent = create_personal_assistant(
                     chat_client,
@@ -168,7 +183,7 @@ async def chat_sync(
                     tools=tools,
                     middleware=[rolling_mw, gate, grounded_mw],
                 )
-                resp = await agent.run(req.message, session=loaded.session)
+                resp = await agent.run(safe_message, session=loaded.session)
                 reply_text = resp.text
 
         if rolling_mw.compacted:
@@ -178,7 +193,7 @@ async def chat_sync(
             session_id=loaded.session_id,
             user_id=user.user_id,
             session=loaded.session,
-            title=_derive_title(loaded.title, req.message),
+            title=_derive_title(loaded.title, safe_message),
             summary=rolling_mw.summary,
             turn_count=loaded.turn_count + 1,
         )
@@ -243,7 +258,9 @@ async def chat_stream(
     )
     await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
-    exec_mode = select_execution_mode(req.message, req.mode)
+    secret_in_msg = contains_secret_or_connection_string(req.message)
+    safe_message = redact_inline_secrets(req.message)
+    exec_mode = select_execution_mode(safe_message, req.mode)
 
     async def _event_stream() -> AsyncIterator[str]:
         with trace_chat_turn(
@@ -256,6 +273,9 @@ async def chat_stream(
                 user=user,
                 session_id=loaded.session_id,
                 sandbox_dir=settings.sandbox_dir,
+                settings=settings,
+                session_has_private_data=session_has_private_history(loaded.session),
+                secret_input_detected=secret_in_msg,
                 ledger=ledger,
                 approval_store=approval_store,
                 telemetry=telemetry,
@@ -268,6 +288,8 @@ async def chat_stream(
                 retriever=retriever,
                 user=user,
                 citations_sink=citations,
+                settings=settings,
+                risk_gate=gate,
             )
             collected_reply: list[str] = []
 
@@ -287,7 +309,7 @@ async def chat_stream(
                         executor_middleware=[gate],
                         grounded_middleware=grounded_mw,
                     )
-                    async for ev_type, payload in stream_plan_workflow(workflow, req.message):
+                    async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
                         while gate.sse_events:
                             ev_name, ev_data = gate.sse_events.pop(0)
                             yield _format_sse(ev_name, ev_data)
@@ -297,7 +319,7 @@ async def chat_stream(
                             collected_reply.append(str(payload.get("text", "")))
                         yield _format_sse(ev_type, payload)
                     if gate.pending_approval is None:
-                        append_turn_to_session(loaded.session, req.message, "".join(collected_reply))
+                        append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
                 else:
                     agent = create_personal_assistant(
                         chat_client,
@@ -305,7 +327,7 @@ async def chat_stream(
                         tools=tools,
                         middleware=[rolling_mw, gate, grounded_mw],
                     )
-                    async for update in agent.run(req.message, session=loaded.session, stream=True):
+                    async for update in agent.run(safe_message, session=loaded.session, stream=True):
                         while gate.sse_events:
                             ev_name, ev_data = gate.sse_events.pop(0)
                             yield _format_sse(ev_name, ev_data)
@@ -324,7 +346,7 @@ async def chat_stream(
                 session_id=loaded.session_id,
                 user_id=user.user_id,
                 session=loaded.session,
-                title=_derive_title(loaded.title, req.message),
+                title=_derive_title(loaded.title, safe_message),
                 summary=rolling_mw.summary,
                 turn_count=loaded.turn_count + 1,
             )

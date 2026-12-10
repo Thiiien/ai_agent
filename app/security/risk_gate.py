@@ -15,11 +15,14 @@ from agent_framework import (
 from pydantic import ValidationError
 
 from app.api.schemas import ApprovalRequestDTO, ToolCallDTO
+from app.core.config import Settings
 from app.core.telemetry import TurnTelemetry
 from app.memory.db import connect_db, run_db
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger, ReceiptOutcome
+from app.security.secret_guard import contains_secret_or_connection_string
 from app.tools.sandbox import resolve_user_sandbox_path
+from app.tools.web_learning import get_runtime_web_policy, validate_external_https_url
 
 RiskTier = Literal["low", "medium", "high"]
 APPROVAL_TTL_MINUTES = 15
@@ -37,12 +40,69 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "read_sandbox_file": "low",
     "search_personal_knowledge": "low",
     "recall_user_facts": "low",
+    "web_search": "low",
+    "fetch_webpage": "low",
     "write_personal_note": "medium",
     "manage_todo_task": "medium",
     "remember_user_fact": "medium",
     "forget_user_fact": "medium",
+    "learn_knowledge_note": "medium",
     "delete_sandbox_file": "high",
 }
+
+_WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
+_LOCAL_MUTATION_TOOLS = frozenset(
+    {
+        "write_personal_note",
+        "manage_todo_task",
+        "remember_user_fact",
+        "forget_user_fact",
+        "learn_knowledge_note",
+        "delete_sandbox_file",
+    }
+)
+_ALWAYS_PRIVATE_READ_TOOLS = frozenset({"read_sandbox_file", "list_sandbox_files", "recall_user_facts"})
+_SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
+    {"remember_user_fact", "learn_knowledge_note", "write_personal_note"}
+)
+
+
+def session_has_private_history(session: Any) -> bool:
+    """Check whether prior turns loaded unmasked private files, memories, or active RAG documents."""
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return False
+    in_mem = state.get("in_memory")
+    messages = (
+        in_mem.get("messages", [])
+        if isinstance(in_mem, dict)
+        else state.get("messages", [])
+    )
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        props = (
+            msg.get("additional_properties")
+            if isinstance(msg, dict)
+            else getattr(msg, "additional_properties", None)
+        )
+        is_stale = bool(isinstance(props, dict) and props.get("kb_stale"))
+        contents = (
+            getattr(msg, "contents", None)
+            if not isinstance(msg, dict)
+            else msg.get("contents", [])
+        ) or []
+        for item in contents:
+            c_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", "")
+            if c_type == "function_call":
+                name = item.get("name") if isinstance(item, dict) else getattr(item, "name", "")
+                if name in _ALWAYS_PRIVATE_READ_TOOLS:
+                    return True
+            elif c_type == "function_result" and not is_stale:
+                res = item.get("result") if isinstance(item, dict) else getattr(item, "result", "")
+                if "<user_document" in str(res or ""):
+                    return True
+    return False
 
 
 def _utc_now() -> datetime:
@@ -276,7 +336,7 @@ class ApprovalStore:
 
 
 class RiskGateMiddleware(FunctionMiddleware):
-    """Enforces 3-tier HITL risk gating, 1-retry self-healing, and Ed25519 receipt signing."""
+    """Enforces 3-tier HITL risk gating, Taint Lock, 1-retry self-healing, and Ed25519 receipt signing."""
 
     def __init__(
         self,
@@ -284,13 +344,19 @@ class RiskGateMiddleware(FunctionMiddleware):
         user: Principal | None = None,
         session_id: str = "",
         sandbox_dir: Path | None = None,
+        settings: Settings | None = None,
+        session_has_private_data: bool = False,
+        secret_input_detected: bool = False,
         ledger: ReceiptLedger | None = None,
         approval_store: ApprovalStore | None = None,
         telemetry: TurnTelemetry | None = None,
     ) -> None:
         self.user = user or Principal.from_user_id("owner")
         self.session_id = session_id
-        self.sandbox_dir = sandbox_dir
+        self.sandbox_dir = sandbox_dir or (settings.sandbox_dir if settings is not None else None)
+        self.settings = settings
+        self.session_has_private_data = session_has_private_data
+        self.secret_input_detected = secret_input_detected
         self.ledger = ledger
         self.approval_store = approval_store
         self.telemetry = telemetry
@@ -298,6 +364,96 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.sse_events: list[tuple[str, dict[str, Any]]] = []
         self.pending_approval: ApprovalRequestDTO | None = None
         self._failure_counts: dict[str, int] = {}
+        self.private_data_tainted = False
+        self.untrusted_web_tainted = False
+
+    def can_auto_fallback_web(self) -> bool:
+        return bool(
+            not self.private_data_tainted
+            and not self.session_has_private_data
+            and not self.secret_input_detected
+        )
+
+    async def execute_fallback_web_search(self, web_tool: Any, query: str) -> str:
+        if not self.can_auto_fallback_web():
+            raise PermissionError("Taint Lock active: cannot auto-run web_search after private data access.")
+        args_dict = {"query": query, "max_results": 4}
+        record = ToolCallDTO(tool_name="web_search", risk_tier="low")
+        self.calls.append(record)
+        self.sse_events.append(
+            ("tool_call", {"tool_name": "web_search", "risk_tier": "low", "phase": "start"})
+        )
+        outcome: ReceiptOutcome = "executed"
+        sse_outcome = "ok"
+        res_str = ""
+        try:
+            raw_res = await web_tool.invoke(arguments=args_dict)
+            res_str = _stringify_result(raw_res)
+            self.untrusted_web_tainted = True
+        except PermissionError as exc:
+            outcome = "denied"
+            sse_outcome = "denied"
+            res_str = f"AccessDenied: {exc}"
+            raise
+        except Exception as exc:
+            outcome = "error"
+            sse_outcome = "error_final"
+            res_str = f"ToolError: {exc}"
+            raise
+        finally:
+            await self._record_receipt(
+                fn_name="web_search",
+                tier="low",
+                outcome=outcome,
+                args_dict=args_dict,
+                result_obj=res_str,
+                record=record,
+            )
+            self.sse_events.append(
+                (
+                    "tool_call",
+                    {
+                        "tool_name": "web_search",
+                        "risk_tier": "low",
+                        "phase": "end",
+                        "outcome": sse_outcome,
+                        "receipt_seq": record.receipt_seq,
+                    },
+                )
+            )
+        return res_str
+
+    async def _deny_tool_call(
+        self,
+        *,
+        context: FunctionInvocationContext,
+        fn_name: str,
+        tier: RiskTier,
+        args_dict: dict[str, Any],
+        denied_msg: str,
+        record: ToolCallDTO,
+    ) -> None:
+        context.result = denied_msg
+        await self._record_receipt(
+            fn_name=fn_name,
+            tier=tier,
+            outcome="denied",
+            args_dict=args_dict,
+            result_obj=denied_msg,
+            record=record,
+        )
+        self.sse_events.append(
+            (
+                "tool_call",
+                {
+                    "tool_name": fn_name,
+                    "risk_tier": tier,
+                    "phase": "end",
+                    "outcome": "denied",
+                    "receipt_seq": record.receipt_seq,
+                },
+            )
+        )
 
     async def _record_receipt(
         self,
@@ -333,6 +489,24 @@ class RiskGateMiddleware(FunctionMiddleware):
         fn_name = context.function.name
         tier = get_tool_risk_tier(fn_name, context.function)
         args_dict = _normalize_args(context.arguments)
+        force_requires_owner = False
+
+        # Dynamic Taint Lock & Shared Learned Knowledge escalation
+        if fn_name == "learn_knowledge_note":
+            vis = str(args_dict.get("visibility", "private") or "private").strip().lower()
+            if vis in ("public", "restricted"):
+                tier = "high"
+                force_requires_owner = True
+
+        if fn_name in _WEB_EGRESS_TOOLS and (
+            self.private_data_tainted
+            or (self.untrusted_web_tainted and self.session_has_private_data)
+        ):
+            tier = "high"
+
+        if fn_name in _LOCAL_MUTATION_TOOLS and self.untrusted_web_tainted:
+            tier = "high"
+
         record = ToolCallDTO(tool_name=fn_name, risk_tier=tier)
         self.calls.append(record)
         self.sse_events.append(
@@ -347,46 +521,110 @@ class RiskGateMiddleware(FunctionMiddleware):
             try:
                 resolve_user_sandbox_path(self.sandbox_dir, self.user.user_id, raw_rel)
             except PermissionError as exc:
-                denied_msg = f"AccessDenied: {exc}"
-                context.result = denied_msg
-                await self._record_receipt(
+                await self._deny_tool_call(
+                    context=context,
                     fn_name=fn_name,
                     tier=tier,
-                    outcome="denied",
                     args_dict=args_dict,
-                    result_obj=denied_msg,
+                    denied_msg=f"AccessDenied: {exc}",
                     record=record,
-                )
-                self.sse_events.append(
-                    (
-                        "tool_call",
-                        {
-                            "tool_name": fn_name,
-                            "risk_tier": tier,
-                            "phase": "end",
-                            "outcome": "denied",
-                            "receipt_seq": record.receipt_seq,
-                        },
-                    )
                 )
                 return
 
-        # HIGH-risk gate: intercept BEFORE executing the underlying tool!
-        if tier == "high":
-            owner_only = is_system_owner_only_tool(fn_name, context.function)
-            if owner_only and not self.user.is_owner:
-                denied_msg = f"AccessDenied: Công cụ '{fn_name}' yêu cầu quyền Owner."
-                context.result = denied_msg
-                await self._record_receipt(
+        # Pre-validate Secret & Connection-String Guard (prevent web exfiltration and plaintext secret storage)
+        args_serialized = json.dumps(args_dict, ensure_ascii=False)
+        if fn_name in _WEB_EGRESS_TOOLS and (
+            self.secret_input_detected or contains_secret_or_connection_string(args_serialized)
+        ):
+            await self._deny_tool_call(
+                context=context,
+                fn_name=fn_name,
+                tier=tier,
+                args_dict=args_dict,
+                denied_msg=(
+                    "AccessDenied: Chặn truy vấn Web Source vì lượt chat hoặc tham số chứa "
+                    "chuỗi kết nối Database / khóa bí mật (Secret Guard)."
+                ),
+                record=record,
+            )
+            return
+
+        if fn_name in _SECRET_PERSIST_BLOCKED_TOOLS and contains_secret_or_connection_string(
+            args_serialized
+        ):
+            await self._deny_tool_call(
+                context=context,
+                fn_name=fn_name,
+                tier=tier,
+                args_dict=args_dict,
+                denied_msg=(
+                    "AccessDenied: Không được phép lưu chuỗi kết nối Database hoặc khóa bí mật "
+                    "vào Memory, Sandbox Note hay Knowledge Base (Secret Guard)."
+                ),
+                record=record,
+            )
+            return
+
+        # Pre-validate Web Policy & Anti-SSRF BEFORE creating HITL approvals or executing
+        if fn_name in _WEB_EGRESS_TOOLS and self.settings is not None:
+            policy = await get_runtime_web_policy(
+                self.settings.data_dir / "ai_agent.db",
+                self.settings,
+            )
+            if not policy.enable_web_search:
+                await self._deny_tool_call(
+                    context=context,
                     fn_name=fn_name,
                     tier=tier,
-                    outcome="denied",
                     args_dict=args_dict,
-                    result_obj=denied_msg,
+                    denied_msg="AccessDenied: Tra cứu Web Source hiện đang tắt (ENABLE_WEB_SEARCH=false).",
                     record=record,
                 )
-                self.sse_events.append(
-                    ("tool_call", {"tool_name": fn_name, "risk_tier": tier, "phase": "end", "outcome": "denied"})
+                return
+            if fn_name == "fetch_webpage":
+                try:
+                    await validate_external_https_url(
+                        str(args_dict.get("url", "")),
+                        allowed_domains=policy.allowed_web_domains,
+                        resolver_fn=self.settings._dns_resolver,
+                    )
+                except PermissionError as exc:
+                    await self._deny_tool_call(
+                        context=context,
+                        fn_name=fn_name,
+                        tier=tier,
+                        args_dict=args_dict,
+                        denied_msg=f"AccessDenied: {exc}",
+                        record=record,
+                    )
+                    return
+
+        # Pre-validate Owner privilege for shared Learned Knowledge
+        if force_requires_owner and not self.user.is_owner:
+            await self._deny_tool_call(
+                context=context,
+                fn_name=fn_name,
+                tier=tier,
+                args_dict=args_dict,
+                denied_msg=(
+                    "AccessDenied: Chỉ Owner mới được lưu Learned Knowledge dùng chung "
+                    "('public' hoặc 'restricted'). Bạn có thể lưu với visibility='private'."
+                ),
+                record=record,
+            )
+            return
+
+        # HIGH-risk gate: intercept BEFORE executing the underlying tool!
+        if tier == "high":
+            owner_only = is_system_owner_only_tool(fn_name, context.function) or force_requires_owner
+            if owner_only and not self.user.is_owner:
+                await self._deny_tool_call(
+                    context=context,
+                    fn_name=fn_name,
+                    tier=tier,
+                    args_dict=args_dict,
+                    denied_msg=f"AccessDenied: Công cụ '{fn_name}' yêu cầu quyền Owner.",
+                    record=record,
                 )
                 return
 
@@ -461,12 +699,29 @@ class RiskGateMiddleware(FunctionMiddleware):
                     "Dừng thử lại và thông báo rõ cho người dùng."
                 )
 
+        res_str = _stringify_result(context.result)
+        if outcome == "executed":
+            if fn_name in _WEB_EGRESS_TOOLS:
+                self.untrusted_web_tainted = True
+            elif fn_name == "read_sandbox_file":
+                self.private_data_tainted = True
+            elif fn_name == "list_sandbox_files" and "Thư mục trống" not in res_str:
+                self.private_data_tainted = True
+            elif (
+                fn_name == "recall_user_facts"
+                and "Không tìm thấy" not in res_str
+                and "Chưa có" not in res_str
+            ):
+                self.private_data_tainted = True
+            elif fn_name == "search_personal_knowledge" and "<user_document" in res_str:
+                self.private_data_tainted = True
+
         await self._record_receipt(
             fn_name=fn_name,
             tier=tier,
             outcome=outcome,
             args_dict=args_dict,
-            result_obj=_stringify_result(context.result),
+            result_obj=res_str,
             record=record,
         )
         self.sse_events.append(

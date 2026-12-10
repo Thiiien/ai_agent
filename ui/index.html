@@ -107,6 +107,7 @@
         <div class="row wrap gap-sm">
           <span id="top-llm-status" class="pill pill-neutral">LLM: Đang kiểm tra...</span>
           <span id="top-embed-status" class="pill pill-neutral">Embedding: bge-m3 (Locked)</span>
+          <span id="top-web-status" class="pill pill-neutral">Web: Offline (Air-Gapped)</span>
           <span id="top-audit-status" class="pill pill-neutral">Ed25519 Audit: --</span>
         </div>
         <div class="row gap-sm">
@@ -205,6 +206,29 @@
               <h3>Models Đã Cài Trên Máy (<code>ollama list</code>)</h3>
               <div id="installed-models-box"></div>
             </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Web &amp; Self-Learning Guardrails (<code>Taint Lock + Anti-SSRF</code>)</h3>
+            <p class="muted small">
+              Mặc định đóng 100% offline. Khi bật, <strong>Assistant</strong> có thể gọi <code>web_search</code> / <code>fetch_webpage</code> cho kiến thức sau mốc <code>10/2023</code> không có trong <strong>Knowledge Base</strong>, được bảo vệ bởi <strong>Taint Lock</strong> (chặn tự động tuồn dữ liệu <strong>Sandbox</strong> ra mạng và chặn trang web ngoài tự ghi bẩn cục bộ nếu chưa qua <strong>Approval Request</strong>).
+            </p>
+            <form id="web-policy-form" class="stack">
+              <label class="checkbox-inline">
+                <input type="checkbox" id="web-policy-enabled" />
+                <strong>Cho phép Assistant tra cứu Web Source trực tuyến (<code>ENABLE_WEB_SEARCH</code>)</strong>
+              </label>
+              <div class="row wrap gap-sm">
+                <input
+                  id="web-policy-domains"
+                  type="text"
+                  class="grow"
+                  placeholder="Giới hạn tên miền cho phép ALLOWED_WEB_DOMAINS (vd: wikipedia.org, docs.python.org — để trống = mọi tên miền HTTPS công khai)"
+                />
+                <button type="submit" class="btn btn-primary">Lưu Chính sách Web</button>
+              </div>
+              <div id="web-policy-meta" class="small muted">Đang tải trạng thái chính sách Web...</div>
+            </form>
           </div>
 
           <details class="card">

@@ -21,11 +21,13 @@ from agent_framework import (
 from pydantic import Field
 
 from app.api.schemas import CitationDTO
+from app.core.config import Settings
 from app.memory.db import connect_db, run_db
 from app.memory.memory_store import build_safe_fts_query
 from app.rag.ingestor import SUPPORTED_INGEST_SUFFIXES, KnowledgeIngestor
 from app.security.access_policy import Principal, list_authorized_doc_ids
 from app.tools.notes_files import NoteChangedHook, truncate_tool_output
+from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web_policy
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +77,23 @@ _ARITHMETIC_INTENT_RE = re.compile(
     r"\b(tính|tổng|cộng|trừ|nhân|chia|gấp đôi|sum|total|multiply|divide|calculate|add|subtract)\b",
     flags=re.IGNORECASE,
 )
+_HOLLOW_PROMISE_RE = re.compile(
+    r"(?:"
+    r"\blet me (?:fetch|search|check|look up|find|query|retrieve)\b"
+    r"|\bi (?:would )?need to (?:perform a )?(?:search|check|look up|fetch|query)\b"
+    r"|\bi(?:'ll| will) (?:search|fetch|check|look up|query)\b"
+    r"|\bplease wait while i\b"
+    r"|\bđể tôi (?:tra cứu|tìm kiếm|kiểm tra|tìm)\b"
+    r"|\btôi (?:sẽ|cần) (?:thực hiện )?(?:tra cứu|tìm kiếm|kiểm tra)\b"
+    r"|\bvui lòng (?:chờ|đợi) trong khi tôi\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_WEB_SOURCE_BLOCK_RE = re.compile(
+    r'<untrusted_web_source[^>]*retrieved_at="([^"]+)"[^>]*>\s*(.*?)\s*</untrusted_web_source>',
+    flags=re.DOTALL,
+)
+_WEB_URL_LINE_RE = re.compile(r"^URL:\s*(https://\S+)", flags=re.MULTILINE)
 _TOPIC_TOKEN_RE = re.compile(r"[a-zA-ZÀ-ỹ0-9_]{2,}")
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -331,6 +350,100 @@ def _has_function_call(resp: ChatResponse) -> bool:
     )
 
 
+def _strip_text_from_function_call_response(resp: ChatResponse) -> ChatResponse:
+    """Drop pre-tool filler sentences attached to function_call messages so SSE never duplicates them."""
+    cleaned_msgs: list[Message] = []
+    changed = False
+    for msg in resp.messages or []:
+        contents = list(msg.contents or [])
+        has_fc = any(getattr(c, "type", "") == "function_call" for c in contents)
+        if has_fc and any(getattr(c, "type", "") == "text" for c in contents):
+            only_non_text = [c for c in contents if getattr(c, "type", "") != "text"]
+            cleaned_msgs.append(
+                Message(
+                    role=msg.role or "assistant",
+                    contents=only_non_text,
+                    author_name=getattr(msg, "author_name", None),
+                    additional_properties=dict(msg.additional_properties),
+                )
+            )
+            changed = True
+        else:
+            cleaned_msgs.append(msg)
+    return ChatResponse(messages=cleaned_msgs) if changed else resp
+
+
+def is_hollow_tool_promise(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean:
+        return True
+    if _CITATION_BRACKET_RE.search(clean) or "[Web:" in clean or "10/2023" in clean:
+        return False
+    return bool(_HOLLOW_PROMISE_RE.search(clean))
+
+
+async def _synthesize_from_web_blob(
+    chat_client: Any,
+    user_question: str,
+    web_blob: str,
+) -> str:
+    user_is_vi = is_vietnamese_text(user_question)
+    match = _WEB_SOURCE_BLOCK_RE.search(web_blob)
+    retrieved_at = match.group(1).strip() if match else "2026-12-10"
+    inner_body = match.group(2).strip() if match else web_blob.strip()
+    url_match = _WEB_URL_LINE_RE.search(inner_body)
+    domain = "web"
+    if url_match:
+        raw_u = url_match.group(1)
+        domain = raw_u.split("://", 1)[-1].split("/", 1)[0].lower()
+
+    if chat_client is not None:
+        instructions = (
+            "Dựa trên dữ liệu tìm kiếm Web đính kèm, trả lời trực tiếp câu hỏi của người dùng "
+            f"100% bằng tiếng Việt, ngắn gọn, có số liệu cụ thể và kết thúc bằng trích dẫn [Web: {domain} — {retrieved_at}]. "
+            "Tuyệt đối không hứa hẹn tra cứu thêm."
+            if user_is_vi
+            else (
+                "Using the attached web search results, answer the user's question directly and concisely "
+                f"100% in English with concrete figures, ending with the citation [Web: {domain} — {retrieved_at}]. "
+                "Never say 'Let me fetch' or promise further searches."
+            )
+        )
+        try:
+            helper = chat_client.as_agent(name="WebGroundedSynthesizer", instructions=instructions)
+            resp = await helper.run(f"Question: {user_question}\n\n{web_blob}")
+            ans = (resp.text or "").strip()
+            if ans and not is_hollow_tool_promise(ans):
+                if "[Web:" not in ans:
+                    ans = f"{ans.rstrip()} [Web: {domain} — {retrieved_at}]"
+                return ans
+        except Exception:  # noqa: BLE001
+            pass
+
+    snippet_lines = [
+        ln.replace("Snippet:", "").strip()
+        for ln in inner_body.splitlines()
+        if ln.strip() and not ln.startswith(("URL:", "["))
+    ]
+    summary = " ".join(snippet_lines)[:320].strip() or inner_body[:320].strip()
+    return f"{summary} [Web: {domain} — {retrieved_at}]"
+
+
+async def _generate_tier3_no_doc_answer(
+    chat_client: Any,
+    user_question: str,
+) -> str:
+    user_is_vi = is_vietnamese_text(user_question)
+    note = await _generate_pretrained_note(
+        chat_client,
+        user_question,
+        user_is_vi=user_is_vi,
+    )
+    if user_is_vi:
+        return f"Không tìm thấy tài liệu phù hợp trong Knowledge Base. {note}"
+    return f"No matching document was found in your Knowledge Base. {note}"
+
+
 def _build_verbatim_part1(doc_entries: Sequence[tuple[str, str]], *, user_is_vi: bool) -> str:
     segments: list[str] = []
     for citation, content in doc_entries[:2]:
@@ -520,6 +633,23 @@ def _mask_stale_history_for_call(
             sanitized.append(msg)
             continue
 
+        if (
+            msg.role == "assistant"
+            and not any(getattr(c, "type", "") == "function_call" for c in (msg.contents or []))
+            and is_hollow_tool_promise(msg.text or "")
+        ):
+            sanitized.append(
+                Message(
+                    role="assistant",
+                    contents=[
+                        Content.from_text(
+                            "[Incomplete earlier attempt omitted — provide a complete answer now.]"
+                        )
+                    ],
+                )
+            )
+            continue
+
         if not msg.additional_properties.get("kb_stale"):
             sanitized.append(msg)
             continue
@@ -572,7 +702,7 @@ def _mask_stale_history_for_call(
 
 
 class GroundedKnowledgeMiddleware(ChatMiddleware):
-    """Prevents 3B parametric priors and stale session replies from overriding <user_document> facts."""
+    """Prevents 3B parametric priors, stale session replies, and hollow tool promises from breaking answers."""
 
     def __init__(
         self,
@@ -582,12 +712,16 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         retriever: KnowledgeRetriever | None = None,
         user: Principal | None = None,
         citations_sink: list[CitationDTO] | None = None,
+        settings: Settings | None = None,
+        risk_gate: Any | None = None,
     ) -> None:
         self.chat_client = chat_client
         self.kb_changed = kb_changed
         self.retriever = retriever
         self.user = user
         self.citations_sink = citations_sink
+        self.settings = settings
+        self.risk_gate = risk_gate
 
     def _record_citations(self, hits: Sequence[SearchHit]) -> None:
         if self.citations_sink is None:
@@ -636,11 +770,38 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         has_stale_kb = self.kb_changed or any(
             m.additional_properties.get("kb_stale") for m in prior_msgs
         )
+        has_prior_hollow = any(
+            m.role == "assistant"
+            and not any(getattr(c, "type", "") == "function_call" for c in (m.contents or []))
+            and is_hollow_tool_promise(m.text or "")
+            for m in prior_msgs
+        )
 
-        current_turn_docs = extract_user_documents_from_messages(msgs[last_user_idx:])
+        current_turn_tail = msgs[last_user_idx:]
+        current_turn_docs = extract_user_documents_from_messages(current_turn_tail)
+        current_turn_searched_kb = any(
+            m.role == "tool" and _is_kb_tool_blob(_extract_message_blob(m))
+            for m in current_turn_tail
+        )
+        current_turn_web_blobs = [
+            _extract_message_blob(m)
+            for m in current_turn_tail
+            if m.role == "tool" and "<untrusted_web_source" in _extract_message_blob(m)
+        ]
+        current_turn_searched_web = bool(current_turn_web_blobs)
+        current_turn_attempted_web = current_turn_searched_web or any(
+            m.role == "tool"
+            and (
+                "No matching HTTPS Web Source results" in _extract_message_blob(m)
+                or "External source" in _extract_message_blob(m)
+                or "Web search is disabled" in _extract_message_blob(m)
+            )
+            for m in current_turn_tail
+        )
+
         earlier_docs = (
             []
-            if current_turn_docs
+            if (current_turn_docs or current_turn_searched_kb)
             else extract_user_documents_from_messages(
                 prior_msgs,
                 skip_stale=True,
@@ -648,8 +809,8 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             )
         )
 
-        # Isolate post-RAG synthesis from stale/ungrounded assistant answers earlier in the session
-        if current_turn_docs and last_user_idx > 0:
+        # Isolate post-tool synthesis from stale assistant answers and avoid ordering repeat KB calls
+        if (current_turn_docs or current_turn_searched_kb or current_turn_searched_web) and last_user_idx > 0:
             system_msgs = [m for m in prior_msgs if m.role == "system"]
             prior_questions = [
                 (m.text or "").strip()[:200]
@@ -665,24 +826,28 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                         contents=[f"[Earlier user questions in this session]\n{joined_q}"],
                     )
                 )
-            context.messages = [*system_msgs, *context_bridge, *msgs[last_user_idx:]]
-        elif has_stale_kb and last_user_idx > 0:
+            context.messages = [*system_msgs, *context_bridge, *current_turn_tail]
+        elif (has_stale_kb or has_prior_hollow) and last_user_idx > 0:
             masked_prior = _mask_stale_history_for_call(
                 prior_msgs,
                 current_question_topics=extract_topic_tokens(user_question),
             )
-            kb_notice = Message(
-                role="system",
-                contents=[
-                    "[KNOWLEDGE BASE UPDATED]: Documents in the user's Knowledge Base were "
-                    "added, modified, or removed after earlier turns in this session. "
-                    "Never reuse earlier factual/document answers; call search_personal_knowledge "
-                    "to fetch current data."
-                ],
-            )
+            extra_sys: list[Message] = []
+            if has_stale_kb:
+                extra_sys.append(
+                    Message(
+                        role="system",
+                        contents=[
+                            "[KNOWLEDGE BASE UPDATED]: Documents in the user's Knowledge Base were "
+                            "added, modified, or removed after earlier turns in this session. "
+                            "Never reuse earlier factual/document answers; call search_personal_knowledge "
+                            "to fetch current data."
+                        ],
+                    )
+                )
             sys_head = [m for m in masked_prior if m.role == "system"]
             convo_head = [m for m in masked_prior if m.role != "system"]
-            context.messages = [*sys_head, kb_notice, *convo_head, *msgs[last_user_idx:]]
+            context.messages = [*sys_head, *extra_sys, *convo_head, *current_turn_tail]
 
         def _resolve_active_docs(reply_text: str) -> list[tuple[str, str]]:
             if current_turn_docs:
@@ -700,14 +865,72 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     matched.append(pair)
             return matched
 
+        async def _resolve_no_doc_fallback(raw_txt: str) -> str:
+            hollow = is_hollow_tool_promise(raw_txt)
+            if current_turn_searched_web:
+                if hollow:
+                    return await _synthesize_from_web_blob(
+                        self.chat_client,
+                        user_question,
+                        current_turn_web_blobs[-1],
+                    )
+                return raw_txt
+
+            if (
+                self.settings is not None
+                and not current_turn_attempted_web
+                and (current_turn_searched_kb or hollow)
+                and _is_lookup_candidate(user_question)
+            ):
+                policy = await get_runtime_web_policy(
+                    self.settings.data_dir / "ai_agent.db",
+                    self.settings,
+                )
+                taint_clear = self.risk_gate is None or self.risk_gate.can_auto_fallback_web()
+                if policy.enable_web_search and taint_clear:
+                    actor = self.user or Principal.from_user_id("owner")
+                    web_tool = build_web_and_learning_tools(
+                        actor,
+                        self.settings,
+                        web_transport=self.settings._web_transport,
+                        dns_resolver=self.settings._dns_resolver,
+                    )[0]
+                    try:
+                        web_blob = (
+                            await self.risk_gate.execute_fallback_web_search(web_tool, user_question)
+                            if self.risk_gate is not None
+                            else str(await web_tool.invoke(arguments={"query": user_question, "max_results": 4}))
+                        )
+                        if "<untrusted_web_source" in web_blob:
+                            return await _synthesize_from_web_blob(
+                                self.chat_client,
+                                user_question,
+                                web_blob,
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Tier-2 web fallback unavailable, falling back to Tier 3: %s", exc)
+
+            if hollow and self.chat_client is not None:
+                return await _generate_tier3_no_doc_answer(self.chat_client, user_question)
+            return raw_txt
+
         can_fallback = bool(
             not current_turn_docs
+            and not current_turn_searched_kb
             and has_stale_kb
             and self.retriever is not None
             and self.user is not None
         )
+        should_guard_stream = bool(
+            current_turn_docs
+            or earlier_docs
+            or can_fallback
+            or current_turn_searched_kb
+            or current_turn_searched_web
+            or self.settings is not None
+        )
 
-        if (current_turn_docs or earlier_docs or can_fallback) and context.stream:
+        if should_guard_stream and context.stream:
             context.stream_buffer_updates = True
             context.stream_result_to_updates = lambda r: [
                 ChatResponseUpdate(role=m.role or "assistant", contents=list(m.contents or []))
@@ -716,22 +939,23 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
 
             async def _transform_stream_final(resp: ChatResponse) -> ChatResponse:
                 if _has_function_call(resp):
-                    return resp
+                    return _strip_text_from_function_call_response(resp)
                 raw_txt = resp.text or ""
                 active_docs = _resolve_active_docs(raw_txt)
                 used_fallback = False
                 if not active_docs and can_fallback:
                     active_docs = await self._fallback_retrieve_after_kb_update(user_question)
                     used_fallback = bool(active_docs)
-                if not active_docs:
-                    return resp
-                fixed = await verify_and_repair_grounded_reply(
-                    raw_txt,
-                    user_question=user_question,
-                    doc_entries=active_docs,
-                    chat_client=self.chat_client,
-                    force_part1_repair=used_fallback,
-                )
+                if active_docs:
+                    fixed = await verify_and_repair_grounded_reply(
+                        raw_txt,
+                        user_question=user_question,
+                        doc_entries=active_docs,
+                        chat_client=self.chat_client,
+                        force_part1_repair=used_fallback,
+                    )
+                else:
+                    fixed = await _resolve_no_doc_fallback(raw_txt)
                 if fixed == raw_txt:
                     return resp
                 return ChatResponse(
@@ -743,7 +967,10 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             return
 
         await call_next()
-        if isinstance(context.result, ChatResponse) and not _has_function_call(context.result):
+        if isinstance(context.result, ChatResponse):
+            if _has_function_call(context.result):
+                context.result = _strip_text_from_function_call_response(context.result)
+                return
             raw_txt = context.result.text or ""
             active_docs = _resolve_active_docs(raw_txt)
             used_fallback = False
@@ -758,10 +985,12 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     chat_client=self.chat_client,
                     force_part1_repair=used_fallback,
                 )
-                if fixed != raw_txt:
-                    context.result = ChatResponse(
-                        messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
-                    )
+            else:
+                fixed = await _resolve_no_doc_fallback(raw_txt)
+            if fixed != raw_txt:
+                context.result = ChatResponse(
+                    messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
+                )
 
 
 @dataclass(slots=True)
@@ -954,7 +1183,12 @@ def build_knowledge_tools(
     ) -> str:
         hits = await retriever.search(query, user, top_k=max(1, min(top_k, 8)))
         if not hits:
-            return "No matching document found in the current user's authorized Knowledge Base."
+            return (
+                "No matching document found in the current user's authorized Knowledge Base. "
+                "Do NOT call search_personal_knowledge again in this turn. "
+                "If web_search is available in your tools, call web_search now; "
+                "otherwise answer directly using pre-trained knowledge (stating the 10/2023 cutoff)."
+            )
 
         if citations_sink is not None:
             existing = {(c.source, c.chunk_id) for c in citations_sink}

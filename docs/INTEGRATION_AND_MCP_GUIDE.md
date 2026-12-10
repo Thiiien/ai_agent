@@ -326,6 +326,7 @@ if __name__ == "__main__":
 2. **Khóa đặc quyền `Owner`-Only**: Chỉ khi bạn đăng nhập **Owner Console** dưới quyền `owner` (hoặc gọi API bằng Key của `Owner`), **Assistant** mới được gắn các công cụ MCP này. Mọi `User` khác (kể cả khi `Owner` đang bật chế độ giả lập `X-Act-As-User: alice`) đều không nhìn thấy và không thể gọi công cụ MCP.
 3. **Cổng phê duyệt `Risk Tier = HIGH` & Biên nhận `Ed25519`**: Mọi công cụ MCP mặc định yêu cầu phê duyệt (**Approval Request**). Khi bạn chat *"Kiểm tra đơn hàng DH-889 giúp tôi"*, **Assistant** sẽ hiện thẻ **`Approve / Reject`** ngay trong khung chat để bạn xác nhận trước khi thực sự gửi lệnh sang CRM, đồng thời ký biên nhận mật mã vào `data/audit_receipts.jsonl`.
 4. **Chịu lỗi độc lập (*Fault Isolation*)**: Nếu server CRM đang tắt, [../app/tools/mcp_bridge.py](../app/tools/mcp_bridge.py) chỉ ghi log cảnh báo và bỏ qua server đó — lượt chat của `ai_agent` vẫn hoạt động bình thường không bị sập.
+5. **Nguyên tắc Zero-Trust khi kết nối Database qua MCP**: Tuyệt đối không viết MCP nhận connection string động từ tham số chat của LLM và không dùng tài khoản có quyền phá hoại (`DROP`, `TRUNCATE`, `ALTER`). Luôn cấp tài khoản Database **`READ-ONLY` (`SELECT`-only)** đặt cố định trong khối `"env"` của `.env`; nếu lỡ dán connection string kèm mật khẩu vào khung chat, lớp [../app/security/secret_guard.py](../app/security/secret_guard.py) sẽ tự động che `***REDACTED***` và chặn rò rỉ ra **Web Source** hoặc lưu xuống SQLite.
 
 ---
 

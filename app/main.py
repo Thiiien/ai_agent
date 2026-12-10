@@ -37,8 +37,14 @@ def create_app(
     *,
     chroma_client: Any | None = None,
     embed_fn: EmbedFn | None = None,
+    web_transport: Any | None = None,
+    dns_resolver: Any | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
+    if web_transport is not None:
+        resolved_settings._web_transport = web_transport
+    if dns_resolver is not None:
+        resolved_settings._dns_resolver = dns_resolver
 
     # Initialize directories, SQLite WAL tables, ChromaDB index, and LLM adapter on startup.
     @asynccontextmanager

@@ -161,6 +161,16 @@ async function refreshGlobalHeaderAndUsers() {
   embPill.className = `pill ${overview.llm?.embedding_model_ready ? "pill-ok" : "pill-neutral"}`;
   embPill.textContent = `Embedding: ${overview.locked_embedding_model} (Locked)`;
 
+  const webPill = $("top-web-status");
+  if (webPill) {
+    const wp = overview.web_policy || {};
+    const domCount = (wp.allowed_web_domains || []).length;
+    webPill.className = `pill ${wp.enable_web_search ? "pill-warn" : "pill-neutral"}`;
+    webPill.textContent = wp.enable_web_search
+      ? `Web: Taint-Locked (${domCount ? `${domCount} domains` : "HTTPS Public"})`
+      : "Web: Offline (Air-Gapped)";
+  }
+
   const auditPill = $("top-audit-status");
   const auditOk = overview.audit?.valid;
   auditPill.className = `pill ${auditOk ? "pill-ok" : "pill-danger"}`;
@@ -624,6 +634,17 @@ async function loadModelsTab() {
         )
         .join("")}</tbody></table>`
     : `<div class="small muted">Không lấy được danh sách model (kiểm tra Ollama đang chạy chưa).</div>`;
+
+  const wp = info.web_policy || {};
+  if ($("web-policy-enabled")) {
+    $("web-policy-enabled").checked = Boolean(wp.enable_web_search);
+    $("web-policy-domains").value = (wp.allowed_web_domains || []).join(", ");
+    const srcLabel = wp.source === "database" ? `SQLite (${formatTime(wp.updated_at)})` : ".env mặc định";
+    const modeLabel = wp.enable_web_search ? "ĐANG MỞ (Taint Lock + Anti-SSRF kích hoạt)" : "ĐANG TẮT (100% Air-Gapped)";
+    $("web-policy-meta").textContent = `Trạng thái: ${modeLabel} · Nguồn cấu hình: ${srcLabel}${
+      wp.searxng_base_url ? ` · SearXNG: ${wp.searxng_base_url}` : " · Search Engine: DuckDuckGo HTTPS"
+    }`;
+  }
 }
 
 /* ---------------- 3. USERS & ACCESS KEYS ---------------- */
@@ -1138,6 +1159,31 @@ function bindEvents() {
       await loadModelsTab();
     } catch (err) {
       showToast(`Không thể đổi model: ${err.message}`);
+    }
+  });
+
+  $("web-policy-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const enabled = $("web-policy-enabled").checked;
+    const rawDomains = $("web-policy-domains").value;
+    const domains = rawDomains
+      .split(/[,;\s]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+    try {
+      const res = await apiFetch("/api/v1/owner/web-policy", {
+        method: "PUT",
+        body: { enable_web_search: enabled, allowed_web_domains: domains },
+      });
+      showToast(
+        res.enable_web_search
+          ? "Đã bật tra cứu Web Source (kèm Taint Lock & Anti-SSRF)."
+          : "Đã tắt tra cứu Web Source (chế độ Air-Gapped)."
+      );
+      await refreshGlobalHeaderAndUsers();
+      await loadModelsTab();
+    } catch (err) {
+      showToast(`Lỗi lưu chính sách Web: ${err.message}`);
     }
   });
 

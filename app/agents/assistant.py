@@ -25,6 +25,7 @@ from app.security.risk_gate import (
 from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
 from app.tools.tasks_time import build_tasks_time_tools
+from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web_policy
 
 _PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 
@@ -64,6 +65,7 @@ async def assistant_session_tools(
     knowledge_retriever: KnowledgeRetriever | None = None,
     citations_sink: list[CitationDTO] | None = None,
     on_note_changed: NoteChangedHook | None = None,
+    include_disabled_web_tools: bool = False,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
@@ -80,6 +82,19 @@ async def assistant_session_tools(
         core_tools.extend(
             build_knowledge_tools(user, knowledge_retriever, citations_sink=citations_sink)
         )
+    web_policy = await get_runtime_web_policy(db_path, settings)
+    web_and_learn = build_web_and_learning_tools(
+        user,
+        settings,
+        ingestor=(knowledge_retriever.ingestor if knowledge_retriever is not None else None),
+        on_note_changed=resolved_hook,
+        web_transport=settings._web_transport,
+        dns_resolver=settings._dns_resolver,
+    )
+    if web_policy.enable_web_search or include_disabled_web_tools:
+        core_tools.extend(web_and_learn)
+    else:
+        core_tools.extend(t for t in web_and_learn if t.name == "learn_knowledge_note")
     async with owner_mcp_tools_context(user, settings) as mcp_tools:
         yield [*core_tools, *mcp_tools]
 

@@ -132,6 +132,7 @@ async def decide_approval(
             settings,
             memory_store=memory_store,
             knowledge_retriever=retriever,
+            include_disabled_web_tools=True,
         ) as tools:
             by_name = {t.name: t for t in tools}
             target_tool = by_name.get(str(item["tool_name"]))
@@ -140,7 +141,42 @@ async def decide_approval(
                     status_code=status.HTTP_400_BAD_REQUEST,
                     detail=f"Tool '{item['tool_name']}' is no longer available",
                 )
-            raw_res = await target_tool.invoke(arguments=item["arguments"])
+            try:
+                raw_res = await target_tool.invoke(arguments=item["arguments"])
+            except PermissionError as exc:
+                await ledger.append_receipt(
+                    receipt_type="agent.tool_call.v1",
+                    user_id=target_uid,
+                    session_id=loaded.session_id,
+                    tool_name=str(item["tool_name"]),
+                    risk_tier=str(item["risk_tier"]),
+                    outcome="denied",
+                    args_obj=item["arguments"],
+                    result_obj=str(exc),
+                    parent_approval_ref=parent_ref,
+                    impersonated_by=user.impersonated_by,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=str(exc),
+                ) from exc
+            except (ValueError, RuntimeError) as exc:
+                await ledger.append_receipt(
+                    receipt_type="agent.tool_call.v1",
+                    user_id=target_uid,
+                    session_id=loaded.session_id,
+                    tool_name=str(item["tool_name"]),
+                    risk_tier=str(item["risk_tier"]),
+                    outcome="error",
+                    args_obj=item["arguments"],
+                    result_obj=str(exc),
+                    parent_approval_ref=parent_ref,
+                    impersonated_by=user.impersonated_by,
+                )
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=str(exc),
+                ) from exc
             tool_output = _extract_tool_text(raw_res)
 
         exec_rec = await ledger.append_receipt(

@@ -12,6 +12,7 @@ from uuid import uuid4
 from agent_framework import AgentSession, ChatContext, ChatMiddleware, Message
 
 from app.memory.db import connect_db, run_db
+from app.security.secret_guard import redact_inline_secrets
 
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
 MAX_HISTORY_APPROX_TOKENS = 3500
@@ -33,7 +34,7 @@ def validate_session_id(session_id: str) -> str:
 
 
 def serialize_session(session: AgentSession) -> str:
-    return json.dumps(session.to_dict(), ensure_ascii=False)
+    return redact_inline_secrets(json.dumps(session.to_dict(), ensure_ascii=False))
 
 
 def deserialize_session(raw_json: str) -> AgentSession:

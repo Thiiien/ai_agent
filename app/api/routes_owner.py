@@ -28,6 +28,7 @@ from app.api.schemas import (
     OwnerSetupRequest,
     OwnerUpdatePolicyRequest,
     OwnerUpdateUserRequest,
+    OwnerWebPolicyUpdateRequest,
 )
 from app.core.config import Settings, validate_user_id
 from app.core.llm_client import (
@@ -45,6 +46,7 @@ from app.security.receipts import ReceiptLedger, list_recent_receipts, verify_re
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
 from app.tools.sandbox import is_sensitive_path, resolve_user_sandbox_path
+from app.tools.web_learning import get_runtime_web_policy, save_runtime_web_policy
 
 router = APIRouter(prefix="/api/v1/owner", tags=["owner-console"])
 
@@ -57,6 +59,7 @@ INSPECTABLE_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "knowledge_documents": ("ingested_at DESC", ("doc_id", "display_source", "owner_id", "visibility")),
     "knowledge_chunks": ("id DESC", ("chunk_id", "doc_id", "section", "content")),
     "pending_approvals": ("created_at DESC", ("approval_id", "session_id", "user_id", "tool_name", "status")),
+    "system_settings": ("updated_at DESC", ("key", "value_json")),
 }
 
 
@@ -187,6 +190,7 @@ async def owner_overview(
         }
 
     stats = await run_db(_collect_counts)
+    web_policy = await get_runtime_web_policy(db_path, settings)
     return {
         "counts": {
             "users": len(users),
@@ -196,6 +200,7 @@ async def owner_overview(
         "llm": llm_health,
         "active_chat_model": settings.local_llm_model_id,
         "locked_embedding_model": settings.local_embedding_model_id,
+        "web_policy": web_policy.to_dict(),
         "soul_prompt": load_prompt_file("SOUL.md"),
     }
 
@@ -206,10 +211,52 @@ async def owner_models_status(
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
     runtime = await inspect_ollama_runtime(settings)
+    web_policy = await get_runtime_web_policy(settings.data_dir / "ai_agent.db", settings)
     return {
         **runtime,
+        "web_policy": web_policy.to_dict(),
         "soul_prompt": load_prompt_file("SOUL.md"),
     }
+
+
+@router.get("/web-policy")
+async def owner_get_web_policy(
+    _owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    policy = await get_runtime_web_policy(settings.data_dir / "ai_agent.db", settings)
+    return policy.to_dict()
+
+
+@router.put("/web-policy")
+async def owner_update_web_policy(
+    req: OwnerWebPolicyUpdateRequest,
+    owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    db_path = settings.data_dir / "ai_agent.db"
+    try:
+        updated = await save_runtime_web_policy(
+            db_path,
+            settings,
+            enable_web_search=req.enable_web_search,
+            allowed_web_domains=req.allowed_web_domains,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=owner.user_id,
+        session_id="owner-console",
+        tool_name="update_web_policy",
+        risk_tier="high",
+        outcome="executed",
+        args_obj=req.model_dump(),
+        result_obj=updated.to_dict(),
+    )
+    return updated.to_dict()
 
 
 @router.post("/models/select")

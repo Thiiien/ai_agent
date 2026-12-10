@@ -5,16 +5,54 @@ import re
 from pathlib import Path
 from typing import Any
 
-from pydantic import AliasChoices, Field, model_validator
+from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+DOMAIN_PATTERN = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
+)
+_BLOCKED_DOMAIN_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa", ".localhost")
 
 
 def validate_user_id(user_id: str) -> str:
     if not USER_ID_PATTERN.fullmatch(user_id):
         raise ValueError(f"Invalid user_id '{user_id}': must match ^[a-zA-Z0-9_-]{{1,64}}$")
     return user_id
+
+
+def normalize_domain_entry(raw: str) -> str:
+    item = raw.strip().lower()
+    if item.startswith(("https://", "http://")):
+        item = item.split("://", 1)[1]
+    item = item.split("/", 1)[0].split(":", 1)[0].lstrip(".")
+    if not item:
+        return ""
+    if item == "localhost" or item.endswith(_BLOCKED_DOMAIN_SUFFIXES):
+        raise ValueError(f"Local/internal domain '{raw}' is not allowed in ALLOWED_WEB_DOMAINS")
+    if all(part.isdigit() for part in item.split(".")):
+        raise ValueError(f"IP literal '{raw}' is not allowed in ALLOWED_WEB_DOMAINS; use domain names")
+    if not DOMAIN_PATTERN.fullmatch(item):
+        raise ValueError(f"Invalid domain '{raw}' in ALLOWED_WEB_DOMAINS")
+    return item
+
+
+def parse_domain_allowlist(raw_items: str | list[str]) -> list[str]:
+    parts = (
+        re.split(r"[,;\s]+", raw_items)
+        if isinstance(raw_items, str)
+        else [str(x) for x in raw_items]
+    )
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for part in parts:
+        if not part.strip():
+            continue
+        dom = normalize_domain_entry(part)
+        if dom and dom not in seen:
+            seen.add(dom)
+            cleaned.append(dom)
+    return cleaned
 
 
 class Settings(BaseSettings):
@@ -51,6 +89,24 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("mcp_stdio_servers_json", "MCP_STDIO_SERVERS"),
     )
+    enable_web_search: bool = Field(
+        default=False,
+        validation_alias=AliasChoices("enable_web_search", "ENABLE_WEB_SEARCH"),
+    )
+    allowed_web_domains_raw: str = Field(
+        default="",
+        validation_alias=AliasChoices("allowed_web_domains_raw", "ALLOWED_WEB_DOMAINS"),
+    )
+    searxng_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("searxng_base_url", "SEARXNG_BASE_URL"),
+    )
+    _web_transport: Any = PrivateAttr(default=None)
+    _dns_resolver: Any = PrivateAttr(default=None)
+
+    @property
+    def allowed_web_domains(self) -> list[str]:
+        return parse_domain_allowlist(self.allowed_web_domains_raw)
 
     @property
     def allowed_ingest_dirs(self) -> list[Path]:
@@ -118,6 +174,11 @@ class Settings(BaseSettings):
         _ = self.api_tokens
         _ = self.mcp_http_servers
         _ = self.mcp_stdio_servers
+        _ = self.allowed_web_domains
+        if self.searxng_base_url.strip() and not self.searxng_base_url.strip().startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("SEARXNG_BASE_URL must start with http:// or https://")
         return self
 
     def ensure_data_dirs(self) -> None:

@@ -112,7 +112,7 @@ flowchart TD
 - **Bài toán**: Nếu mở tham số `user_id` trên hàm `@tool`, một mô hình 3B bị tấn công *prompt injection* có thể tự điền `user_id="owner"` để đọc trộm dữ liệu người khác.
 - **Giải pháp áp dụng**:
   - Tách toàn bộ chỉ dẫn cốt lõi và quy tắc ưu tiên gọi công cụ ra tệp văn bản độc lập [../prompts/SOUL.md](../prompts/SOUL.md), nạp qua bộ nhớ đệm `lru_cache` ([../app/agents/assistant.py](../app/agents/assistant.py)).
-  - Toàn bộ 9 công cụ nội bộ (`list_sandbox_files`, `read_sandbox_file`, `write_personal_note`, `delete_sandbox_file`, `get_current_datetime`, `manage_todo_task`, `remember_user_fact`, `recall_user_facts`, `forget_user_fact`, cùng `search_personal_knowledge` = 10 công cụ cốt lõi) đều được khởi tạo động theo từng phiên qua các hàm factory (`build_notes_tools`, `build_tasks_time_tools`, `build_memory_tools`, `build_knowledge_tools`). Biến `user.user_id` bị khóa kín bên trong *Python closure* — JSON Schema gửi cho LLM hoàn toàn không tồn tại trường `user_id`.
+  - Toàn bộ công cụ nội bộ (`list_sandbox_files`, `read_sandbox_file`, `write_personal_note`, `delete_sandbox_file`, `get_current_datetime`, `manage_todo_task`, `remember_user_fact`, `recall_user_facts`, `forget_user_fact`, `search_personal_knowledge`, `learn_knowledge_note`, cùng cặp `web_search`, `fetch_webpage` khi **Owner** bật cho phép) đều được khởi tạo động theo từng phiên qua các hàm factory (`build_notes_tools`, `build_tasks_time_tools`, `build_memory_tools`, `build_knowledge_tools`, `build_web_and_learning_tools`). Biến `user.user_id` bị khóa kín bên trong *Python closure* — JSON Schema gửi cho LLM hoàn toàn không tồn tại trường `user_id`.
 
 ### Kỹ thuật 4: Bộ nhớ 3 Tầng Cô lập Theo `User` & Truy vấn FTS5 An toàn (*3-Tier Per-User Memory & Safe FTS5 Sanitization*)
 - **Bài toán**: Lưu trữ cá nhân hóa dài hạn xuyên qua nhiều **Session** mà không cần Fine-Tune mô hình, đồng thời tránh lỗi cú pháp SQLite FTS5 khi câu hỏi của người dùng chứa ký tự đặc biệt (`/`, `-`, `:`, `?`) và tránh hiện tượng *Context Poisoning* do lưu trùng lặp một sự thật nhiều lần.
@@ -189,6 +189,15 @@ flowchart TD
   - **Zero-Build Offline SPA**: Gắn trực tiếp vào FastAPI qua `StaticFiles` tại `/ui/`, lưu khóa phiên trong `sessionStorage`, thoát toàn bộ ký tự HTML (`escapeHtml`) chống XSS, đọc luồng SSE thời gian thực bằng `ReadableStream` và hỗ trợ duyệt **Approval Request** ngay trong khung **Test Chat**.
   - **Read-Only Database Inspector**: Mở kết nối SQLite với `PRAGMA query_only = ON`, kiểm tra tên bảng qua danh sách trắng cứng `INSPECTABLE_TABLES` (chặn tuyệt đối SQL Injection trên tên bảng) và tự động che trường `token_hash` thành `[SHA-256 MASKED]`.
   - **OpenTelemetry Tracing**: Context manager `trace_chat_turn` gắn span `ai_agent.chat_turn` cùng các thuộc tính `session_id`, `user_id`, `execution_mode`, `model`, `tool_count`, `denied_count`, `latency_ms` (tự động lui về chế độ đo nội bộ nếu chưa gắn OTLP Collector bên ngoài).
+
+### Kỹ thuật 13: Tra cứu `Web Source` Chống SSRF, Khóa Luồng `Taint Lock` & Tự Học Có Chọn Lọc (`Learned Knowledge`)
+- **Bài toán**: Mở rộng tri thức vượt qua mốc huấn luyện `10/2023` của `qwen2.5:3b` và cho phép **Assistant** tích lũy tri thức mới ngoài luồng upload tệp thủ công, nhưng phải chặn đứng bộ ba nguy hiểm *Lethal Trifecta* (tuồn bí mật từ **Sandbox** ra Internet qua URL, tấn công SSRF vào `127.0.0.1:11434`/mạng LAN, và nhiễm độc kho tri thức chung bởi nội dung web độc hại).
+- **Giải pháp áp dụng** ([../app/tools/web_learning.py](../app/tools/web_learning.py), [../app/security/risk_gate.py](../app/security/risk_gate.py), [ADR 0004](adr/0004-taint-locked-web-and-curated-learning.md)):
+  - **Mặc định đóng (`Air-Gapped by Default`) & Điều khiển bền vững từ `Owner Console`**: Mặc định `ENABLE_WEB_SEARCH=false` (ẩn hoàn toàn `web_search` và `fetch_webpage` khỏi danh sách công cụ để tiết kiệm ngữ cảnh `8K`). Khi **Owner** bật trên `/ui/` (lưu bền vững vào bảng `system_settings` kèm biên nhận `owner.admin.v1`), có thể khóa thêm danh sách trắng tên miền `ALLOWED_WEB_DOMAINS`.
+  - **Chống SSRF cấp DNS & Lọc Prompt Injection ẩn trong HTML**: Chỉ chấp nhận `https://` cổng `443`, phân giải DNS và chặn cứng toàn bộ IP nội bộ/loopback/link-local/IPv4-mapped IPv6 trên cả URL gốc lẫn mọi bước `HTTP 30x Redirect` (`follow_redirects=False`), giới hạn luồng tải `<= 256 KB` và bóc sạch `<script>`, `<style>`, thẻ `hidden` hoặc CSS ẩn (`display:none`, `visibility:hidden`, `opacity:0`, `font-size:0`).
+  - **Khóa luồng dữ liệu hai chiều (`Taint Lock`)**: Trong `RiskGateMiddleware`, hễ phiên đã đọc dữ liệu riêng tư (`read_sandbox_file`, `recall_user_facts`, hoặc `<user_document>` từ `search_personal_knowledge`), mọi lệnh gọi ra **Web Source** kế tiếp tự động nâng lên **`Risk Tier = HIGH`** (bắt buộc duyệt **Approval Request** trước khi gửi đi); ngược lại, ngay sau khi nạp dữ liệu không tin cậy từ **Web Source**, mọi thao tác ghi vào **Sandbox**, **Memory**, **Task** hay **Knowledge Base** cũng tự động nâng lên **`HIGH`**.
+  - **Thu nạp `Learned Knowledge` có truy vết nguồn & phân tầng quyền**: Công cụ `learn_knowledge_note` chỉ ghi tệp Markdown có tiêu đề nguồn + mốc thời gian khi có yêu cầu tường minh; **User** thường bị khóa trong `learned/<slug>.md` thuộc **Sandbox** `private`, còn tri thức dùng chung (`public`/`restricted`) chỉ dành cho **Owner** qua cổng duyệt **Approval Request** mức `HIGH` và hiển thị trực tiếp trên bảng **Knowledge Base** của `/ui/` để kiểm tra hoặc thu hồi bất cứ lúc nào.
+  - **Chốt chặn `Secret & Connection-String Guard` & Nguyên tắc Zero-Trust Database** ([../app/security/secret_guard.py](../app/security/secret_guard.py)): Hệ thống tuyệt đối không mở công cụ nhận connection string động từ khung chat để chạy SQL trực tiếp; nếu người dùng dán chuỗi kết nối Database (`postgresql://user:pass@...`, `mysql://...`, `mongodb://...`, `Password=...`) hoặc API key/private key vào khung chat, mật khẩu lập tức được che thành `***REDACTED***` trước khi đi vào LLM hoặc lưu xuống SQLite `sessions`, đồng thời khóa cứng không cho phép rò rỉ sang `web_search` / `fetch_webpage` hay tự lưu vào **Memory** / **Knowledge Base**.
 
 ---
 
@@ -269,6 +278,11 @@ erDiagram
         TEXT approval_receipt_hash
         TEXT created_at
         TEXT expires_at
+    }
+    SYSTEM_SETTINGS {
+        TEXT key PK "web_policy"
+        TEXT value_json "Runtime Owner guardrails"
+        TEXT updated_at
     }
 
     USERS ||--o{ SESSIONS : "owns"

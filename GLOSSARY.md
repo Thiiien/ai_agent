@@ -51,8 +51,16 @@ Tệp tin làm việc nằm trong **Sandbox** của một **User**, mặc địn
 _Avoid_: Raw file, Scratch file
 
 **Knowledge Document**:
-Đơn vị tài liệu tham khảo gắn kèm **Access Policy** để phục vụ tra cứu ngữ nghĩa và trích dẫn nguồn, bao gồm cả tư liệu chỉ-đọc nạp từ bên ngoài lẫn các **Sandbox Note** được đồng bộ tự động.
+Đơn vị tài liệu tham khảo gắn kèm **Access Policy** để phục vụ tra cứu ngữ nghĩa và trích dẫn nguồn, bao gồm tư liệu chỉ-đọc nạp từ bên ngoài, các **Sandbox Note** đồng bộ tự động và các bản **Learned Knowledge**.
 _Avoid_: Memory, Prompt file
+
+**Learned Knowledge**:
+Một **Knowledge Document** được **Assistant** tổng hợp và lưu lại theo yêu cầu tường minh từ nội dung được dạy trong **Session** hoặc từ kết quả tra cứu **Web Source**, luôn gắn kèm nguồn gốc, thời điểm thu nạp và **Access Policy**.
+_Avoid_: Fine-tuned weight, Auto-scraped dump, Unverified memory
+
+**Web Source**:
+Nguồn thông tin bên ngoài không gian lưu trữ cục bộ được **Assistant** truy xuất trực tuyến khi **Owner** bật cho phép, luôn được đối xử như dữ liệu không tin cậy và chịu sự kiểm soát của **Taint Lock**.
+_Avoid_: Trusted website, Live internet, Raw HTML
 
 **Knowledge Base**:
 Tập hợp các **Knowledge Document** đã được lập chỉ mục để **Assistant** tra cứu có trích dẫn trong phạm vi **Access Policy** của **User** đang gọi.
@@ -67,6 +75,10 @@ _Avoid_: Permission level, Priority, Severity
 **Approval Request**:
 Yêu cầu tạm dừng một hành động công cụ có **Risk Tier** mức `HIGH` trong **Session** để chờ quyết định chấp thuận hoặc từ chối tường minh, tự động hủy nếu hết hạn hoặc khi **User** chuyển sang yêu cầu mới.
 _Avoid_: Confirmation popup, Lock, Pending job
+
+**Taint Lock**:
+Quy tắc cô lập luồng dữ liệu trong một lượt tương tác: khi **Assistant** đã đọc dữ liệu riêng tư từ **Sandbox**, **Memory** hoặc **Knowledge Base** thì không được tự động gửi truy vấn ra **Web Source**, và khi đã nạp nội dung từ **Web Source** thì không được tự động ghi vào kho cục bộ nếu chưa qua **Approval Request**.
+_Avoid_: Firewall, Prompt warning, Model self-censorship
 
 **Receipt**:
 Bằng chứng kiểm toán bất biến ghi nhận một lần thực thi công cụ, một quyết định trên **Approval Request**, hoặc một lần từ chối truy cập theo **Access Policy** gắn với **User** thực hiện, liên kết nối tiếp để phát hiện mọi sự can thiệp hậu kiểm.

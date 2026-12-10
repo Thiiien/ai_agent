@@ -1,15 +1,12 @@
 from __future__ import annotations
 
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from functools import lru_cache
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from agent_framework import FunctionInvocationContext, FunctionMiddleware
-from pydantic import ValidationError
-
-from app.api.schemas import CitationDTO, ToolCallDTO
+from app.api.schemas import CitationDTO
 from app.core.config import Settings
 from app.memory.memory_store import MemoryStore, build_memory_tools
 from app.rag.retriever import (
@@ -18,94 +15,32 @@ from app.rag.retriever import (
     make_sandbox_sync_hook,
 )
 from app.security.access_policy import Principal
+from app.security.risk_gate import (
+    TOOL_RISK_TIERS,
+    RiskGateMiddleware,
+    RiskTier,
+    get_tool_risk_tier,
+)
 from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
 from app.tools.tasks_time import build_tasks_time_tools
 
 _PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 
-RiskTier = Literal["low", "medium", "high"]
+# Preserve backward-compatible alias used by callers/tests
+TurnToolTracker = RiskGateMiddleware
 
-TOOL_RISK_TIERS: dict[str, RiskTier] = {
-    "get_current_datetime": "low",
-    "list_sandbox_files": "low",
-    "read_sandbox_file": "low",
-    "search_personal_knowledge": "low",
-    "recall_user_facts": "low",
-    "write_personal_note": "medium",
-    "manage_todo_task": "medium",
-    "remember_user_fact": "medium",
-    "forget_user_fact": "medium",
-    "delete_sandbox_file": "high",
-}
-
-
-def get_tool_risk_tier(tool_name: str, tool_obj: Any = None) -> RiskTier:
-    extra = getattr(tool_obj, "additional_properties", None)
-    if isinstance(extra, dict) and extra.get("risk_tier") in ("low", "medium", "high"):
-        return extra["risk_tier"]
-    return TOOL_RISK_TIERS.get(tool_name, "high")
-
-
-class TurnToolTracker(FunctionMiddleware):
-    """Per-turn MAF function middleware recording tool calls and bounding tool self-healing to 1 retry."""
-
-    def __init__(self) -> None:
-        self.calls: list[ToolCallDTO] = []
-        self.sse_events: list[tuple[str, dict[str, Any]]] = []
-        self._failure_counts: dict[str, int] = {}
-
-    async def process(
-        self,
-        context: FunctionInvocationContext,
-        call_next: Callable[[], Awaitable[None]],
-    ) -> None:
-        fn_name = context.function.name
-        tier = get_tool_risk_tier(fn_name, context.function)
-        record = ToolCallDTO(tool_name=fn_name, risk_tier=tier)
-        self.calls.append(record)
-        self.sse_events.append(
-            ("tool_call", {"tool_name": fn_name, "risk_tier": tier, "phase": "start"})
-        )
-        status_label = "ok"
-        try:
-            if self._failure_counts.get(fn_name, 0) >= 2:
-                status_label = "error_final"
-                context.result = (
-                    f"ToolError (Final): Công cụ '{fn_name}' đã vượt quá giới hạn 1 lần thử lại. "
-                    "Dừng gọi lại công cụ này và thông báo rõ giới hạn cho người dùng."
-                )
-            else:
-                await call_next()
-        except PermissionError as exc:
-            status_label = "denied"
-            context.result = f"AccessDenied: {exc}"
-        except (FileNotFoundError, ValueError, ValidationError, RuntimeError) as exc:
-            count = self._failure_counts.get(fn_name, 0) + 1
-            self._failure_counts[fn_name] = count
-            if count == 1:
-                status_label = "error"
-                context.result = (
-                    f"ToolError: {exc} Hãy kiểm tra lại tham số và thử lại đúng 1 lần."
-                )
-            else:
-                status_label = "error_final"
-                context.result = (
-                    f"ToolError (Final): Công cụ '{fn_name}' vẫn lỗi ({exc}). "
-                    "Dừng thử lại và thông báo rõ cho người dùng."
-                )
-        finally:
-            self.sse_events.append(
-                (
-                    "tool_call",
-                    {
-                        "tool_name": fn_name,
-                        "risk_tier": tier,
-                        "phase": "end",
-                        "outcome": status_label,
-                    },
-                )
-            )
+__all__ = [
+    "TOOL_RISK_TIERS",
+    "RiskGateMiddleware",
+    "RiskTier",
+    "TurnToolTracker",
+    "assistant_session_tools",
+    "create_personal_assistant",
+    "format_profile_context",
+    "get_tool_risk_tier",
+    "load_prompt_file",
+]
 
 
 @lru_cache(maxsize=8)

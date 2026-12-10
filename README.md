@@ -1,0 +1,81 @@
+# `ai_agent` — Headless Personal AI Assistant (Local LLM + Hybrid RAG + Pre-LLM ACL)
+
+Backend API trợ lý AI cá nhân chạy cục bộ (FastAPI + Microsoft Agent Framework v1.26 + Ollama + SQLite WAL/FTS5 + ChromaDB), hỗ trợ:
+- **CPU-First Local AI**: Mặc định tối ưu cho máy thuần CPU với `qwen2.5:3b` (`num_ctx = 8192`) và model embedding đa ngôn ngữ `bge-m3` qua cổng `/v1` của Ollama (xem [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md)).
+- **Phân quyền tất định trước LLM (`Access Policy`)**: Cô lập `Session`, `Memory`, `Task` và `Sandbox` theo từng `User` (`owner` mặc định trên localhost), lọc cứng quyền đọc tài liệu (`private` | `restricted` | `public`) ở tầng dữ liệu trước khi chạm tới LLM (xem [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md)).
+- **3-Tier Memory & Nén ngữ cảnh cuốn chiếu**: `Profile` cố định + `Episodic Facts` (SQLite FTS5) + `RollingContextMiddleware` tự nén lịch sử ở ngưỡng `3.500 tokens`.
+- **Hybrid Multilingual RAG**: Kết hợp ChromaDB Vector + SQLite FTS5 bằng Reciprocal Rank Fusion (RRF), hỗ trợ `.md`/`.txt`/`.pdf`, tự đồng bộ `Sandbox Note` vào `Knowledge Base`.
+- **Quản trị tin cậy**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên và sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`).
+
+Tài liệu thiết kế chi tiết: [GLOSSARY.md](GLOSSARY.md) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
+
+---
+
+## 1. Khởi chạy nhanh từ con số 0 (Windows PowerShell)
+
+```powershell
+# 1. Tạo môi trường ảo Python 3.13 và cài đặt gói
+py -3.13 -m venv .venv
+.\.venv\Scripts\python -m pip install -e ".[dev]"
+
+# 2. Tải model trên Ollama và đóng gói cấu hình cửa sổ 8K
+ollama pull qwen2.5:3b
+ollama pull bge-m3
+ollama create ai-agent-llm -f Modelfile.ai-agent
+
+# 3. Tạo file cấu hình .env từ mẫu
+Copy-Item .env.example .env
+
+# 4. Bật Backend API (Swagger UI có sẵn tại http://127.0.0.1:8000/docs)
+.\.venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+```
+
+---
+
+## 2. Cấu hình Đa người dùng & Hàng rào Nạp Tri thức (`.env`)
+
+- **Chế độ cá nhân mặc định (`API_TOKENS=""`)**: Mọi request trên `127.0.0.1` tự động chạy dưới danh tính `Owner` (`user_id="owner"`).
+- **Chế độ đa người dùng**: Đặt `API_TOKENS="secret_owner:owner,secret_alice:alice"` và gửi header `Authorization: Bearer <token>`. Hệ thống không bao giờ nhận `user_id` từ JSON body.
+- **Thư mục được phép nạp RAG**: Khai báo trong `ALLOWED_INGEST_DIRS="./data/knowledge_uploads"` (chỉ `Owner` mới được gọi `/api/v1/knowledge/ingest` và `/api/v1/knowledge/upload`).
+
+---
+
+## 3. Ví dụ Gọi API Nhanh (`curl`)
+
+```bash
+# Kiểm tra sức khỏe hệ thống & kết nối Ollama
+curl http://127.0.0.1:8000/health
+
+# Chat đồng bộ (mode: "auto" | "fast" | "plan")
+curl -X POST http://127.0.0.1:8000/api/v1/chat \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Tạo Task Ôn lại MCP cho ngày mai và ghi chú ideas.md", "session_id": "demo_01", "mode": "auto"}'
+
+# Chat SSE Streaming thời gian thực
+curl -N -X POST http://127.0.0.1:8000/api/v1/chat/stream \
+  -H "Content-Type: application/json" \
+  -d '{"message": "Tổng hợp tiến độ công việc hiện tại", "session_id": "demo_01", "mode": "plan"}'
+
+# Phê duyệt hành động mức HIGH (ví dụ xóa tệp trong sandbox)
+curl -X POST http://127.0.0.1:8000/api/v1/approvals/appr_xxxxxxxx/decide \
+  -H "Content-Type: application/json" \
+  -d '{"decision": "approve"}'
+
+# Kiểm chứng toàn vẹn chuỗi chữ ký số Ed25519 trên toàn bộ lịch sử thực thi tool
+curl http://127.0.0.1:8000/api/v1/audit/verify
+```
+
+---
+
+## 4. Kiểm thử Tự động & Cổng Đánh giá Chất lượng (`Evaluation Gate`)
+
+```powershell
+# Chạy toàn bộ bộ Unit & Full-Stack In-Process Contract Tests (không cần bật Ollama)
+.\.venv\Scripts\pytest -v
+
+# Chạy kiểm thử khói trực tiếp với Ollama thật
+.\.venv\Scripts\pytest -v -m live_llm tests/test_live_smoke.py
+
+# Chạy bộ 12 kịch bản nghiệm thu thực chiến với Ollama thật (ngưỡng đạt >= 85%)
+.\.venv\Scripts\python tests/eval_suite.py
+```

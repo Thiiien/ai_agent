@@ -43,6 +43,23 @@ def test_sandbox_note_auto_syncs_into_rag_and_returns_citations(tmp_path: Path) 
             )
 
         user_msg = str(last.get("content", ""))
+        if user_msg.startswith("[Hệ thống: Yêu cầu phê duyệt"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "cmpl-appr",
+                    "object": "chat.completion",
+                    "created": 1700000102,
+                    "model": "ai-agent-llm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "finish_reason": "stop",
+                            "message": {"role": "assistant", "content": "Đã xóa tệp theo phê duyệt."},
+                        }
+                    ],
+                },
+            )
         if "Ghi chú" in user_msg:
             tc = {
                 "id": "call_w",
@@ -146,12 +163,20 @@ def test_sandbox_note_auto_syncs_into_rag_and_returns_citations(tmp_path: Path) 
         assert alice_s.status_code == 200
         assert alice_s.json()["citations"] == []
 
-        # 4. Owner deletes note -> automatically purged from Knowledge Base
-        client.post(
+        # 4. Owner deletes note (gated by Phase 7 HITL -> approve) -> automatically purged from Knowledge Base
+        del_req = client.post(
             "/api/v1/chat",
             headers=owner_hdr,
             json={"message": "Xóa ghi chú"},
         )
+        assert del_req.status_code == 202
+        appr_id = del_req.json()["approval_request"]["approval_id"]
+        dec = client.post(
+            f"/api/v1/approvals/{appr_id}/decide",
+            headers=owner_hdr,
+            json={"decision": "approve"},
+        )
+        assert dec.status_code == 200
         after_del = client.post(
             "/api/v1/chat",
             headers=owner_hdr,

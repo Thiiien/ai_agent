@@ -28,7 +28,7 @@ class Settings(BaseSettings):
     local_llm_api_key: str = "local-not-required"
     local_llm_model_id: str = "ai-agent-llm"
     local_embedding_model_id: str = "bge-m3"
-    local_llm_timeout_seconds: float = 120.0
+    local_llm_timeout_seconds: float = 180.0
 
     data_dir: Path = Path("./data")
     sandbox_dir: Path = Path("./data/workspace_sandbox")

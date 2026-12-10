@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -10,6 +11,7 @@ from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
+from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.core.config import Settings
 from app.core.llm_client import build_local_chat_client
@@ -18,6 +20,8 @@ from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import EmbedFn, KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever
+from app.security.receipts import ReceiptLedger
+from app.security.risk_gate import ApprovalStore
 
 
 def create_app(
@@ -37,6 +41,11 @@ def create_app(
         await run_db(init_db, db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
+        app.state.approval_store = ApprovalStore(db_path)
+        app.state.receipt_ledger = ReceiptLedger(
+            resolved_settings.data_dir / "audit_receipts.jsonl",
+            resolved_settings.data_dir / "keys",
+        )
         if getattr(app.state, "knowledge_ingestor", None) is None:
             ingestor = await run_db(
                 lambda: KnowledgeIngestor(
@@ -47,9 +56,19 @@ def create_app(
             )
             app.state.knowledge_ingestor = ingestor
             app.state.knowledge_retriever = KnowledgeRetriever(ingestor)
-        if getattr(app.state, "chat_client", None) is None:
+        owns_client = getattr(app.state, "chat_client", None) is None
+        if owns_client:
             app.state.chat_client = build_local_chat_client(resolved_settings)
-        yield
+        try:
+            yield
+        finally:
+            if owns_client:
+                active_client = getattr(app.state, "chat_client", None)
+                close_fn = getattr(active_client, "close", None)
+                if callable(close_fn):
+                    maybe_coro = close_fn()
+                    if inspect.isawaitable(maybe_coro):
+                        await maybe_coro
 
     application = FastAPI(
         title="ai_agent Headless Personal AI Assistant",
@@ -61,6 +80,11 @@ def create_app(
     application.state.chat_client = chat_client
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
+    application.state.approval_store = ApprovalStore(db_file)
+    application.state.receipt_ledger = ReceiptLedger(
+        resolved_settings.data_dir / "audit_receipts.jsonl",
+        resolved_settings.data_dir / "keys",
+    )
     if chroma_client is not None or embed_fn is not None:
         ingestor = KnowledgeIngestor(
             resolved_settings,
@@ -75,6 +99,7 @@ def create_app(
     application.include_router(sessions_router)
     application.include_router(memory_router)
     application.include_router(knowledge_router)
+    application.include_router(security_router)
     return application
 
 

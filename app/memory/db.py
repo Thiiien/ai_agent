@@ -122,6 +122,23 @@ CREATE TRIGGER IF NOT EXISTS knowledge_chunks_au AFTER UPDATE ON knowledge_chunk
     INSERT INTO knowledge_chunks_fts(rowid, content, section)
     VALUES (new.id, new.content, new.section);
 END;
+
+CREATE TABLE IF NOT EXISTS pending_approvals (
+    approval_id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    arguments_json TEXT NOT NULL,
+    risk_tier TEXT NOT NULL,
+    requires_owner INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    decision_reason TEXT NOT NULL DEFAULT '',
+    approval_receipt_hash TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_approvals_session_status
+    ON pending_approvals(session_id, status);
 """
 
 

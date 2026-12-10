@@ -1,15 +1,13 @@
 from __future__ import annotations
 
 import json
-import time
 from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from fastapi.responses import StreamingResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.agents.assistant import (
-    TurnToolTracker,
     assistant_session_tools,
     create_personal_assistant,
     format_profile_context,
@@ -21,15 +19,18 @@ from app.agents.workflows import (
     stream_plan_workflow,
 )
 from app.api.deps import (
+    get_approval_store,
     get_chat_client,
     get_current_user,
     get_knowledge_retriever,
     get_memory_store,
+    get_receipt_ledger,
     get_session_store,
     get_settings,
 )
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.core.config import Settings
+from app.core.telemetry import trace_chat_turn
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import (
     LoadedSession,
@@ -41,6 +42,8 @@ from app.memory.session_store import (
 )
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
+from app.security.receipts import ReceiptLedger
+from app.security.risk_gate import ApprovalStore, RiskGateMiddleware
 
 router = APIRouter(prefix="/api/v1/chat", tags=["chat"])
 
@@ -91,89 +94,32 @@ async def chat_sync(
     store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    approval_store: ApprovalStore = Depends(get_approval_store),
     chat_client: Any = Depends(get_chat_client),
-) -> ChatResponse:
-    started = time.perf_counter()
+) -> ChatResponse | JSONResponse:
     probe_agent = create_personal_assistant(chat_client)
     loaded = await _prepare_session(req, user, store, probe_agent)
+    await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
     exec_mode = select_execution_mode(req.message, req.mode)
 
-    tracker = TurnToolTracker()
-    citations: list[CitationDTO] = []
-    rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
-
-    async with assistant_session_tools(
-        user,
-        settings,
-        memory_store=memory_store,
-        knowledge_retriever=retriever,
-        citations_sink=citations,
-    ) as tools:
-        if exec_mode == "workflow_plan":
-            wf_ctx = _build_workflow_context(loaded, profile_ctx)
-            workflow, _ = build_plan_execute_review_workflow(
-                chat_client,
-                instructions_extra=wf_ctx,
-                tools=tools,
-                executor_middleware=[tracker],
-            )
-            reply_text = await run_plan_workflow_sync(workflow, req.message)
-            append_turn_to_session(loaded.session, req.message, reply_text)
-        else:
-            agent = create_personal_assistant(
-                chat_client,
-                instructions_extra=profile_ctx,
-                tools=tools,
-                middleware=[rolling_mw, tracker],
-            )
-            resp = await agent.run(req.message, session=loaded.session)
-            reply_text = resp.text
-
-    if rolling_mw.compacted:
-        compact_agent_session_history(loaded.session)
-
-    await store.save(
+    with trace_chat_turn(
         session_id=loaded.session_id,
         user_id=user.user_id,
-        session=loaded.session,
-        title=_derive_title(loaded.title, req.message),
-        summary=rolling_mw.summary,
-        turn_count=loaded.turn_count + 1,
-    )
-    latency_ms = int((time.perf_counter() - started) * 1000)
-    return ChatResponse(
-        session_id=loaded.session_id,
-        status="completed",
-        reply=reply_text,
         execution_mode=exec_mode,
-        tool_calls=tracker.calls,
-        citations=citations,
-        metrics=ChatMetricsDTO(latency_ms=latency_ms, model=settings.local_llm_model_id),
-    )
-
-
-@router.post("/stream")
-async def chat_stream(
-    req: ChatRequest,
-    user: Principal = Depends(get_current_user),
-    settings: Settings = Depends(get_settings),
-    store: SessionStore = Depends(get_session_store),
-    memory_store: MemoryStore = Depends(get_memory_store),
-    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
-    chat_client: Any = Depends(get_chat_client),
-) -> StreamingResponse:
-    started = time.perf_counter()
-    probe_agent = create_personal_assistant(chat_client)
-    loaded = await _prepare_session(req, user, store, probe_agent)
-    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
-    exec_mode = select_execution_mode(req.message, req.mode)
-
-    async def _event_stream() -> AsyncIterator[str]:
-        tracker = TurnToolTracker()
+        model=settings.local_llm_model_id,
+    ) as telemetry:
+        gate = RiskGateMiddleware(
+            user=user,
+            session_id=loaded.session_id,
+            sandbox_dir=settings.sandbox_dir,
+            ledger=ledger,
+            approval_store=approval_store,
+            telemetry=telemetry,
+        )
         citations: list[CitationDTO] = []
         rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
-        collected_reply: list[str] = []
 
         async with assistant_session_tools(
             user,
@@ -188,34 +134,20 @@ async def chat_stream(
                     chat_client,
                     instructions_extra=wf_ctx,
                     tools=tools,
-                    executor_middleware=[tracker],
+                    executor_middleware=[gate],
                 )
-                async for ev_type, payload in stream_plan_workflow(workflow, req.message):
-                    while tracker.sse_events:
-                        ev_name, ev_data = tracker.sse_events.pop(0)
-                        yield _format_sse(ev_name, ev_data)
-                    if ev_type == "token":
-                        collected_reply.append(str(payload.get("text", "")))
-                    yield _format_sse(ev_type, payload)
-                append_turn_to_session(loaded.session, req.message, "".join(collected_reply))
+                reply_text = await run_plan_workflow_sync(workflow, req.message)
+                if gate.pending_approval is None:
+                    append_turn_to_session(loaded.session, req.message, reply_text)
             else:
                 agent = create_personal_assistant(
                     chat_client,
                     instructions_extra=profile_ctx,
                     tools=tools,
-                    middleware=[rolling_mw, tracker],
+                    middleware=[rolling_mw, gate],
                 )
-                async for update in agent.run(req.message, session=loaded.session, stream=True):
-                    while tracker.sse_events:
-                        ev_name, ev_data = tracker.sse_events.pop(0)
-                        yield _format_sse(ev_name, ev_data)
-                    chunk = update.text
-                    if chunk:
-                        yield _format_sse("token", {"text": chunk})
-
-            while tracker.sse_events:
-                ev_name, ev_data = tracker.sse_events.pop(0)
-                yield _format_sse(ev_name, ev_data)
+                resp = await agent.run(req.message, session=loaded.session)
+                reply_text = resp.text
 
         if rolling_mw.compacted:
             compact_agent_session_history(loaded.session)
@@ -228,20 +160,157 @@ async def chat_stream(
             summary=rolling_mw.summary,
             turn_count=loaded.turn_count + 1,
         )
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        yield _format_sse(
-            "done",
-            {
-                "session_id": loaded.session_id,
-                "status": "completed",
-                "execution_mode": exec_mode,
-                "tool_calls": [c.model_dump() for c in tracker.calls],
-                "citations": [c.model_dump() for c in citations],
-                "metrics": {
-                    "latency_ms": latency_ms,
-                    "model": settings.local_llm_model_id,
-                },
-            },
+
+        if gate.pending_approval is not None:
+            appr = gate.pending_approval
+            telemetry.status = "pending_approval"
+            pending_resp = ChatResponse(
+                session_id=loaded.session_id,
+                status="pending_approval",
+                reply=(
+                    f"Hành động '{appr.tool_name}' yêu cầu xác nhận của bạn. "
+                    f"Hãy gọi POST /api/v1/approvals/{appr.approval_id}/decide để phê duyệt hoặc từ chối."
+                ),
+                execution_mode=exec_mode,
+                tool_calls=gate.calls,
+                citations=citations,
+                approval_request=appr,
+                metrics=ChatMetricsDTO(
+                    latency_ms=telemetry.latency_ms,
+                    model=settings.local_llm_model_id,
+                ),
+            )
+            return JSONResponse(
+                status_code=status.HTTP_202_ACCEPTED,
+                content=pending_resp.model_dump(),
+            )
+
+        return ChatResponse(
+            session_id=loaded.session_id,
+            status="completed",
+            reply=reply_text,
+            execution_mode=exec_mode,
+            tool_calls=gate.calls,
+            citations=citations,
+            metrics=ChatMetricsDTO(
+                latency_ms=telemetry.latency_ms,
+                model=settings.local_llm_model_id,
+            ),
         )
+
+
+@router.post("/stream")
+async def chat_stream(
+    req: ChatRequest,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    store: SessionStore = Depends(get_session_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    chat_client: Any = Depends(get_chat_client),
+) -> StreamingResponse:
+    probe_agent = create_personal_assistant(chat_client)
+    loaded = await _prepare_session(req, user, store, probe_agent)
+    await approval_store.cancel_pending_for_session(loaded.session_id)
+    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    exec_mode = select_execution_mode(req.message, req.mode)
+
+    async def _event_stream() -> AsyncIterator[str]:
+        with trace_chat_turn(
+            session_id=loaded.session_id,
+            user_id=user.user_id,
+            execution_mode=exec_mode,
+            model=settings.local_llm_model_id,
+        ) as telemetry:
+            gate = RiskGateMiddleware(
+                user=user,
+                session_id=loaded.session_id,
+                sandbox_dir=settings.sandbox_dir,
+                ledger=ledger,
+                approval_store=approval_store,
+                telemetry=telemetry,
+            )
+            citations: list[CitationDTO] = []
+            rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+            collected_reply: list[str] = []
+
+            async with assistant_session_tools(
+                user,
+                settings,
+                memory_store=memory_store,
+                knowledge_retriever=retriever,
+                citations_sink=citations,
+            ) as tools:
+                if exec_mode == "workflow_plan":
+                    wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                    workflow, _ = build_plan_execute_review_workflow(
+                        chat_client,
+                        instructions_extra=wf_ctx,
+                        tools=tools,
+                        executor_middleware=[gate],
+                    )
+                    async for ev_type, payload in stream_plan_workflow(workflow, req.message):
+                        while gate.sse_events:
+                            ev_name, ev_data = gate.sse_events.pop(0)
+                            yield _format_sse(ev_name, ev_data)
+                        if gate.pending_approval is not None:
+                            break
+                        if ev_type == "token":
+                            collected_reply.append(str(payload.get("text", "")))
+                        yield _format_sse(ev_type, payload)
+                    if gate.pending_approval is None:
+                        append_turn_to_session(loaded.session, req.message, "".join(collected_reply))
+                else:
+                    agent = create_personal_assistant(
+                        chat_client,
+                        instructions_extra=profile_ctx,
+                        tools=tools,
+                        middleware=[rolling_mw, gate],
+                    )
+                    async for update in agent.run(req.message, session=loaded.session, stream=True):
+                        while gate.sse_events:
+                            ev_name, ev_data = gate.sse_events.pop(0)
+                            yield _format_sse(ev_name, ev_data)
+                        chunk = update.text
+                        if chunk:
+                            yield _format_sse("token", {"text": chunk})
+
+                while gate.sse_events:
+                    ev_name, ev_data = gate.sse_events.pop(0)
+                    yield _format_sse(ev_name, ev_data)
+
+            if rolling_mw.compacted:
+                compact_agent_session_history(loaded.session)
+
+            await store.save(
+                session_id=loaded.session_id,
+                user_id=user.user_id,
+                session=loaded.session,
+                title=_derive_title(loaded.title, req.message),
+                summary=rolling_mw.summary,
+                turn_count=loaded.turn_count + 1,
+            )
+
+            # Close SSE stream immediately upon approval_required (stateless pause in SQLite)
+            if gate.pending_approval is not None:
+                telemetry.status = "pending_approval"
+                return
+
+            yield _format_sse(
+                "done",
+                {
+                    "session_id": loaded.session_id,
+                    "status": "completed",
+                    "execution_mode": exec_mode,
+                    "tool_calls": [c.model_dump() for c in gate.calls],
+                    "citations": [c.model_dump() for c in citations],
+                    "metrics": {
+                        "latency_ms": telemetry.latency_ms,
+                        "model": settings.local_llm_model_id,
+                    },
+                },
+            )
 
     return StreamingResponse(_event_stream(), media_type="text/event-stream")

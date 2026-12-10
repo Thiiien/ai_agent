@@ -13,6 +13,8 @@ from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import OWNER_USER_ID, Principal
+from app.security.receipts import ReceiptLedger
+from app.security.risk_gate import ApprovalStore
 
 
 @lru_cache(maxsize=1)
@@ -112,6 +114,33 @@ def get_knowledge_retriever(
     retriever = KnowledgeRetriever(ingestor)
     request.app.state.knowledge_retriever = retriever
     return retriever
+
+
+def get_receipt_ledger(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> ReceiptLedger:
+    ledger = getattr(request.app.state, "receipt_ledger", None)
+    if isinstance(ledger, ReceiptLedger):
+        return ledger
+    ledger = ReceiptLedger(
+        settings.data_dir / "audit_receipts.jsonl",
+        settings.data_dir / "keys",
+    )
+    request.app.state.receipt_ledger = ledger
+    return ledger
+
+
+def get_approval_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> ApprovalStore:
+    store = getattr(request.app.state, "approval_store", None)
+    if isinstance(store, ApprovalStore):
+        return store
+    store = ApprovalStore(settings.data_dir / "ai_agent.db")
+    request.app.state.approval_store = store
+    return store
 
 
 def get_chat_client(

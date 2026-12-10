@@ -1,0 +1,200 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, status
+
+from app.agents.assistant import assistant_session_tools, create_personal_assistant
+from app.api.deps import (
+    get_approval_store,
+    get_chat_client,
+    get_current_user,
+    get_knowledge_retriever,
+    get_memory_store,
+    get_receipt_ledger,
+    get_session_store,
+    get_settings,
+    require_owner,
+)
+from app.api.schemas import (
+    ApprovalDecisionRequest,
+    ApprovalDecisionResponse,
+    AuditVerifyResponse,
+    PendingApprovalItemDTO,
+)
+from app.core.config import Settings
+from app.memory.db import run_db
+from app.memory.memory_store import MemoryStore
+from app.memory.session_store import SessionStore
+from app.rag.retriever import KnowledgeRetriever
+from app.security.access_policy import Principal
+from app.security.receipts import ReceiptLedger, receipt_hash, verify_receipt_chain
+from app.security.risk_gate import ApprovalStore
+
+router = APIRouter(prefix="/api/v1", tags=["security"])
+
+
+def _extract_tool_text(raw_output: Any) -> str:
+    if isinstance(raw_output, list):
+        return "".join(str(getattr(item, "text", item)) for item in raw_output)
+    return str(raw_output) if raw_output is not None else ""
+
+
+@router.get("/approvals/pending", response_model=list[PendingApprovalItemDTO])
+async def list_pending_approvals(
+    user: Principal = Depends(get_current_user),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+) -> list[PendingApprovalItemDTO]:
+    items = await approval_store.list_pending(user)
+    return [PendingApprovalItemDTO(**item) for item in items]
+
+
+@router.post("/approvals/{approval_id}/decide", response_model=ApprovalDecisionResponse)
+async def decide_approval(
+    approval_id: str,
+    req: ApprovalDecisionRequest,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    session_store: SessionStore = Depends(get_session_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    chat_client: Any = Depends(get_chat_client),
+) -> ApprovalDecisionResponse:
+    item = await approval_store.get_by_id(approval_id)
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Approval request not found",
+        )
+
+    requires_owner = bool(item["requires_owner"])
+    target_uid = str(item["user_id"])
+    if (requires_owner and not user.is_owner) or (not user.is_owner and user.user_id != target_uid):
+        await ledger.append_receipt(
+            receipt_type="human.approval.v1",
+            user_id=user.user_id,
+            session_id=str(item["session_id"]),
+            tool_name=str(item["tool_name"]),
+            risk_tier=str(item["risk_tier"]),
+            outcome="denied",
+            args_obj={"approval_id": approval_id, "decision": req.decision},
+            result_obj="Unauthorized approval attempt",
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Not authorized to decide this approval request",
+        )
+
+    if item["status"] != "pending":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Approval request is no longer pending (status='{item['status']}')",
+        )
+
+    decision_status = "approved" if req.decision == "approve" else "rejected"
+    human_rec = await ledger.append_receipt(
+        receipt_type="human.approval.v1",
+        user_id=user.user_id,
+        session_id=str(item["session_id"]),
+        tool_name=str(item["tool_name"]),
+        risk_tier=str(item["risk_tier"]),
+        outcome=decision_status,
+        args_obj={"approval_id": approval_id, "arguments": item["arguments"]},
+        result_obj={"decision": req.decision, "reason": req.reason},
+    )
+    parent_ref = receipt_hash(human_rec)
+
+    marked = await approval_store.mark_decided(
+        approval_id,
+        decision_status=decision_status,
+        reason=req.reason,
+        approval_receipt_hash=parent_ref,
+    )
+    if not marked:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Approval request expired or was already decided",
+        )
+
+    session_principal = Principal.from_user_id(target_uid)
+    agent = create_personal_assistant(chat_client)
+    loaded = await session_store.load_or_create(str(item["session_id"]), target_uid, agent)
+
+    tool_output = ""
+    exec_seq: int | None = None
+    if req.decision == "approve":
+        async with assistant_session_tools(
+            session_principal,
+            settings,
+            memory_store=memory_store,
+            knowledge_retriever=retriever,
+        ) as tools:
+            by_name = {t.name: t for t in tools}
+            target_tool = by_name.get(str(item["tool_name"]))
+            if target_tool is None:
+                raise HTTPException(
+                    status_code=status.HTTP_400_BAD_REQUEST,
+                    detail=f"Tool '{item['tool_name']}' is no longer available",
+                )
+            raw_res = await target_tool.invoke(arguments=item["arguments"])
+            tool_output = _extract_tool_text(raw_res)
+
+        exec_rec = await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=target_uid,
+            session_id=loaded.session_id,
+            tool_name=str(item["tool_name"]),
+            risk_tier=str(item["risk_tier"]),
+            outcome="executed",
+            args_obj=item["arguments"],
+            result_obj=tool_output,
+            parent_approval_ref=parent_ref,
+        )
+        exec_seq = int(exec_rec["sequence"])
+        followup_prompt = (
+            f"[Hệ thống: Yêu cầu phê duyệt {approval_id} cho công cụ '{item['tool_name']}' "
+            f"đã được CHẤP THUẬN và thực thi thành công. Kết quả: {tool_output}]. "
+            "Hãy thông báo ngắn gọn kết quả hoàn tất cho người dùng."
+        )
+    else:
+        reason_note = req.reason.strip() or "Người dùng không chấp thuận thực hiện."
+        followup_prompt = (
+            f"[Hệ thống: Yêu cầu phê duyệt {approval_id} cho công cụ '{item['tool_name']}' "
+            f"đã bị TỪ CHỐI. Lý do: {reason_note}]. "
+            "Hãy xác nhận chưa thực hiện thao tác đó và đề xuất phương án thay thế an toàn hơn."
+        )
+
+    resp = await agent.run(followup_prompt, session=loaded.session)
+    await session_store.save(
+        session_id=loaded.session_id,
+        user_id=target_uid,
+        session=loaded.session,
+        title=loaded.title or f"Approval {approval_id}",
+        summary=loaded.summary,
+        turn_count=loaded.turn_count + 1,
+    )
+    return ApprovalDecisionResponse(
+        approval_id=approval_id,
+        session_id=loaded.session_id,
+        status=decision_status,
+        tool_output=tool_output,
+        reply=resp.text,
+        approval_receipt_seq=int(human_rec["sequence"]),
+        execution_receipt_seq=exec_seq,
+    )
+
+
+@router.get("/audit/verify", response_model=AuditVerifyResponse)
+async def verify_audit_ledger(
+    _owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+) -> AuditVerifyResponse:
+    jsonl_path = settings.data_dir / "audit_receipts.jsonl"
+    pub_path = settings.data_dir / "keys" / "agent_ed25519.pub"
+    expected_pub = pub_path.read_text(encoding="utf-8").strip() if pub_path.is_file() else None
+    result = await run_db(
+        lambda: verify_receipt_chain(jsonl_path, expected_public_key=expected_pub)
+    )
+    return AuditVerifyResponse(**result)

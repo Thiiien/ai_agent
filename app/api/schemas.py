@@ -128,3 +128,40 @@ class KnowledgeSearchResponse(BaseModel):
     hits: list[KnowledgeHitDTO] = Field(default_factory=list)
 
 
+class PendingApprovalItemDTO(BaseModel):
+    approval_id: str
+    session_id: str
+    user_id: str
+    tool_name: str
+    arguments: dict[str, Any]
+    risk_tier: str
+    requires_owner: bool
+    status: str
+    created_at: str
+    expires_at: str
+
+
+class ApprovalDecisionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["approve", "reject"]
+    reason: str = Field(default="", max_length=500)
+
+
+class ApprovalDecisionResponse(BaseModel):
+    approval_id: str
+    session_id: str
+    status: Literal["approved", "rejected"]
+    tool_output: str = ""
+    reply: str
+    approval_receipt_seq: int
+    execution_receipt_seq: int | None = None
+
+
+class AuditVerifyResponse(BaseModel):
+    valid: bool
+    verified_receipts: int
+    error: str | None = None
+
+
+

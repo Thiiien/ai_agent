@@ -572,7 +572,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ## Phase 7: Bảo mật HITL 3 Mức, Biên nhận Mật mã `Ed25519 + JCS`, OpenTelemetry & `eval_suite.py`
 
-### - [ ] `P7-T01` — Chuỗi Biên nhận Mật mã Chống Sửa đổi (`app/security/receipts.py`)
+### - [x] `P7-T01` — Chuỗi Biên nhận Mật mã Chống Sửa đổi (`app/security/receipts.py`)
 - **Phụ thuộc**: `P1-T03`, `P2-T02`.
 - **Files chạm tới**: `app/security/receipts.py`, `tests/test_receipts.py`.
 - **Chi tiết thực hiện**:
@@ -590,7 +590,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P7-T02` — Cổng Phê duyệt HITL 3 Mức `Risk Tier` & Tự Giải phóng `Session` (`app/security/risk_gate.py`)
+### - [x] `P7-T02` — Cổng Phê duyệt HITL 3 Mức `Risk Tier` & Tự Giải phóng `Session` (`app/security/risk_gate.py`)
 - **Phụ thuộc**: `P7-T01`, `P6-T02`.
 - **Files chạm tới**: `app/memory/db.py`, `app/security/risk_gate.py`, `app/api/routes_chat.py`, `tests/test_risk_gate.py`.
 - **Chi tiết thực hiện**:
@@ -630,7 +630,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P7-T03` — Mở Endpoints `/api/v1/approvals/*` & `/api/v1/audit/verify` (`app/api/routes_security.py`)
+### - [x] `P7-T03` — Mở Endpoints `/api/v1/approvals/*` & `/api/v1/audit/verify` (`app/api/routes_security.py`)
 - **Phụ thuộc**: `P7-T02`.
 - **Files chạm tới**: `app/api/routes_security.py`, `app/api/schemas.py`, `app/main.py`, `tests/test_routes_security.py`.
 - **Chi tiết thực hiện**:
@@ -648,7 +648,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P7-T04` — Giám sát OpenTelemetry Spans & Độ trễ (`app/core/telemetry.py`)
+### - [x] `P7-T04` — Giám sát OpenTelemetry Spans & Độ trễ (`app/core/telemetry.py`)
 - **Phụ thuộc**: `P6-T04`, `P7-T02`.
 - **Files chạm tới**: `app/core/telemetry.py`, `app/api/routes_chat.py`, `tests/test_telemetry.py`.
 - **Chi tiết thực hiện**:
@@ -659,7 +659,7 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 
 ---
 
-### - [ ] `P7-T05` — Bộ 12 Kịch bản Nghiệm thu Thực tế với Ollama (`tests/eval_suite.py`) & Tài liệu `README.md`
+### - [x] `P7-T05` — Bộ 12 Kịch bản Nghiệm thu Thực tế với Ollama (`tests/eval_suite.py`) & Tài liệu `README.md`
 - **Phụ thuộc**: Toàn bộ `P1-T01` → `P7-T04`.
 - **Files chạm tới**: `tests/eval_suite.py`, `README.md`.
 - **Chi tiết thực hiện**:

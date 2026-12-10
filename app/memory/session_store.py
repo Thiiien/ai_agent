@@ -206,12 +206,23 @@ def append_turn_to_session(
 
 
 class RollingContextMiddleware(ChatMiddleware):
-    """MAF chat middleware keeping conversation history within the 8K CPU budget."""
+    """MAF chat middleware keeping conversation history within the configured token budget."""
 
-    def __init__(self, chat_client: Any, initial_summary: str = "") -> None:
+    def __init__(
+        self,
+        chat_client: Any,
+        initial_summary: str = "",
+        *,
+        max_history_tokens: int = MAX_HISTORY_APPROX_TOKENS,
+        target_post_compact_tokens: int = TARGET_POST_COMPACT_TOKENS,
+        max_history_messages: int = MAX_HISTORY_MESSAGES,
+    ) -> None:
         self.chat_client = chat_client
         self.summary = initial_summary
         self.compacted = False
+        self.max_history_tokens = max_history_tokens
+        self.target_post_compact_tokens = target_post_compact_tokens
+        self.max_history_messages = max_history_messages
 
     async def process(
         self,
@@ -224,11 +235,14 @@ class RollingContextMiddleware(ChatMiddleware):
         if (
             not self.compacted
             and (
-                estimate_messages_tokens(convo) > MAX_HISTORY_APPROX_TOKENS
-                or len(convo) > MAX_HISTORY_MESSAGES
+                estimate_messages_tokens(convo) > self.max_history_tokens
+                or len(convo) > self.max_history_messages
             )
         ):
-            cut_idx = find_safe_user_cut_index(convo)
+            cut_idx = find_safe_user_cut_index(
+                convo,
+                max_tail_tokens=self.target_post_compact_tokens,
+            )
             if cut_idx > 0:
                 self.summary = await summarize_history_slice(
                     self.chat_client,

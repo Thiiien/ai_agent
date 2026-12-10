@@ -11,12 +11,18 @@ from mcp.client.stdio import stdio_client
 
 from app.core.config import Settings
 from app.security.access_policy import Principal
-from app.tools.notes_files import truncate_tool_output
+from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
 
 logger = logging.getLogger(__name__)
 
 
-def wrap_stdio_mcp_tool(server_name: str, session: Any, mcp_tool: Any) -> FunctionTool:
+def wrap_stdio_mcp_tool(
+    server_name: str,
+    session: Any,
+    mcp_tool: Any,
+    *,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> FunctionTool:
     raw_name = str(mcp_tool.name)
     exposed_name = f"mcp_{server_name}_{raw_name}"
     raw_schema = getattr(mcp_tool, "inputSchema", None)
@@ -36,7 +42,7 @@ def wrap_stdio_mcp_tool(server_name: str, session: Any, mcp_tool: Any) -> Functi
         output = "\n".join(p for p in parts if p)
         if getattr(res, "is_error", False) or getattr(res, "isError", False):
             raise RuntimeError(f"MCP tool '{exposed_name}' failed: {output}")
-        return truncate_tool_output(output or "OK")
+        return truncate_tool_output(output or "OK", limit=max_output_chars)
 
     description = str(getattr(mcp_tool, "description", "") or "").strip()
     return FunctionTool(
@@ -99,7 +105,14 @@ async def owner_mcp_tools_context(
 
                 listed = await session.list_tools()
                 for mcp_tool in getattr(listed, "tools", []):
-                    active_tools.append(wrap_stdio_mcp_tool(name, session, mcp_tool))
+                    active_tools.append(
+                        wrap_stdio_mcp_tool(
+                            name,
+                            session,
+                            mcp_tool,
+                            max_output_chars=settings.max_tool_output_chars,
+                        )
+                    )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Skipping unavailable stdio MCP server '%s': %s", name, exc)
 

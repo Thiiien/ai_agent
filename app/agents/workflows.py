@@ -18,6 +18,7 @@ from app.agents.assistant import create_personal_assistant, load_prompt_file
 from app.rag.retriever import GroundedKnowledgeMiddleware
 
 MAX_PLAN_STEPS = 4
+HARD_MAX_PLAN_STEPS = 12
 _JSON_BLOCK_RE = re.compile(r"\{.*\}", flags=re.DOTALL)
 
 STAGE_BY_EXECUTOR_ID: dict[str, str] = {
@@ -39,7 +40,7 @@ class AssistantPlan(BaseModel):
     @field_validator("steps")
     @classmethod
     def _cap_max_steps(cls, value: list[PlanStep]) -> list[PlanStep]:
-        capped = value[:MAX_PLAN_STEPS]
+        capped = value[:HARD_MAX_PLAN_STEPS]
         return [
             PlanStep(step_id=idx, action=step.action.strip())
             for idx, step in enumerate(capped, start=1)
@@ -47,8 +48,14 @@ class AssistantPlan(BaseModel):
         ]
 
 
-def parse_and_cap_plan(raw_text: str, fallback_goal: str = "") -> AssistantPlan:
-    """Parse structured or fenced JSON plan output from a 3B LLM and enforce <= 4 steps."""
+def parse_and_cap_plan(
+    raw_text: str,
+    fallback_goal: str = "",
+    *,
+    max_steps: int = MAX_PLAN_STEPS,
+) -> AssistantPlan:
+    """Parse structured or fenced JSON plan output and enforce <= max_steps steps."""
+    cap = max(1, min(max_steps, HARD_MAX_PLAN_STEPS))
     clean = raw_text.strip()
     match = _JSON_BLOCK_RE.search(clean)
     if match:
@@ -57,7 +64,7 @@ def parse_and_cap_plan(raw_text: str, fallback_goal: str = "") -> AssistantPlan:
             if isinstance(parsed, dict):
                 raw_steps = parsed.get("steps") or []
                 norm_steps: list[PlanStep] = []
-                for idx, item in enumerate(raw_steps, start=1):
+                for idx, item in enumerate(raw_steps[:cap], start=1):
                     if isinstance(item, dict):
                         act = str(item.get("action") or item.get("instruction") or "").strip()
                     else:
@@ -75,25 +82,30 @@ def parse_and_cap_plan(raw_text: str, fallback_goal: str = "") -> AssistantPlan:
         for ln in clean.splitlines()
         if ln.strip() and not ln.strip().startswith("```")
     ]
-    steps = [PlanStep(step_id=i, action=ln) for i, ln in enumerate(lines[:MAX_PLAN_STEPS], start=1)]
+    steps = [PlanStep(step_id=i, action=ln) for i, ln in enumerate(lines[:cap], start=1)]
     if not steps:
         steps = [PlanStep(step_id=1, action=fallback_goal or "Thực hiện yêu cầu của người dùng")]
     return AssistantPlan(goal=fallback_goal or steps[0].action, steps=steps)
 
 
-def format_plan_for_executor(plan: AssistantPlan) -> str:
+def format_plan_for_executor(
+    plan: AssistantPlan,
+    *,
+    max_steps: int = MAX_PLAN_STEPS,
+) -> str:
     step_lines = "\n".join(f"{s.step_id}. {s.action}" for s in plan.steps)
     return (
-        f"[Kế hoạch thực thi đã duyệt (tối đa {MAX_PLAN_STEPS} bước)]\n"
+        f"[Kế hoạch thực thi đã duyệt (tối đa {max_steps} bước)]\n"
         f"Mục tiêu: {plan.goal}\n"
         f"Các bước cần lần lượt thực hiện bằng công cụ:\n{step_lines}"
     )
 
 
 class PlanCapMiddleware(AgentMiddleware):
-    """Sanitizes PlannerAgent output to <= 4 steps before ExecutorAgent runs."""
+    """Sanitizes PlannerAgent output to <= max_steps steps before ExecutorAgent runs."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, max_steps: int = MAX_PLAN_STEPS) -> None:
+        self.max_steps = max(1, min(max_steps, HARD_MAX_PLAN_STEPS))
         self.last_plan: AssistantPlan | None = None
 
     async def process(
@@ -105,11 +117,15 @@ class PlanCapMiddleware(AgentMiddleware):
         user_goal = next((m.text for m in msgs if m.role == "user" and m.text), "")
         for idx in range(len(msgs) - 1, -1, -1):
             if msgs[idx].role == "assistant" and msgs[idx].text:
-                plan = parse_and_cap_plan(msgs[idx].text, fallback_goal=user_goal)
+                plan = parse_and_cap_plan(
+                    msgs[idx].text,
+                    fallback_goal=user_goal,
+                    max_steps=self.max_steps,
+                )
                 self.last_plan = plan
                 msgs[idx] = Message(
                     role="user",
-                    contents=[format_plan_for_executor(plan)],
+                    contents=[format_plan_for_executor(plan, max_steps=self.max_steps)],
                 )
                 context.messages = msgs
                 break
@@ -123,6 +139,7 @@ def build_plan_execute_review_workflow(
     tools: list[Any] | None = None,
     executor_middleware: list[Any] | None = None,
     grounded_middleware: GroundedKnowledgeMiddleware | None = None,
+    max_plan_steps: int = MAX_PLAN_STEPS,
 ) -> tuple[Any, PlanCapMiddleware]:
     planner_prompt = load_prompt_file("PLANNER.md")
     reviewer_prompt = load_prompt_file("REVIEWER.md")
@@ -130,7 +147,7 @@ def build_plan_execute_review_workflow(
         planner_prompt = f"{planner_prompt}\n\n{instructions_extra.strip()}"
         reviewer_prompt = f"{reviewer_prompt}\n\n{instructions_extra.strip()}"
 
-    plan_cap_mw = PlanCapMiddleware()
+    plan_cap_mw = PlanCapMiddleware(max_steps=max_plan_steps)
     resolved_grounded_mw = grounded_middleware or GroundedKnowledgeMiddleware(chat_client)
     combined_exec_mw = [plan_cap_mw, *(executor_middleware or []), resolved_grounded_mw]
 

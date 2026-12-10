@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -101,8 +101,67 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("searxng_base_url", "SEARXNG_BASE_URL"),
     )
+    rag_child_max_chars: int = Field(
+        default=450,
+        ge=150,
+        le=2000,
+        validation_alias=AliasChoices("rag_child_max_chars", "RAG_CHILD_MAX_CHARS"),
+    )
+    rag_parent_max_chars: int = Field(
+        default=1600,
+        ge=300,
+        le=6000,
+        validation_alias=AliasChoices("rag_parent_max_chars", "RAG_PARENT_MAX_CHARS"),
+    )
+    rag_query_planner: Literal["direct", "llm_multi_query"] = Field(
+        default="direct",
+        validation_alias=AliasChoices("rag_query_planner", "RAG_QUERY_PLANNER"),
+    )
+    rag_reranker_mode: Literal["heuristic", "cross_encoder"] = Field(
+        default="heuristic",
+        validation_alias=AliasChoices("rag_reranker_mode", "RAG_RERANKER_MODE"),
+    )
+    rag_reranker_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("rag_reranker_url", "RAG_RERANKER_URL"),
+    )
+    rag_reranker_model: str = Field(
+        default="BAAI/bge-reranker-v2-m3",
+        validation_alias=AliasChoices("rag_reranker_model", "RAG_RERANKER_MODEL"),
+    )
+    max_history_approx_tokens: int = Field(
+        default=2200,
+        ge=400,
+        le=64000,
+        validation_alias=AliasChoices("max_history_approx_tokens", "MAX_HISTORY_APPROX_TOKENS"),
+    )
+    target_post_compact_tokens: int = Field(
+        default=1200,
+        ge=200,
+        le=32000,
+        validation_alias=AliasChoices("target_post_compact_tokens", "TARGET_POST_COMPACT_TOKENS"),
+    )
+    max_history_messages: int = Field(
+        default=16,
+        ge=4,
+        le=200,
+        validation_alias=AliasChoices("max_history_messages", "MAX_HISTORY_MESSAGES"),
+    )
+    max_tool_output_chars: int = Field(
+        default=1500,
+        ge=300,
+        le=32000,
+        validation_alias=AliasChoices("max_tool_output_chars", "MAX_TOOL_OUTPUT_CHARS"),
+    )
+    max_plan_steps: int = Field(
+        default=4,
+        ge=1,
+        le=12,
+        validation_alias=AliasChoices("max_plan_steps", "MAX_PLAN_STEPS"),
+    )
     _web_transport: Any = PrivateAttr(default=None)
     _dns_resolver: Any = PrivateAttr(default=None)
+    _rerank_transport: Any = PrivateAttr(default=None)
 
     @property
     def allowed_web_domains(self) -> list[str]:
@@ -179,6 +238,14 @@ class Settings(BaseSettings):
             ("http://", "https://")
         ):
             raise ValueError("SEARXNG_BASE_URL must start with http:// or https://")
+        if self.rag_reranker_url.strip() and not self.rag_reranker_url.strip().startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("RAG_RERANKER_URL must start with http:// or https://")
+        if self.rag_parent_max_chars < self.rag_child_max_chars:
+            self.rag_parent_max_chars = self.rag_child_max_chars
+        if self.target_post_compact_tokens > self.max_history_approx_tokens:
+            self.target_post_compact_tokens = max(200, self.max_history_approx_tokens // 2)
         return self
 
     def ensure_data_dirs(self) -> None:

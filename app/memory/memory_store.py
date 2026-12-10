@@ -11,7 +11,7 @@ from pydantic import Field
 from app.core.config import validate_user_id
 from app.memory.db import connect_db, run_db
 from app.security.access_policy import Principal
-from app.tools.notes_files import truncate_tool_output
+from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
 
 MAX_PROFILE_CHARS = 800
 MAX_FACT_CHARS = 400
@@ -164,7 +164,12 @@ class MemoryStore:
         return await run_db(_delete)
 
 
-def build_memory_tools(user: Principal, store: MemoryStore) -> list[Any]:
+def build_memory_tools(
+    user: Principal,
+    store: MemoryStore,
+    *,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> list[Any]:
     bound_uid = user.user_id
 
     @tool(
@@ -196,7 +201,7 @@ def build_memory_tools(user: Principal, store: MemoryStore) -> list[Any]:
         if not items:
             return "Chưa có ký ức liên quan nào được lưu."
         lines = [f"#{item['id']} [{item['category']}] {item['fact']}" for item in items]
-        return truncate_tool_output("\n".join(lines))
+        return truncate_tool_output("\n".join(lines), limit=max_output_chars)
 
     @tool(description="Xóa một ký ức đã lưu theo ID.")
     async def forget_user_fact(

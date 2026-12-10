@@ -746,3 +746,371 @@ def test_english_query_with_vietnamese_name_excludes_unrelated_doc_and_skips_bge
         assert len(b4["tool_calls"]) == 1  # Re-searched updated KB!
         assert len(llm_calls) == 1
         assert "25" in b4["reply"]
+
+
+async def test_parent_child_breadcrumb_and_table_header_preservation_md_and_csv(
+    tmp_path: Path,
+) -> None:
+    """Verify Option 1 + Q2: H1>H2 breadcrumbs and Markdown/CSV table headers survive child splits and return full parent."""
+    from app.rag.ingestor import parse_markdown_or_text
+
+    rows = "\n".join(
+        f"| NV{i:03d} | Nhân sự {i:02d} | Kỹ thuật | {20 + i} |"
+        for i in range(1, 18)
+    )
+    md_doc = (
+        "# Quy chế Tài chính 2026 (Đơn vị: Triệu VNĐ)\n"
+        "## Phụ lục Lương Khối AI\n"
+        "| Mã NV | Họ tên | Phòng ban | Thực lĩnh |\n"
+        "| --- | --- | --- | --- |\n"
+        f"{rows}\n"
+        "| NV099 | Phạm Văn Thiện | AI Platform | 68 |\n"
+    )
+    md_chunks = parse_markdown_or_text(md_doc, child_max_chars=260, parent_max_chars=1400)
+    assert len(md_chunks) >= 3
+    # Every child chunk preserves BOTH the H1 > H2 breadcrumb AND the Markdown pipe-table header!
+    for ch in md_chunks:
+        assert "Quy chế Tài chính 2026 (Đơn vị: Triệu VNĐ) > Phụ lục Lương Khối AI" in ch.content
+        assert "| Mã NV | Họ tên | Phòng ban | Thực lĩnh |" in ch.content
+
+    # CSV table-header preservation across child chunks
+    csv_rows = "\n".join(f"EMP_{i:03d},User {i},Dept_{i},{1000 + i}" for i in range(1, 25))
+    csv_doc = f"emp_id,full_name,department,net_pay_usd\n{csv_rows}"
+    csv_chunks = parse_markdown_or_text(
+        csv_doc,
+        child_max_chars=200,
+        parent_max_chars=900,
+        is_csv=True,
+    )
+    assert len(csv_chunks) >= 3
+    for cch in csv_chunks:
+        assert cch.content.startswith("emp_id,full_name,department,net_pay_usd\n")
+
+    # End-to-end Parent-Child retrieval deduplicates sibling children and returns rich parent_content
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    md_file = uploads / "Quy_che_2026.md"
+    md_file.write_text(md_doc, encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        RAG_CHILD_MAX_CHARS=260,
+        RAG_PARENT_MAX_CHARS=1400,
+    )
+    settings.ensure_data_dirs()
+    init_db(settings.data_dir / "ai_agent.db")
+
+    ingestor = KnowledgeIngestor(settings, embed_fn=_semantic_embed)
+    retriever = KnowledgeRetriever(ingestor)
+    res = await ingestor.ingest_file(md_file, owner_id="owner", visibility="private")
+    assert res["chunks"] >= 3
+
+    hits = await retriever.search(
+        "Thực lĩnh của NV099 Phạm Văn Thiện là bao nhiêu",
+        Principal.from_user_id("owner"),
+        top_k=4,
+    )
+    assert len(hits) == 1  # Sibling children collapsed into 1 deduplicated Parent section!
+    assert "Đơn vị: Triệu VNĐ" in hits[0].content
+    assert "| Mã NV | Họ tên | Phòng ban | Thực lĩnh |" in hits[0].content
+    assert "NV099" in hits[0].content and "68" in hits[0].content
+    assert "NV001" in hits[0].content  # Neighboring parent rows preserved for LLM context!
+
+
+async def test_four_slot_pluggable_reranker_cross_encoder_gpu_mode_and_multi_query_planner(
+    tmp_path: Path,
+) -> None:
+    """Verify GPU config switches (RAG_RERANKER_MODE=cross_encoder & RAG_QUERY_PLANNER=llm_multi_query) work without code changes."""
+    import json
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from openai import AsyncOpenAI
+
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    (uploads / "doc_a.md").write_text("# Alpha Policy\nGeneral deployment notes for alpha service.", encoding="utf-8")
+    (uploads / "doc_b.md").write_text("# Beta SLA\nStrict recovery RPO target for alpha service is 15 minutes.", encoding="utf-8")
+
+    rerank_calls: list[dict[str, object]] = []
+    fail_reranker = {"down": False}
+
+    def _mock_gpu_reranker(req: httpx.Request) -> httpx.Response:
+        payload = json.loads(req.content.decode("utf-8"))
+        rerank_calls.append(payload)
+        if fail_reranker["down"]:
+            return httpx.Response(503, text="GPU reranker temporarily down")
+        # Rank whichever candidate contains '15 minutes' at #1 with score 0.991
+        docs = payload["documents"]
+        results = [
+            {"index": i, "relevance_score": 0.991 if "15 minutes" in d else 0.12}
+            for i, d in enumerate(docs)
+        ]
+        return httpx.Response(200, json={"results": results})
+
+    def _mock_planner_llm(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "p",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": '["alpha service deployment notes", "alpha service recovery RPO target"]',
+                        },
+                    }
+                ],
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        RAG_QUERY_PLANNER="llm_multi_query",
+        RAG_RERANKER_MODE="cross_encoder",
+        RAG_RERANKER_URL="http://gpu-rerank.local/v1/rerank",
+        RAG_RERANKER_MODEL="BAAI/bge-reranker-v2-m3",
+    )
+    settings._rerank_transport = httpx.MockTransport(_mock_gpu_reranker)
+    settings.ensure_data_dirs()
+    init_db(settings.data_dir / "ai_agent.db")
+
+    planner_client = OpenAIChatCompletionClient(
+        model="ai-agent-llm",
+        async_client=AsyncOpenAI(
+            api_key="local",
+            base_url="http://ollama.local/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_planner_llm)),
+            max_retries=0,
+        ),
+    )
+    ingestor = KnowledgeIngestor(
+        settings,
+        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_gpu")),
+        embed_fn=_semantic_embed,
+    )
+    await ingestor.ingest_file(uploads / "doc_a.md", owner_id="owner", visibility="public")
+    await ingestor.ingest_file(uploads / "doc_b.md", owner_id="owner", visibility="public")
+
+    retriever = KnowledgeRetriever(ingestor, chat_client=planner_client)
+    hits = await retriever.search(
+        "Compare alpha service deployment notes with recovery target?",
+        Principal.from_user_id("owner"),
+        top_k=2,
+    )
+    assert len(rerank_calls) == 1
+    assert rerank_calls[0]["model"] == "BAAI/bge-reranker-v2-m3"
+    assert hits[0].source == "doc_b.md"
+    assert hits[0].score == 0.991
+
+    # Graceful fallback: if GPU reranker returns HTTP 503, heuristic reranker seamlessly takes over!
+    fail_reranker["down"] = True
+    fallback_hits = await retriever.search(
+        "Compare alpha service deployment notes with recovery target?",
+        Principal.from_user_id("owner"),
+        top_k=2,
+    )
+    assert len(fallback_hits) == 2
+
+
+def test_legacy_sqlite_migration_and_owner_reindex_endpoint_with_audit_receipt(
+    tmp_path: Path,
+) -> None:
+    """Verify Q3: pre-upgrade SQLite DB without parent_content migrates safely and POST /owner/knowledge/reindex upgrades chunks."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from app.main import create_app
+
+    db_file = tmp_path / "data" / "ai_agent.db"
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    legacy_file = uploads / "legacy.md"
+    legacy_file.write_text("# Quy định cũ\n## Mục A\nNội dung tài liệu cũ 2026.", encoding="utf-8")
+
+    # Simulate pre-upgrade knowledge_chunks table WITHOUT parent_id / parent_content columns
+    conn = sqlite3.connect(str(db_file))
+    conn.executescript(
+        """
+        CREATE TABLE knowledge_documents (
+            doc_id TEXT PRIMARY KEY,
+            source_path TEXT NOT NULL,
+            display_source TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            visibility TEXT NOT NULL DEFAULT 'private',
+            allowed_users_json TEXT NOT NULL DEFAULT '[]',
+            content_hash TEXT NOT NULL,
+            chunk_count INTEGER NOT NULL DEFAULT 0,
+            ingested_at TEXT NOT NULL,
+            UNIQUE(owner_id, source_path)
+        );
+        CREATE TABLE knowledge_chunks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chunk_id TEXT NOT NULL UNIQUE,
+            doc_id TEXT NOT NULL,
+            section TEXT NOT NULL,
+            content TEXT NOT NULL
+        );
+        """
+    )
+    from app.rag.ingestor import compute_doc_id
+
+    doc_id = compute_doc_id("owner", legacy_file.resolve())
+    conn.execute(
+        "INSERT INTO knowledge_documents VALUES (?, ?, ?, 'owner', 'private', '[]', 'old_hash', 1, '2026-01-01T00:00:00Z')",
+        (doc_id, legacy_file.resolve().as_posix(), "legacy.md"),
+    )
+    conn.execute(
+        "INSERT INTO knowledge_chunks (chunk_id, doc_id, section, content) VALUES (?, ?, 'intro', 'Nội dung tài liệu cũ 2026.')",
+        (f"{doc_id}:0", doc_id),
+    )
+    conn.commit()
+    conn.close()
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_mig"))
+    app = create_app(settings=settings, chroma_client=chroma, embed_fn=_semantic_embed)
+
+    with TestClient(app) as client:
+        # 1. Overview exposes active 4-slot RAG pipeline configuration
+        ov = client.get("/api/v1/owner/overview")
+        assert ov.status_code == 200
+        assert ov.json()["rag_pipeline"]["chunker"] == "parent_child_contextual"
+
+        # 2. One-click Owner Re-index upgrades legacy document to Parent-Child & signs Ed25519 receipt
+        reidx = client.post("/api/v1/owner/knowledge/reindex")
+        assert reidx.status_code == 200
+        body = reidx.json()
+        assert body["reindexed_count"] == 1
+        assert body["total_chunks"] >= 1
+
+        check_conn = sqlite3.connect(str(db_file))
+        row = check_conn.execute(
+            "SELECT parent_id, parent_content FROM knowledge_chunks WHERE doc_id = ? LIMIT 1",
+            (doc_id,),
+        ).fetchone()
+        check_conn.close()
+        assert row is not None and row[0] != "" and "Quy định cũ > Mục A" in row[1]
+
+        assert client.get("/api/v1/audit/verify").json()["valid"] is True
+
+
+async def test_cross_machine_portable_path_reindex_and_env_gpu_context_limits(
+    tmp_path: Path,
+) -> None:
+    """Verify Q1+Q2: moving data/ from C:/OldPC/... to a new bare-metal server remaps paths & preserves ACL, and .env scales limits."""
+    import sqlite3
+    from fastapi.testclient import TestClient
+    from app.agents.workflows import parse_and_cap_plan
+    from app.main import create_app
+    from app.tools.notes_files import build_notes_tools
+
+    new_data_dir = tmp_path / "NewBareMetalGPU" / "data"
+    uploads = new_data_dir / "knowledge_uploads"
+    owner_sbox = new_data_dir / "workspace_sandbox" / "owner"
+    uploads.mkdir(parents=True)
+    owner_sbox.mkdir(parents=True)
+
+    # Files physically copied inside the new machine's data/ folder
+    (uploads / "Team_Spec.md").write_text(
+        "# Tài liệu Nhóm\nMã triển khai máy chủ mới là GPU_BARE_METAL_77.",
+        encoding="utf-8",
+    )
+    long_note = "Dòng dữ liệu dài trên GPU.\n" * 100  # ~2700 chars (> 1500 CPU cap, < 4500 GPU cap)
+    (owner_sbox / "gpu_notes.md").write_text(long_note, encoding="utf-8")
+
+    # Simulate SQLite DB copied over from old Windows path 'C:/Users/OldMachine/source/ai_agent/data/...'
+    db_file = new_data_dir / "ai_agent.db"
+    init_db(db_file)
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        "INSERT INTO knowledge_documents VALUES (?, ?, ?, 'owner', 'restricted', '[\"alice\"]', 'old_h1', 1, '2026-01-01T00:00:00Z')",
+        (
+            "old_win_doc_0001",
+            "C:/Users/OldMachine/source/ai_agent/data/knowledge_uploads/Team_Spec.md",
+            "Team_Spec.md",
+        ),
+    )
+    conn.execute(
+        "INSERT INTO knowledge_documents VALUES (?, ?, ?, 'owner', 'private', '[]', 'old_h2', 1, '2026-01-01T00:00:00Z')",
+        (
+            "old_win_sbox_002",
+            "C:\\Users\\OldMachine\\source\\ai_agent\\data\\workspace_sandbox\\owner\\gpu_notes.md",
+            "gpu_notes.md",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    gpu_settings = Settings(
+        _env_file=None,
+        data_dir=new_data_dir,
+        sandbox_dir=new_data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        MAX_HISTORY_APPROX_TOKENS=9000,
+        TARGET_POST_COMPACT_TOKENS=5500,
+        MAX_HISTORY_MESSAGES=32,
+        MAX_TOOL_OUTPUT_CHARS=4500,
+        MAX_PLAN_STEPS=6,
+    )
+    chroma = chromadb.PersistentClient(path=str(new_data_dir / "chroma"))
+    app = create_app(settings=gpu_settings, chroma_client=chroma, embed_fn=_semantic_embed)
+
+    with TestClient(app) as client:
+        # Even BEFORE Re-index, sandbox detection recognizes cross-machine workspace_sandbox path
+        docs_before = client.get("/api/v1/owner/knowledge/documents").json()
+        sbox_entry = next(d for d in docs_before if d["display_source"] == "gpu_notes.md")
+        assert sbox_entry["is_sandbox_note"] is True
+
+        # One-click Re-index remaps both C:/Users/OldMachine/... paths to NewBareMetalGPU/data/...
+        reidx = client.post("/api/v1/owner/knowledge/reindex")
+        assert reidx.status_code == 200
+        rbody = reidx.json()
+        assert rbody["reindexed_count"] == 2
+        assert rbody["migrated_paths"] == 2
+        assert rbody["removed_missing"] == []
+
+        docs_after = client.get("/api/v1/owner/knowledge/documents").json()
+        assert len(docs_after) == 2  # Stale old_doc_ids purged cleanly (0 duplicates!)
+
+        # Access Policy ('restricted' to ['alice']) survived cross-machine migration 100%
+        alice_search = client.post(
+            "/api/v1/knowledge/search",
+            headers={"X-Act-As-User": "alice"},
+            json={"query": "GPU_BARE_METAL_77", "top_k": 3},
+        )
+        assert alice_search.status_code == 200
+        assert any("GPU_BARE_METAL_77" in h["content"] for h in alice_search.json()["hits"])
+
+        bob_search = client.post(
+            "/api/v1/knowledge/search",
+            headers={"X-Act-As-User": "bob"},
+            json={"query": "GPU_BARE_METAL_77", "top_k": 3},
+        )
+        assert bob_search.status_code == 200
+        assert bob_search.json()["hits"] == []
+
+    # Verify Q2 .env GPU limits: read_sandbox_file returns full ~2700 chars without 1500-char CPU truncation,
+    # and parse_and_cap_plan scales cleanly to MAX_PLAN_STEPS=6!
+    read_tool = build_notes_tools(Principal.from_user_id("owner"), gpu_settings)[1]
+    raw_read = await read_tool.invoke(arguments={"path": "gpu_notes.md"})
+    read_txt = str(raw_read[0].text if isinstance(raw_read, list) else raw_read)
+    assert "...[truncated]" not in read_txt and len(read_txt) > 2500
+
+    raw_8_steps = "\n".join(f"{i}. Bước thực thi số {i}" for i in range(1, 9))
+    gpu_plan = parse_and_cap_plan(raw_8_steps, max_steps=gpu_settings.max_plan_steps)
+    assert len(gpu_plan.steps) == 6

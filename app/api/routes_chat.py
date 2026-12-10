@@ -153,7 +153,13 @@ async def chat_sync(
             telemetry=telemetry,
         )
         citations: list[CitationDTO] = []
-        rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+        rolling_mw = RollingContextMiddleware(
+            chat_client,
+            initial_summary=loaded.summary,
+            max_history_tokens=settings.max_history_approx_tokens,
+            target_post_compact_tokens=settings.target_post_compact_tokens,
+            max_history_messages=settings.max_history_messages,
+        )
         grounded_mw = GroundedKnowledgeMiddleware(
             chat_client,
             kb_changed=kb_changed,
@@ -229,6 +235,7 @@ async def chat_sync(
                         tools=tools,
                         executor_middleware=[gate],
                         grounded_middleware=grounded_mw,
+                        max_plan_steps=settings.max_plan_steps,
                     )
                     reply_text = await run_plan_workflow_sync(workflow, safe_message)
                     if gate.pending_approval is None:
@@ -244,7 +251,10 @@ async def chat_sync(
                     reply_text = resp.text
 
         if rolling_mw.compacted:
-            compact_agent_session_history(loaded.session)
+            compact_agent_session_history(
+                loaded.session,
+                max_tail_tokens=settings.target_post_compact_tokens,
+            )
 
         await store.save(
             session_id=loaded.session_id,
@@ -338,7 +348,13 @@ async def chat_stream(
                 telemetry=telemetry,
             )
             citations: list[CitationDTO] = []
-            rolling_mw = RollingContextMiddleware(chat_client, initial_summary=loaded.summary)
+            rolling_mw = RollingContextMiddleware(
+                chat_client,
+                initial_summary=loaded.summary,
+                max_history_tokens=settings.max_history_approx_tokens,
+                target_post_compact_tokens=settings.target_post_compact_tokens,
+                max_history_messages=settings.max_history_messages,
+            )
             grounded_mw = GroundedKnowledgeMiddleware(
                 chat_client,
                 kb_changed=kb_changed,
@@ -423,6 +439,7 @@ async def chat_stream(
                             tools=tools,
                             executor_middleware=[gate],
                             grounded_middleware=grounded_mw,
+                            max_plan_steps=settings.max_plan_steps,
                         )
                         async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
                             while gate.sse_events:
@@ -455,7 +472,10 @@ async def chat_stream(
                         yield _format_sse(ev_name, ev_data)
 
             if rolling_mw.compacted:
-                compact_agent_session_history(loaded.session)
+                compact_agent_session_history(
+                    loaded.session,
+                    max_tail_tokens=settings.target_post_compact_tokens,
+                )
 
             await store.save(
                 session_id=loaded.session_id,

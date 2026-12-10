@@ -1348,6 +1348,28 @@ function bindEvents() {
     }
   });
 
+  const reindexBtn = $("reindex-kb-btn");
+  if (reindexBtn) {
+    reindexBtn.addEventListener("click", async () => {
+      reindexBtn.disabled = true;
+      const origLabel = reindexBtn.textContent;
+      reindexBtn.textContent = "Đang Re-index...";
+      try {
+        const res = await apiFetch("/api/v1/owner/knowledge/reindex", { method: "POST" });
+        showToast(
+          `Đã Re-index ${res.reindexed_count} tài liệu (${res.total_chunks} chunks · Parent-Child ${res.child_max_chars}/${res.parent_max_chars} chars).`
+        );
+        await loadKnowledgeTab();
+        await refreshGlobalHeaderAndUsers();
+      } catch (err) {
+        showToast(`Lỗi Re-index Knowledge Base: ${err.message}`);
+      } finally {
+        reindexBtn.disabled = false;
+        reindexBtn.textContent = origLabel;
+      }
+    });
+  }
+
   $("docs-tbody").addEventListener("click", async (e) => {
     const btn = e.target.closest("button");
     if (!btn) return;

@@ -78,8 +78,16 @@ async def assistant_session_tools(
 
     core_tools = [
         *build_notes_tools(user, settings, on_note_changed=resolved_hook),
-        *build_tasks_time_tools(user, db_path),
-        *build_memory_tools(user, resolved_mem),
+        *build_tasks_time_tools(
+            user,
+            db_path,
+            max_output_chars=settings.max_tool_output_chars,
+        ),
+        *build_memory_tools(
+            user,
+            resolved_mem,
+            max_output_chars=settings.max_tool_output_chars,
+        ),
     ]
     if knowledge_retriever is not None:
         core_tools.extend(

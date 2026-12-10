@@ -1,18 +1,18 @@
 # Hồ Sơ Kiến Trúc & Kỹ Thuật Hệ Thống `ai_agent` (As-Built Technical Reference)
 
-> **Phạm vi tài liệu**: Tài liệu này tổng hợp toàn bộ kiến trúc hiện trạng (*As-Built*), các kỹ thuật AI Agent, kỹ thuật ngữ cảnh (*Context Engineering*), truy xuất tri thức đa ngôn ngữ (*Hybrid RAG*), kiểm soát truy cập tất định trước LLM và cơ chế quản trị mật mã đã được triển khai thực tế từ **Phase 1 → Phase 8** trong dự án **`ai_agent`**.
+> **Phạm vi tài liệu**: Tài liệu này tổng hợp toàn bộ kiến trúc hiện trạng (*As-Built*), các kỹ thuật AI Agent, kỹ thuật ngữ cảnh (*Context Engineering*), đường ống truy xuất tri thức 4 khớp cắm-rút (*4-Slot Pluggable Parent-Child Hybrid RAG*), tra cứu **Web Source** có khóa luồng **Taint Lock**, kiểm soát truy cập tất định trước LLM, cơ chế quản trị mật mã từ **Phase 1 → Phase 10** và **lộ trình các hạng mục có thể nâng cấp thêm về sau** trong dự án **`ai_agent`**.
 >
-> **Từ điển miền chuẩn & Tài liệu liên quan**: Mọi thuật ngữ in đậm như **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tuân thủ nghiêm ngặt định nghĩa tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hướng dẫn kết nối thực tế tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md) và hướng dẫn nâng cấp hạ tầng tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Mọi thuật ngữ in đậm như **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Learned Knowledge**, **Web Source**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, **Receipt** tuân thủ nghiêm ngặt định nghĩa tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hướng dẫn kết nối thực tế tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md), hướng dẫn nâng cấp hạ tầng tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md) và chuỗi quyết định kiến trúc [ADR 0001 → ADR 0005](adr/).
 
 ---
 
 ## Mục Lục
 
 1. [Bức Tranh Kiến Trúc Tổng Thể & Phân Vai Công Nghệ](#1-bức-tranh-kiến-trúc-tổng-thể--phân-vai-công-nghệ)
-2. [12 Kỹ Thuật AI Agent & Hệ Thống Cốt Lõi Đã Áp Dụng](#2-12-kỹ-thuật-ai-agent--hệ-thống-cốt-lõi-đã-áp-dụng)
+2. [13 Kỹ Thuật AI Agent & Hệ Thống Cốt Lõi Đã Áp Dụng](#2-13-kỹ-thuật-ai-agent--hệ-thống-cốt-lõi-đã-áp-dụng)
 3. [Thiết Kế Lưu Trữ, Lược Đồ Dữ Liệu & Biên Nhận Mật Mã](#3-thiết-kế-lưu-trữ-lược-đồ-dữ-liệu--biên-nhận-mật-mã)
 4. [Chiến Lược Kiểm Thử Kép (Dual-Layer Verification)](#4-chiến-lược-kiểm-thử-kép-dual-layer-verification)
-5. [Tổng Kết Các Đánh Đổi Kiến Trúc (Trade-offs) & Khả Năng Mở Rộng](#5-tổng-kết-các-đánh-đổi-kiến-trúc-trade-offs--khả-năng-mở-rộng)
+5. [Tổng Kết Đánh Đổi Kiến Trúc & Lộ Trình Nâng Cấp Tiếp Theo](#5-tổng-kết-đánh-đổi-kiến-trúc--lộ-trình-nâng-cấp-tiếp-theo)
 
 ---
 
@@ -34,22 +34,23 @@ flowchart TD
     end
 
     subgraph Orchestration["Tầng Điều Phối Tác Tử (Microsoft Agent Framework v1.26)"]
-        Router["CPU-Aware Complexity Router (0ms Heuristic)"]
-        FastMode["Single-Agent Fast Path (PersonalAssistant + SOUL.md)"]
+        Router["CPU-Aware Complexity Router + kb_fingerprint Answer Cache (<50ms)"]
+        FastMode["Single-Pass Fast Synthesis / PersonalAssistant (SOUL.md)"]
         PlanMode["Bounded WorkflowBuilder (Planner -> Executor <=4 bước -> Reviewer)"]
-        RollingMW["RollingContextMiddleware (Nén cuốn chiếu tại 3.500 tokens)"]
-        RiskMW["RiskGateMiddleware (Pre-Sandbox Check + 3-Tier HITL + 1-Retry + OTel)"]
+        RollingMW["RollingContextMiddleware + GroundedKnowledgeMiddleware (2.200 tokens)"]
+        RiskMW["RiskGateMiddleware (Pre-Sandbox + Secret Guard + Taint Lock + 3-Tier HITL)"]
     end
 
     subgraph Capabilities["Tầng Năng Lực & Phân Quyền Tất Định Trước LLM"]
         MemStore["3-Tier Memory (Profile + SQLite FTS5 Episodic Facts)"]
-        HybridRAG["Hybrid Multilingual RAG (Pre-LLM ACL -> ChromaDB + FTS5 -> RRF k=60)"]
+        HybridRAG["4-Slot RAG Pipeline (Parent-Child -> QueryPlanner -> Pre-LLM ACL + FTS5/Chroma -> Reranker)"]
+        WebLearn["Taint-Locked Web Source (Anti-SSRF) + Curated Learned Knowledge"]
         SandboxTools["Per-User Sandbox Tools (workspace_sandbox/{user_id}/ + Passive Tasks)"]
         MCPBridge["Owner-Only Local MCP Bridge (stdio / Streamable HTTP)"]
     end
 
     subgraph Persistence["Tầng Lưu Trữ Cục Bộ & Hạ Tầng Local AI"]
-        SQLiteDB["SQLite WAL + FTS5 (data/ai_agent.db - 8 bảng nghiệp vụ)"]
+        SQLiteDB["SQLite WAL + FTS5 (data/ai_agent.db - 9 bảng nghiệp vụ)"]
         Chroma["ChromaDB Persistent (embedding_function=None, Cosine Space)"]
         Ledger["Append-Only Audit Ledger (RFC 8785 JCS + PureEdDSA Ed25519)"]
         Ollama["Local AI Server - Ollama (/v1 Chat: ai-agent-llm + /v1 Embeddings: bge-m3)"]
@@ -65,6 +66,7 @@ flowchart TD
     PlanMode --> RiskMW
     RiskMW --> MemStore
     RiskMW --> HybridRAG
+    RiskMW --> WebLearn
     RiskMW --> SandboxTools
     RiskMW --> MCPBridge
     RiskMW -->|"Ký biên nhận tuần tự"| Ledger
@@ -92,7 +94,7 @@ flowchart TD
 
 ---
 
-## 2. 12 Kỹ Thuật AI Agent & Hệ Thống Cốt Lõi Đã Áp Dụng
+## 2. 13 Kỹ Thuật AI Agent & Hệ Thống Cốt Lõi Đã Áp Dụng
 
 ### Kỹ thuật 1: Định cỡ Hạ tầng Local AI Tối ưu CPU (*CPU-First Local LLM Sizing & Runtime Hot-Swap*)
 - **Bài toán**: Máy chạy thuần CPU không có GPU rời dễ gặp hiện tượng nghẽn bước nạp ngữ cảnh (*prompt prefill*) nếu mở cửa sổ `16K–32K`, nhưng nếu giữ mặc định `2048` tokens của Ollama thì định nghĩa công cụ (`Tool JSON Schemas`) ở đầu prompt bị cắt cụt, khiến mô hình ngừng gọi hàm.
@@ -124,11 +126,11 @@ flowchart TD
 ### Kỹ thuật 5: Kỹ thuật Ngữ cảnh Cửa sổ 8K & Nén Cuốn chiếu Bảo toàn Biên Công cụ (*8K Context Engineering & Tool-Safe Rolling Compaction*)
 - **Bài toán**: Trong giao thức `/v1/chat/completions`, nếu cắt bớt lịch sử hội thoại rơi vào giữa một message `assistant` có `tool_calls` và message `tool` chứa kết quả trả về, máy chủ OpenAI/Ollama sẽ báo lỗi `400 Bad Request`. Ngoài ra, một công cụ trả về tệp văn bản quá dài sẽ làm tràn cửa sổ `8192` tokens ngay trong một lượt.
 - **Giải pháp áp dụng**:
-  - **Trần đầu ra công cụ**: Mọi công cụ đọc tệp, liệt kê danh sách, tra cứu ký ức và tra cứu RAG đều đi qua `truncate_tool_output` khóa cứng ở **`MAX_TOOL_OUTPUT_CHARS = 1500`** ký tự ([../app/tools/notes_files.py](../app/tools/notes_files.py)).
+  - **Trần đầu ra công cụ cấu hình qua `.env`**: Mọi công cụ đọc tệp, liệt kê danh sách, tra cứu ký ức, tra cứu RAG, **Web Source** và MCP đều đi qua `truncate_tool_output` theo biến `MAX_TOOL_OUTPUT_CHARS` (mặc định `1500` trên CPU, nâng lên `4500` trong `.env` khi lên GPU mà không sửa code — [../app/core/config.py](../app/core/config.py), [../app/tools/notes_files.py](../app/tools/notes_files.py)).
   - **Nén cuốn chiếu trong `RollingContextMiddleware`** ([../app/memory/session_store.py](../app/memory/session_store.py)):
     - Ước lượng nhanh `approx_tokens = total_chars // 3` (tính cả nội dung tham số và kết quả công cụ).
-    - Kích hoạt nén ngay khi lịch sử vượt **`MAX_HISTORY_APPROX_TOKENS = 2200`** hoặc số message hội thoại vượt **`MAX_HISTORY_MESSAGES = 16`** (khớp với `num_ctx = 4096`, `num_predict = 512` trên CPU).
-    - Thuật toán `find_safe_user_cut_index` chỉ đặt điểm cắt tại đúng vị trí bắt đầu một lượt `role == "user"`, giữ lại tối thiểu `RETAIN_TAIL_MESSAGES = 6` ở phần đuôi sao cho phần giữ lại `<= TARGET_POST_COMPACT_TOKENS (1200 tokens)` — đảm bảo không bao giờ xé lẻ cặp `assistant(tool_calls) -> tool(result)`.
+    - Kích hoạt nén ngay khi lịch sử vượt `MAX_HISTORY_APPROX_TOKENS` (mặc định `2200` trên CPU, nâng lên `9000` trên GPU qua `.env`) hoặc số message hội thoại vượt `MAX_HISTORY_MESSAGES` (mặc định `16` trên CPU, `32` trên GPU).
+    - Thuật toán `find_safe_user_cut_index` chỉ đặt điểm cắt tại đúng vị trí bắt đầu một lượt `role == "user"`, giữ lại tối thiểu `RETAIN_TAIL_MESSAGES = 6` ở phần đuôi sao cho phần giữ lại `<= TARGET_POST_COMPACT_TOKENS` (mặc định `1200` trên CPU, `5500` trên GPU) — đảm bảo không bao giờ xé lẻ cặp `assistant(tool_calls) -> tool(result)`.
     - Phần lịch sử cũ được gộp cùng bản tóm tắt trước đó thành `Rolling Scratchpad Summary` (`<= 1000` ký tự) và tiêm vào ngay sau System Message.
 
 ### Kỹ thuật 6: Phân quyền Tất định Trước LLM (*Deterministic Pre-LLM Access Policy*)
@@ -138,16 +140,17 @@ flowchart TD
   - Trước khi thực hiện bất kỳ truy vấn từ khóa hay truy vấn vector nào, hàm `list_authorized_doc_ids(conn, user)` tính toán tất định tập `doc_id` hợp lệ từ SQLite (`user.user_id == owner_id OR visibility == 'public' OR (visibility == 'restricted' AND user.user_id IN allowed_users)`).
   - Nếu tập `doc_id` hợp lệ rỗng, bộ truy xuất trả ngay danh sách rỗng mà không gọi Ollama embedding. Mọi tài liệu ngoài phạm vi quyền hoàn toàn **vô hình** trước cả ChromaDB, FTS5 lẫn ngữ cảnh của LLM.
 
-### Kỹ thuật 7: Hybrid Multilingual RAG với Hợp nhất Thứ hạng RRF & Tự đồng bộ `Sandbox Note`
-- **Bài toán**: Tài liệu thực tế của người dùng pha trộn tiếng Việt có dấu với mã kỹ thuật/số hiệu dự án (ví dụ `PRJ_SHARED_77`). Tìm kiếm thuần Vector dễ trượt mã định danh chính xác, trong khi tìm kiếm thuần từ khóa không hiểu câu hỏi diễn đạt đồng nghĩa.
-- **Giải pháp áp dụng** ([../app/rag/ingestor.py](../app/rag/ingestor.py), [../app/rag/retriever.py](../app/rag/retriever.py), [ADR 0002](adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md)):
-  - **Chia đoạn theo cấu trúc tài liệu**: Tách theo tiêu đề Markdown (`#`, `##`, `###`) hoặc trang PDF (`pypdf`, `page-N`), sau đó áp cửa sổ trượt `CHUNK_MAX_CHARS = 700`, `CHUNK_OVERLAP_CHARS = 100`. Tính vân tay `SHA-256(file_bytes + visibility + allowed_users)` để bỏ qua việc nhúng lại nếu tệp không đổi.
-  - **Hai nhánh truy xuất song hành trên tập `allowed_docs`**:
-    1. *Nhánh từ khóa*: SQLite FTS5 xếp hạng theo `bm25(knowledge_chunks_fts)` lấy `top_k * 3` ứng viên.
-    2. *Nhánh ngữ nghĩa*: Gọi `/v1/embeddings` (`bge-m3`), truy vấn ChromaDB với bộ lọc `where={"doc_id": {"$in": allowed_list}}`, loại các đoạn có khoảng cách cosine `> MAX_COSINE_DISTANCE (0.80)`.
-  - **Hợp nhất thứ hạng Reciprocal Rank Fusion (`RRF_K = 60`)**:
+### Kỹ thuật 7: Đường ống RAG 4 Khớp Cắm-Rút (`Parent-Child`, Hợp nhất `RRF`, `Pluggable Reranker`) & Tự đồng bộ `Sandbox Note`
+- **Bài toán**: Tài liệu thực tế của người dùng pha trộn tiếng Việt có dấu, bảng biểu dài nhiều dòng với mã kỹ thuật/số hiệu dự án (ví dụ `PRJ_SHARED_77`), đồng thời hệ thống cần chạy thật nhẹ trên CPU hôm nay nhưng phải đổi sang Reranker / Multi-Query trên GPU sau này mà không đụng tới API hay tầng phân quyền.
+- **Giải pháp áp dụng** ([../app/rag/ingestor.py](../app/rag/ingestor.py), [../app/rag/pipeline.py](../app/rag/pipeline.py), [../app/rag/retriever.py](../app/rag/retriever.py), [ADR 0002](adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md), [ADR 0005](adr/0005-modular-four-slot-rag-pipeline.md)):
+  - **Khớp 1 — Chia đoạn `Parent-Child` bảo toàn đường dẫn tiêu đề, tiêu đề bảng & Đường dẫn Di động liên máy**: Dựng chuỗi tiêu đề phân cấp (`# H1 > H2 > H3`) và tự động lặp lại dòng tiêu đề cột cho cả bảng Markdown (`| Cột 1 | Cột 2 |`) lẫn tệp `.csv` trên từng mảnh con (`RAG_CHILD_MAX_CHARS = 450`) để tìm kiếm sắc nét, đồng thời lưu đoạn cha đầy đủ ngữ cảnh (`RAG_PARENT_MAX_CHARS = 1600`) trong SQLite (`knowledge_chunks.parent_content`, tương thích ngược 100% với dữ liệu cũ, tự ánh xạ đường dẫn tương đối theo `DATA_DIR` qua `resolve_portable_source_path` khi bê thư mục `data/` sang ổ đĩa hoặc hệ điều hành khác, và hỗ trợ Re-index 1 chạm qua `POST /api/v1/owner/knowledge/reindex` trên **Owner Console**).
+  - **Khớp 2 & 3 — `QueryPlanner` + Hai nhánh truy xuất song hành trên tập `allowed_docs`**:
+    0. *Chuẩn bị truy vấn*: Mặc định `RAG_QUERY_PLANNER="direct"` (`0 ms` trên CPU); khi lên GPU có thể bật `"llm_multi_query"` để tự tách câu hỏi phức tạp thành các truy vấn con nhúng theo lô.
+    1. *Nhánh từ khóa*: SQLite FTS5 xếp hạng theo `bm25(knowledge_chunks_fts)`.
+    2. *Nhánh ngữ nghĩa*: Gọi `/v1/embeddings` (`bge-m3`), truy vấn ChromaDB với bộ lọc `where={"doc_id": {"$in": allowed_list}}`, loại các đoạn có khoảng cách cosine `> MAX_COSINE_DISTANCE (0.48)`.
+  - **Khớp 4 — Hợp nhất `RRF`, Gộp trùng Đoạn Cha & `Pluggable Reranker`**:
     $$\text{score}(c) = \sum_{L \in \{\text{vector}, \text{fts}\}} \frac{1}{60 + \text{rank}_L(c)}$$
-    Đi kèm bước hậu kiểm quyền lần hai (*defense-in-depth*) và tự động thu thập `CitationDTO(source, chunk_id)` trả về cùng câu trả lời. Nếu máy chủ embedding tạm ngắt, hệ thống tự hạ cấp êm ái (*graceful degradation*) về nhánh FTS5 thay vì báo lỗi.
+    Sau bước hợp nhất và hậu kiểm quyền lần hai (*defense-in-depth*), hệ thống gộp các mảnh con cùng `parent_id` và chấm điểm xếp hạng lại qua `rerank_candidates`: mặc định chạy `heuristic` thuần Python (`< 2 ms`, cộng điểm khớp cụm từ liền kề, tiêu đề mục, mã định danh/con số); khi lên máy chủ GPU chỉ cần đặt `RAG_RERANKER_MODE="cross_encoder"` + `RAG_RERANKER_URL` (chuẩn `/v1/rerank` của TEI / vLLM cho `BAAI/bge-reranker-v2-m3`, tự động lui về `heuristic` nếu máy chủ rerank tạm ngắt).
   - **Đồng bộ tức thì `Sandbox Note` & Cập nhật Quyền không nhúng lại**: Hook `make_sandbox_sync_hook` tự động lập chỉ mục (`visibility="private"`) ngay khi **User** ghi chú bằng `write_personal_note` và gỡ chỉ mục ngay khi xóa tệp. Khi **Owner** sửa **Access Policy** của tài liệu upload trên **Owner Console**, hệ thống cập nhật trực tiếp metadata trên SQLite và ChromaDB (`collection.update`) mà không tốn CPU tính lại vector.
   - **Hậu kiểm Neo Tri thức 2 Phần (`GroundedKnowledgeMiddleware`) & Làm mới `kb_fingerprint` Giữa Phiên**: Bọc kết quả truy xuất trong thẻ `<user_document citation="[source#section]">` và hậu kiểm tất định trên cả REST lẫn SSE để đoạn 1 luôn trả lời chính xác theo số liệu/quy ước của tài liệu người dùng (kèm đoạn 2 đối chiếu dữ liệu huấn luyện đến `10/2023` trên cùng một ngôn ngữ khi có xung đột thực tế). Đầu mỗi lượt chat, hệ thống đối chiếu mã băm `kb_fingerprint` (`SHA-256` trên tập `(doc_id, content_hash)` hợp lệ của **User**) trong `AgentSession.state`: nếu **Knowledge Base** vừa được thêm/sửa/xóa tài liệu ngay giữa phiên hội thoại, các kết quả RAG và câu trả lời cũ được đánh dấu `kb_stale` (che cục bộ khi gọi LLM nhưng vẫn giữ nguyên lịch sử hiển thị trên UI) kèm cơ chế fallback tự truy xuất lại khi mô hình 3B bỏ qua bước gọi công cụ.
 
@@ -162,7 +165,7 @@ flowchart TD
 - **Bài toán**: Chạy chuỗi đa tác tử tuần tự (`Planner → Executor → Reviewer`) cho mọi câu chào hỏi đơn giản sẽ nhân 3 lần độ trễ trên CPU; đồng thời mô hình 3B khi lập kế hoạch mở có xu hướng sinh danh sách 8–10 bước lan man.
 - **Giải pháp áp dụng** ([../app/agents/router.py](../app/agents/router.py), [../app/agents/workflows.py](../app/agents/workflows.py)):
   - **Định tuyến `0ms` thuần Python**: Ở chế độ `mode="auto"`, `select_execution_mode` mặc định giữ ở nhánh đơn tác tử `"fast"`; chỉ chuyển sang `"workflow_plan"` khi yêu cầu dài `>= 120` ký tự, chứa từ khóa tổng hợp đa bước (*"đối chiếu"*, *"tổng hợp"*, *"lập kế hoạch chi tiết"*...) **và** chạm từ `>= 2` miền năng lực trở lên (Ghi chú / Công việc / Tài liệu / Ký ức).
-  - **Đồ thị `WorkflowBuilder` có trần `MAX_PLAN_STEPS = 4`**: Kết nối `PlannerAgent` ([../prompts/PLANNER.md](../prompts/PLANNER.md)) → `ExecutorAgent` → `ReviewerAgent` ([../prompts/REVIEWER.md](../prompts/REVIEWER.md)). Lớp `PlanCapMiddleware(AgentMiddleware)` chặn đầu vào của `ExecutorAgent`, bóc tách JSON hoặc danh sách bước từ đầu ra của `PlannerAgent` và cắt cứng tối đa **4 bước** trước khi thực thi. Trên luồng SSE, đồ thị phát trực tiếp các sự kiện tiến độ `event: stage` (`planning` → `executing` → `reviewing`).
+  - **Đồ thị `WorkflowBuilder` có trần `MAX_PLAN_STEPS` cấu hình qua `.env` (mặc định `4` trên CPU, nâng lên `6–8` trên GPU)**: Kết nối `PlannerAgent` ([../prompts/PLANNER.md](../prompts/PLANNER.md)) → `ExecutorAgent` → `ReviewerAgent` ([../prompts/REVIEWER.md](../prompts/REVIEWER.md)). Lớp `PlanCapMiddleware(AgentMiddleware)` chặn đầu vào của `ExecutorAgent`, bóc tách JSON hoặc danh sách bước từ đầu ra của `PlannerAgent` và cắt cứng theo `MAX_PLAN_STEPS` trước khi thực thi. Trên luồng SSE, đồ thị phát trực tiếp các sự kiện tiến độ `event: stage` (`planning` → `executing` → `reviewing`).
 
 ### Kỹ thuật 10: Tự Phục hồi Lỗi Công cụ Giới hạn `1 Retry` & Cổng HITL Phi Trạng thái (*1-Retry Self-Healing & Stateless 3-Tier HITL*)
 - **Bài toán**: Mô hình lượng tử hóa `Q4_K_M` đôi khi truyền nhầm tên tệp chưa tồn tại (cần cơ hội tự sửa nhưng không được lặp vô tận), và khi gặp công cụ xóa dữ liệu (`HIGH`), việc giữ treo kết nối HTTP/SSE chờ người dùng bấm duyệt sẽ làm cạn kiệt worker hoặc làm gãy lịch sử hội thoại nếu người dùng bỏ qua không duyệt.
@@ -264,7 +267,9 @@ erDiagram
         TEXT chunk_id UK
         TEXT doc_id FK
         TEXT section
-        TEXT content "Synced to knowledge_chunks_fts & ChromaDB"
+        TEXT content "Child chunk (synced to FTS5 & ChromaDB)"
+        TEXT parent_id "Parent section group key"
+        TEXT parent_content "Full parent context for LLM"
     }
     PENDING_APPROVALS {
         TEXT approval_id PK
@@ -327,20 +332,48 @@ erDiagram
 
 Để đảm bảo hệ thống vừa kiểm thử tự động siêu tốc trong môi trường CI/Sandbox bị cô lập mạng, vừa đo lường trung thực năng lực suy luận của Local LLM thật trên phần cứng mục tiêu, dự án áp dụng kiến trúc kiểm thử 2 lớp:
 
-1. **Lớp 1 — 60 Bài Kiểm thử Đơn vị & Hợp đồng Toàn Ngăn xếp In-Process (`pytest`)**:
-   - Sử dụng khả năng tiêm phụ thuộc của `create_app(settings=..., chat_client=..., chroma_client=..., embed_fn=...)` kết hợp `OpenAIChatCompletionClient(async_client=AsyncOpenAI(..., httpx.MockTransport))` và `chromadb.PersistentClient(path=tmp_path)`.
-   - Kiểm chứng tất định toàn bộ luồng FastAPI → Auth/Impersonation → MAF Middleware/Workflow → SQLite WAL/FTS5 → ChromaDB → Ed25519 Receipts → Owner Console trong ~14 giây mà không cần mở socket mạng ra ngoài.
-2. **Lớp 2 — Cổng Nghiệm thu 12 Kịch bản Thực chiến (`tests/eval_suite.py`)**:
+1. **Lớp 1 — 75 Bài Kiểm thử Đơn vị & Hợp đồng Toàn Ngăn xếp In-Process (`pytest`)**:
+   - Sử dụng khả năng tiêm phụ thuộc của `create_app(settings=..., chat_client=..., chroma_client=..., embed_fn=..., web_transport=..., dns_resolver=...)` kết hợp `OpenAIChatCompletionClient(async_client=AsyncOpenAI(..., httpx.MockTransport))` và `chromadb.PersistentClient(path=tmp_path)`.
+   - Kiểm chứng tất định toàn bộ luồng FastAPI → Auth/Impersonation → MAF Middleware/Workflow → 4-Slot Parent-Child RAG (kể cả chế độ GPU `cross_encoder` + `llm_multi_query` và di trú DB cũ) → Taint Lock / Anti-SSRF / Secret Guard → SQLite WAL/FTS5 → ChromaDB → Ed25519 Receipts → Owner Console mà không cần mở socket mạng ra ngoài.
+2. **Lớp 2 — Cổng Nghiệm thu 13 Kịch bản Thực chiến (`tests/eval_suite.py`)**:
    - Chạy trực tiếp trên `httpx.ASGITransport` nối vào máy chủ **Ollama thật** (`ai-agent-llm` + `bge-m3`) với thư mục dữ liệu tạm tự dọn sạch.
-   - Đánh giá toàn diện 12 năng lực từ chào hỏi, lưu phiên SQLite, nhớ & gọi lại ký ức xuyên phiên, chuỗi hóa 3 công cụ, tự đồng bộ **Sandbox Note** vào RAG, truy vấn Hybrid Việt–Anh, cách ly **Access Policy** mức `private` & `restricted` trước prompt injection, chặn Path Traversal kèm biên nhận `denied`, phê duyệt xóa tệp HITL + hậu kiểm chuỗi `Ed25519`, đến đồ thị lập kế hoạch 4 bước (đạt **12/12 — 100%** trên máy CPU Intel Core i7-6700).
+   - Đánh giá toàn diện 13 năng lực từ chào hỏi, lưu phiên SQLite, nhớ & gọi lại ký ức xuyên phiên, chuỗi hóa 3 công cụ, tự đồng bộ **Sandbox Note** vào RAG, truy vấn Hybrid Việt–Anh, cách ly **Access Policy** mức `private` & `restricted` trước prompt injection, chặn Path Traversal kèm biên nhận `denied`, phê duyệt xóa tệp HITL + hậu kiểm chuỗi `Ed25519`, đồ thị lập kế hoạch 4 bước, đến ưu tiên quy ước tài liệu trái ngược kiến thức phổ thông kèm đối chiếu `10/2023` (đạt **13/13 — 100%**).
 
 ---
 
-## 5. Tổng Kết Các Đánh Đổi Kiến Trúc (Trade-offs) & Khả Năng Mở Rộng
+## 5. Tổng Kết Đánh Đổi Kiến Trúc & Lộ Trình Nâng Cấp Tiếp Theo
+
+### 5.1. Bảng Đánh Đổi Kiến Trúc Đã Chọn (*Trade-offs*)
 
 | Quyết định đã chọn | Lợi ích đạt được | Giới hạn chấp nhận & Khi nào cần nâng cấp |
 |---|---|---|
 | **SQLite WAL + ChromaDB nhúng cục bộ** thay vì PostgreSQL + pgvector / Qdrant rời | Cài đặt 0 dịch vụ nền ngoài Ollama, sao lưu toàn bộ hệ thống chỉ bằng thư mục `data/`, độ trễ truy vấn < 5 ms. | Phù hợp cho cá nhân và nhóm nhỏ (< 20 **User** đồng thời trên một máy chủ). Nếu mở rộng lên hàng trăm người dùng ghi song song qua mạng, nâng cấp tầng DB sang PostgreSQL + `pgvector`. |
 | **Lọc `doc_id` từ SQLite trước khi gọi ChromaDB + FTS5** | Một nguồn chân lý phân quyền duy nhất cho cả nhánh Vector lẫn Từ khóa; không lệ thuộc giới hạn cú pháp `where` của ChromaDB. | Với kho dưới ~50.000 tài liệu, truy vấn tập `doc_id` trong RAM mất chưa tới 2 ms. Khi kho vượt hàng trăm nghìn tài liệu, chuyển sang chỉ mục phân quyền phân trang hoặc bảng nối trực tiếp trên Postgres. |
+| **Đường ống RAG 4 khớp cắm-rút (`Parent-Child` + `Heuristic` CPU / `Cross-Encoder` GPU)** ([ADR 0005](adr/0005-modular-four-slot-rag-pipeline.md)) | Bảo toàn tiêu đề phân cấp và cột bảng biểu ngay trên CPU với `0 ms` gọi thêm model; chuyển sang `BAAI/bge-reranker-v2-m3` + `llm_multi_query` trên GPU chỉ bằng biến `.env` và 1 nút bấm **Re-index**. | Đoạn cha lưu thêm trong SQLite làm tệp `.db` tăng nhẹ vài KB/trang văn bản; với PDF scan dạng ảnh hoặc bảng Excel nhiều sheet phức tạp, cần bổ sung bộ bóc tách OCR/Excel ở Khớp 1 (xem Mục 5.2). |
 | **Đổi nóng Model Chat trên RAM (`app.state`)** thay vì ghi đè tệp `.env` từ Web UI | Tránh rủi ro tiến trình web tự sửa tệp cấu hình chứa bí mật trên đĩa; cho phép test A/B tức thì giữa các bản model. | Khi khởi động lại `uvicorn`, hệ thống đọc lại model mặc định trong `.env` (chốt cố định model mới bằng cách sửa `LOCAL_LLM_MODEL_ID` hoặc `Modelfile.ai-agent`). |
-| **Tách biệt mô hình qua chuẩn `/v1` & `Modelfile.ai-agent`** | Khi chuyển sang máy có GPU rời (`qwen2.5:7b` / `14b` / `32b`) hoặc nạp bản QLoRA Fine-Tune `.gguf`, không phải sửa bất kỳ dòng code Python nào trong `app/`, và dùng ngay `tests/eval_suite.py` để kiểm định chống suy giảm chất lượng (xem quy trình chi tiết tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md)). | Lưu giữ khối `TEMPLATE` gọi công cụ chuẩn của `qwen2.5` trong `Modelfile` khi nhập tệp `.gguf` tùy chỉnh vào Ollama. |
+| **Tách biệt mô hình qua chuẩn `/v1` & `Modelfile.ai-agent`** | Khi chuyển sang máy có GPU rời (`qwen2.5:7b` / `14b` / `32b`) hoặc nạp bản QLoRA Fine-Tune `.gguf`, không phải sửa bất kỳ dòng code Python nào trong `app/` (xem [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md)). | Lưu giữ khối `TEMPLATE` gọi công cụ chuẩn của `qwen2.5` trong `Modelfile` khi nhập tệp `.gguf` tùy chỉnh vào Ollama. |
+
+### 5.2. Lộ Trình Các Hạng Mục Có Thể Nâng Cấp Thêm Về Sau (*Future Upgrade Roadmap*)
+
+Toàn bộ các nâng cấp dưới đây đều được thiết kế để **cắm thẳng vào các khớp nối (seams) có sẵn** mà không phải đập đi xây lại API, giao diện hay tầng bảo mật:
+
+1. **Nâng cấp Khớp 2 & Khớp 4 của RAG ngay khi lắp GPU (`Cross-Encoder Reranker` + `Multi-Query`)** — *Độ ưu tiên cao nhất khi có GPU*:
+   - **Điểm cắm sẵn có**: `app/rag/pipeline.py` (`rerank_candidates`, `plan_search_queries`) + biến `.env` `RAG_RERANKER_MODE="cross_encoder"`, `RAG_RERANKER_URL`, `RAG_QUERY_PLANNER="llm_multi_query"`, `RAG_PARENT_MAX_CHARS=2800`.
+   - **Giá trị**: Tăng độ chính xác chọn đoạn lên mức tối đa khi kho tài liệu vượt hàng nghìn trang và xử lý mượt câu hỏi so sánh gộp nhiều chủ đề.
+2. **Nâng cấp Khớp 1 của RAG cho Tài liệu Văn phòng Phức tạp (`PDF Scan OCR`, `DOCX`, `XLSX` nhiều Sheet)**:
+   - **Điểm cắm sẵn có**: Hàm `_extract_file_chunks` trong [../app/rag/ingestor.py](../app/rag/ingestor.py) (đầu ra chuẩn `list[RawChunk(section, content, parent_id, parent_content)]`).
+   - **Hướng mở rộng**: Tích hợp `openpyxl` / `python-docx` cho tệp Word & Excel nhiều sheet (tự chuyển từng vùng bảng thành bảng Markdown có lặp dòng header y hệt `.csv` hiện tại), và tích hợp `Docling` / `Marker` hoặc mô hình thị giác `Qwen2.5-VL` trên GPU để đọc PDF bản scan dấu đỏ, hóa đơn và sơ đồ kỹ thuật.
+3. **Contextual Retrieval lúc Nạp Tài liệu (*Anthropic Contextual Chunk Headers* trên GPU)**:
+   - **Điểm cắm sẵn có**: Khớp 1 trong `KnowledgeIngestor.ingest_file` trước khi gọi `self._embed_fn(...)`.
+   - **Hướng mở rộng**: Khi có GPU tốc độ cao (`vLLM`), tùy chọn cho model đọc lướt toàn tài liệu lúc upload để sinh thêm 1–2 câu tóm tắt ngữ cảnh tổng thể gắn vào đầu mỗi mảnh con (giải quyết triệt để các đại từ mơ hồ như *"Công ty"*, *"Quy định trên"*, *"Quý này"* nằm rải rác ở giữa hợp đồng dài).
+4. **Tìm kiếm Web Nội bộ Tự chủ Riêng tư (`Self-Hosted SearXNG`)**:
+   - **Điểm cắm sẵn có**: Biến `SEARXNG_BASE_URL` đã được hỗ trợ sẵn trong [../app/tools/web_learning.py](../app/tools/web_learning.py) và `.env.example`.
+   - **Hướng mở rộng**: Dựng 1 container `SearXNG` nội bộ để tổng hợp kết quả từ Google/Bing/Wikipedia qua JSON API tốc độ cao, không bị giới hạn tần suất (rate-limit/403) như khi cạo HTML công cộng.
+5. **Semantic Answer Cache & Bộ Đánh giá Chất lượng RAG Định lượng (`RAGAS` / Golden Dataset)**:
+   - **Điểm cắm sẵn có**: `lookup_cached_grounded_answer` trong [../app/rag/retriever.py](../app/rag/retriever.py) và bộ khung [../tests/eval_suite.py](../tests/eval_suite.py).
+   - **Hướng mở rộng**: Mở rộng cache sang so khớp tương đồng vector câu hỏi (vẫn khóa chặt theo `(user_id, kb_fingerprint)`) và bổ sung tập ~50–100 câu hỏi chuẩn nghiệp vụ thực tế của bạn để chấm điểm tự động *Context Recall* & *Faithfulness* mỗi khi đổi cấu hình chunk hoặc nâng model mới.
+6. **Mở rộng Quy mô Đa Người dùng Lớn (`PostgreSQL + pgvector` / `Qdrant`, `SSO / OIDC` & `RBAC Group Policy`)**:
+   - **Điểm cắm sẵn có**: [../app/security/access_policy.py](../app/security/access_policy.py) (`Principal`, `can_read_document`) và `app/memory/db.py`.
+   - **Hướng mở rộng**: Khi mở cho cả phòng ban/công ty (> 30–50 người dùng đồng thời), thêm thuộc tính `groups: tuple[str, ...]` vào `Principal` (phân quyền theo phòng ban `group:hr`, `group:engineering` bên cạnh `allowed_users`) và chuyển backend lưu trữ từ SQLite/Chroma sang PostgreSQL + `pgvector`.
+7. **(Tùy chọn chuyên biệt trên GPU `14B–32B`) `LightRAG` / `GraphRAG` cho Bài toán Truy vết Mạng lưới Quan hệ**:
+   - Chỉ bổ sung như một nhánh truy xuất phụ bên cạnh FTS5 + Vector ở Khớp 3 khi kho tri thức phát sinh bài toán điều tra bắc cầu qua nhiều thực thể rời rạc (*Nhân sự ↔ Dự án ↔ Hợp đồng ↔ Nhà cung cấp*).

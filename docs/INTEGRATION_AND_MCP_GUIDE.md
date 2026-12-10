@@ -2,7 +2,7 @@
 
 > **Mục đích tài liệu**: Hướng dẫn thực hành từ đầu đến cuối cách khởi tạo và quản lý khóa truy cập (**Bearer Token**), cách tích hợp **Assistant** vào các ứng dụng bên ngoài (Web App, Mobile, Bot Telegram/Zalo/Slack, Backend nội bộ) qua REST & `Server-Sent Events (SSE)`, và cách xây dựng cầu nối **MCP (*Model Context Protocol*)** theo cả hai chiều giao tiếp.
 >
-> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và hướng dẫn nâng cấp máy chủ GPU tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Learned Knowledge**, **Web Source**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi & lộ trình nâng cấp tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và hướng dẫn nâng cấp máy chủ GPU tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md).
 
 ---
 
@@ -29,7 +29,7 @@ flowchart LR
 
     subgraph Core["ai_agent Backend (:8000)"]
         Auth["Tầng Xác thực SHA-256 Token & Access Policy"]
-        AssistantCore["PersonalAssistant + 3-Tier Memory + Hybrid RAG + HITL"]
+        AssistantCore["PersonalAssistant + 3-Tier Memory + 4-Slot Parent-Child RAG + Taint-Locked Web + HITL"]
         MCPClient["Owner-Only MCP Bridge (app/tools/mcp_bridge.py)"]
     end
 
@@ -56,7 +56,7 @@ Hệ thống không bao giờ nhận `user_id` từ JSON body; quyền hạn c�
 | **Đối tượng cấp** | Web/App phục vụ nhân viên, khách hàng, từng phòng ban hoặc Bot nhóm chat. | **Owner Console** (`/ui/`), script nạp tài liệu tự động hoặc công cụ cá nhân của chính chủ hệ thống. |
 | **Phạm vi đọc `Knowledge Base`** | Chỉ tìm thấy tài liệu `public`, tài liệu `restricted` có tên `user_id` đó trong `allowed_users`, và **Sandbox Note** của chính mình. | Đọc được tài liệu của `owner`, tài liệu `public` và các tài liệu được chia sẻ, cộng toàn quyền chỉnh sửa **Access Policy**. |
 | **Không gian `Session`, `Memory`, `Task`, `Sandbox`** | Cô lập hoàn toàn trong ngăn riêng của `user_id` đó (`data/workspace_sandbox/{user_id}/`). | Ngăn riêng của `owner` + quyền xem/quản trị xuyên người dùng qua `/api/v1/owner/*`. |
-| **Nạp tài liệu (`/knowledge/upload`, `/ingest`)** | Bị chặn cứng (`403 Forbidden`). | Cho phép toàn quyền. |
+| **Nạp & Re-index tài liệu (`/knowledge/upload`, `/ingest`, `/owner/knowledge/reindex`)** | Bị chặn cứng (`403 Forbidden`). | Cho phép toàn quyền (kể cả Re-index `Parent-Child` 1 chạm và cấu hình `GET/PUT /api/v1/owner/web-policy`). |
 | **Gọi công cụ MCP kết nối hệ thống ngoài** | Hoàn toàn vô hình và bị chặn cứng (`403` / `denied`). | Được phép gọi (qua cổng phê duyệt **Approval Request** mức `HIGH`). |
 | **Giả lập người dùng khác (`X-Act-As-User`)** | Bị chặn `403 Forbidden` và ghi biên nhận vi phạm `Receipt` (`outcome="denied"`). | Cho phép giả lập bất kỳ **User** nào để kiểm thử phân quyền. |
 
@@ -428,7 +428,7 @@ if __name__ == "__main__":
 | Mã HTTP / Hiện tượng | Ý nghĩa & Nguyên nhân | Cách xử lý phía ứng dụng gọi |
 |---|---|---|
 | **`200 OK`** | Lượt chat hoặc truy vấn hoàn tất bình thường. | Đọc `reply`, `citations`, `tool_calls`, `session_id`. |
-| **`202 Accepted`** (`status: "pending_approval"`) | **Assistant** chạm công cụ mức `HIGH` (xóa tệp **Sandbox** hoặc gọi công cụ MCP) và đã tạm dừng an toàn. | Hiển thị hộp thoại xác nhận cho người dùng, sau đó gọi `POST /api/v1/approvals/{approval_id}/decide` (trong vòng 15 phút) hoặc gửi tin nhắn mới để tự động hủy thao tác đó. |
+| **`202 Accepted`** (`status: "pending_approval"`) | **Assistant** chạm công cụ mức `HIGH` (xóa tệp **Sandbox**, gọi công cụ MCP, lưu **Learned Knowledge** mức `public`/`restricted`, hoặc bị **Taint Lock** nâng cấp độ rủi ro giữa dữ liệu mật và **Web Source**) và đã tạm dừng an toàn. | Hiển thị hộp thoại xác nhận cho người dùng, sau đó gọi `POST /api/v1/approvals/{approval_id}/decide` (trong vòng 15 phút) hoặc gửi tin nhắn mới để tự động hủy thao tác đó. |
 | **`401 Unauthorized`** | Thiếu header `Authorization: Bearer <token>`, sai Key, hoặc `User` đó đã bị bấm **Khóa** trên **Owner Console**. | Kiểm tra lại chuỗi Key `ag_...` hoặc cấp lại Key mới trong tab **Users & Access Keys**. |
 | **`403 Forbidden`** | Dùng Key của `User` thường nhưng gọi vào endpoint dành riêng cho `Owner` (`/upload`, `/ingest`, `/owner/*`, `X-Act-As-User`), hoặc đường dẫn tệp vượt ra ngoài vùng cho phép. | Đổi sang endpoint đúng phạm vi của `User`, hoặc dùng Key của `Owner` cho tác vụ quản trị. |
 | **`409 Conflict`** | Bấm phê duyệt một **Approval Request** đã hết hạn (> 15 phút), đã duyệt trước đó, hoặc đã tự động hủy do có lượt chat mới xen vào. | Thực hiện lại yêu cầu trong một lượt chat mới nếu vẫn muốn chạy thao tác đó. |

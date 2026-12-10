@@ -4,6 +4,7 @@ import hashlib
 import json
 import logging
 import re
+import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
@@ -29,8 +30,9 @@ from app.core.config import Settings
 from app.memory.db import connect_db, run_db
 from app.memory.memory_store import build_safe_fts_query
 from app.rag.ingestor import SUPPORTED_INGEST_SUFFIXES, KnowledgeIngestor
+from app.rag.pipeline import RankedCandidate, plan_search_queries, rerank_candidates
 from app.security.access_policy import Principal, list_authorized_doc_ids
-from app.tools.notes_files import NoteChangedHook, truncate_tool_output
+from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, NoteChangedHook, truncate_tool_output
 from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web_policy
 
 logger = logging.getLogger(__name__)
@@ -39,7 +41,12 @@ MAX_COSINE_DISTANCE = 0.48
 RRF_K = 60
 
 
-def format_knowledge_tool_result(hits: list[SearchHit], *, internal_only: bool = False) -> str:
+def format_knowledge_tool_result(
+    hits: list[SearchHit],
+    *,
+    internal_only: bool = False,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> str:
     cite_tags = ", ".join(dict.fromkeys(f"[{h.citation_id}]" for h in hits))
     if internal_only:
         footer = (
@@ -59,7 +66,7 @@ def format_knowledge_tool_result(hits: list[SearchHit], *, internal_only: bool =
         f'<user_document citation="[{h.citation_id}]">\n{h.content}\n</user_document>'
         for h in hits
     )
-    doc_budget = max(200, 1500 - len(footer))
+    doc_budget = max(200, max_output_chars - len(footer))
     trimmed_docs = truncate_tool_output(docs_xml, limit=doc_budget)
     return f"{trimmed_docs}{footer}"
 
@@ -320,6 +327,10 @@ def lookup_cached_grounded_answer(
         return None
     _GROUNDED_ANSWER_CACHE.move_to_end(cache_key)
     return reply_txt, list(cits)
+
+
+def clear_grounded_answer_cache() -> None:
+    _GROUNDED_ANSWER_CACHE.clear()
 
 
 def store_cached_grounded_answer(
@@ -1361,11 +1372,82 @@ class SearchHit:
 
 
 class KnowledgeRetriever:
-    """Hybrid Multilingual Vector (ChromaDB) + Keyword (SQLite FTS5) retriever with Pre-LLM ACL."""
+    """4-Slot Pluggable RAG Pipeline (Chunker -> QueryPlanner -> Pre-LLM Hybrid Retriever -> Reranker)."""
 
-    def __init__(self, ingestor: KnowledgeIngestor) -> None:
+    def __init__(self, ingestor: KnowledgeIngestor, *, chat_client: Any = None) -> None:
         self.ingestor = ingestor
         self.db_path = ingestor.db_path
+        self.settings = ingestor.settings
+        self.chat_client = chat_client
+
+    async def _finalize_hits(
+        self,
+        query_text: str,
+        raw_ranked: Sequence[tuple[str, str, str, str, float]],
+        allowed_map: dict[str, str],
+        safe_k: int,
+    ) -> list[SearchHit]:
+        if not raw_ranked:
+            return []
+        cids = [item[0] for item in raw_ranked]
+
+        def _load_parents() -> dict[str, tuple[str, str]]:
+            placeholders = ",".join("?" for _ in cids)
+            try:
+                with connect_db(self.db_path) as conn:
+                    rows = conn.execute(
+                        f"SELECT chunk_id, parent_id, parent_content FROM knowledge_chunks "  # noqa: S608
+                        f"WHERE chunk_id IN ({placeholders})",
+                        tuple(cids),
+                    ).fetchall()
+                    return {
+                        str(r["chunk_id"]): (
+                            str(r["parent_id"] or ""),
+                            str(r["parent_content"] or ""),
+                        )
+                        for r in rows
+                    }
+            except sqlite3.OperationalError:
+                return {}
+
+        parent_lookup = await run_db(_load_parents)
+        candidates = [
+            RankedCandidate(
+                chunk_id=cid,
+                doc_id=doc_id,
+                source=allowed_map[doc_id],
+                section=section,
+                child_content=child_txt,
+                parent_id=parent_lookup.get(cid, ("", ""))[0],
+                parent_content=parent_lookup.get(cid, ("", ""))[1],
+                base_score=base_score,
+            )
+            for cid, doc_id, section, child_txt, base_score in raw_ranked
+            if doc_id in allowed_map
+        ]
+        reranked = await rerank_candidates(
+            query_text,
+            candidates,
+            top_k=safe_k,
+            mode=self.settings.rag_reranker_mode,
+            reranker_url=self.settings.rag_reranker_url,
+            reranker_model=self.settings.rag_reranker_model,
+            extract_topics_fn=extract_topic_tokens,
+            extract_nums_fn=extract_numeric_tokens,
+            stopwords=_TOPIC_STOPWORDS,
+            transport=self.settings._rerank_transport,
+        )
+        return [
+            SearchHit(
+                chunk_id=cand.chunk_id,
+                doc_id=cand.doc_id,
+                source=cand.source,
+                section=cand.section,
+                content=cand.resolved_content,
+                score=final_score,
+            )
+            for cand, final_score in reranked
+        ]
 
     async def search(
         self,
@@ -1374,6 +1456,7 @@ class KnowledgeRetriever:
         top_k: int = 4,
         *,
         skip_vector_on_empty_fts: bool = False,
+        chat_client: Any = None,
     ) -> list[SearchHit]:
         clean_query = query.strip()
         if not clean_query:
@@ -1397,34 +1480,49 @@ class KnowledgeRetriever:
         if not allowed_map:
             return []
 
+        # Slot 2: QueryPlanner ('direct' 0ms on CPU; 'llm_multi_query' on GPU)
+        planned_queries = await plan_search_queries(
+            clean_query,
+            mode=self.settings.rag_query_planner,
+            chat_client=chat_client or self.chat_client,
+        )
+        if not planned_queries:
+            return []
+
         allowed_list = sorted(allowed_map.keys())
-        candidate_limit = safe_k * 3
+        candidate_limit = max(safe_k * 4, 12)
 
-        # Branch 1: SQLite FTS5 exact/prefix keyword match restricted to allowed_docs
-        fts_expr = build_safe_fts_query(clean_query)
+        # Slot 3a: SQLite FTS5 exact/prefix keyword match restricted to allowed_docs
+        fts_exprs = [expr for q in planned_queries if (expr := build_safe_fts_query(q))]
 
-        def _fts_search() -> list[tuple[str, str, str, str]]:
-            if not fts_expr:
+        def _fts_search() -> list[list[tuple[str, str, str, str]]]:
+            if not fts_exprs:
                 return []
             placeholders = ",".join("?" for _ in allowed_list)
+            grouped: list[list[tuple[str, str, str, str]]] = []
             with connect_db(self.db_path) as conn:
-                rows = conn.execute(
-                    f"""
-                    SELECT c.chunk_id, c.doc_id, c.section, c.content
-                    FROM knowledge_chunks_fts AS f
-                    JOIN knowledge_chunks AS c ON c.id = f.rowid
-                    WHERE c.doc_id IN ({placeholders}) AND knowledge_chunks_fts MATCH ?
-                    ORDER BY bm25(knowledge_chunks_fts)
-                    LIMIT ?
-                    """,  # noqa: S608
-                    (*allowed_list, fts_expr, candidate_limit),
-                ).fetchall()
-                return [
-                    (str(r["chunk_id"]), str(r["doc_id"]), str(r["section"]), str(r["content"]))
-                    for r in rows
-                ]
+                for expr in fts_exprs:
+                    rows = conn.execute(
+                        f"""
+                        SELECT c.chunk_id, c.doc_id, c.section, c.content
+                        FROM knowledge_chunks_fts AS f
+                        JOIN knowledge_chunks AS c ON c.id = f.rowid
+                        WHERE c.doc_id IN ({placeholders}) AND knowledge_chunks_fts MATCH ?
+                        ORDER BY bm25(knowledge_chunks_fts)
+                        LIMIT ?
+                        """,  # noqa: S608
+                        (*allowed_list, expr, candidate_limit),
+                    ).fetchall()
+                    grouped.append(
+                        [
+                            (str(r["chunk_id"]), str(r["doc_id"]), str(r["section"]), str(r["content"]))
+                            for r in rows
+                        ]
+                    )
+            return grouped
 
-        fts_hits = await run_db(_fts_search)
+        fts_lists = await run_db(_fts_search)
+        primary_fts = fts_lists[0] if fts_lists else []
         q_topics = extract_topic_tokens(clean_query)
         q_nums = extract_numeric_tokens(clean_query)
 
@@ -1441,54 +1539,45 @@ class KnowledgeRetriever:
             )
             return len(matched_topics), has_strong_code
 
-        # Fast-Path: when SQLite FTS5 already found strong lexical/entity matches (< 1 ms),
-        # filter out weaker noise hits and skip calling bge-m3 over HTTP (zero Ollama model swap!).
-        if fts_hits:
+        # Fast-Path 1: when single-query SQLite FTS5 already found strong lexical/entity matches (< 1 ms),
+        # filter out weaker noise hits, skip calling bge-m3 over HTTP, and pass straight to Parent-Child + Reranker!
+        if len(planned_queries) == 1 and primary_fts:
             scored_fts = [
                 (item, *_hit_overlap(item[1], item[2], item[3]))
-                for item in fts_hits
+                for item in primary_fts
             ]
             max_ov = max((ov for _, ov, _ in scored_fts), default=0)
             any_strong_code = any(sc for _, _, sc in scored_fts)
+            filtered_fts = primary_fts
             if max_ov >= 2:
                 min_keep = max(2, (max_ov + 1) // 2)
-                fts_hits = [item for item, ov, sc in scored_fts if ov >= min_keep or sc]
+                filtered_fts = [item for item, ov, sc in scored_fts if ov >= min_keep or sc]
             elif max_ov == 1:
-                fts_hits = [item for item, ov, sc in scored_fts if ov >= 1 or sc]
+                filtered_fts = [item for item, ov, sc in scored_fts if ov >= 1 or sc]
 
             if max_ov >= 2 or any_strong_code or (max_ov == 1 and len(q_topics) <= 2):
-                return [
-                    SearchHit(
-                        chunk_id=cid,
-                        doc_id=doc_id,
-                        source=allowed_map[doc_id],
-                        section=section,
-                        content=content,
-                        score=round(1.0 / (RRF_K + rank), 6),
-                    )
-                    for rank, (cid, doc_id, section, content) in enumerate(
-                        fts_hits[:safe_k], start=1
-                    )
+                raw_fast = [
+                    (cid, doc_id, section, content, 1.0 / (RRF_K + rank))
+                    for rank, (cid, doc_id, section, content) in enumerate(filtered_fts, start=1)
                     if doc_id in allowed_map
                 ]
+                return await self._finalize_hits(clean_query, raw_fast, allowed_map, safe_k)
 
         # Fast-Path 2: external real-time queries (e.g. 'What is the weather today?') with 0 FTS5
         # matches skip bge-m3 vector HTTP call when web search is enabled to avoid evicting ai-agent-llm from RAM.
-        if not fts_hits and skip_vector_on_empty_fts:
+        if not any(fts_lists) and skip_vector_on_empty_fts:
             return []
 
-        # Branch 2: ChromaDB cosine vector search (used for semantic/cross-lingual queries)
-        vector_hits: list[tuple[str, str, str, str]] = []
+        # Slot 3b: ChromaDB cosine vector search (batched across planned_queries)
+        vector_lists: list[list[tuple[str, str, str, str]]] = []
         try:
-            q_vecs = await self.ingestor._embed_fn([clean_query])
+            q_vecs = await self.ingestor._embed_fn(planned_queries)
         except httpx.HTTPError as exc:
             logger.warning("Embedding endpoint unavailable during search, using FTS5 only: %s", exc)
             q_vecs = []
 
         if q_vecs:
-            q_vec = q_vecs[0]
-
-            def _vector_search() -> list[tuple[str, str, str, str]]:
+            def _vector_search() -> list[list[tuple[str, str, str, str]]]:
                 collection = self.ingestor.get_collection()
                 total = collection.count()
                 if total == 0:
@@ -1499,33 +1588,36 @@ class KnowledgeRetriever:
                     else {"doc_id": {"$in": allowed_list}}
                 )
                 res = collection.query(
-                    query_embeddings=[q_vec],
+                    query_embeddings=q_vecs,
                     n_results=min(max(candidate_limit, 4), total),
                     where=where_filter,
                     include=["documents", "metadatas", "distances"],
                 )
-                ids = (res.get("ids") or [[]])[0]
-                docs = (res.get("documents") or [[]])[0]
-                metas = (res.get("metadatas") or [[]])[0]
-                dists = (res.get("distances") or [[]])[0]
-                out: list[tuple[str, str, str, str]] = []
-                for cid, content, meta, dist in zip(ids, docs, metas, dists, strict=False):
-                    if dist is not None and float(dist) > MAX_COSINE_DISTANCE:
-                        continue
-                    meta_dict = meta if isinstance(meta, dict) else {}
-                    doc_id = str(meta_dict.get("doc_id", ""))
-                    section = str(meta_dict.get("section", "section"))
-                    if doc_id in allowed_map and content:
-                        out.append((str(cid), doc_id, section, str(content)))
-                return out
+                all_ids = res.get("ids") or []
+                all_docs = res.get("documents") or []
+                all_metas = res.get("metadatas") or []
+                all_dists = res.get("distances") or []
+                grouped_vec: list[list[tuple[str, str, str, str]]] = []
+                for ids, docs, metas, dists in zip(all_ids, all_docs, all_metas, all_dists, strict=False):
+                    single_out: list[tuple[str, str, str, str]] = []
+                    for cid, content, meta, dist in zip(ids, docs, metas, dists, strict=False):
+                        if dist is not None and float(dist) > MAX_COSINE_DISTANCE:
+                            continue
+                        meta_dict = meta if isinstance(meta, dict) else {}
+                        doc_id = str(meta_dict.get("doc_id", ""))
+                        section = str(meta_dict.get("section", "section"))
+                        if doc_id in allowed_map and content:
+                            single_out.append((str(cid), doc_id, section, str(content)))
+                    grouped_vec.append(single_out)
+                return grouped_vec
 
-            vector_hits = await run_db(_vector_search)
+            vector_lists = await run_db(_vector_search)
 
-        # Reciprocal Rank Fusion + Defense-in-depth ACL verification
+        # Reciprocal Rank Fusion + Defense-in-depth ACL verification -> Slot 4 (Parent-Child Dedup + Reranker)
         scores: dict[str, float] = {}
         payloads: dict[str, tuple[str, str, str]] = {}
 
-        for ranked_list in (vector_hits, fts_hits):
+        for ranked_list in (*vector_lists, *fts_lists):
             for rank, (cid, doc_id, section, content) in enumerate(ranked_list, start=1):
                 if doc_id not in allowed_map:
                     continue
@@ -1549,18 +1641,11 @@ class KnowledgeRetriever:
                     for cid in ranked_ids
                     if _hit_overlap(*payloads[cid])[0] >= 1 or scores[cid] >= (top_score * 0.85)
                 ]
-        ranked_ids = ranked_ids[:safe_k]
-        return [
-            SearchHit(
-                chunk_id=cid,
-                doc_id=payloads[cid][0],
-                source=allowed_map[payloads[cid][0]],
-                section=payloads[cid][1],
-                content=payloads[cid][2],
-                score=round(scores[cid], 6),
-            )
-            for cid in ranked_ids
+        raw_rrf = [
+            (cid, payloads[cid][0], payloads[cid][1], payloads[cid][2], scores[cid])
+            for cid in ranked_ids[:candidate_limit]
         ]
+        return await self._finalize_hits(clean_query, raw_rrf, allowed_map, safe_k)
 
 
 def make_sandbox_sync_hook(ingestor: KnowledgeIngestor) -> NoteChangedHook:
@@ -1676,7 +1761,16 @@ def build_knowledge_tools(
 
         doc_pairs = [(f"[{h.citation_id}]", h.content) for h in hits]
         internal_doc = is_internal_document_context(f"{user_question_hint} {query}".strip(), doc_pairs)
-        return format_knowledge_tool_result(hits, internal_only=internal_doc)
+        out_cap = (
+            settings.max_tool_output_chars
+            if settings is not None
+            else MAX_TOOL_OUTPUT_CHARS
+        )
+        return format_knowledge_tool_result(
+            hits,
+            internal_only=internal_doc,
+            max_output_chars=out_cap,
+        )
 
     return [search_personal_knowledge]
 

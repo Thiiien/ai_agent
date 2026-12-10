@@ -43,6 +43,7 @@ from app.memory.db import connect_db, init_db, run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
+from app.rag.retriever import clear_grounded_answer_cache
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger, list_recent_receipts, verify_receipt_chain
 from app.security.risk_gate import ApprovalStore
@@ -146,6 +147,18 @@ async def owner_auth_login(
     }
 
 
+def _rag_pipeline_summary(settings: Settings) -> dict[str, Any]:
+    return {
+        "chunker": "parent_child_contextual",
+        "child_max_chars": settings.rag_child_max_chars,
+        "parent_max_chars": settings.rag_parent_max_chars,
+        "query_planner": settings.rag_query_planner,
+        "reranker_mode": settings.rag_reranker_mode,
+        "reranker_model": settings.rag_reranker_model,
+        "reranker_url_configured": bool(settings.rag_reranker_url.strip()),
+    }
+
+
 @router.get("/overview")
 async def owner_overview(
     _owner: Principal = Depends(require_owner),
@@ -203,6 +216,7 @@ async def owner_overview(
         "active_chat_model": settings.local_llm_model_id,
         "locked_embedding_model": settings.local_embedding_model_id,
         "web_policy": web_policy.to_dict(),
+        "rag_pipeline": _rag_pipeline_summary(settings),
         "soul_prompt": load_prompt_file("SOUL.md"),
     }
 
@@ -217,6 +231,7 @@ async def owner_models_status(
     return {
         **runtime,
         "web_policy": web_policy.to_dict(),
+        "rag_pipeline": _rag_pipeline_summary(settings),
         "soul_prompt": load_prompt_file("SOUL.md"),
     }
 
@@ -662,6 +677,34 @@ async def owner_list_knowledge_documents(
     ingestor: KnowledgeIngestor = Depends(get_knowledge_ingestor),
 ) -> list[dict[str, Any]]:
     return await ingestor.list_all_documents()
+
+
+@router.post("/knowledge/reindex")
+async def owner_reindex_knowledge_base(
+    owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+    ingestor: KnowledgeIngestor = Depends(get_knowledge_ingestor),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    summary = await ingestor.reindex_all_documents()
+    clear_grounded_answer_cache()
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=owner.user_id,
+        session_id="owner-console",
+        tool_name="reindex_knowledge_base",
+        risk_tier="medium",
+        outcome="executed",
+        args_obj={
+            "child_max_chars": settings.rag_child_max_chars,
+            "parent_max_chars": settings.rag_parent_max_chars,
+        },
+        result_obj=summary,
+    )
+    return {
+        **summary,
+        "rag_pipeline": _rag_pipeline_summary(settings),
+    }
 
 
 @router.patch("/knowledge/documents/{doc_id}")

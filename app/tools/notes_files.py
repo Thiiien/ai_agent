@@ -32,6 +32,7 @@ def build_notes_tools(
 ) -> list[Any]:
     bound_uid = user.user_id
     sandbox_base = settings.sandbox_dir
+    out_limit = settings.max_tool_output_chars
 
     @tool(description="Liệt kê các tệp ghi chú trong vùng làm việc cá nhân (sandbox).")
     async def list_sandbox_files(
@@ -57,7 +58,7 @@ def build_notes_tools(
         files = await asyncio.to_thread(_scan)
         if not files:
             return "Sandbox hiện chưa có tệp nào."
-        return truncate_tool_output("\n".join(files))
+        return truncate_tool_output("\n".join(files), limit=out_limit)
 
     @tool(description="Đọc nội dung văn bản của một tệp trong sandbox cá nhân.")
     async def read_sandbox_file(
@@ -72,7 +73,7 @@ def build_notes_tools(
                 f"Tệp '{path}' không tồn tại. Hãy gọi list_sandbox_files() để kiểm tra tên tệp."
             )
         content = await asyncio.to_thread(target.read_text, "utf-8")
-        return truncate_tool_output(content)
+        return truncate_tool_output(content, limit=out_limit)
 
     @tool(description="Tạo mới hoặc ghi nối nội dung vào tệp ghi chú cá nhân (.md, .txt, .json, .csv).")
     async def write_personal_note(

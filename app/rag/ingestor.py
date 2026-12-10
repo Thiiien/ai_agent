@@ -22,8 +22,11 @@ from app.tools.sandbox import is_sensitive_path, resolve_allowed_ingest_path
 SUPPORTED_INGEST_SUFFIXES = frozenset({".md", ".txt", ".pdf", ".json", ".csv"})
 CHUNK_MAX_CHARS = 700
 CHUNK_OVERLAP_CHARS = 100
+DEFAULT_CHILD_MAX_CHARS = 450
+DEFAULT_PARENT_MAX_CHARS = 1600
 COLLECTION_NAME = "knowledge_base"
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
+_MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?$")
 
 EmbedFn = Callable[[list[str]], Awaitable[list[list[float]]]]
 
@@ -42,6 +45,8 @@ def _slugify_section(title: str) -> str:
 class RawChunk:
     section: str
     content: str
+    parent_id: str = ""
+    parent_content: str = ""
 
 
 def split_sliding_window(
@@ -73,45 +78,291 @@ def split_sliding_window(
     return pieces
 
 
-def parse_markdown_or_text(raw_text: str) -> list[RawChunk]:
-    sections: list[tuple[str, list[str]]] = [("intro", [])]
-    for line in raw_text.splitlines():
-        match = _HEADING_RE.match(line.strip())
-        if match:
-            heading_text = match.group(2).strip()
-            sections.append((_slugify_section(heading_text), [line]))
-        else:
-            sections[-1][1].append(line)
+def _is_md_table_row(line: str) -> bool:
+    s = line.strip()
+    return s.startswith("|") and s.count("|") >= 2
 
-    chunks: list[RawChunk] = []
-    for sec_name, lines in sections:
-        block = "\n".join(lines).strip()
-        if not block:
+
+def _is_md_table_sep(line: str) -> bool:
+    return bool(_MD_TABLE_SEP_RE.match(line.strip()))
+
+
+def _split_lines_with_headers(
+    lines: Sequence[str],
+    *,
+    max_chars: int,
+    heading_prefix: str = "",
+) -> list[str]:
+    """Split section lines into <= max_chars blocks while repeating heading breadcrumbs & table headers."""
+    clean_heading = heading_prefix.strip()
+    windows: list[str] = []
+    cur_lines: list[str] = [clean_heading] if clean_heading else []
+    cur_has_body = False
+    active_table_hdr = ""
+
+    def _cur_len() -> int:
+        return sum(len(x) for x in cur_lines) + max(0, len(cur_lines) - 1)
+
+    def _flush() -> None:
+        nonlocal cur_lines, cur_has_body
+        if cur_has_body:
+            txt = "\n".join(cur_lines).strip()
+            if txt:
+                windows.append(txt)
+        cur_lines = [clean_heading] if clean_heading else []
+        if active_table_hdr:
+            cur_lines.append(active_table_hdr)
+        cur_has_body = False
+
+    idx = 0
+    total = len(lines)
+    while idx < total:
+        raw_ln = lines[idx]
+        stripped = raw_ln.strip()
+
+        # Detect start of a Markdown pipe table (header row + separator row)
+        if (
+            idx + 1 < total
+            and _is_md_table_row(stripped)
+            and _is_md_table_sep(lines[idx + 1])
+        ):
+            tbl_hdr = f"{stripped}\n{lines[idx + 1].strip()}"
+            if cur_has_body and (_cur_len() + 1 + len(tbl_hdr) > max_chars):
+                active_table_hdr = ""
+                _flush()
+            active_table_hdr = tbl_hdr
+            cur_lines.append(tbl_hdr)
+            cur_has_body = True
+            idx += 2
             continue
-        for idx, piece in enumerate(split_sliding_window(block), start=1):
-            label = sec_name if idx == 1 else f"{sec_name}-{idx}"
-            chunks.append(RawChunk(section=label, content=piece))
+
+        if active_table_hdr and not _is_md_table_row(stripped):
+            active_table_hdr = ""
+
+        prefix_overhead = (len(clean_heading) + 1 if clean_heading else 0) + (
+            len(active_table_hdr) + 1 if active_table_hdr else 0
+        )
+        avail = max(120, max_chars - prefix_overhead)
+
+        if len(raw_ln) > avail and not active_table_hdr:
+            if cur_has_body:
+                _flush()
+            overlap = min(CHUNK_OVERLAP_CHARS, max(20, avail // 5))
+            for piece in split_sliding_window(raw_ln, max_chars=avail, overlap=overlap):
+                block = f"{clean_heading}\n{piece}".strip() if clean_heading else piece
+                if block:
+                    windows.append(block)
+            idx += 1
+            continue
+
+        projected = _cur_len() + (1 if cur_lines else 0) + len(raw_ln)
+        if cur_has_body and projected > max_chars:
+            _flush()
+
+        cur_lines.append(raw_ln)
+        if stripped:
+            cur_has_body = True
+        idx += 1
+
+    if cur_has_body:
+        txt = "\n".join(cur_lines).strip()
+        if txt:
+            windows.append(txt)
+    elif clean_heading and not windows:
+        windows.append(clean_heading)
+    return windows
+
+
+def _parse_csv_parent_child(
+    raw_text: str,
+    *,
+    child_max_chars: int,
+    parent_max_chars: int,
+) -> list[RawChunk]:
+    non_empty = [ln.strip() for ln in raw_text.splitlines() if ln.strip()]
+    if not non_empty:
+        return []
+    if len(non_empty) == 1:
+        only = non_empty[0]
+        return [RawChunk(section="intro", content=only, parent_id="intro:p1", parent_content=only)]
+
+    csv_header = non_empty[0]
+    data_rows = non_empty[1:]
+    parent_blocks = _split_lines_with_headers(
+        data_rows,
+        max_chars=parent_max_chars,
+        heading_prefix=csv_header,
+    )
+    chunks: list[RawChunk] = []
+    c_counter = 0
+    for p_idx, p_text in enumerate(parent_blocks, start=1):
+        pid = f"csv:p{p_idx}"
+        p_rows = p_text.splitlines()[1:] if p_text.startswith(csv_header) else p_text.splitlines()
+        child_blocks = (
+            [p_text]
+            if len(p_text) <= child_max_chars
+            else _split_lines_with_headers(
+                p_rows,
+                max_chars=child_max_chars,
+                heading_prefix=csv_header,
+            )
+        )
+        for c_text in child_blocks:
+            c_counter += 1
+            label = "csv" if c_counter == 1 else f"csv-{c_counter}"
+            chunks.append(
+                RawChunk(
+                    section=label,
+                    content=c_text,
+                    parent_id=pid,
+                    parent_content=p_text,
+                )
+            )
     return chunks
 
 
-def parse_pdf_file(pdf_path: Path) -> list[RawChunk]:
+def parse_markdown_or_text(
+    raw_text: str,
+    *,
+    child_max_chars: int = DEFAULT_CHILD_MAX_CHARS,
+    parent_max_chars: int = DEFAULT_PARENT_MAX_CHARS,
+    is_csv: bool = False,
+) -> list[RawChunk]:
+    if is_csv:
+        return _parse_csv_parent_child(
+            raw_text,
+            child_max_chars=child_max_chars,
+            parent_max_chars=parent_max_chars,
+        )
+
+    # Build hierarchical sections with H1 > H2 > H3 breadcrumb headers
+    heading_stack: dict[int, str] = {}
+    sections: list[tuple[str, str, list[str]]] = [("intro", "", [])]
+    for line in raw_text.splitlines():
+        match = _HEADING_RE.match(line.strip())
+        if match:
+            lvl = len(match.group(1))
+            heading_text = match.group(2).strip()
+            for deeper in [k for k in heading_stack if k >= lvl]:
+                del heading_stack[deeper]
+            heading_stack[lvl] = heading_text
+            chain = " > ".join(heading_stack[k] for k in sorted(heading_stack))
+            breadcrumb = f"{'#' * lvl} {chain}"
+            sections.append((_slugify_section(heading_text), breadcrumb, []))
+        else:
+            sections[-1][2].append(line)
+
+    chunks: list[RawChunk] = []
+    eff_parent = max(parent_max_chars, child_max_chars)
+    for sec_idx, (sec_name, breadcrumb, body_lines) in enumerate(sections):
+        body_joined = "\n".join(body_lines).strip()
+        if not body_joined:
+            if not breadcrumb:
+                continue
+            # Skip empty container heading (e.g. '# H1' immediately followed by '## H1 > H2')
+            raw_hdr_chain = breadcrumb.lstrip("#").strip()
+            if sec_idx + 1 < len(sections) and raw_hdr_chain in sections[sec_idx + 1][1]:
+                continue
+
+        parent_blocks = _split_lines_with_headers(
+            body_lines,
+            max_chars=eff_parent,
+            heading_prefix=breadcrumb,
+        )
+        sub_counter = 0
+        for p_idx, p_text in enumerate(parent_blocks, start=1):
+            pid = f"{sec_name}:p{p_idx}"
+            if len(p_text) <= child_max_chars:
+                child_blocks = [p_text]
+            else:
+                p_lines = p_text.splitlines()
+                if breadcrumb and p_lines and p_lines[0].strip() == breadcrumb:
+                    p_lines = p_lines[1:]
+                child_blocks = _split_lines_with_headers(
+                    p_lines,
+                    max_chars=child_max_chars,
+                    heading_prefix=breadcrumb,
+                )
+            for c_text in child_blocks:
+                sub_counter += 1
+                label = sec_name if sub_counter == 1 else f"{sec_name}-{sub_counter}"
+                chunks.append(
+                    RawChunk(
+                        section=label,
+                        content=c_text,
+                        parent_id=pid,
+                        parent_content=p_text,
+                    )
+                )
+    return chunks
+
+
+def parse_pdf_file(
+    pdf_path: Path,
+    *,
+    child_max_chars: int = DEFAULT_CHILD_MAX_CHARS,
+    parent_max_chars: int = DEFAULT_PARENT_MAX_CHARS,
+) -> list[RawChunk]:
     reader = PdfReader(str(pdf_path))
     chunks: list[RawChunk] = []
+    eff_parent = max(parent_max_chars, child_max_chars)
     for page_idx, page in enumerate(reader.pages, start=1):
         text = (page.extract_text() or "").strip()
         if not text:
             continue
-        for sub_idx, piece in enumerate(split_sliding_window(text), start=1):
-            label = f"page-{page_idx}" if sub_idx == 1 else f"page-{page_idx}-{sub_idx}"
-            chunks.append(RawChunk(section=label, content=piece))
+        page_hdr = f"# Page {page_idx}"
+        parent_blocks = _split_lines_with_headers(
+            text.splitlines(),
+            max_chars=eff_parent,
+            heading_prefix=page_hdr,
+        )
+        sub_counter = 0
+        for p_idx, p_text in enumerate(parent_blocks, start=1):
+            pid = f"page-{page_idx}:p{p_idx}"
+            if len(p_text) <= child_max_chars:
+                child_blocks = [p_text]
+            else:
+                p_lines = p_text.splitlines()
+                if p_lines and p_lines[0].strip() == page_hdr:
+                    p_lines = p_lines[1:]
+                child_blocks = _split_lines_with_headers(
+                    p_lines,
+                    max_chars=child_max_chars,
+                    heading_prefix=page_hdr,
+                )
+            for c_text in child_blocks:
+                sub_counter += 1
+                label = f"page-{page_idx}" if sub_counter == 1 else f"page-{page_idx}-{sub_counter}"
+                chunks.append(
+                    RawChunk(
+                        section=label,
+                        content=c_text,
+                        parent_id=pid,
+                        parent_content=p_text,
+                    )
+                )
     return chunks
 
 
-def _extract_file_chunks(file_path: Path) -> list[RawChunk]:
+def _extract_file_chunks(
+    file_path: Path,
+    *,
+    child_max_chars: int = DEFAULT_CHILD_MAX_CHARS,
+    parent_max_chars: int = DEFAULT_PARENT_MAX_CHARS,
+) -> list[RawChunk]:
     suffix = file_path.suffix.lower()
     if suffix == ".pdf":
-        return parse_pdf_file(file_path)
-    return parse_markdown_or_text(file_path.read_text(encoding="utf-8"))
+        return parse_pdf_file(
+            file_path,
+            child_max_chars=child_max_chars,
+            parent_max_chars=parent_max_chars,
+        )
+    return parse_markdown_or_text(
+        file_path.read_text(encoding="utf-8"),
+        child_max_chars=child_max_chars,
+        parent_max_chars=parent_max_chars,
+        is_csv=(suffix == ".csv"),
+    )
 
 
 def compute_doc_id(owner_id: str, resolved_path: Path) -> str:
@@ -164,6 +415,7 @@ class KnowledgeIngestor:
         owner_id: str = "owner",
         visibility: Visibility = "private",
         allowed_users: Sequence[str] | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         clean_owner, clean_vis, clean_allowed = normalize_access_policy(
             owner_id, visibility, allowed_users
@@ -178,32 +430,39 @@ class KnowledgeIngestor:
 
         raw_bytes = await asyncio.to_thread(target.read_bytes)
         allowed_json = json.dumps(clean_allowed, ensure_ascii=False)
+        chunk_cfg = f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}"
         fingerprint = hashlib.sha256(
-            raw_bytes + f"|{clean_vis}|{allowed_json}".encode("utf-8")
+            raw_bytes + f"|{clean_vis}|{allowed_json}|{chunk_cfg}".encode("utf-8")
         ).hexdigest()
         doc_id = compute_doc_id(clean_owner, target)
         display_source = _compute_display_source(target, roots)
 
-        def _check_unchanged() -> int | None:
-            with connect_db(self.db_path) as conn:
-                row = conn.execute(
-                    "SELECT content_hash, chunk_count FROM knowledge_documents WHERE doc_id = ?",
-                    (doc_id,),
-                ).fetchone()
-                if row and row["content_hash"] == fingerprint:
-                    return int(row["chunk_count"])
-                return None
+        if not force:
+            def _check_unchanged() -> int | None:
+                with connect_db(self.db_path) as conn:
+                    row = conn.execute(
+                        "SELECT content_hash, chunk_count FROM knowledge_documents WHERE doc_id = ?",
+                        (doc_id,),
+                    ).fetchone()
+                    if row and row["content_hash"] == fingerprint:
+                        return int(row["chunk_count"])
+                    return None
 
-        existing_chunks = await run_db(_check_unchanged)
-        if existing_chunks is not None:
-            return {
-                "doc_id": doc_id,
-                "source": display_source,
-                "chunks": existing_chunks,
-                "skipped": True,
-            }
+            existing_chunks = await run_db(_check_unchanged)
+            if existing_chunks is not None:
+                return {
+                    "doc_id": doc_id,
+                    "source": display_source,
+                    "chunks": existing_chunks,
+                    "skipped": True,
+                }
 
-        parsed_chunks = await asyncio.to_thread(_extract_file_chunks, target)
+        parsed_chunks = await asyncio.to_thread(
+            _extract_file_chunks,
+            target,
+            child_max_chars=self.settings.rag_child_max_chars,
+            parent_max_chars=self.settings.rag_parent_max_chars,
+        )
         if not parsed_chunks:
             await self.remove_document_by_path(clean_owner, target)
             return {"doc_id": doc_id, "source": display_source, "chunks": 0, "skipped": False}
@@ -263,10 +522,18 @@ class KnowledgeIngestor:
                     ),
                 )
                 conn.executemany(
-                    "INSERT INTO knowledge_chunks (chunk_id, doc_id, section, content) "
-                    "VALUES (?, ?, ?, ?)",
+                    "INSERT INTO knowledge_chunks "
+                    "(chunk_id, doc_id, section, content, parent_id, parent_content) "
+                    "VALUES (?, ?, ?, ?, ?, ?)",
                     [
-                        (cid, doc_id, c.section, c.content)
+                        (
+                            cid,
+                            doc_id,
+                            c.section,
+                            c.content,
+                            c.parent_id,
+                            c.parent_content or c.content,
+                        )
                         for cid, c in zip(chunk_ids, parsed_chunks, strict=True)
                     ],
                 )
@@ -347,12 +614,56 @@ class KnowledgeIngestor:
         return await run_db(_delete_both)
 
     def is_sandbox_source(self, source_path: str) -> bool:
+        norm = source_path.replace("\\", "/").lower()
+        if "/workspace_sandbox/" in norm:
+            return True
         try:
             resolved_src = Path(source_path).resolve()
             resolved_sandbox = self.settings.sandbox_dir.resolve()
             return resolved_src == resolved_sandbox or resolved_sandbox in resolved_src.parents
         except OSError:
             return False
+
+    def resolve_portable_source_path(
+        self,
+        stored_path: str,
+        owner_id: str,
+        display_source: str = "",
+    ) -> Path | None:
+        """Resolve stored document paths across bare-metal drive/OS moves (e.g. C:/.../data -> /opt/ai_agent/data)."""
+        roots = self._allowed_roots_for(owner_id)
+        candidates: list[Path] = [Path(stored_path)]
+
+        norm = stored_path.replace("\\", "/")
+        low_norm = norm.lower()
+        if "/workspace_sandbox/" in low_norm:
+            idx = low_norm.rfind("/workspace_sandbox/") + len("/workspace_sandbox/")
+            tail = norm[idx:].lstrip("/")
+            if tail:
+                candidates.append(self.settings.sandbox_dir / tail)
+        if "/knowledge_uploads/" in low_norm:
+            idx = low_norm.rfind("/knowledge_uploads/") + len("/knowledge_uploads/")
+            tail = norm[idx:].lstrip("/")
+            if tail:
+                candidates.append(self.settings.data_dir / "knowledge_uploads" / tail)
+                for root_dir in self.settings.allowed_ingest_dirs:
+                    candidates.append(root_dir / tail)
+
+        clean_disp = display_source.replace("\\", "/").lstrip("/")
+        if clean_disp:
+            candidates.append(self.settings.data_dir / "knowledge_uploads" / clean_disp)
+            candidates.append(self.settings.sandbox_dir / owner_id / clean_disp)
+            for root_dir in self.settings.allowed_ingest_dirs:
+                candidates.append(root_dir / clean_disp)
+
+        for cand in candidates:
+            try:
+                resolved = resolve_allowed_ingest_path(cand, roots)
+                if resolved.is_file():
+                    return resolved
+            except (PermissionError, OSError, ValueError):
+                continue
+        return None
 
     async def list_all_documents(self) -> list[dict[str, Any]]:
         def _query() -> list[dict[str, Any]]:
@@ -409,10 +720,15 @@ class KnowledgeIngestor:
                 )
                 allowed_json = json.dumps(clean_allowed, ensure_ascii=False)
                 new_hash = str(row["content_hash"])
-                src_file = Path(src_path)
-                if src_file.is_file():
+                src_file = self.resolve_portable_source_path(
+                    src_path,
+                    owner_id,
+                    str(row["display_source"]),
+                )
+                if src_file is not None and src_file.is_file():
+                    chunk_cfg = f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}"
                     new_hash = hashlib.sha256(
-                        src_file.read_bytes() + f"|{clean_vis}|{allowed_json}".encode("utf-8")
+                        src_file.read_bytes() + f"|{clean_vis}|{allowed_json}|{chunk_cfg}".encode("utf-8")
                     ).hexdigest()
 
                 collection = self.get_collection()
@@ -448,12 +764,14 @@ class KnowledgeIngestor:
         def _delete() -> bool:
             with connect_db(self.db_path) as conn:
                 row = conn.execute(
-                    "SELECT source_path FROM knowledge_documents WHERE doc_id = ?",
+                    "SELECT source_path, owner_id, display_source FROM knowledge_documents WHERE doc_id = ?",
                     (doc_id,),
                 ).fetchone()
                 if row is None:
                     return False
                 src_path = str(row["source_path"])
+                owner_id = str(row["owner_id"])
+                disp_src = str(row["display_source"])
                 collection = self.get_collection()
                 collection.delete(where={"doc_id": doc_id})
                 conn.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?", (doc_id,))
@@ -466,11 +784,85 @@ class KnowledgeIngestor:
 
             if other_refs is None:
                 try:
-                    resolved = Path(src_path).resolve()
-                    if resolved != uploads_root and uploads_root in resolved.parents and resolved.is_file():
+                    resolved = self.resolve_portable_source_path(src_path, owner_id, disp_src)
+                    if (
+                        resolved is not None
+                        and resolved != uploads_root
+                        and uploads_root in resolved.parents
+                        and resolved.is_file()
+                    ):
                         resolved.unlink()
                 except OSError:
                     pass
             return True
 
         return await run_db(_delete)
+
+    async def reindex_all_documents(self) -> dict[str, Any]:
+        """Re-chunk and re-embed every indexed Knowledge Document using current Parent-Child settings."""
+        from app.memory.db import init_db
+
+        await run_db(init_db, self.db_path)
+
+        def _load_registered() -> list[dict[str, Any]]:
+            with connect_db(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT doc_id, source_path, display_source, owner_id, visibility, allowed_users_json "
+                    "FROM knowledge_documents ORDER BY ingested_at ASC"
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+        registered = await run_db(_load_registered)
+        reindexed_docs: list[dict[str, Any]] = []
+        removed_missing: list[str] = []
+        migrated_paths = 0
+        total_chunks = 0
+
+        for item in registered:
+            old_doc_id = str(item["doc_id"])
+            owner_id = str(item["owner_id"])
+            disp_src = str(item["display_source"])
+            vis: Visibility = item["visibility"]
+            raw_allowed = json.loads(str(item["allowed_users_json"] or "[]"))
+            allowed_list = raw_allowed if isinstance(raw_allowed, list) else []
+            resolved_src = self.resolve_portable_source_path(
+                str(item["source_path"]),
+                owner_id,
+                disp_src,
+            )
+            if resolved_src is None:
+                await self.delete_document_by_id(old_doc_id)
+                removed_missing.append(disp_src)
+                continue
+
+            new_doc_id = compute_doc_id(owner_id, resolved_src)
+            if new_doc_id != old_doc_id:
+                migrated_paths += 1
+
+                def _purge_old_id(stale_id: str = old_doc_id) -> None:
+                    self.get_collection().delete(where={"doc_id": stale_id})
+                    with connect_db(self.db_path) as conn:
+                        conn.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?", (stale_id,))
+                        conn.execute("DELETE FROM knowledge_documents WHERE doc_id = ?", (stale_id,))
+                        conn.commit()
+
+                await run_db(_purge_old_id)
+
+            res = await self.ingest_file(
+                resolved_src,
+                owner_id=owner_id,
+                visibility=vis,
+                allowed_users=allowed_list,
+                force=True,
+            )
+            reindexed_docs.append(res)
+            total_chunks += int(res["chunks"])
+
+        return {
+            "reindexed_count": len(reindexed_docs),
+            "migrated_paths": migrated_paths,
+            "total_chunks": total_chunks,
+            "removed_missing": removed_missing,
+            "child_max_chars": self.settings.rag_child_max_chars,
+            "parent_max_chars": self.settings.rag_parent_max_chars,
+        }

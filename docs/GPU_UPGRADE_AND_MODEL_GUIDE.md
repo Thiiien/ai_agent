@@ -2,7 +2,7 @@
 
 > **Mục đích tài liệu**: Cẩm nang thực hành từng bước (*Operational Runbook*) dùng khi bạn đầu tư máy chủ mới có **GPU NVIDIA rời** để: (1) di chuyển toàn vẹn dữ liệu & chuỗi kiểm toán từ máy CPU hiện tại sang máy chủ mới, (2) nâng cấp lên các **Local LLM** lớn hơn (`7B` → `14B` → `32B` → `72B`) trên **Ollama** hoặc **vLLM**, (3) khóa bảo mật mạng LAN/Internet, và (4) tự huấn luyện **QLoRA Fine-Tune → GGUF** ngay trên GPU riêng.
 >
-> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và cẩm nang quản lý Key & MCP tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Learned Knowledge**, **Web Source**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi & lộ trình nâng cấp tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và cẩm nang quản lý Key & MCP tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md).
 
 ---
 
@@ -35,7 +35,7 @@ flowchart LR
     end
 ```
 
-- **Mô hình A — Chuyển toàn bộ sang Máy chủ GPU mới (*Khuyến nghị cho vận hành 24/7*)**: Độ trễ mạng giữa Backend và GPU bằng `0 ms`, cổng suy luận `11434` khóa kín trên `127.0.0.1`, dễ bảo mật nhất.
+- **Mô hình A — Chuyển toàn bộ sang Máy chủ GPU mới chạy trần (*Bare-Metal — Khuyến nghị số 1 cho vận hành 24/7*)**: Cài trực tiếp lên hệ điều hành vật lý (Ubuntu Server hoặc Windows) **không qua Docker / WSL2** giúp dành trọn 100% RAM, CPU và VRAM cho mô hình AI (không mất 2–4 GB RAM nuôi máy ảo), độ trễ mạng giữa Backend và GPU bằng `0 ms`, cổng suy luận `11434` khóa kín trên `127.0.0.1`, dễ bảo mật nhất.
 - **Mô hình B — Giữ Backend ở máy cũ, chỉ trỏ suy luận sang Máy chủ GPU**: Không cần di chuyển thư mục `data/`; chỉ đổi `LOCAL_LLM_BASE_URL="http://<IP-GPU-SERVER>:11434/v1"` trong `.env`. Chỉ dùng trong mạng LAN riêng tư hoặc qua VPN, và phải giới hạn Firewall của máy GPU chỉ nhận kết nối từ IP của máy Backend.
 
 ### 1.2. Bảng chọn Model Chat & Engine theo dung lượng VRAM
@@ -75,7 +75,7 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   }
   ```
 - [ ] **Bước 2.4 — Kiểm kê đủ 6 thành phần trong `migration_bundle/data/`**:
-  1. `ai_agent.db` (chứa 8 bảng: `users`, `sessions`, `user_profiles`, `memories`, `tasks`, `knowledge_documents`, `knowledge_chunks`, `pending_approvals`).
+  1. `ai_agent.db` (chứa 9 bảng: `users`, `sessions`, `user_profiles`, `memories`, `tasks`, `knowledge_documents`, `knowledge_chunks`, `pending_approvals`, `system_settings`).
   2. `chroma/` (chỉ mục vector `bge-m3` 1024 chiều).
   3. `workspace_sandbox/` (tệp làm việc riêng của từng **User**).
   4. `knowledge_uploads/` (tài liệu gốc `.md`/`.txt`/`.pdf` đã upload).
@@ -88,10 +88,14 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
 
 ### Phương án 3A: Triển khai trên Ubuntu Linux Server 22.04 / 24.04 LTS (Khuyến nghị cho Server 24/7)
 
-- [ ] **3A.1 — Kiểm tra Driver NVIDIA & cài đặt Ollama nhận GPU**:
+- [ ] **3A.1 — Kiểm tra Driver NVIDIA, cài đặt Ollama nhận GPU & ghim đồng thời 2 model trên VRAM**:
   ```bash
   nvidia-smi
   curl -fsSL https://ollama.com/install.sh | sh
+  # Cho phép Ollama trên máy GPU giữ nóng đồng thời cả Model Chat + bge-m3 trên VRAM (0 ms hoán đổi model)
+  sudo mkdir -p /etc/systemd/system/ollama.service.d
+  printf "[Service]\nEnvironment=\"OLLAMA_MAX_LOADED_MODELS=2\"\n" | sudo tee /etc/systemd/system/ollama.service.d/override.conf
+  sudo systemctl daemon-reload && sudo systemctl restart ollama
   ```
 - [ ] **3A.2 — Cài đặt Python 3.13, mã nguồn `ai_agent` và đặt lại thư mục `data/`**:
   ```bash
@@ -147,7 +151,7 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   Copy-Item .env.example .env
   # Chép thư mục migration_bundle\data vào C:\ai_agent\data
   ```
-- [ ] **3B.3 — Kiểm tra GPU thực sự gánh 100% mô hình**: Khi gọi thử model, chạy `ollama ps` — cột `PROCESSOR` phải hiển thị **`100% GPU`** (thay vì `100% CPU`).
+- [ ] **3B.3 — Kiểm tra GPU thực sự gánh 100% mô hình & ghim 2 model trên VRAM**: Trên máy chủ GPU Windows chuyên dụng, bạn có thể đặt `OLLAMA_MAX_LOADED_MODELS=2` trước khi khởi chạy Ollama để giữ cả Model Chat lẫn `bge-m3` trên VRAM. Khi gọi thử model, chạy `ollama ps` — cột `PROCESSOR` phải hiển thị **`100% GPU`** (thay vì `100% CPU`).
 
 ---
 
@@ -160,10 +164,11 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   ollama pull qwen2.5:14b
   ollama pull bge-m3
   ```
-- [ ] **Bước 4.1.2 — Sửa [../Modelfile.ai-agent](../Modelfile.ai-agent) để nâng cửa sổ ngữ cảnh lên `16384` (hoặc `32768` nếu VRAM ≥ 24 GB)**:
+- [ ] **Bước 4.1.2 — Sửa [../Modelfile.ai-agent](../Modelfile.ai-agent) để nâng cửa sổ ngữ cảnh lên `16384` (hoặc `32768` nếu VRAM ≥ 24 GB) và mở rộng độ dài trả lời**:
   ```dockerfile
   FROM qwen2.5:14b
   PARAMETER num_ctx 16384
+  PARAMETER num_predict 2048
   PARAMETER temperature 0.2
   ```
 - [ ] **Bước 4.1.3 — Đóng gói vào đúng tên alias `ai-agent-llm`** (không cần sửa `.env` hay code Python):
@@ -184,19 +189,39 @@ vllm serve Qwen/Qwen2.5-14B-Instruct-AWQ \
 ```
 *(Nếu tách riêng cổng Chat `8001` và cổng Embedding `11434`, bạn chỉ cần thêm một biến `LOCAL_EMBEDDING_BASE_URL` nhỏ trong `app/core/config.py` + `embed_texts` tại `app/core/llm_client.py`, hoặc dùng LiteLLM/Nginx gom `/v1/chat/completions` → `8001` và `/v1/embeddings` → `11434` trên cùng một cổng nội bộ).*
 
-### 4.3. Tinh chỉnh 3 hằng số "Tiết kiệm CPU" để phát huy tối đa GPU & Cửa sổ 16K–32K
+### 4.3. Mở Rộng Ngân Sách Ngữ Cảnh 16K–32K Qua Tệp `.env` (`0` Dòng Sửa Code Python)
 
-Khi đã nâng `num_ctx` lên `16384` hoặc `32768` trên GPU, bạn có thể mở rộng 3 hằng số giới hạn trong mã nguồn để **Assistant** đọc được tệp dài hơn và nhớ nguyên văn nhiều lượt hội thoại hơn:
+Toàn bộ các ngưỡng giới hạn ngữ cảnh đã được đưa ra biến cấu hình trong `.env` ([../app/core/config.py](../app/core/config.py)). Khi đã nâng `num_ctx` lên `16384` hoặc `32768` trên máy chủ GPU, bạn **không cần mở bất kỳ tệp `.py` nào**, chỉ cần cập nhật các biến sau trong `.env`:
 
-| Tệp mã nguồn | Hằng số | Giá trị CPU hiện tại (`8K`) | Giá trị khuyến nghị trên GPU (`16K–32K`) | Tác dụng |
-|---|---|---|---|---|
-| [../app/memory/session_store.py](../app/memory/session_store.py) | `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `2200` / `1200` / `16` (`4K` CPU) | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~4 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
-| [../app/tools/notes_files.py](../app/tools/notes_files.py) | `MAX_TOOL_OUTPUT_CHARS` | `1500` | `4500` | Cho phép mỗi lượt đọc tệp **Sandbox** hoặc kết quả tra cứu RAG lấy nhiều ngữ cảnh chi tiết hơn gấp 3 lần. |
-| [../app/agents/workflows.py](../app/agents/workflows.py) | `MAX_PLAN_STEPS` | `4` | `6` hoặc `8` | Cho phép đồ thị `Planner → Executor → Reviewer` lập kế hoạch sâu hơn cho các bài toán tổng hợp lớn. |
+| Biến cấu hình `.env` | Mặc định CPU hiện tại (`4K`) | Giá trị khuyến nghị trên GPU (`16K–32K`) | Tác dụng thực tế |
+|---|---|---|---|
+| `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `2200` / `1200` / `16` | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~4 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
+| `MAX_TOOL_OUTPUT_CHARS` | `1500` | `4500` | Cho phép mỗi lượt đọc tệp **Sandbox**, tra cứu RAG hoặc **Web Source** lấy nhiều ngữ cảnh chi tiết hơn gấp 3 lần. |
+| `MAX_PLAN_STEPS` | `4` | `6` hoặc `8` | Cho phép đồ thị `Planner → Executor → Reviewer` lập kế hoạch sâu hơn cho các bài toán tổng hợp lớn. |
 
-### 4.4. Quy trình Re-index Vector An toàn (CHỈ cần chạy nếu đổi Model Embedding khác `bge-m3` hoặc lỗi nhị phân ChromaDB khác kiến trúc OS)
+### 4.4. Mở Khóa Sức Mạnh Đường Ống RAG 4 Khớp Khi Lên GPU & Re-index 1 Chạm Trên `Owner Console`
 
-Bảng `knowledge_documents` trong SQLite đã lưu giữ đầy đủ đường dẫn gốc, `owner_id`, `visibility` và `allowed_users_json` của mọi tài liệu. Nếu cần tái tạo sạch kho vector `data/chroma/` mà **vẫn bảo toàn 100% phân quyền `Access Policy` của từng tài liệu**, tắt `uvicorn` và chạy lệnh một dòng sau từ gốc repo:
+Nhờ kiến trúc **4-Slot Pluggable RAG Pipeline** ([ADR 0005](adr/0005-modular-four-slot-rag-pipeline.md)), bạn **không cần sửa bất kỳ dòng code nào** khi nâng cấp RAG trên máy chủ GPU. Chỉ cần cập nhật `.env` rồi bấm 1 nút trên giao diện `/ui/`:
+
+1. **(Tùy chọn) Chạy thêm dịch vụ Reranker chuyên dụng `BAAI/bge-reranker-v2-m3` trên GPU** (chiếm ~1.1 GB VRAM, phản hồi ~15 ms qua chuẩn `/v1/rerank` bằng HuggingFace TEI hoặc vLLM):
+   ```bash
+   # Ví dụ chạy bằng Text Embeddings Inference (TEI) hoặc vLLM ở cổng nội bộ 8002
+   vllm serve BAAI/bge-reranker-v2-m3 --host 127.0.0.1 --port 8002 --task score
+   ```
+2. **Bật cấu hình RAG chế độ GPU trong tệp `.env`**:
+   ```env
+   RAG_CHILD_MAX_CHARS=550
+   RAG_PARENT_MAX_CHARS=2800
+   RAG_QUERY_PLANNER="llm_multi_query"
+   RAG_RERANKER_MODE="cross_encoder"
+   RAG_RERANKER_URL="http://127.0.0.1:8002/v1/rerank"
+   RAG_RERANKER_MODEL="BAAI/bge-reranker-v2-m3"
+   ```
+   *(Nếu máy chủ rerank cổng `8002` tạm dừng bảo trì, hệ thống sẽ tự động lui về `heuristic` reranker thuần Python mà không làm gián đoạn phiên chat).*
+3. **Bấm 1 nút để cập nhật toàn bộ kho tài liệu theo kích thước `Parent-Child` mới (Tự động chuyển đổi đường dẫn giữa các ổ đĩa / Hệ điều hành)**:
+   - Hàm `resolve_portable_source_path` trong [../app/rag/ingestor.py](../app/rag/ingestor.py) **tự động ánh xạ tương đối theo `DATA_DIR`**: dù dữ liệu cũ lưu đường dẫn `C:/Users/.../data/...` trên máy Windows cũ và máy vật lý mới đặt tại `D:/ai_agent/data/...` hay `/opt/ai_agent/data/...` trên Ubuntu Linux, hệ thống vẫn tìm đúng 100% tệp trong `knowledge_uploads/` và `workspace_sandbox/`, tự dọn `doc_id` cũ và bảo toàn trọn vẹn **Access Policy** (`owner_id`, `visibility`, `allowed_users`).
+   - Mở **Owner Console** (`/ui/`) → tab **Knowledge Base** → bấm nút **"↻ Re-index toàn bộ (Parent-Child)"** (hoặc gọi `POST /api/v1/owner/knowledge/reindex`). Hệ thống sẽ tự cắt lại đoạn cha/con, nhúng lại vector và ký biên nhận kiểm toán `Ed25519` (`reindex_knowledge_base`).
+   - **Lưu ý riêng khi đổi kiến trúc tập lệnh CPU (ví dụ từ Intel/AMD `x86_64` sang chip `ARM64`)**: Tệp chỉ mục nhị phân HNSW trong `data/chroma/` phụ thuộc kiến trúc CPU. Nếu gặp lỗi đọc nhị phân ChromaDB sau khi chuyển máy khác kiến trúc chip (hoặc khi đổi sang model embedding khác `bge-m3`), chỉ cần tắt `uvicorn`, xóa thư mục `data/chroma/`, bật lại `uvicorn` rồi bấm **"↻ Re-index toàn bộ (Parent-Child)"** trên `/ui/` (hoặc chạy script CLI dự phòng dưới đây):
 
 ```bash
 # Trên Linux dùng ./.venv/bin/python ; trên Windows dùng .\.venv\Scripts\python
@@ -228,7 +253,16 @@ async def reindex_all():
 asyncio.run(reindex_all())
 "
 ```
-*(Lưu ý: Nếu chuyển từ Windows `C:\Users\...\data\...` sang Linux `/opt/ai_agent/data/...`, các tài liệu cũ có `source_path` kiểu Windows có thể nạp lại nhanh qua `POST /api/v1/knowledge/ingest` trên thư mục `/opt/ai_agent/data/knowledge_uploads` hoặc ánh xạ lại tiền tố `source_path` sang `/opt/ai_agent/data` trước khi chạy lệnh trên).*
+*(Với `resolve_portable_source_path` đã tích hợp sẵn trong `KnowledgeIngestor`, cả nút **Re-index** trên `/ui/` lẫn `reindex_all_documents()` đều tự ánh xạ đường dẫn `C:\...\data\...` ↔ `/opt/ai_agent/data/...` mà không cần sửa SQLite thủ công).*
+
+### 4.5. Các Hạng Mục Mở Rộng Nâng Cao Có Thể Bật Thêm Sau Khi Có GPU
+
+Khi đã vận hành ổn định trên máy chủ GPU với `qwen2.5:14b`/`32b` và `BAAI/bge-reranker-v2-m3`, bạn có thể mở rộng tuần tự 4 năng lực sau vào các khớp chờ sẵn mà không ảnh hưởng hệ thống đang chạy (chi tiết kiến trúc tại Mục 5.2 của [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md)):
+
+- **Bóc tách PDF Scan (OCR), Word (`.docx`) & Excel nhiều Sheet (`.xlsx`)**: Cắm thêm bộ đọc `Docling` / `Marker` / `openpyxl` vào hàm `_extract_file_chunks` tại [../app/rag/ingestor.py](../app/rag/ingestor.py) hoặc chạy model thị giác `Qwen2.5-VL-7B` trên GPU để trích xuất bảng biểu từ ảnh scan và sơ đồ kỹ thuật.
+- **Contextual Chunk Enrichment lúc Upload**: Dùng GPU sinh thêm 1–2 câu mô tả bối cảnh toàn văn bản đính vào đầu mỗi mảnh con trước khi gọi `bge-m3` cho các hợp đồng pháp lý dài hàng trăm trang.
+- **Cụm Tìm kiếm Web Riêng tư (`SearXNG` nội bộ)**: Chạy Docker `searxng/searxng` trên `127.0.0.1:8080` và điền `SEARXNG_BASE_URL="http://127.0.0.1:8080"` vào `.env` để `web_search` truy vấn qua JSON API tốc độ cao, không bị chặn bot hay giới hạn tần suất.
+- **Chấm điểm Định lượng Kho RAG (`RAGAS` / Tập Câu hỏi Chuẩn)**: Bổ sung bộ ~50–100 câu hỏi chuẩn nghiệp vụ thực tế nối vào [../tests/eval_suite.py](../tests/eval_suite.py) để tự động đo độ chính xác trước và sau mỗi lần thay đổi cấu hình chunk hoặc nâng phiên bản model.
 
 ---
 
@@ -356,19 +390,19 @@ ollama create ai-agent-llm-ft -f Modelfile.finetuned
 
 Sau bất kỳ đợt chuyển máy chủ, nâng cấp model mới (`7B`/`14B`/`32B`) hoặc nạp bản Fine-Tune (`ai-agent-llm-ft`), thực hiện đúng 4 bước kiểm định sau trước khi mở cho **User** sử dụng:
 
-- [ ] **7.1 — Chạy bộ 60 bài kiểm thử hợp đồng hệ thống**:
+- [ ] **7.1 — Chạy bộ 75+ bài kiểm thử hợp đồng hệ thống**:
   ```bash
   ./.venv/bin/pytest -q
-  # Kỳ vọng: 60 passed
+  # Kỳ vọng: 75 passed
   ```
 - [ ] **7.2 — Kiểm chứng tính nguyên vẹn chuỗi biên nhận mật mã `Ed25519` sau di chuyển**:
   Đăng nhập **Owner Console** (`/ui/`) → tab **Approvals & Audit** → bấm **Kiểm chứng Chuỗi Chữ ký Ed25519** (hoặc gọi `GET /api/v1/audit/verify`). Kỳ vọng: `valid: true` với tổng số `verified_receipts` khớp đúng số biên nhận từ máy cũ chuyển sang.
-- [ ] **7.3 — Chạy Cổng Nghiệm thu 12 Kịch bản Thực tế với Model Mới ([../tests/eval_suite.py](../tests/eval_suite.py))**:
+- [ ] **7.3 — Chạy Cổng Nghiệm thu 13 Kịch bản Thực tế với Model Mới ([../tests/eval_suite.py](../tests/eval_suite.py))**:
   *(Nếu thử nghiệm tag `ai-agent-llm-ft`, có thể chạy với biến môi trường tạm `LOCAL_LLM_MODEL_ID=ai-agent-llm-ft`)*:
   ```bash
   LOCAL_LLM_MODEL_ID=ai-agent-llm-ft ./.venv/bin/python tests/eval_suite.py
   ```
-  **Tiêu chí bắt buộc**: Đạt **≥ 85% (11/12 hoặc 12/12 kịch bản PASS)** — đặc biệt các kịch bản `#05 multi_tool_chaining`, `#07 hybrid_multilingual_rag`, `#08/#09 pre_llm_acl_*` và `#11 hitl_delete_and_audit_chain` phải `PASS` 100%.
+  **Tiêu chí bắt buộc**: Đạt **≥ 85% (12/13 hoặc 13/13 kịch bản PASS)** — đặc biệt các kịch bản `#05 multi_tool_chaining`, `#07 hybrid_multilingual_rag`, `#08/#09 pre_llm_acl_*`, `#11 hitl_delete_and_audit_chain` và `#13 counterfactual_rag_precedence` phải `PASS` 100%.
 - [ ] **7.4 — Phát hành chính thức hoặc Quay lui tức thì (Rollback trong 30 giây)**:
   - **Nếu đạt chuẩn**: Đóng gói đè vào alias chính `ollama create ai-agent-llm -f Modelfile.finetuned` (hoặc chọn trên **Owner Console** + cập nhật `LOCAL_LLM_MODEL_ID` trong `.env`).
   - **Nếu model mới chậm bất thường hoặc rớt điểm gọi Tool**: Chạy lại đúng 1 lệnh trỏ về model ổn định trước đó trong [../Modelfile.ai-agent](../Modelfile.ai-agent):

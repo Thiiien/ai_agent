@@ -105,7 +105,9 @@ CREATE TABLE IF NOT EXISTS knowledge_chunks (
     chunk_id TEXT NOT NULL UNIQUE,
     doc_id TEXT NOT NULL REFERENCES knowledge_documents(doc_id) ON DELETE CASCADE,
     section TEXT NOT NULL,
-    content TEXT NOT NULL
+    content TEXT NOT NULL,
+    parent_id TEXT NOT NULL DEFAULT '',
+    parent_content TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_chunks_doc
     ON knowledge_chunks(doc_id);
@@ -174,6 +176,23 @@ def connect_db(db_path: Path) -> sqlite3.Connection:
 def init_db(db_path: Path) -> None:
     with connect_db(db_path) as conn:
         conn.executescript(_SCHEMA_SQL)
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(knowledge_chunks)").fetchall()
+        }
+        migrated = False
+        if "parent_id" not in cols:
+            conn.execute(
+                "ALTER TABLE knowledge_chunks ADD COLUMN parent_id TEXT NOT NULL DEFAULT ''"
+            )
+            migrated = True
+        if "parent_content" not in cols:
+            conn.execute(
+                "ALTER TABLE knowledge_chunks ADD COLUMN parent_content TEXT NOT NULL DEFAULT ''"
+            )
+            migrated = True
+        if migrated:
+            conn.execute("INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('rebuild')")
         conn.commit()
 
 

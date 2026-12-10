@@ -1,13 +1,13 @@
 # `ai_agent` — Personal AI Assistant + Owner Console (Local LLM + Hybrid RAG + Pre-LLM ACL)
 
 Backend API trợ lý AI cá nhân chạy cục bộ đi kèm **Owner Console** tại `/ui` (FastAPI + Microsoft Agent Framework v1.26 + Ollama + SQLite WAL/FTS5 + ChromaDB), hỗ trợ:
-- **CPU-First Local AI**: Mặc định tối ưu cho máy thuần CPU với `qwen2.5:3b` (`num_ctx = 8192`) và model embedding đa ngôn ngữ `bge-m3` qua cổng `/v1` của Ollama (xem [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md)).
+- **CPU-First Local AI**: Mặc định tối ưu tốc độ cho máy thuần CPU với `qwen2.5:3b` (`num_ctx = 4096`, `num_predict = 512`), bộ đệm câu trả lời gắn với `kb_fingerprint` (`< 50 ms` khi tài liệu chưa đổi) và model embedding đa ngôn ngữ `bge-m3` qua cổng `/v1` của Ollama (xem [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md)).
 - **Phân quyền tất định trước LLM (`Access Policy`)**: Cô lập `Session`, `Memory`, `Task` và `Sandbox` theo từng `User` (`owner` mặc định trên localhost), lọc cứng quyền đọc tài liệu (`private` | `restricted` | `public`) ở tầng dữ liệu trước khi chạm tới LLM (xem [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md)).
-- **3-Tier Memory & Nén ngữ cảnh cuốn chiếu**: `Profile` cố định + `Episodic Facts` (SQLite FTS5) + `RollingContextMiddleware` tự nén lịch sử ở ngưỡng `3.500 tokens`.
-- **Hybrid Multilingual RAG & Tự học có kiểm soát (`Learned Knowledge` + `Web Source`)**: Kết hợp ChromaDB Vector + SQLite FTS5 bằng Reciprocal Rank Fusion (RRF), ưu tiên tuyệt đối tài liệu người dùng kèm tự làm mới giữa phiên (`kb_fingerprint`), hỗ trợ tra cứu Web trực tuyến chống SSRF có khóa luồng **Taint Lock** và thu nạp **Learned Knowledge** có kiểm duyệt theo [ADR 0004](docs/adr/0004-taint-locked-web-and-curated-learning.md).
+- **3-Tier Memory & Nén ngữ cảnh cuốn chiếu**: `Profile` cố định + `Episodic Facts` (SQLite FTS5) + `RollingContextMiddleware` tự nén lịch sử ở ngưỡng `2.200 tokens / 16 messages`.
+- **Đường ống RAG 4 khớp cắm-rút (`Parent-Child` + `Pluggable Reranker`) & Tự học có kiểm soát (`Learned Knowledge` + `Web Source`)**: Cắt tài liệu `Parent-Child` tự bảo toàn tiêu đề phân cấp và tiêu đề cột bảng biểu (`.md`/`.csv`), kết hợp ChromaDB Vector + SQLite FTS5 (`RRF`) với cổng `Reranker` cắm-rút (CPU `heuristic` `< 2 ms` → GPU `cross_encoder` `/v1/rerank` theo [ADR 0005](docs/adr/0005-modular-four-slot-rag-pipeline.md)), tự làm mới giữa phiên (`kb_fingerprint`), hỗ trợ tra cứu Web trực tuyến chống SSRF có khóa luồng **Taint Lock** và thu nạp **Learned Knowledge** theo [ADR 0004](docs/adr/0004-taint-locked-web-and-curated-learning.md).
 - **Quản trị tin cậy & Owner Console (`/ui`)**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`), và giao diện điều hành **Owner Console** cho phép **Owner** đăng nhập, quản lý `User` động, kiểm soát Model/Session/Knowledge/Database và chat kiểm thử dưới tư cách bất kỳ `User` nào (xem [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md)).
 
-Tài liệu thiết kế & vận hành chi tiết: [Hồ sơ Kiến trúc & Kỹ thuật (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Tích hợp API & MCP (`docs/INTEGRATION_AND_MCP_GUIDE.md`)](docs/INTEGRATION_AND_MCP_GUIDE.md) · [Cẩm nang Nâng cấp GPU & Fine-Tune (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
+Tài liệu thiết kế, vận hành & lộ trình mở rộng về sau: [Hồ sơ Kiến trúc & Lộ trình Nâng cấp (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Tích hợp API & MCP (`docs/INTEGRATION_AND_MCP_GUIDE.md`)](docs/INTEGRATION_AND_MCP_GUIDE.md) · [Cẩm nang Nâng cấp GPU & Fine-Tune (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
 
 ---
 
@@ -78,12 +78,12 @@ curl http://127.0.0.1:8000/api/v1/audit/verify
 ## 4. Kiểm thử Tự động & Cổng Đánh giá Chất lượng (`Evaluation Gate`)
 
 ```powershell
-# Chạy toàn bộ bộ Unit & Full-Stack In-Process Contract Tests (không cần bật Ollama)
+# Chạy toàn bộ 75+ bài Unit & Full-Stack In-Process Contract Tests (không cần bật Ollama)
 .\.venv\Scripts\pytest -v
 
 # Chạy kiểm thử khói trực tiếp với Ollama thật
 .\.venv\Scripts\pytest -v -m live_llm tests/test_live_smoke.py
 
-# Chạy bộ 12 kịch bản nghiệm thu thực chiến với Ollama thật (ngưỡng đạt >= 85%)
+# Chạy bộ 13 kịch bản nghiệm thu thực chiến với Ollama thật (ngưỡng đạt >= 85%)
 .\.venv\Scripts\python tests/eval_suite.py
 ```

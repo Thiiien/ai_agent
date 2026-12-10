@@ -181,10 +181,12 @@ def get_knowledge_retriever(
     request: Request,
     ingestor: KnowledgeIngestor = Depends(get_knowledge_ingestor),
 ) -> KnowledgeRetriever:
+    active_chat_client = getattr(request.app.state, "chat_client", None)
     retriever = getattr(request.app.state, "knowledge_retriever", None)
     if isinstance(retriever, KnowledgeRetriever):
+        retriever.chat_client = active_chat_client
         return retriever
-    retriever = KnowledgeRetriever(ingestor)
+    retriever = KnowledgeRetriever(ingestor, chat_client=active_chat_client)
     request.app.state.knowledge_retriever = retriever
     return retriever
 

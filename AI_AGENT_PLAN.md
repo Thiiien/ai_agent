@@ -19,6 +19,8 @@
    - [Phase 6: Điều phối Đa bước (Planner → Executor → Reviewer) & Tự phản tư](#phase-6-điều-phối-đa-bước-planner--executor--reviewer--tự-phản-tư)
    - [Phase 7: Bảo mật HITL 3 Mức, Biên nhận Mật mã Ed25519 & Bộ Đánh giá Offline](#phase-7-bảo-mật-hitl-3-mức-biên-nhận-mật-mã-ed25519--bộ-đánh-giá-offline)
    - [Phase 8: Owner Console (`/ui`), Quản trị User Động & Giả lập Kiểm thử](#phase-8-owner-console-ui-quản-trị-user-động--giả-lập-kiểm-thử)
+   - [Phase 9: Tra cứu Web Source Chống SSRF, Taint Lock, Learned Knowledge & Secret Guard](#phase-9-tra-cứu-web-source-chống-ssrf-taint-lock-learned-knowledge--secret-guard)
+   - [Phase 10: Đường ống RAG 4 Khớp Cắm-Rút (`Parent-Child`), Tối ưu CPU & Lộ trình Mở rộng](#phase-10-đường-ống-rag-4-khớp-cắm-rút-parent-child-tối-ưu-cpu--lộ-trình-mở-rộng)
 6. [Các Rủi Ro Thực Tế Khi Chạy Local AI & Giải Pháp Kỹ Thuật](#6-các-rủi-ro-thực-tế-khi-chạy-local-ai--giải-pháp-kỹ-thuật)
 7. [Trình Tự Thực Thi Tuần Tự Không Đập Đi Xây Lại & Cột Mốc MVP](#7-trình-tự-thực-thi-tuần-tự-không-đập-đi-xây-lại--cột-mốc-mvp)
 
@@ -575,6 +577,33 @@ Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiế
   - Giám sát Ollama (`/api/tags`, `/api/ps`, `/api/show`) và đổi nóng Model Chat (khóa cứng `bge-m3`); CRUD `User` đồng bộ SQLite + ChromaDB + `Sandbox`; quản lý chéo `Session`, `Knowledge Document` (`Access Policy`), `Memory`, `Task`, `Approval Request`, `Receipt` và trình duyệt bảng SQLite chỉ-đọc (che trường `token_hash`).
 - [x] **8.4. Giao diện `Owner Console` 0-build tại `ui/` gắn trực tiếp vào FastAPI `/ui`**:
   - Hoạt động 100% offline trên cùng tiến trình `uvicorn`, tích hợp màn hình thiết lập/đăng nhập **Owner**, 6 phân khu quản trị toàn hệ thống và cửa sổ **Test Chat** hỗ trợ SSE streaming, giả lập `User` và phê duyệt HITL trực tiếp trong khung hội thoại.
+
+---
+
+### Phase 9: Tra cứu Web Source Chống SSRF, Taint Lock, Learned Knowledge & Secret Guard
+*(Xem chi tiết quyết định kiến trúc tại [ADR 0004](docs/adr/0004-taint-locked-web-and-curated-learning.md))*
+
+#### Công việc đã thực hiện
+- [x] **9.1. Tra cứu `Web Source` trực tuyến mặc định đóng (`Air-Gapped by Default`) & Chống SSRF cấp DNS (`app/tools/web_learning.py`)**:
+  - Chỉ nhận `https://` cổng `443`, chặn toàn bộ IP nội bộ/loopback/link-local trên cả URL gốc lẫn `HTTP 30x Redirect`, lọc bỏ `<script>`, `<style>`, `<nav>`, `<header>`, `<footer>`, `<aside>`, thẻ ẩn prompt injection và tự trích đoạn nội dung thực tế khi snippet thiếu số liệu.
+- [x] **9.2. Khóa luồng dữ liệu hai chiều `Taint Lock` & Chốt chặn `Secret Guard` (`app/security/risk_gate.py`, `app/security/secret_guard.py`)**:
+  - Chặn tự động tuồn dữ liệu mật ra mạng qua tham số do LLM sinh, chặn trang web ngoài tự ghi bẩn kho cục bộ nếu chưa qua **Approval Request**, và tự động che `***REDACTED***` nếu người dùng dán connection string hoặc mật khẩu vào khung chat.
+- [x] **9.3. Tự học có kiểm duyệt `Learned Knowledge` (`learn_knowledge_note`)**:
+  - Lưu tệp Markdown có siêu dữ liệu truy vết nguồn & thời điểm thu nạp (`private` cho từng **User**; `public`/`restricted` chỉ mở cho **Owner** qua cổng phê duyệt `HIGH`).
+
+---
+
+### Phase 10: Đường ống RAG 4 Khớp Cắm-Rút (`Parent-Child`), Tối ưu CPU & Lộ trình Mở rộng
+*(Xem chi tiết quyết định kiến trúc tại [ADR 0005](docs/adr/0005-modular-four-slot-rag-pipeline.md) và lộ trình nâng cấp tiếp theo tại Mục 5.2 của [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md))*
+
+#### Công việc đã thực hiện
+- [x] **10.1. Kiến trúc `4-Slot Pluggable RAG Pipeline` (`app/rag/ingestor.py`, `app/rag/pipeline.py`, `app/rag/retriever.py`)**:
+  - **Khớp 1 (`Chunker`)**: Cắt `Parent-Child` tự lặp lại đường dẫn tiêu đề (`# H1 > H2 > H3`) và tiêu đề cột bảng biểu (`.md` / `.csv`) trên từng mảnh con (`450` ký tự), lưu đoạn cha đầy đủ ngữ cảnh (`1.600` ký tự) trong SQLite tương thích ngược với dữ liệu cũ.
+  - **Khớp 2 (`QueryPlanner`) & Khớp 4 (`Pluggable Reranker`)**: Chạy `direct` (`0 ms`) + `heuristic` reranker (`< 2 ms`) trên CPU; sẵn công tắc `.env` chuyển sang `llm_multi_query` và `cross_encoder` (`/v1/rerank` cho `BAAI/bge-reranker-v2-m3`) khi nâng lên máy chủ GPU mà không phải sửa API hay tầng phân quyền.
+- [x] **10.2. Nút `Re-index` 1 chạm trên `Owner Console` & Tối ưu tốc độ phản hồi CPU**:
+  - Mở `POST /api/v1/owner/knowledge/reindex` kèm chữ ký `Ed25519` và nút **"↻ Re-index toàn bộ (Parent-Child)"** trên `/ui/`.
+  - Bổ sung FTS5 Fast-Path (tránh hoán đổi `bge-m3` trên RAM), prompt tổng hợp 1 vòng rút gọn (~110 tokens), bỏ đoạn `10/2023` dư thừa cho tài liệu nội bộ và bộ đệm câu trả lời gắn chặt với `kb_fingerprint` (`< 50 ms` khi tài liệu chưa thay đổi).
+- [ ] **Lộ trình mở rộng về sau (Khi nâng cấp GPU / Mở rộng quy mô)**: Xem danh mục 7 hướng nâng cấp sẵn khớp cắm (Cross-Encoder GPU Reranker, PDF Scan OCR / Excel `.xlsx` nhiều sheet / Vision `Qwen2.5-VL`, Contextual Chunk Headers, SearXNG nội bộ, Semantic Cache + chấm điểm `RAGAS`, PostgreSQL + `pgvector` + RBAC nhóm, và `LightRAG`/`GraphRAG` chuyên biệt) tại [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md) và [docs/GPU_UPGRADE_AND_MODEL_GUIDE.md](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md).
 
 ---
 

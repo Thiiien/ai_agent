@@ -9,7 +9,7 @@ from pydantic import Field
 
 from app.memory.db import connect_db, run_db
 from app.security.access_policy import Principal
-from app.tools.notes_files import truncate_tool_output
+from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
 
 _VI_WEEKDAYS = (
     "Thứ Hai",
@@ -26,7 +26,12 @@ def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def build_tasks_time_tools(user: Principal, db_path: Path) -> list[Any]:
+def build_tasks_time_tools(
+    user: Principal,
+    db_path: Path,
+    *,
+    max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+) -> list[Any]:
     bound_uid = user.user_id
 
     @tool(description="Lấy ngày, giờ, múi giờ và thứ hiện tại của hệ thống.")
@@ -100,7 +105,7 @@ def build_tasks_time_tools(user: Principal, db_path: Path) -> list[Any]:
                 + (f" (hạn: {item['due_date']})" if item["due_date"] else "")
                 for item in items
             ]
-            return truncate_tool_output("\n".join(lines))
+            return truncate_tool_output("\n".join(lines), limit=max_output_chars)
 
         if task_id <= 0:
             raise ValueError("Tham số 'task_id' phải là số nguyên dương.")

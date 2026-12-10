@@ -1,21 +1,23 @@
 # Danh Sách Công Việc Thực Thi Chi Tiết (`TASKS.md`)
 
-Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md), [GLOSSARY.md](GLOSSARY.md), [AGENTS.md](AGENTS.md), [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md), [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md) và [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md) thành **38 Task nguyên tử** trải đều qua **8 Phase tuần tự** (cùng hồ sơ kỹ thuật hoàn chỉnh tại [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md)).
+Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md), [GLOSSARY.md](GLOSSARY.md), [AGENTS.md](AGENTS.md) và chuỗi [ADR 0001 → ADR 0005](docs/adr/) thành các Task nguyên tử trải qua **10 Phase tuần tự** (cùng hồ sơ kỹ thuật & lộ trình mở rộng tương lai tại [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md)).
 
 ---
 
-## Bảng Tổng Quan Lộ Trình 8 Phase
+## Bảng Tổng Quan Lộ Trình 10 Phase
 
 | Phase | Tên Giai Đoạn | Mã Task | Số Task | Cột Mốc Đạt Được |
 |---|---|---|---:|---|
-| **Phase 1** | Môi trường Python 3.13, Ollama CPU Runtime & MAF Adapter | `P1-T01` → `P1-T05` | 5 | `.venv` sạch, `ai-agent-llm` (`qwen2.5:3b`, 8K) & `bge-m3` sẵn sàng, MAF gọi thông suốt |
+| **Phase 1** | Môi trường Python 3.13, Ollama CPU Runtime & MAF Adapter | `P1-T01` → `P1-T05` | 5 | `.venv` sạch, `ai-agent-llm` (`qwen2.5:3b`) & `bge-m3` sẵn sàng, MAF gọi thông suốt |
 | **Phase 2** | FastAPI Backend, Đường nối `User`, SQLite `Session` & `SOUL.md` | `P2-T01` → `P2-T06` | 6 | **Cột mốc MVP Bền vững**: Chat REST + SSE lưu phiên SQLite theo `user_id` |
 | **Phase 3** | Phân vùng `Sandbox` theo `User`, `Sandbox Note`, `Task` & `Owner` MCP | `P3-T01` → `P3-T05` | 5 | Agent đọc/ghi ghi chú an toàn, quản lý `Task` thụ động, cầu nối MCP khóa riêng cho `Owner` |
-| **Phase 4** | Bộ nhớ 3 Tầng theo `User` & Nén Ngữ cảnh Cuốn chiếu (`3.500 tokens`) | `P4-T01` → `P4-T04` | 4 | Nhớ `Profile` & `Episodic Facts` FTS5 xuyên phiên, không bao giờ tràn cửa sổ 8K |
+| **Phase 4** | Bộ nhớ 3 Tầng theo `User` & Nén Ngữ cảnh Cuốn chiếu | `P4-T01` → `P4-T04` | 4 | Nhớ `Profile` & `Episodic Facts` FTS5 xuyên phiên, không bao giờ tràn cửa sổ ngữ cảnh |
 | **Phase 5** | Hybrid Multilingual RAG (`bge-m3` + `ChromaDB` + `FTS5`) & `Access Policy` | `P5-T01` → `P5-T05` | 5 | Nạp `.md`/`.txt`/`.pdf`, tự đồng bộ `Sandbox Note`, lọc quyền tất định trước LLM |
 | **Phase 6** | CPU-Aware Router, Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer` | `P6-T01` → `P6-T04` | 4 | Ưu tiên `fast` trên CPU, điều phối đa bước có trần an toàn & tự sửa lỗi tool (1 retry) |
 | **Phase 7** | Cổng HITL 3 Mức, Chuỗi Biên nhận `Ed25519 + JCS`, OTel & `eval_suite.py` | `P7-T01` → `P7-T05` | 5 | Tạm dừng/tự hủy `Approval Request`, biên nhận bất biến (cả `denied`), vượt 100% Eval Gate |
 | **Phase 8** | `Owner Console` (`/ui`), Quản trị `User` Băm `SHA-256` & Giả lập `X-Act-As-User` | `P8-T01` → `P8-T04` | 4 | Giao diện điều hành 0-build 100% offline, quản lý khóa động & Test Chat đa `User` có kiểm toán |
+| **Phase 9** | Tra cứu `Web Source` Chống SSRF, `Taint Lock`, `Learned Knowledge` & `Secret Guard` | `P9-T01` → `P9-T03` | 3 | Mở tra cứu Web an toàn theo từng lượt, tự học có kiểm duyệt & che mật khẩu tự động (`ADR 0004`) |
+| **Phase 10** | Đường ống RAG 4 Khớp (`Parent-Child` + `Reranker`), Cache `kb_fingerprint` & Re-index UI | `P10-T01` → `P10-T03` | 3 | Bảo toàn tiêu đề bảng, phản hồi `< 50 ms` khi KB không đổi, sẵn cổng nâng cấp GPU (`ADR 0005`) |
 
 ---
 
@@ -721,3 +723,47 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 - **Chi tiết thực hiện**:
   1. Xây dựng SPA không bước build, hoạt động 100% offline tại `ui/`: màn hình thiết lập/đăng nhập `Owner` (`sessionStorage`), cửa sổ **Test Chat** (SSE streaming, chọn `Act as User`, chọn `mode`, xem `tool_calls`/`citations`/`latency_ms` và nút `Approve`/`Reject` HITL ngay trong khung chat), cùng 6 phân khu giám sát (`System & Models`, `Users`, `Sessions`, `Knowledge & User Data`, `Approvals & Receipts`, `Database Inspector`).
   2. Gắn `StaticFiles` tại `/ui` trong `app/main.py` và cập nhật hướng dẫn sử dụng trong `README.md`.
+
+---
+
+## Phase 9: Tra cứu `Web Source` Chống SSRF, `Taint Lock`, `Learned Knowledge` & `Secret Guard` (`ADR 0004`)
+
+### - [x] `P9-T01` — Công cụ `web_search` / `fetch_webpage` Chống SSRF & Tự Làm giàu Số liệu (`app/tools/web_learning.py`)
+- **Files chạm tới**: `app/tools/web_learning.py`, `app/core/config.py`, `ui/index.html`, `ui/app.js`, `tests/test_web_learning.py`.
+- **Kết quả**: Mặc định đóng offline; khi **Owner** bật trên `/ui/`, chỉ cho phép `https://` cổng `443` qua IP công cộng (chặn SSRF trên cả redirect), bóc sạch thẻ điều hướng (`<nav>`, `<header>`, `<footer>`, `<aside>`) cùng CSS ẩn prompt injection, và tự trích đoạn nội dung chính khi snippet thiếu số liệu/nhiệt độ.
+
+### - [x] `P9-T02` — Khóa Luồng `Taint Lock` Theo Lượt & Chốt Chặn `Secret Guard` (`app/security/risk_gate.py`, `app/security/secret_guard.py`)
+- **Files chạm tới**: `app/security/risk_gate.py`, `app/security/secret_guard.py`, `app/api/routes_chat.py`, `tests/test_web_learning.py`.
+- **Kết quả**: Cô lập luồng dữ liệu hai chiều giữa dữ liệu mật cục bộ và **Web Source**, đồng thời tự động che `***REDACTED***` cho mọi chuỗi connection string / API key / mật khẩu dán vào khung chat trước khi chạm tới LLM hoặc SQLite.
+
+### - [x] `P9-T03` — Thu nạp `Learned Knowledge` Có Truy Vết Nguồn & Hậu kiểm `kb_fingerprint` Giữa Phiên
+- **Files chạm tới**: `app/tools/web_learning.py`, `app/rag/retriever.py`, `tests/test_rag_retriever.py`, `tests/eval_suite.py`.
+- **Kết quả**: Công cụ `learn_knowledge_note` lưu tri thức có tiêu đề nguồn/thời gian và kiểm duyệt `HIGH` cho mức chia sẻ chung; `GroundedKnowledgeMiddleware` tự làm mới khi `kb_fingerprint` đổi giữa phiên và tách biệt câu trả lời 1 đoạn (tài liệu nội bộ) với 2 đoạn (quy ước trái kiến thức phổ thông `10/2023`).
+
+---
+
+## Phase 10: Đường ống RAG 4 Khớp Cắm-Rút (`Parent-Child`), Cache `kb_fingerprint` & Re-index UI (`ADR 0005`)
+
+### - [x] `P10-T01` — Bộ cắt `Parent-Child` Bảo toàn Đường dẫn Tiêu đề & Tiêu đề Bảng Biểu (`app/rag/ingestor.py`, `app/memory/db.py`)
+- **Files chạm tới**: `app/memory/db.py`, `app/rag/ingestor.py`, `tests/test_rag_retriever.py`.
+- **Kết quả**: Tự nâng cấp bảng `knowledge_chunks` tương thích ngược (`parent_id`, `parent_content` + đồng bộ FTS5), tự đính kèm `# H1 > H2 > H3` và dòng tiêu đề cột bảng `.md`/`.csv` trên mọi mảnh con `450` ký tự, trả đoạn cha `1.600` ký tự cho LLM.
+
+### - [x] `P10-T02` — Đường ống 4 Khớp (`QueryPlanner` + `Pluggable Reranker`) & Tối ưu Tốc độ CPU (`app/rag/pipeline.py`, `app/rag/retriever.py`)
+- **Files chạm tới**: `app/rag/pipeline.py`, `app/rag/retriever.py`, `app/agents/assistant.py`, `app/api/routes_chat.py`, `.env.example`.
+- **Kết quả**: FTS5 Fast-Path (bỏ qua `bge-m3` tránh hoán đổi RAM trên Ollama), prompt tổng hợp 1 vòng rút gọn, cache câu trả lời gắn với `kb_fingerprint` (`< 50 ms`), cùng cặp công tắc `.env` `RAG_QUERY_PLANNER` (`direct` | `llm_multi_query`) và `RAG_RERANKER_MODE` (`heuristic` | `cross_encoder`) sẵn sàng cho máy chủ GPU.
+
+### - [x] `P10-T03` — API & Nút `Re-index Toàn bộ` 1 Chạm Trên `Owner Console` (`app/api/routes_owner.py`, `ui/`)
+- **Files chạm tới**: `app/api/routes_owner.py`, `ui/index.html`, `ui/app.js`, `tests/test_rag_retriever.py`.
+- **Kết quả**: Mở `POST /api/v1/owner/knowledge/reindex` kèm biên nhận `Ed25519` (`reindex_knowledge_base`) và nút bấm trực tiếp trên tab **Knowledge Base** của `/ui/`.
+
+---
+
+## Backlog Mở Rộng Tương Lai (Khi Nâng Cấp Máy Chủ GPU / Mở Rộng Quy Mô)
+
+Danh sách các hạng mục tùy chọn đã được thiết kế sẵn khớp chờ (chi tiết tại Mục 5.2 [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md) và Mục 4.4–4.5 [docs/GPU_UPGRADE_AND_MODEL_GUIDE.md](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md)):
+- [ ] **GPU Reranker & Multi-Query**: Chạy dịch vụ `BAAI/bge-reranker-v2-m3` (`/v1/rerank`) và bật `RAG_RERANKER_MODE="cross_encoder"`, `RAG_QUERY_PLANNER="llm_multi_query"`, `RAG_PARENT_MAX_CHARS=2800`.
+- [ ] **Đọc PDF Scan (OCR), Word (`.docx`) & Excel Nhiều Sheet (`.xlsx`)**: Cắm `Docling` / `Marker` / `openpyxl` / `Qwen2.5-VL` vào `_extract_file_chunks`.
+- [ ] **Contextual Chunk Headers lúc Nạp Tài liệu**: Sinh thêm 1–2 câu bối cảnh cấp tài liệu trên GPU cho hợp đồng/quy chế dài.
+- [ ] **SearXNG Nội bộ Riêng tư**: Khai báo `SEARXNG_BASE_URL` trỏ tới container SearXNG nội bộ.
+- [ ] **Semantic Cache & Chấm điểm Định lượng `RAGAS`**: Mở rộng tập câu hỏi chuẩn nghiệp vụ vào `tests/eval_suite.py`.
+- [ ] **Quy mô Phòng ban Lớn**: Bổ sung phân quyền theo nhóm (`RBAC Group`) trên `Principal` và chuyển lưu trữ sang `PostgreSQL + pgvector`.

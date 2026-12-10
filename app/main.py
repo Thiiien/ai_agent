@@ -3,14 +3,18 @@ from __future__ import annotations
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from fastapi.responses import RedirectResponse
+from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
+from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.core.config import Settings
@@ -22,6 +26,9 @@ from app.rag.ingestor import EmbedFn, KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
+from app.security.user_store import UserStore
+
+_UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 
 def create_app(
@@ -39,6 +46,7 @@ def create_app(
         resolved_settings.ensure_data_dirs()
         db_path = resolved_settings.data_dir / "ai_agent.db"
         await run_db(init_db, db_path)
+        app.state.user_store = UserStore(db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
@@ -71,13 +79,14 @@ def create_app(
                         await maybe_coro
 
     application = FastAPI(
-        title="ai_agent Headless Personal AI Assistant",
-        version="0.1.0",
+        title="ai_agent Personal AI Assistant & Owner Console",
+        version="0.2.0",
         lifespan=lifespan,
     )
     db_file = resolved_settings.data_dir / "ai_agent.db"
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
+    application.state.user_store = UserStore(db_file)
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
     application.state.approval_store = ApprovalStore(db_file)
@@ -100,6 +109,19 @@ def create_app(
     application.include_router(memory_router)
     application.include_router(knowledge_router)
     application.include_router(security_router)
+    application.include_router(owner_router)
+
+    if _UI_DIR.is_dir():
+        @application.get("/", include_in_schema=False)
+        async def root_redirect() -> RedirectResponse:
+            return RedirectResponse(url="/ui/")
+
+        application.mount(
+            "/ui",
+            StaticFiles(directory=str(_UI_DIR), html=True),
+            name="owner_console",
+        )
+
     return application
 
 

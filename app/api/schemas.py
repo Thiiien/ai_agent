@@ -164,4 +164,50 @@ class AuditVerifyResponse(BaseModel):
     error: str | None = None
 
 
+class OwnerSetupRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str | None = Field(default=None, max_length=256)
+
+
+class OwnerLoginRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str = Field(min_length=1, max_length=256)
+
+
+class OwnerCreateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_id: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(default="", max_length=120)
+    token: str | None = Field(default=None, max_length=256)
+
+
+class OwnerUpdateUserRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    display_name: str | None = Field(default=None, max_length=120)
+    is_active: bool | None = None
+
+
+class OwnerRotateTokenRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    token: str | None = Field(default=None, max_length=256)
+
+
+class OwnerUpdatePolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    visibility: Literal["private", "restricted", "public"]
+    allowed_users: list[str] = Field(default_factory=list)
+
+
+class OwnerSelectModelRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    model_id: str = Field(min_length=1, max_length=128)
+
+
 

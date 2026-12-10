@@ -380,3 +380,70 @@ class SessionStore:
                 return cur.rowcount > 0
 
         return await run_db(_delete)
+
+    async def list_all_for_owner(
+        self,
+        *,
+        user_id: str = "",
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        capped = max(1, min(limit, 500))
+        clean_uid = user_id.strip()
+
+        def _query() -> list[dict[str, Any]]:
+            with connect_db(self.db_path) as conn:
+                if clean_uid:
+                    rows = conn.execute(
+                        "SELECT session_id, user_id, title, summary, turn_count, created_at, updated_at "
+                        "FROM sessions WHERE user_id = ? ORDER BY updated_at DESC LIMIT ?",
+                        (clean_uid, capped),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT session_id, user_id, title, summary, turn_count, created_at, updated_at "
+                        "FROM sessions ORDER BY updated_at DESC LIMIT ?",
+                        (capped,),
+                    ).fetchall()
+                return [dict(r) for r in rows]
+
+        return await run_db(_query)
+
+    async def get_any_for_owner(self, session_id: str) -> dict[str, Any] | None:
+        clean_id = validate_session_id(session_id)
+
+        def _query() -> dict[str, Any] | None:
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT session_id, user_id, title, state_json, summary, turn_count, created_at, updated_at "
+                    "FROM sessions WHERE session_id = ?",
+                    (clean_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                state_dict = json.loads(row["state_json"])
+                return {
+                    "session_id": str(row["session_id"]),
+                    "user_id": str(row["user_id"]),
+                    "title": str(row["title"]),
+                    "summary": str(row["summary"]),
+                    "turn_count": int(row["turn_count"]),
+                    "created_at": str(row["created_at"]),
+                    "updated_at": str(row["updated_at"]),
+                    "messages": extract_readable_messages(state_dict),
+                }
+
+        return await run_db(_query)
+
+    async def delete_any_for_owner(self, session_id: str) -> bool:
+        clean_id = validate_session_id(session_id)
+
+        def _delete() -> bool:
+            with connect_db(self.db_path) as conn:
+                cur = conn.execute(
+                    "DELETE FROM sessions WHERE session_id = ?",
+                    (clean_id,),
+                )
+                conn.commit()
+                return cur.rowcount > 0
+
+        return await run_db(_delete)

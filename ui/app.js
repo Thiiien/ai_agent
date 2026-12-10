@@ -1,0 +1,1419 @@
+const TOKEN_STORAGE_KEY = "ai_agent_owner_token";
+
+const state = {
+  token: sessionStorage.getItem(TOKEN_STORAGE_KEY) || "",
+  activeTab: "chat",
+  users: [],
+  actAsUser: "owner",
+  chatSessionId: "",
+  chatBusy: false,
+  dbTable: "users",
+  dbOffset: 0,
+  dbLimit: 50,
+  dbQuery: "",
+};
+
+const $ = (id) => document.getElementById(id);
+
+function escapeHtml(val) {
+  return String(val ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function formatBytes(bytes) {
+  const n = Number(bytes || 0);
+  if (n <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  const idx = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+  return `${(n / 1024 ** idx).toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+function formatTime(iso) {
+  if (!iso) return "—";
+  const d = new Date(iso);
+  return Number.isNaN(d.getTime()) ? String(iso) : d.toLocaleString("vi-VN");
+}
+
+let toastTimer = null;
+function showToast(msg) {
+  const bar = $("toast-bar");
+  bar.textContent = msg;
+  bar.classList.remove("hidden");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => bar.classList.add("hidden"), 4000);
+}
+
+function showSecretModal(title, secretValue) {
+  $("token-modal-title").textContent = title;
+  $("token-modal-value").textContent = secretValue;
+  $("token-modal").classList.remove("hidden");
+}
+
+async function apiFetch(path, { method = "GET", body, actAsUser = null, isForm = false } = {}) {
+  const headers = {};
+  if (state.token) {
+    headers["Authorization"] = `Bearer ${state.token}`;
+  }
+  if (actAsUser && actAsUser !== "owner") {
+    headers["X-Act-As-User"] = actAsUser;
+  }
+  let payload = body;
+  if (body !== undefined && !isForm) {
+    headers["Content-Type"] = "application/json";
+    payload = JSON.stringify(body);
+  }
+  const resp = await fetch(path, { method, headers, body: payload });
+  if (resp.status === 401 && !path.includes("/owner/auth/")) {
+    logoutOwner("Phiên đăng nhập đã hết hạn hoặc khóa Owner đã thay đổi.");
+    throw new Error("Unauthorized");
+  }
+  const text = await resp.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = { detail: text };
+  }
+  if (!resp.ok) {
+    const detail = data?.detail || `HTTP ${resp.status}`;
+    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+  }
+  return data;
+}
+
+/* ---------------- AUTH & BOOTSTRAP ---------------- */
+
+async function checkAuthGate() {
+  const status = await apiFetch("/api/v1/owner/auth/status");
+  if (state.token) {
+    try {
+      await apiFetch("/api/v1/owner/auth/login", {
+        method: "POST",
+        body: { token: state.token },
+      });
+      await enterConsole();
+      return;
+    } catch {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+      state.token = "";
+    }
+  }
+
+  $("console-shell").classList.add("hidden");
+  $("auth-gate").classList.remove("hidden");
+  $("auth-error").classList.add("hidden");
+
+  if (!status.configured) {
+    $("auth-title").textContent = "Thiết lập Khóa Owner Lần đầu";
+    $("auth-subtitle").innerHTML =
+      "Chưa có khóa <strong>Owner</strong> trong hệ thống. Khởi tạo ngay từ máy cục bộ để bảo vệ API và mở Owner Console.";
+    $("setup-form").classList.remove("hidden");
+    $("login-form").classList.add("hidden");
+  } else {
+    $("auth-title").textContent = "Đăng nhập Owner Console";
+    $("auth-subtitle").innerHTML =
+      "Nhập khóa truy cập của <strong>Owner</strong> để điều hành toàn bộ hệ thống <code>ai_agent</code>.";
+    $("setup-form").classList.add("hidden");
+    $("login-form").classList.remove("hidden");
+  }
+}
+
+function logoutOwner(reason = "") {
+  state.token = "";
+  sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+  checkAuthGate().then(() => {
+    if (reason) {
+      const err = $("auth-error");
+      err.textContent = reason;
+      err.classList.remove("hidden");
+    }
+  });
+}
+
+async function enterConsole() {
+  $("auth-gate").classList.add("hidden");
+  $("console-shell").classList.remove("hidden");
+  await refreshGlobalHeaderAndUsers();
+  await switchTab(state.activeTab);
+}
+
+/* ---------------- GLOBAL HEADER & USER SELECTORS ---------------- */
+
+async function refreshGlobalHeaderAndUsers() {
+  const [overview, users] = await Promise.all([
+    apiFetch("/api/v1/owner/overview"),
+    apiFetch("/api/v1/owner/users"),
+  ]);
+  state.users = users;
+
+  const llmOk = overview.llm?.reachable && overview.llm?.chat_model_ready;
+  const llmPill = $("top-llm-status");
+  llmPill.className = `pill ${llmOk ? "pill-ok" : "pill-warn"}`;
+  llmPill.textContent = `Chat LLM: ${overview.active_chat_model} (${
+    overview.llm?.reachable ? `${overview.llm.latency_ms ?? 0} ms` : "Offline"
+  })`;
+
+  const embPill = $("top-embed-status");
+  embPill.className = `pill ${overview.llm?.embedding_model_ready ? "pill-ok" : "pill-neutral"}`;
+  embPill.textContent = `Embedding: ${overview.locked_embedding_model} (Locked)`;
+
+  const auditPill = $("top-audit-status");
+  const auditOk = overview.audit?.valid;
+  auditPill.className = `pill ${auditOk ? "pill-ok" : "pill-danger"}`;
+  auditPill.textContent = `Ed25519: ${auditOk ? "VALID" : "INVALID"} (${
+    overview.audit?.verified_receipts ?? 0
+  } receipts)`;
+
+  const pendingCount = overview.counts?.pending_approvals ?? 0;
+  const badge = $("nav-pending-badge");
+  badge.textContent = String(pendingCount);
+  badge.classList.toggle("hidden", pendingCount === 0);
+
+  populateUserDropdowns(users);
+  renderOverviewKpis(overview);
+  $("soul-prompt-view").textContent = overview.soul_prompt || "";
+}
+
+function populateUserDropdowns(users) {
+  const activeUsers = users.filter((u) => u.is_active);
+  if (!activeUsers.some((u) => u.user_id === state.actAsUser)) {
+    state.actAsUser = "owner";
+  }
+
+  const chatSelect = $("chat-act-as");
+  chatSelect.innerHTML = activeUsers
+    .map(
+      (u) =>
+        `<option value="${escapeHtml(u.user_id)}" ${
+          u.user_id === state.actAsUser ? "selected" : ""
+        }>${escapeHtml(u.user_id)}${u.is_owner ? " (Owner - Toàn quyền)" : " (User - Bị giới hạn ACL)"}</option>`
+    )
+    .join("");
+
+  const ragUser = $("rag-test-user");
+  const prevRag = ragUser.value || "owner";
+  ragUser.innerHTML = activeUsers
+    .map(
+      (u) =>
+        `<option value="${escapeHtml(u.user_id)}" ${
+          u.user_id === prevRag ? "selected" : ""
+        }>Tìm dưới quyền: ${escapeHtml(u.user_id)}</option>`
+    )
+    .join("");
+
+  const sessFilter = $("sessions-user-filter");
+  const prevFilter = sessFilter.value || "";
+  sessFilter.innerHTML =
+    `<option value="">Tất cả Users</option>` +
+    users
+      .map(
+        (u) =>
+          `<option value="${escapeHtml(u.user_id)}" ${
+            u.user_id === prevFilter ? "selected" : ""
+          }>${escapeHtml(u.user_id)}</option>`
+      )
+      .join("");
+
+  const dataUser = $("userdata-user-select");
+  const prevDataUser = dataUser.value || "owner";
+  dataUser.innerHTML = users
+    .map(
+      (u) =>
+        `<option value="${escapeHtml(u.user_id)}" ${
+          u.user_id === prevDataUser ? "selected" : ""
+        }>${escapeHtml(u.user_id)}</option>`
+    )
+    .join("");
+
+  updateImpersonationBanner();
+}
+
+function updateImpersonationBanner() {
+  const banner = $("impersonation-banner");
+  if (state.actAsUser === "owner") {
+    banner.classList.add("hidden");
+  } else {
+    banner.classList.remove("hidden");
+    banner.innerHTML = `Đang giả lập <strong>User: ${escapeHtml(
+      state.actAsUser
+    )}</strong> qua header <code>X-Act-As-User</code> — Assistant chỉ thấy tài liệu/Sandbox của <strong>${escapeHtml(
+      state.actAsUser
+    )}</strong> và mọi biên nhận <code>Receipt</code> đều gắn nhãn <code>"impersonated_by": "owner"</code>.`;
+  }
+}
+
+/* ---------------- NAVIGATION ---------------- */
+
+async function switchTab(tabName) {
+  state.activeTab = tabName;
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === tabName);
+  });
+  document.querySelectorAll(".tab-panel").forEach((panel) => {
+    panel.classList.toggle("hidden", panel.id !== `tab-${tabName}`);
+  });
+
+  if (tabName === "chat") await loadChatSessionsForActiveUser();
+  if (tabName === "models") await loadModelsTab();
+  if (tabName === "users") await loadUsersTab();
+  if (tabName === "sessions") await loadSessionsTab();
+  if (tabName === "knowledge") await loadKnowledgeTab();
+  if (tabName === "governance") await loadGovernanceTab();
+  if (tabName === "database") await loadDatabaseTab();
+}
+
+/* ---------------- 1. TEST CHAT PLAYGROUND ---------------- */
+
+async function loadChatSessionsForActiveUser() {
+  updateImpersonationBanner();
+  const sessions = await apiFetch("/api/v1/sessions", { actAsUser: state.actAsUser });
+  const sel = $("chat-session-select");
+  sel.innerHTML =
+    `<option value="">-- Phiên mới (tự sinh session_id) --</option>` +
+    sessions
+      .map(
+        (s) =>
+          `<option value="${escapeHtml(s.session_id)}" ${
+            s.session_id === state.chatSessionId ? "selected" : ""
+          }>${escapeHtml(s.title || s.session_id)} (${s.turn_count} lượt)</option>`
+      )
+      .join("");
+
+  if (state.chatSessionId && sessions.some((s) => s.session_id === state.chatSessionId)) {
+    await renderExistingChatSession(state.chatSessionId);
+  } else {
+    state.chatSessionId = "";
+    $("chat-messages").innerHTML =
+      `<div class="empty-state">Phiên kiểm thử mới dưới tư cách <strong>${escapeHtml(
+        state.actAsUser
+      )}</strong>. Hãy gửi tin nhắn đầu tiên!</div>`;
+  }
+}
+
+async function renderExistingChatSession(sessionId) {
+  const detail = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sessionId)}`, {
+    actAsUser: state.actAsUser,
+  });
+  const box = $("chat-messages");
+  if (!detail.messages || detail.messages.length === 0) {
+    box.innerHTML = `<div class="empty-state">Session trống.</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const m of detail.messages) {
+    appendChatBubble(m.role === "user" ? "user" : "assistant", m.text);
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function appendChatBubble(role, text) {
+  const box = $("chat-messages");
+  const empty = box.querySelector(".empty-state");
+  if (empty) empty.remove();
+
+  const div = document.createElement("div");
+  div.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
+  const contentEl = document.createElement("div");
+  contentEl.className = "msg-text";
+  contentEl.textContent = text;
+  div.appendChild(contentEl);
+  box.appendChild(div);
+  box.scrollTop = box.scrollHeight;
+  return { bubble: div, contentEl };
+}
+
+function attachTurnMeta(bubble, { mode, tools = [], citations = [], metrics = null, stageNote = "" }) {
+  let meta = bubble.querySelector(".msg-meta");
+  if (!meta) {
+    meta = document.createElement("div");
+    meta.className = "msg-meta";
+    bubble.appendChild(meta);
+  }
+  const chips = [];
+  if (stageNote) chips.push(`<span class="badge badge-warn">${escapeHtml(stageNote)}</span>`);
+  if (mode) chips.push(`<span class="badge badge-neutral">mode: ${escapeHtml(mode)}</span>`);
+  if (metrics) {
+    chips.push(
+      `<span class="badge badge-ok">${escapeHtml(metrics.model)} · ${escapeHtml(
+        metrics.latency_ms
+      )} ms</span>`
+    );
+  }
+  for (const t of tools) {
+    const tierCls =
+      t.risk_tier === "high" ? "badge-danger" : t.risk_tier === "medium" ? "badge-warn" : "badge-neutral";
+    const seq = t.receipt_seq !== null && t.receipt_seq !== undefined ? ` #${t.receipt_seq}` : "";
+    chips.push(`<span class="badge ${tierCls}">tool: ${escapeHtml(t.tool_name)}${escapeHtml(seq)}</span>`);
+  }
+  for (const c of citations) {
+    chips.push(`<span class="badge badge-ok">cite: ${escapeHtml(c.chunk_id || c.source)}</span>`);
+  }
+  meta.innerHTML = chips.join("");
+}
+
+function attachInlineApprovalCard(bubble, appr) {
+  const card = document.createElement("div");
+  card.className = "approval-card";
+  card.innerHTML = `
+    <div><strong>Yêu cầu Phê duyệt HITL (${escapeHtml(appr.risk_tier.toUpperCase())})</strong> — <code>${escapeHtml(
+      appr.approval_id
+    )}</code></div>
+    <div class="small">Công cụ: <code>${escapeHtml(appr.tool_name)}</code> | Tham số: <code>${escapeHtml(
+      JSON.stringify(appr.arguments)
+    )}</code></div>
+    <div class="row wrap gap-sm">
+      <input type="text" class="appr-reason grow" placeholder="Lý do phê duyệt / từ chối (tùy chọn)..." />
+      <button type="button" class="btn btn-success btn-sm appr-approve-btn">Chấp thuận (Approve)</button>
+      <button type="button" class="btn btn-danger btn-sm appr-reject-btn">Từ chối (Reject)</button>
+    </div>
+  `;
+
+  const handleDecision = async (decision) => {
+    const reason = card.querySelector(".appr-reason").value;
+    card.querySelectorAll("button").forEach((b) => (b.disabled = true));
+    try {
+      const res = await apiFetch(`/api/v1/approvals/${encodeURIComponent(appr.approval_id)}/decide`, {
+        method: "POST",
+        body: { decision, reason },
+      });
+      state.chatSessionId = res.session_id;
+      card.innerHTML = `<div class="small">Đã xử lý <strong>${escapeHtml(
+        res.status.toUpperCase()
+      )}</strong> (Receipt #${escapeHtml(res.approval_receipt_seq)}${
+        res.execution_receipt_seq !== null ? ` → Exec #${escapeHtml(res.execution_receipt_seq)}` : ""
+      }).</div>`;
+      appendChatBubble("assistant", res.reply);
+      await refreshGlobalHeaderAndUsers();
+      await loadChatSessionsForActiveUser();
+    } catch (err) {
+      showToast(`Lỗi duyệt yêu cầu: ${err.message}`);
+      card.querySelectorAll("button").forEach((b) => (b.disabled = false));
+    }
+  };
+
+  card.querySelector(".appr-approve-btn").addEventListener("click", () => handleDecision("approve"));
+  card.querySelector(".appr-reject-btn").addEventListener("click", () => handleDecision("reject"));
+  bubble.appendChild(card);
+}
+
+async function sendChatMessage(message) {
+  if (state.chatBusy) return;
+  state.chatBusy = true;
+  $("chat-send-btn").disabled = true;
+
+  appendChatBubble("user", `[${state.actAsUser}] ${message}`);
+  const { bubble, contentEl } = appendChatBubble("assistant", "...");
+
+  const mode = $("chat-mode-select").value;
+  const useStream = $("chat-stream-toggle").checked;
+  const body = {
+    message,
+    session_id: state.chatSessionId || null,
+    mode,
+  };
+
+  try {
+    if (!useStream) {
+      const res = await apiFetch("/api/v1/chat", {
+        method: "POST",
+        body,
+        actAsUser: state.actAsUser,
+      });
+      state.chatSessionId = res.session_id;
+      contentEl.textContent = res.reply;
+      attachTurnMeta(bubble, {
+        mode: res.execution_mode,
+        tools: res.tool_calls,
+        citations: res.citations,
+        metrics: res.metrics,
+      });
+      if (res.status === "pending_approval" && res.approval_request) {
+        attachInlineApprovalCard(bubble, res.approval_request);
+      }
+    } else {
+      await streamChatTurn(body, bubble, contentEl);
+    }
+    await refreshGlobalHeaderAndUsers();
+    const sessions = await apiFetch("/api/v1/sessions", { actAsUser: state.actAsUser });
+    const sel = $("chat-session-select");
+    sel.innerHTML =
+      `<option value="">-- Phiên mới (tự sinh session_id) --</option>` +
+      sessions
+        .map(
+          (s) =>
+            `<option value="${escapeHtml(s.session_id)}" ${
+              s.session_id === state.chatSessionId ? "selected" : ""
+            }>${escapeHtml(s.title || s.session_id)} (${s.turn_count} lượt)</option>`
+        )
+        .join("");
+  } catch (err) {
+    contentEl.textContent = `[Lỗi]: ${err.message}`;
+  } finally {
+    state.chatBusy = false;
+    $("chat-send-btn").disabled = false;
+  }
+}
+
+async function streamChatTurn(body, bubble, contentEl) {
+  const headers = { "Content-Type": "application/json" };
+  if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+  if (state.actAsUser && state.actAsUser !== "owner") {
+    headers["X-Act-As-User"] = state.actAsUser;
+  }
+
+  const resp = await fetch("/api/v1/chat/stream", {
+    method: "POST",
+    headers,
+    body: JSON.stringify(body),
+  });
+  if (!resp.ok) {
+    const errText = await resp.text();
+    throw new Error(errText || `HTTP ${resp.status}`);
+  }
+
+  contentEl.textContent = "";
+  const reader = resp.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  const liveTools = [];
+
+  const handleEvent = (eventName, payload) => {
+    if (eventName === "token") {
+      contentEl.textContent += payload.text || "";
+      $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
+    } else if (eventName === "stage") {
+      attachTurnMeta(bubble, { stageNote: `stage: ${payload.stage}`, tools: liveTools });
+    } else if (eventName === "tool_call" && payload.phase === "end") {
+      liveTools.push({
+        tool_name: payload.tool_name,
+        risk_tier: payload.risk_tier || "low",
+        receipt_seq: payload.receipt_seq,
+      });
+      attachTurnMeta(bubble, { tools: liveTools });
+    } else if (eventName === "approval_required") {
+      if (payload.session_id) state.chatSessionId = payload.session_id;
+      if (!contentEl.textContent.trim()) {
+        contentEl.textContent = `Hành động '${payload.tool_name}' tạm dừng chờ phê duyệt.`;
+      }
+      attachInlineApprovalCard(bubble, payload);
+    } else if (eventName === "done") {
+      state.chatSessionId = payload.session_id;
+      attachTurnMeta(bubble, {
+        mode: payload.execution_mode,
+        tools: payload.tool_calls || liveTools,
+        citations: payload.citations || [],
+        metrics: payload.metrics || null,
+      });
+    }
+  };
+
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+    let sepIdx;
+    while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+      const rawBlock = buffer.slice(0, sepIdx).trim();
+      buffer = buffer.slice(sepIdx + 2);
+      if (!rawBlock) continue;
+      let evName = "message";
+      const dataLines = [];
+      for (const line of rawBlock.split("\n")) {
+        if (line.startsWith("event:")) evName = line.slice(6).trim();
+        else if (line.startsWith("data:")) dataLines.push(line.slice(5).trim());
+      }
+      if (dataLines.length) {
+        try {
+          handleEvent(evName, JSON.parse(dataLines.join("\n")));
+        } catch {
+          /* ignore malformed chunk */
+        }
+      }
+    }
+  }
+}
+
+/* ---------------- 2. SYSTEM & MODELS ---------------- */
+
+function renderOverviewKpis(overview) {
+  const c = overview.counts || {};
+  const items = [
+    ["Users", c.users ?? 0],
+    ["Sessions", c.sessions ?? 0],
+    ["Memories", c.memories ?? 0],
+    ["Tasks", c.tasks ?? 0],
+    ["Knowledge Docs", c.knowledge_documents ?? 0],
+    ["Chroma Vectors", c.chroma_vectors ?? 0],
+    ["Pending Approvals", c.pending_approvals ?? 0],
+    ["SQLite Size", formatBytes(c.db_size_bytes)],
+  ];
+  $("overview-kpis").innerHTML = items
+    .map(
+      ([label, val]) => `
+      <div class="kpi-card">
+        <div class="kpi-label">${escapeHtml(label)}</div>
+        <div class="kpi-val">${escapeHtml(val)}</div>
+      </div>`
+    )
+    .join("");
+}
+
+async function loadModelsTab() {
+  const info = await apiFetch("/api/v1/owner/models");
+  const embedBase = (info.locked_embedding_model || "bge-m3").split(":")[0].toLowerCase();
+  const chatCandidates = (info.installed_models || []).filter(
+    (m) => !m.name.toLowerCase().startsWith(embedBase)
+  );
+
+  const sel = $("model-switcher-select");
+  if (chatCandidates.length === 0) {
+    sel.innerHTML = `<option value="${escapeHtml(info.active_chat_model)}">${escapeHtml(
+      info.active_chat_model
+    )}</option>`;
+  } else {
+    const names = chatCandidates.map((m) => m.name);
+    if (!names.includes(info.active_chat_model) && !names.includes(`${info.active_chat_model}:latest`)) {
+      chatCandidates.unshift({ name: info.active_chat_model, size_bytes: 0, quantization_level: "" });
+    }
+    sel.innerHTML = chatCandidates
+      .map((m) => {
+        const isCurrent =
+          m.name === info.active_chat_model || m.name === `${info.active_chat_model}:latest`;
+        const extra = m.size_bytes ? ` (${formatBytes(m.size_bytes)})` : "";
+        return `<option value="${escapeHtml(m.name)}" ${isCurrent ? "selected" : ""}>${escapeHtml(
+          m.name + extra
+        )}</option>`;
+      })
+      .join("");
+  }
+
+  const details = info.active_model_details || {};
+  $("active-model-params").textContent =
+    details.parameters || details.modelfile
+      ? `Active Chat Model: ${info.active_chat_model}\nParameters:\n${
+          details.parameters || "(mặc định)"
+        }`
+      : `Active Chat Model: ${info.active_chat_model}\nLocked Embedding Model: ${info.locked_embedding_model}`;
+
+  const running = info.running_models || [];
+  $("running-models-box").innerHTML = running.length
+    ? `<table class="data-table"><thead><tr><th>Model</th><th>RAM</th><th>Hết hạn Keep-Alive</th></tr></thead><tbody>${running
+        .map(
+          (m) =>
+            `<tr><td><code>${escapeHtml(m.name)}</code></td><td>${escapeHtml(
+              formatBytes(m.size_bytes)
+            )}</td><td>${escapeHtml(formatTime(m.expires_at))}</td></tr>`
+        )
+        .join("")}</tbody></table>`
+    : `<div class="small muted">Hiện không có model nào giữ trong RAM (Ollama sẽ tự nạp ở lượt gọi kế tiếp).</div>`;
+
+  const installed = info.installed_models || [];
+  $("installed-models-box").innerHTML = installed.length
+    ? `<table class="data-table"><thead><tr><th>Tên Model</th><th>Dung lượng</th><th>Tham số / Quant</th></tr></thead><tbody>${installed
+        .map(
+          (m) =>
+            `<tr><td><code>${escapeHtml(m.name)}</code></td><td>${escapeHtml(
+              formatBytes(m.size_bytes)
+            )}</td><td>${escapeHtml(
+              [m.parameter_size, m.quantization_level].filter(Boolean).join(" · ") || "—"
+            )}</td></tr>`
+        )
+        .join("")}</tbody></table>`
+    : `<div class="small muted">Không lấy được danh sách model (kiểm tra Ollama đang chạy chưa).</div>`;
+}
+
+/* ---------------- 3. USERS & ACCESS KEYS ---------------- */
+
+async function loadUsersTab() {
+  const users = await apiFetch("/api/v1/owner/users");
+  state.users = users;
+  populateUserDropdowns(users);
+
+  $("users-tbody").innerHTML = users
+    .map((u) => {
+      const roleBadge = u.is_owner
+        ? `<span class="badge badge-warn">Owner</span>`
+        : `<span class="badge badge-neutral">User</span>`;
+      const statusBadge = u.is_active
+        ? `<span class="badge badge-ok">Active</span>`
+        : `<span class="badge badge-danger">Disabled</span>`;
+
+      const actions = [];
+      actions.push(
+        `<button type="button" class="btn btn-secondary btn-sm act-chat-user" data-uid="${escapeHtml(
+          u.user_id
+        )}">Chat thử</button>`
+      );
+      actions.push(
+        `<button type="button" class="btn btn-ghost btn-sm act-rotate-user" data-uid="${escapeHtml(
+          u.user_id
+        )}">Xoay Token</button>`
+      );
+      if (!u.is_owner) {
+        actions.push(
+          `<button type="button" class="btn btn-ghost btn-sm act-toggle-user" data-uid="${escapeHtml(
+            u.user_id
+          )}" data-active="${u.is_active ? "1" : "0"}">${u.is_active ? "Khóa" : "Mở khóa"}</button>`
+        );
+        actions.push(
+          `<button type="button" class="btn btn-danger btn-sm act-del-user" data-uid="${escapeHtml(
+            u.user_id
+          )}">Xóa</button>`
+        );
+      }
+
+      return `<tr>
+        <td><code>${escapeHtml(u.user_id)}</code></td>
+        <td>${escapeHtml(u.display_name)}</td>
+        <td>${roleBadge}</td>
+        <td>${statusBadge}</td>
+        <td><span class="small muted">${escapeHtml(u.auth_source)}</span></td>
+        <td>${u.session_count}</td>
+        <td>${u.memory_count}</td>
+        <td>${u.task_count}</td>
+        <td>${u.document_count}</td>
+        <td>${u.sandbox_file_count}</td>
+        <td><div class="row wrap gap-sm">${actions.join("")}</div></td>
+      </tr>`;
+    })
+    .join("");
+}
+
+/* ---------------- 4. SESSIONS EXPLORER ---------------- */
+
+async function loadSessionsTab() {
+  const filterUid = $("sessions-user-filter").value;
+  const qs = filterUid ? `?user_id=${encodeURIComponent(filterUid)}` : "";
+  const sessions = await apiFetch(`/api/v1/owner/sessions${qs}`);
+  const tbody = $("sessions-tbody");
+
+  if (!sessions.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">Chưa có Session nào.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = sessions
+    .map(
+      (s) => `<tr>
+        <td><code>${escapeHtml(s.user_id)}</code></td>
+        <td>
+          <div><strong>${escapeHtml(s.title || "(Không tiêu đề)")}</strong></div>
+          <div class="small muted"><code>${escapeHtml(s.session_id)}</code></div>
+        </td>
+        <td>${s.turn_count}</td>
+        <td class="small">${escapeHtml(formatTime(s.updated_at))}</td>
+        <td>
+          <div class="row gap-sm">
+            <button type="button" class="btn btn-secondary btn-sm act-view-sess" data-sid="${escapeHtml(
+              s.session_id
+            )}">Xem</button>
+            <button type="button" class="btn btn-danger btn-sm act-del-sess" data-sid="${escapeHtml(
+              s.session_id
+            )}">Xóa</button>
+          </div>
+        </td>
+      </tr>`
+    )
+    .join("");
+}
+
+async function inspectSessionDetail(sessionId) {
+  const d = await apiFetch(`/api/v1/owner/sessions/${encodeURIComponent(sessionId)}`);
+  const pane = $("session-detail-pane");
+  const msgsHtml = (d.messages || [])
+    .map(
+      (m) =>
+        `<div class="list-item"><div><span class="badge ${
+          m.role === "user" ? "badge-warn" : "badge-ok"
+        }">${escapeHtml(m.role)}</span> <div style="margin-top:4px;white-space:pre-wrap">${escapeHtml(
+          m.text
+        )}</div></div></div>`
+    )
+    .join("");
+
+  pane.innerHTML = `
+    <div class="row between wrap">
+      <div>
+        <h3>${escapeHtml(d.title || d.session_id)}</h3>
+        <div class="small muted">User: <code>${escapeHtml(d.user_id)}</code> · Session: <code>${escapeHtml(
+          d.session_id
+        )}</code> · ${d.turn_count} lượt</div>
+      </div>
+      <button type="button" class="btn btn-primary btn-sm" id="open-in-chat-btn">Mở tiếp trong Test Chat</button>
+    </div>
+    ${
+      d.summary
+        ? `<div class="alert alert-neutral"><strong>Rolling Summary:</strong><br/>${escapeHtml(
+            d.summary
+          )}</div>`
+        : ""
+    }
+    <div class="list-clean" style="max-height:460px">${
+      msgsHtml || `<div class="muted">Không có tin nhắn văn bản.</div>`
+    }</div>
+  `;
+
+  $("open-in-chat-btn").addEventListener("click", async () => {
+    state.actAsUser = d.user_id;
+    state.chatSessionId = d.session_id;
+    $("chat-act-as").value = d.user_id;
+    await switchTab("chat");
+  });
+}
+
+/* ---------------- 5. KNOWLEDGE & USER DATA ---------------- */
+
+async function loadKnowledgeTab() {
+  const docs = await apiFetch("/api/v1/owner/knowledge/documents");
+  const tbody = $("docs-tbody");
+
+  if (!docs.length) {
+    tbody.innerHTML = `<tr><td colspan="7" class="muted">Kho tri thức chưa có tài liệu nào.</td></tr>`;
+  } else {
+    tbody.innerHTML = docs
+      .map((d) => {
+        const typeBadge = d.is_sandbox_note
+          ? `<span class="badge badge-neutral">Sandbox Note</span>`
+          : `<span class="badge badge-ok">Knowledge Doc</span>`;
+
+        const policyControl = d.is_sandbox_note
+          ? `<span class="badge badge-neutral">private (Cố định theo Sandbox)</span>`
+          : `<div class="row wrap gap-sm">
+              <select class="doc-vis-sel" data-doc="${escapeHtml(d.doc_id)}">
+                <option value="private" ${d.visibility === "private" ? "selected" : ""}>private</option>
+                <option value="restricted" ${d.visibility === "restricted" ? "selected" : ""}>restricted</option>
+                <option value="public" ${d.visibility === "public" ? "selected" : ""}>public</option>
+              </select>
+              <input type="text" class="doc-allowed-inp" data-doc="${escapeHtml(
+                d.doc_id
+              )}" value="${escapeHtml((d.allowed_users || []).join(","))}" placeholder="allowed_users" style="width:140px" />
+              <button type="button" class="btn btn-secondary btn-sm act-save-policy" data-doc="${escapeHtml(
+                d.doc_id
+              )}">Lưu quyền</button>
+            </div>`;
+
+        return `<tr>
+          <td><strong>${escapeHtml(d.display_source)}</strong><div class="small muted"><code>${escapeHtml(
+            d.doc_id
+          )}</code></div></td>
+          <td><code>${escapeHtml(d.owner_id)}</code></td>
+          <td>${typeBadge}</td>
+          <td>${policyControl}</td>
+          <td>${d.chunk_count}</td>
+          <td class="small">${escapeHtml(formatTime(d.ingested_at))}</td>
+          <td><button type="button" class="btn btn-danger btn-sm act-del-doc" data-doc="${escapeHtml(
+            d.doc_id
+          )}">Xóa</button></td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  await loadSelectedUserData();
+}
+
+async function loadSelectedUserData() {
+  const uid = $("userdata-user-select").value || "owner";
+  const data = await apiFetch(`/api/v1/owner/users/${encodeURIComponent(uid)}/data`);
+
+  const memItems = (data.memories || [])
+    .map(
+      (m) => `<li class="list-item">
+        <div><span class="badge badge-neutral">${escapeHtml(m.category)}</span> ${escapeHtml(m.fact)}</div>
+        <button type="button" class="btn btn-danger btn-sm act-del-mem" data-uid="${escapeHtml(
+          uid
+        )}" data-mid="${m.id}">×</button>
+      </li>`
+    )
+    .join("");
+
+  const taskItems = (data.tasks || [])
+    .map(
+      (t) => `<li class="list-item">
+        <div><span class="badge ${t.status === "completed" ? "badge-ok" : "badge-warn"}">${escapeHtml(
+          t.status
+        )}</span> ${escapeHtml(t.title)} ${
+          t.due_date ? `<span class="small muted">(${escapeHtml(t.due_date)})</span>` : ""
+        }</div>
+        <button type="button" class="btn btn-danger btn-sm act-del-task" data-uid="${escapeHtml(
+          uid
+        )}" data-tid="${t.id}">×</button>
+      </li>`
+    )
+    .join("");
+
+  const fileItems = (data.sandbox_files || [])
+    .map(
+      (f) => `<li class="list-item">
+        <div><code>${escapeHtml(f.path)}</code> <span class="small muted">(${formatBytes(
+          f.size_bytes
+        )})</span></div>
+        <button type="button" class="btn btn-secondary btn-sm act-read-sfile" data-uid="${escapeHtml(
+          uid
+        )}" data-path="${escapeHtml(f.path)}">Đọc</button>
+      </li>`
+    )
+    .join("");
+
+  $("userdata-content").innerHTML = `
+    <div class="stack">
+      <strong>Profile &amp; Memories (${(data.memories || []).length})</strong>
+      <div class="small muted">Profile: ${escapeHtml(data.profile || "(Chưa thiết lập)")}</div>
+      <ul class="list-clean">${memItems || `<li class="muted small">Chưa có Memory nào.</li>`}</ul>
+    </div>
+    <div class="stack">
+      <strong>Passive Tasks (${(data.tasks || []).length})</strong>
+      <ul class="list-clean">${taskItems || `<li class="muted small">Chưa có Task nào.</li>`}</ul>
+    </div>
+    <div class="stack">
+      <strong>Sandbox Files (${(data.sandbox_files || []).length})</strong>
+      <ul class="list-clean">${fileItems || `<li class="muted small">Thư mục Sandbox trống.</li>`}</ul>
+    </div>
+  `;
+}
+
+/* ---------------- 6. APPROVALS & AUDIT RECEIPTS ---------------- */
+
+async function loadGovernanceTab() {
+  const statusFilter = $("approvals-status-filter").value;
+  const [approvals, auditData] = await Promise.all([
+    apiFetch(`/api/v1/owner/approvals?status=${encodeURIComponent(statusFilter)}`),
+    apiFetch("/api/v1/owner/receipts?limit=80"),
+  ]);
+
+  const v = auditData.verification || {};
+  const banner = $("audit-verify-banner");
+  banner.className = `alert ${v.valid ? "alert-ok" : "alert-danger"}`;
+  banner.innerHTML = v.valid
+    ? `Chuỗi biên nhận mật mã <strong>Ed25519 + RFC 8785 JCS HỢP LỆ 100%</strong> — Đã xác thực toàn vẹn <strong>${v.verified_receipts}</strong> biên nhận liên kết nối tiếp.`
+    : `CẢNH BÁO GIẢ MẠO / LỖI CHUỖI: ${escapeHtml(v.error)}`;
+
+  const apprTbody = $("approvals-tbody");
+  apprTbody.innerHTML = approvals.length
+    ? approvals
+        .map((a) => {
+          const stCls =
+            a.status === "approved"
+              ? "badge-ok"
+              : a.status === "pending"
+                ? "badge-warn"
+                : "badge-neutral";
+          const controls =
+            a.status === "pending"
+              ? `<div class="row gap-sm">
+                  <button type="button" class="btn btn-success btn-sm act-decide-appr" data-aid="${escapeHtml(
+                    a.approval_id
+                  )}" data-dec="approve">Approve</button>
+                  <button type="button" class="btn btn-danger btn-sm act-decide-appr" data-aid="${escapeHtml(
+                    a.approval_id
+                  )}" data-dec="reject">Reject</button>
+                </div>`
+              : `<span class="small muted">${escapeHtml(a.decision_reason || "—")}</span>`;
+          return `<tr>
+            <td><code>${escapeHtml(a.approval_id)}</code></td>
+            <td><code>${escapeHtml(a.user_id)}</code></td>
+            <td class="small"><code>${escapeHtml(a.session_id)}</code></td>
+            <td><code>${escapeHtml(a.tool_name)}</code><div class="small muted">${escapeHtml(
+              JSON.stringify(a.arguments)
+            )}</div></td>
+            <td><span class="badge ${stCls}">${escapeHtml(a.status)}</span></td>
+            <td class="small">${escapeHtml(formatTime(a.expires_at))}</td>
+            <td>${controls}</td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="7" class="muted">Không có Approval Request nào khớp bộ lọc.</td></tr>`;
+
+  const recTbody = $("receipts-tbody");
+  const receipts = auditData.receipts || [];
+  recTbody.innerHTML = receipts.length
+    ? receipts
+        .map((r) => {
+          const outCls =
+            r.outcome === "executed" || r.outcome === "approved"
+              ? "badge-ok"
+              : r.outcome === "denied" || r.outcome === "rejected"
+                ? "badge-danger"
+                : "badge-warn";
+          const imp = r.impersonated_by
+            ? ` <span class="badge badge-warn">by ${escapeHtml(r.impersonated_by)}</span>`
+            : "";
+          return `<tr>
+            <td><strong>#${r.sequence}</strong></td>
+            <td class="small">${escapeHtml(formatTime(r.timestamp))}</td>
+            <td class="small"><code>${escapeHtml(r.type)}</code></td>
+            <td><code>${escapeHtml(r.user_id)}</code>${imp}</td>
+            <td><code>${escapeHtml(r.tool_name)}</code></td>
+            <td><span class="badge badge-neutral">${escapeHtml(r.risk_tier)}</span></td>
+            <td><span class="badge ${outCls}">${escapeHtml(r.outcome)}</span></td>
+            <td class="small muted"><code>${escapeHtml((r.args_hash || "").slice(0, 18))}…</code></td>
+          </tr>`;
+        })
+        .join("")
+    : `<tr><td colspan="8" class="muted">Chưa có biên nhận nào được ghi.</td></tr>`;
+}
+
+/* ---------------- 7. DATABASE INSPECTOR ---------------- */
+
+async function loadDatabaseTab() {
+  const meta = await apiFetch("/api/v1/owner/db/tables");
+  $("db-summary-cards").innerHTML =
+    `<div class="kpi-card"><div class="kpi-label">SQLite File</div><div class="kpi-val">${escapeHtml(
+      formatBytes(meta.db_size_bytes)
+    )}</div></div>` +
+    `<div class="kpi-card"><div class="kpi-label">ChromaDB Vectors</div><div class="kpi-val">${escapeHtml(
+      meta.chroma_vectors
+    )}</div></div>` +
+    (meta.tables || [])
+      .map(
+        (t) =>
+          `<div class="kpi-card"><div class="kpi-label">${escapeHtml(
+            t.table
+          )}</div><div class="kpi-val">${escapeHtml(t.row_count)}</div></div>`
+      )
+      .join("");
+
+  const sel = $("db-table-select");
+  if (!meta.tables.some((t) => t.table === state.dbTable)) {
+    state.dbTable = meta.tables[0]?.table || "users";
+  }
+  sel.innerHTML = meta.tables
+    .map(
+      (t) =>
+        `<option value="${escapeHtml(t.table)}" ${
+          t.table === state.dbTable ? "selected" : ""
+        }>${escapeHtml(t.table)} (${t.row_count})</option>`
+    )
+    .join("");
+
+  await browseCurrentDbTable();
+}
+
+async function browseCurrentDbTable() {
+  const qs = new URLSearchParams({
+    limit: String(state.dbLimit),
+    offset: String(state.dbOffset),
+    q: state.dbQuery,
+  });
+  const res = await apiFetch(
+    `/api/v1/owner/db/tables/${encodeURIComponent(state.dbTable)}?${qs.toString()}`
+  );
+  const start = res.total === 0 ? 0 : res.offset + 1;
+  const end = Math.min(res.offset + res.rows.length, res.total);
+  $("db-page-info").textContent = `${start} - ${end} / ${res.total}`;
+  $("db-prev-btn").disabled = res.offset <= 0;
+  $("db-next-btn").disabled = res.offset + res.limit >= res.total;
+
+  if (!res.rows.length) {
+    $("db-rows-container").innerHTML = `<div class="empty-state">Bảng không có bản ghi nào khớp điều kiện.</div>`;
+    return;
+  }
+
+  const head = res.columns.map((c) => `<th>${escapeHtml(c)}</th>`).join("");
+  const body = res.rows
+    .map(
+      (row) =>
+        `<tr>${res.columns
+          .map((c) => `<td>${escapeHtml(row[c] ?? "")}</td>`)
+          .join("")}</tr>`
+    )
+    .join("");
+  $("db-rows-container").innerHTML = `<table class="data-table"><thead><tr>${head}</tr></thead><tbody>${body}</tbody></table>`;
+}
+
+/* ---------------- EVENT LISTENERS ---------------- */
+
+function bindEvents() {
+  $("toggle-login-vis").addEventListener("click", () => {
+    const inp = $("login-token-input");
+    const isPw = inp.type === "password";
+    inp.type = isPw ? "text" : "password";
+    $("toggle-login-vis").textContent = isPw ? "Ẩn" : "Hiện";
+  });
+
+  $("setup-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("auth-error").classList.add("hidden");
+    try {
+      const raw = $("setup-token-input").value.trim() || null;
+      const res = await apiFetch("/api/v1/owner/auth/setup", {
+        method: "POST",
+        body: { token: raw },
+      });
+      state.token = res.token;
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, res.token);
+      $("setup-token-input").value = "";
+      showSecretModal("Khóa Truy cập Owner Của Bạn (Chỉ hiện 1 lần)", res.token);
+      await enterConsole();
+    } catch (err) {
+      $("auth-error").textContent = err.message;
+      $("auth-error").classList.remove("hidden");
+    }
+  });
+
+  $("login-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    $("auth-error").classList.add("hidden");
+    try {
+      const tok = $("login-token-input").value.trim();
+      await apiFetch("/api/v1/owner/auth/login", { method: "POST", body: { token: tok } });
+      state.token = tok;
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, tok);
+      $("login-token-input").value = "";
+      await enterConsole();
+    } catch (err) {
+      $("auth-error").textContent = err.message;
+      $("auth-error").classList.remove("hidden");
+    }
+  });
+
+  $("token-copy-btn").addEventListener("click", async () => {
+    const val = $("token-modal-value").textContent;
+    await navigator.clipboard.writeText(val);
+    showToast("Đã sao chép khóa vào Clipboard.");
+  });
+  $("token-modal-close").addEventListener("click", () => $("token-modal").classList.add("hidden"));
+
+  $("logout-btn").addEventListener("click", () => logoutOwner());
+  $("global-refresh-btn").addEventListener("click", async () => {
+    await refreshGlobalHeaderAndUsers();
+    await switchTab(state.activeTab);
+    showToast("Đã làm mới dữ liệu toàn hệ thống.");
+  });
+
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+  });
+
+  // Chat events
+  $("chat-act-as").addEventListener("change", async (e) => {
+    state.actAsUser = e.target.value;
+    state.chatSessionId = "";
+    await loadChatSessionsForActiveUser();
+  });
+
+  $("chat-session-select").addEventListener("change", async (e) => {
+    state.chatSessionId = e.target.value;
+    if (state.chatSessionId) await renderExistingChatSession(state.chatSessionId);
+    else await loadChatSessionsForActiveUser();
+  });
+
+  $("chat-new-session-btn").addEventListener("click", async () => {
+    state.chatSessionId = "";
+    $("chat-session-select").value = "";
+    await loadChatSessionsForActiveUser();
+  });
+
+  $("chat-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      $("chat-form").requestSubmit();
+    }
+  });
+
+  $("chat-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const inp = $("chat-input");
+    const msg = inp.value.trim();
+    if (!msg) return;
+    inp.value = "";
+    await sendChatMessage(msg);
+  });
+
+  // Models events
+  $("switch-model-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const modelId = $("model-switcher-select").value;
+    try {
+      const res = await apiFetch("/api/v1/owner/models/select", {
+        method: "POST",
+        body: { model_id: modelId },
+      });
+      showToast(`Đã chuyển Model Chat sang '${res.active_chat_model}'.`);
+      await refreshGlobalHeaderAndUsers();
+      await loadModelsTab();
+    } catch (err) {
+      showToast(`Không thể đổi model: ${err.message}`);
+    }
+  });
+
+  // Users events
+  $("create-user-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const userId = $("new-user-id").value.trim();
+      const displayName = $("new-user-name").value.trim();
+      const rawTok = $("new-user-token").value.trim() || null;
+      const res = await apiFetch("/api/v1/owner/users", {
+        method: "POST",
+        body: { user_id: userId, display_name: displayName, token: rawTok },
+      });
+      $("create-user-form").reset();
+      showSecretModal(`Bearer Token của User '${res.user.user_id}' (Chỉ hiện 1 lần)`, res.token);
+      await loadUsersTab();
+      await refreshGlobalHeaderAndUsers();
+    } catch (err) {
+      showToast(`Lỗi tạo User: ${err.message}`);
+    }
+  });
+
+  $("users-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const uid = btn.dataset.uid;
+    try {
+      if (btn.classList.contains("act-chat-user")) {
+        state.actAsUser = uid;
+        state.chatSessionId = "";
+        await switchTab("chat");
+      } else if (btn.classList.contains("act-rotate-user")) {
+        if (!confirm(`Cấp lại Bearer Token mới cho '${uid}'? Token cũ trong SQLite sẽ hết hiệu lực.`))
+          return;
+        const res = await apiFetch(`/api/v1/owner/users/${encodeURIComponent(uid)}/rotate-token`, {
+          method: "POST",
+          body: {},
+        });
+        if (uid === "owner") {
+          state.token = res.token;
+          sessionStorage.setItem(TOKEN_STORAGE_KEY, res.token);
+        }
+        showSecretModal(`Token mới của '${uid}' (Chỉ hiện 1 lần)`, res.token);
+        await loadUsersTab();
+      } else if (btn.classList.contains("act-toggle-user")) {
+        const currentlyActive = btn.dataset.active === "1";
+        await apiFetch(`/api/v1/owner/users/${encodeURIComponent(uid)}`, {
+          method: "PATCH",
+          body: { is_active: !currentlyActive },
+        });
+        showToast(`Đã ${currentlyActive ? "khóa" : "mở khóa"} User '${uid}'.`);
+        await loadUsersTab();
+      } else if (btn.classList.contains("act-del-user")) {
+        if (
+          !confirm(
+            `XÓA HẲN User '${uid}' cùng toàn bộ Sessions, Memories, Tasks, tài liệu riêng và thư mục Sandbox? (Biên nhận kiểm toán Receipt vẫn được giữ nguyên).`
+          )
+        )
+          return;
+        await apiFetch(`/api/v1/owner/users/${encodeURIComponent(uid)}`, { method: "DELETE" });
+        showToast(`Đã xóa User '${uid}' và dọn sạch dữ liệu liên quan.`);
+        await loadUsersTab();
+        await refreshGlobalHeaderAndUsers();
+      }
+    } catch (err) {
+      showToast(`Lỗi thao tác User: ${err.message}`);
+    }
+  });
+
+  // Sessions events
+  $("sessions-user-filter").addEventListener("change", () => loadSessionsTab());
+  $("sessions-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const sid = btn.dataset.sid;
+    try {
+      if (btn.classList.contains("act-view-sess")) {
+        await inspectSessionDetail(sid);
+      } else if (btn.classList.contains("act-del-sess")) {
+        if (!confirm(`Xóa vĩnh viễn Session '${sid}'?`)) return;
+        await apiFetch(`/api/v1/owner/sessions/${encodeURIComponent(sid)}`, { method: "DELETE" });
+        if (state.chatSessionId === sid) state.chatSessionId = "";
+        $("session-detail-pane").innerHTML = `<div class="empty-state">Đã xóa Session.</div>`;
+        await loadSessionsTab();
+        await refreshGlobalHeaderAndUsers();
+      }
+    } catch (err) {
+      showToast(`Lỗi Session: ${err.message}`);
+    }
+  });
+
+  // Knowledge & User Data events
+  $("upload-doc-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const file = $("upload-file-input").files[0];
+    if (!file) return;
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("visibility", $("upload-visibility").value);
+    fd.append("allowed_users", $("upload-allowed-users").value);
+    try {
+      const res = await apiFetch("/api/v1/knowledge/upload", {
+        method: "POST",
+        body: fd,
+        isForm: true,
+      });
+      $("upload-doc-form").reset();
+      showToast(`Đã nạp thành công (${res.total_chunks} chunks).`);
+      await loadKnowledgeTab();
+      await refreshGlobalHeaderAndUsers();
+    } catch (err) {
+      showToast(`Lỗi upload tài liệu: ${err.message}`);
+    }
+  });
+
+  $("test-rag-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const targetUser = $("rag-test-user").value;
+    const query = $("rag-test-query").value.trim();
+    if (!query) return;
+    try {
+      const res = await apiFetch("/api/v1/knowledge/search", {
+        method: "POST",
+        body: { query, top_k: 4 },
+        actAsUser: targetUser,
+      });
+      const hits = res.hits || [];
+      $("rag-test-results").innerHTML = hits.length
+        ? hits
+            .map(
+              (h) =>
+                `<div class="list-item"><div><strong>[${escapeHtml(
+                  h.citation_id
+                )}]</strong> (score ${h.score.toFixed(3)})<div class="small">${escapeHtml(
+                  h.content.slice(0, 220)
+                )}…</div></div></div>`
+            )
+            .join("")
+        : `<div class="alert alert-warn">0 đoạn trích hợp lệ cho User <strong>${escapeHtml(
+            targetUser
+          )}</strong> (đã bị chặn bởi Pre-LLM Access Policy hoặc không khớp nội dung).</div>`;
+    } catch (err) {
+      showToast(`Lỗi tra cứu thử: ${err.message}`);
+    }
+  });
+
+  $("docs-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const docId = btn.dataset.doc;
+    try {
+      if (btn.classList.contains("act-save-policy")) {
+        const vis = document.querySelector(`.doc-vis-sel[data-doc="${docId}"]`).value;
+        const rawUsers = document.querySelector(`.doc-allowed-inp[data-doc="${docId}"]`).value;
+        const allowed = rawUsers
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        await apiFetch(`/api/v1/owner/knowledge/documents/${encodeURIComponent(docId)}`, {
+          method: "PATCH",
+          body: { visibility: vis, allowed_users: allowed },
+        });
+        showToast("Đã cập nhật đồng bộ Access Policy trên SQLite & ChromaDB.");
+        await loadKnowledgeTab();
+      } else if (btn.classList.contains("act-del-doc")) {
+        if (!confirm(`Xóa tài liệu '${docId}' khỏi Knowledge Base?`)) return;
+        await apiFetch(`/api/v1/owner/knowledge/documents/${encodeURIComponent(docId)}`, {
+          method: "DELETE",
+        });
+        showToast("Đã xóa tài liệu khỏi Knowledge Base.");
+        await loadKnowledgeTab();
+        await refreshGlobalHeaderAndUsers();
+      }
+    } catch (err) {
+      showToast(`Lỗi thao tác tài liệu: ${err.message}`);
+    }
+  });
+
+  $("userdata-user-select").addEventListener("change", () => loadSelectedUserData());
+  $("sandbox-preview-close").addEventListener("click", () =>
+    $("sandbox-preview-box").classList.add("hidden")
+  );
+
+  $("userdata-content").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const uid = btn.dataset.uid;
+    try {
+      if (btn.classList.contains("act-del-mem")) {
+        await apiFetch(
+          `/api/v1/owner/users/${encodeURIComponent(uid)}/memories/${encodeURIComponent(
+            btn.dataset.mid
+          )}`,
+          { method: "DELETE" }
+        );
+        await loadSelectedUserData();
+      } else if (btn.classList.contains("act-del-task")) {
+        await apiFetch(
+          `/api/v1/owner/users/${encodeURIComponent(uid)}/tasks/${encodeURIComponent(
+            btn.dataset.tid
+          )}`,
+          { method: "DELETE" }
+        );
+        await loadSelectedUserData();
+      } else if (btn.classList.contains("act-read-sfile")) {
+        const res = await apiFetch(
+          `/api/v1/owner/users/${encodeURIComponent(uid)}/sandbox-file?path=${encodeURIComponent(
+            btn.dataset.path
+          )}`
+        );
+        $("sandbox-preview-title").textContent = `Sandbox [${uid}]: ${res.path} (${formatBytes(
+          res.size_bytes
+        )})`;
+        $("sandbox-preview-content").textContent = res.content;
+        $("sandbox-preview-box").classList.remove("hidden");
+      }
+    } catch (err) {
+      showToast(`Lỗi dữ liệu User: ${err.message}`);
+    }
+  });
+
+  // Governance events
+  $("approvals-status-filter").addEventListener("change", () => loadGovernanceTab());
+  $("verify-chain-btn").addEventListener("click", async () => {
+    await loadGovernanceTab();
+    await refreshGlobalHeaderAndUsers();
+    showToast("Đã kiểm chứng lại toàn bộ chuỗi chữ ký số Ed25519.");
+  });
+
+  $("approvals-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".act-decide-appr");
+    if (!btn) return;
+    const aid = btn.dataset.aid;
+    const decision = btn.dataset.dec;
+    try {
+      await apiFetch(`/api/v1/approvals/${encodeURIComponent(aid)}/decide`, {
+        method: "POST",
+        body: { decision, reason: `Decided from Owner Console (${decision})` },
+      });
+      showToast(`Đã ${decision === "approve" ? "chấp thuận" : "từ chối"} yêu cầu ${aid}.`);
+      await loadGovernanceTab();
+      await refreshGlobalHeaderAndUsers();
+    } catch (err) {
+      showToast(`Lỗi xử lý phê duyệt: ${err.message}`);
+    }
+  });
+
+  // Database Inspector events
+  $("db-table-select").addEventListener("change", async (e) => {
+    state.dbTable = e.target.value;
+    state.dbOffset = 0;
+    await browseCurrentDbTable();
+  });
+
+  $("db-search-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    state.dbQuery = $("db-search-input").value.trim();
+    state.dbOffset = 0;
+    await browseCurrentDbTable();
+  });
+
+  $("db-prev-btn").addEventListener("click", async () => {
+    state.dbOffset = Math.max(0, state.dbOffset - state.dbLimit);
+    await browseCurrentDbTable();
+  });
+
+  $("db-next-btn").addEventListener("click", async () => {
+    state.dbOffset += state.dbLimit;
+    await browseCurrentDbTable();
+  });
+}
+
+bindEvents();
+checkAuthGate().catch((err) => {
+  $("auth-gate").classList.remove("hidden");
+  $("auth-error").textContent = `Không kết nối được Backend: ${err.message}`;
+  $("auth-error").classList.remove("hidden");
+});

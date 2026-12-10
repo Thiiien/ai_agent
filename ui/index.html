@@ -1,0 +1,479 @@
+<!doctype html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>ai_agent — Owner Console</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <!-- Auth Gate (First-Time Setup or Owner Login) -->
+  <section id="auth-gate" class="auth-gate hidden" aria-label="Xác thực Owner Console">
+    <div class="auth-card">
+      <div class="brand-badge">ai_agent · Owner Console</div>
+      <h1 id="auth-title">Đăng nhập Owner Console</h1>
+      <p id="auth-subtitle" class="muted">
+        Nhập khóa truy cập của <strong>Owner</strong> để kiểm soát toàn bộ mô hình, người dùng, dữ liệu và sổ kiểm toán.
+      </p>
+
+      <form id="setup-form" class="stack hidden">
+        <label for="setup-token-input">
+          Khóa truy cập Owner tùy chọn (tối thiểu 12 ký tự, để trống để hệ thống tự sinh khóa mạnh)
+        </label>
+        <input
+          id="setup-token-input"
+          type="password"
+          autocomplete="new-password"
+          placeholder="Để trống để tự sinh khóa ngẫu nhiên an toàn (ag_...)"
+        />
+        <button type="submit" class="btn btn-primary">Khởi tạo khóa Owner &amp; Mở Console</button>
+        <p class="hint">
+          Lưu ý: Ngay sau khi khởi tạo khóa, toàn bộ API <code>/api/v1/*</code> sẽ yêu cầu xác thực Bearer Token.
+          DB chỉ lưu mã băm <code>SHA-256</code>.
+        </p>
+      </form>
+
+      <form id="login-form" class="stack hidden">
+        <label for="login-token-input">Owner Access Key (Bearer Token)</label>
+        <div class="row">
+          <input
+            id="login-token-input"
+            type="password"
+            autocomplete="current-password"
+            placeholder="Nhập khóa Owner của bạn..."
+            required
+          />
+          <button type="button" id="toggle-login-vis" class="btn btn-ghost">Hiện</button>
+        </div>
+        <button type="submit" class="btn btn-primary">Đăng nhập</button>
+        <p class="hint">
+          Quên khóa trên máy cục bộ? Chạy:
+          <code>.\.venv\Scripts\python -m app.security.reset_owner_key</code>
+        </p>
+      </form>
+
+      <div id="auth-error" class="alert alert-danger hidden" role="alert"></div>
+    </div>
+  </section>
+
+  <!-- One-time Secret Modal -->
+  <div id="token-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h2 id="token-modal-title">Lưu khóa truy cập (Chỉ hiển thị 1 lần)</h2>
+      <p class="muted">
+        Hệ thống chỉ lưu bản băm <code>SHA-256</code> trong SQLite và không thể hiển thị lại khóa này sau khi đóng hộp thoại.
+      </p>
+      <div class="secret-box">
+        <code id="token-modal-value"></code>
+        <button type="button" id="token-copy-btn" class="btn btn-secondary">Sao chép</button>
+      </div>
+      <div class="row end">
+        <button type="button" id="token-modal-close" class="btn btn-primary">Tôi đã lưu an toàn</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Main Owner Console Layout -->
+  <div id="console-shell" class="console-shell hidden">
+    <aside class="sidebar">
+      <div class="sidebar-brand">
+        <div class="brand-dot"></div>
+        <div>
+          <div class="brand-name">ai_agent</div>
+          <div class="brand-role">Owner Console</div>
+        </div>
+      </div>
+
+      <nav class="nav-list" aria-label="Điều hướng phân khu">
+        <button type="button" class="nav-btn active" data-tab="chat">Test Chat (Playground)</button>
+        <button type="button" class="nav-btn" data-tab="models">System &amp; Models</button>
+        <button type="button" class="nav-btn" data-tab="users">Users &amp; Access Keys</button>
+        <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
+        <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
+        <button type="button" class="nav-btn" data-tab="governance">
+          Approvals &amp; Audit <span id="nav-pending-badge" class="badge badge-warn hidden">0</span>
+        </button>
+        <button type="button" class="nav-btn" data-tab="database">Database Inspector</button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <a href="/docs" target="_blank" rel="noreferrer" class="link-subtle">Mở Swagger API (/docs) ↗</a>
+        <button type="button" id="logout-btn" class="btn btn-ghost full">Đăng xuất</button>
+      </div>
+    </aside>
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="row wrap gap-sm">
+          <span id="top-llm-status" class="pill pill-neutral">LLM: Đang kiểm tra...</span>
+          <span id="top-embed-status" class="pill pill-neutral">Embedding: bge-m3 (Locked)</span>
+          <span id="top-audit-status" class="pill pill-neutral">Ed25519 Audit: --</span>
+        </div>
+        <div class="row gap-sm">
+          <button type="button" id="global-refresh-btn" class="btn btn-secondary btn-sm">Làm mới dữ liệu</button>
+        </div>
+      </header>
+
+      <div id="toast-bar" class="toast hidden" role="status"></div>
+
+      <main class="content">
+        <!-- 1. TEST CHAT PLAYGROUND -->
+        <section id="tab-chat" class="tab-panel">
+          <div class="panel-header">
+            <div>
+              <h2>Test Chat &amp; Kiểm thử Phân quyền</h2>
+              <p class="muted">
+                Kiểm thử trực tiếp <strong>Assistant</strong>, chuyển đổi danh tính <strong>User</strong> (<code>X-Act-As-User</code>), xem trace công cụ, trích dẫn RAG và phê duyệt HITL ngay tại chỗ.
+              </p>
+            </div>
+          </div>
+
+          <div class="card chat-toolbar">
+            <div class="field-inline">
+              <label for="chat-act-as">Test với tư cách User</label>
+              <select id="chat-act-as"></select>
+            </div>
+            <div class="field-inline">
+              <label for="chat-session-select">Session của User này</label>
+              <select id="chat-session-select"></select>
+            </div>
+            <button type="button" id="chat-new-session-btn" class="btn btn-secondary btn-sm">+ Session mới</button>
+            <div class="field-inline">
+              <label for="chat-mode-select">Chế độ</label>
+              <select id="chat-mode-select">
+                <option value="auto">auto (CPU Router)</option>
+                <option value="fast">fast (Single Agent)</option>
+                <option value="plan">plan (Planner→Executor→Reviewer)</option>
+              </select>
+            </div>
+            <label class="checkbox-inline">
+              <input type="checkbox" id="chat-stream-toggle" checked />
+              SSE Streaming
+            </label>
+          </div>
+
+          <div id="impersonation-banner" class="alert alert-warn hidden"></div>
+
+          <div class="card chat-box">
+            <div id="chat-messages" class="chat-messages">
+              <div class="empty-state">
+                Chọn <strong>User</strong> trên thanh công cụ và gửi tin nhắn để bắt đầu phiên kiểm thử.
+              </div>
+            </div>
+
+            <form id="chat-form" class="chat-input-bar">
+              <textarea
+                id="chat-input"
+                rows="2"
+                placeholder="Nhập câu hỏi hoặc lệnh gọi công cụ (Enter để gửi, Shift+Enter xuống dòng)..."
+                required
+              ></textarea>
+              <button type="submit" id="chat-send-btn" class="btn btn-primary">Gửi</button>
+            </form>
+          </div>
+        </section>
+
+        <!-- 2. SYSTEM & MODELS -->
+        <section id="tab-models" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>System Health &amp; Local Models (Ollama)</h2>
+              <p class="muted">
+                Theo dõi trạng thái kết nối, lượng RAM model đang chiếm, chuyển nóng Model Chat để test A/B và xem nhân cách cốt lõi <code>SOUL.md</code>.
+              </p>
+            </div>
+          </div>
+
+          <div id="overview-kpis" class="kpi-grid"></div>
+
+          <div class="grid-2">
+            <div class="card stack">
+              <h3>Đổi nóng Model Chat (Runtime A/B Switch)</h3>
+              <p class="muted small">
+                Chuyển đổi tức thì giữa các model đã cài trên Ollama mà không cần khởi động lại Backend. Model Embedding được khóa cố định để bảo vệ số chiều vector ChromaDB.
+              </p>
+              <form id="switch-model-form" class="row">
+                <select id="model-switcher-select" class="grow"></select>
+                <button type="submit" class="btn btn-primary">Áp dụng Model Chat</button>
+              </form>
+              <div id="active-model-params" class="code-block small">Đang tải thông số model...</div>
+            </div>
+
+            <div class="card stack">
+              <h3>Models Đang Nạp Trên RAM (<code>ollama ps</code>)</h3>
+              <div id="running-models-box"></div>
+              <h3>Models Đã Cài Trên Máy (<code>ollama list</code>)</h3>
+              <div id="installed-models-box"></div>
+            </div>
+          </div>
+
+          <details class="card">
+            <summary><strong>Xem System Persona hiện hành (<code>prompts/SOUL.md</code>)</strong></summary>
+            <pre id="soul-prompt-view" class="code-block"></pre>
+          </details>
+        </section>
+
+        <!-- 3. USERS & ACCESS KEYS -->
+        <section id="tab-users" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Quản lý Users &amp; Bearer Tokens</h2>
+              <p class="muted">
+                Tạo tài khoản <strong>User</strong> mới, xoay/thu hồi Bearer Token (băm <code>SHA-256</code>), nhảy nhanh sang Test Chat dưới tên User đó, hoặc xóa sạch dữ liệu User.
+              </p>
+            </div>
+          </div>
+
+          <div class="card">
+            <h3>Tạo User mới</h3>
+            <form id="create-user-form" class="row wrap gap-sm">
+              <input id="new-user-id" type="text" placeholder="user_id (vd: alice, bob)" pattern="[a-zA-Z0-9_-]{1,64}" required />
+              <input id="new-user-name" type="text" placeholder="Tên hiển thị (tùy chọn)" />
+              <input id="new-user-token" type="password" placeholder="Token tùy chọn (>=12 ký tự, trống = tự sinh)" class="grow" />
+              <button type="submit" class="btn btn-primary">+ Tạo User &amp; Cấp Token</button>
+            </form>
+          </div>
+
+          <div class="card table-wrap">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>User ID</th>
+                  <th>Tên hiển thị</th>
+                  <th>Vai trò</th>
+                  <th>Trạng thái</th>
+                  <th>Nguồn Khóa</th>
+                  <th>Sessions</th>
+                  <th>Memories</th>
+                  <th>Tasks</th>
+                  <th>Docs</th>
+                  <th>Sandbox</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="users-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 4. SESSIONS EXPLORER -->
+        <section id="tab-sessions" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Sessions Explorer (Toàn hệ thống)</h2>
+              <p class="muted">Giám sát lịch sử hội thoại và bản tóm tắt cuốn chiếu (Rolling Summary) của mọi User.</p>
+            </div>
+            <div class="row gap-sm">
+              <label for="sessions-user-filter" class="small muted">Lọc theo User:</label>
+              <select id="sessions-user-filter"></select>
+            </div>
+          </div>
+
+          <div class="grid-sessions">
+            <div class="card table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Tiêu đề / Session ID</th>
+                    <th>Lượt</th>
+                    <th>Cập nhật</th>
+                    <th></th>
+                  </tr>
+                </thead>
+                <tbody id="sessions-tbody"></tbody>
+              </table>
+            </div>
+
+            <div class="card stack" id="session-detail-pane">
+              <h3>Chi tiết Session</h3>
+              <div class="empty-state">Chọn một Session bên trái để đọc nội dung trao đổi và bản tóm tắt ngữ cảnh.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 5. KNOWLEDGE & USER DATA -->
+        <section id="tab-knowledge" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Knowledge Base (Access Policy) &amp; Dữ liệu Cá nhân theo User</h2>
+              <p class="muted">
+                Tải tài liệu lên kho Hybrid RAG, chỉnh sửa trực tiếp <strong>Access Policy</strong> (đồng bộ SQLite + ChromaDB), và kiểm tra Memory / Task / Sandbox của từng User.
+              </p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card stack">
+              <h3>Upload Tài liệu mới vào Knowledge Base</h3>
+              <form id="upload-doc-form" class="stack">
+                <input id="upload-file-input" type="file" accept=".md,.txt,.pdf,.json,.csv" required />
+                <div class="row wrap gap-sm">
+                  <select id="upload-visibility">
+                    <option value="private">private (Chỉ Owner)</option>
+                    <option value="restricted">restricted (Chia sẻ theo danh sách)</option>
+                    <option value="public">public (Mọi User)</option>
+                  </select>
+                  <input id="upload-allowed-users" type="text" placeholder="allowed_users (vd: alice,bob)" class="grow" />
+                  <button type="submit" class="btn btn-primary">Upload &amp; Lập chỉ mục</button>
+                </div>
+              </form>
+            </div>
+
+            <div class="card stack">
+              <h3>Thử nghiệm Bộ lọc Pre-LLM RAG Search</h3>
+              <form id="test-rag-form" class="stack">
+                <div class="row gap-sm">
+                  <select id="rag-test-user"></select>
+                  <input id="rag-test-query" type="text" placeholder="Nhập từ khóa hoặc câu hỏi tiếng Việt..." class="grow" required />
+                  <button type="submit" class="btn btn-secondary">Tìm thử</button>
+                </div>
+              </form>
+              <div id="rag-test-results" class="small muted">Chưa có truy vấn thử nghiệm.</div>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Danh mục Knowledge Documents đã lập chỉ mục</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Nguồn tài liệu</th>
+                    <th>Chủ sở hữu</th>
+                    <th>Loại</th>
+                    <th>Access Policy (Visibility &amp; Allowed Users)</th>
+                    <th>Chunks</th>
+                    <th>Thời gian nạp</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="docs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <div class="row between wrap">
+              <h3>Dữ liệu Cá nhân theo User (Profile, Memory, Tasks, Sandbox Files)</h3>
+              <div class="row gap-sm">
+                <label for="userdata-user-select" class="small muted">Xem dữ liệu của User:</label>
+                <select id="userdata-user-select"></select>
+              </div>
+            </div>
+            <div id="userdata-content" class="grid-3"></div>
+            <div id="sandbox-preview-box" class="hidden stack">
+              <div class="row between">
+                <strong id="sandbox-preview-title">Xem trước tệp Sandbox</strong>
+                <button type="button" id="sandbox-preview-close" class="btn btn-ghost btn-sm">Đóng</button>
+              </div>
+              <pre id="sandbox-preview-content" class="code-block"></pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. APPROVALS & AUDIT RECEIPTS -->
+        <section id="tab-governance" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>HITL Approvals &amp; Sổ cái Biên nhận Mật mã (Ed25519 + JCS)</h2>
+              <p class="muted">
+                Phê duyệt các công cụ mức rủi ro <code>HIGH</code> và hậu kiểm chuỗi chữ ký số chống sửa đổi <code>audit_receipts.jsonl</code>.
+              </p>
+            </div>
+            <button type="button" id="verify-chain-btn" class="btn btn-primary btn-sm">Kiểm chứng Chuỗi Chữ ký Ed25519</button>
+          </div>
+
+          <div id="audit-verify-banner" class="alert alert-neutral">Đang tải trạng thái kiểm toán...</div>
+
+          <div class="card stack">
+            <div class="row between">
+              <h3>Yêu cầu Phê duyệt (Approval Requests)</h3>
+              <select id="approvals-status-filter">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="pending">Đang chờ (pending)</option>
+                <option value="approved">Đã chấp thuận</option>
+                <option value="rejected">Đã từ chối</option>
+                <option value="cancelled">Đã hủy / hết hạn</option>
+              </select>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Approval ID</th>
+                    <th>User</th>
+                    <th>Session</th>
+                    <th>Công cụ &amp; Tham số</th>
+                    <th>Trạng thái</th>
+                    <th>Hết hạn</th>
+                    <th>Quyết định</th>
+                  </tr>
+                </thead>
+                <tbody id="approvals-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Biên nhận Kiểm toán Mới nhất (Signed Receipts)</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>#Seq</th>
+                    <th>Thời gian</th>
+                    <th>Loại</th>
+                    <th>User (Giả lập)</th>
+                    <th>Công cụ / Hành động</th>
+                    <th>Risk</th>
+                    <th>Kết quả</th>
+                    <th>Args / Prev Hash</th>
+                  </tr>
+                </thead>
+                <tbody id="receipts-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. READ-ONLY DATABASE INSPECTOR -->
+        <section id="tab-database" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Database Inspector (Read-Only SQLite WAL + ChromaDB)</h2>
+              <p class="muted">
+                Duyệt trực tiếp các bảng dữ liệu ở chế độ chỉ-đọc an toàn (<code>PRAGMA query_only = ON</code>, tự động ẩn mã băm khóa).
+              </p>
+            </div>
+          </div>
+
+          <div id="db-summary-cards" class="kpi-grid"></div>
+
+          <div class="card stack">
+            <div class="row wrap gap-sm between">
+              <div class="row gap-sm">
+                <label for="db-table-select"><strong>Bảng SQLite:</strong></label>
+                <select id="db-table-select"></select>
+              </div>
+              <form id="db-search-form" class="row gap-sm">
+                <input id="db-search-input" type="text" placeholder="Tìm nhanh trong bảng..." />
+                <button type="submit" class="btn btn-secondary btn-sm">Lọc</button>
+              </form>
+              <div class="row gap-sm">
+                <button type="button" id="db-prev-btn" class="btn btn-ghost btn-sm">← Trước</button>
+                <span id="db-page-info" class="small muted">0 - 0 / 0</span>
+                <button type="button" id="db-next-btn" class="btn btn-ghost btn-sm">Tiếp →</button>
+              </div>
+            </div>
+
+            <div id="db-rows-container" class="table-wrap"></div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

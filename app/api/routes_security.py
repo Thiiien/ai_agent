@@ -81,6 +81,7 @@ async def decide_approval(
             outcome="denied",
             args_obj={"approval_id": approval_id, "decision": req.decision},
             result_obj="Unauthorized approval attempt",
+            impersonated_by=user.impersonated_by,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -103,6 +104,7 @@ async def decide_approval(
         outcome=decision_status,
         args_obj={"approval_id": approval_id, "arguments": item["arguments"]},
         result_obj={"decision": req.decision, "reason": req.reason},
+        impersonated_by=user.impersonated_by,
     )
     parent_ref = receipt_hash(human_rec)
 
@@ -151,6 +153,7 @@ async def decide_approval(
             args_obj=item["arguments"],
             result_obj=tool_output,
             parent_approval_ref=parent_ref,
+            impersonated_by=user.impersonated_by,
         )
         exec_seq = int(exec_rec["sequence"])
         followup_prompt = (

@@ -345,3 +345,132 @@ class KnowledgeIngestor:
                 return cur.rowcount > 0
 
         return await run_db(_delete_both)
+
+    def is_sandbox_source(self, source_path: str) -> bool:
+        try:
+            resolved_src = Path(source_path).resolve()
+            resolved_sandbox = self.settings.sandbox_dir.resolve()
+            return resolved_src == resolved_sandbox or resolved_sandbox in resolved_src.parents
+        except OSError:
+            return False
+
+    async def list_all_documents(self) -> list[dict[str, Any]]:
+        def _query() -> list[dict[str, Any]]:
+            with connect_db(self.db_path) as conn:
+                rows = conn.execute(
+                    "SELECT doc_id, source_path, display_source, owner_id, visibility, "
+                    "allowed_users_json, chunk_count, ingested_at "
+                    "FROM knowledge_documents ORDER BY ingested_at DESC"
+                ).fetchall()
+            items: list[dict[str, Any]] = []
+            for r in rows:
+                raw_allowed = json.loads(r["allowed_users_json"] or "[]")
+                src_path = str(r["source_path"])
+                items.append(
+                    {
+                        "doc_id": str(r["doc_id"]),
+                        "source_path": src_path,
+                        "display_source": str(r["display_source"]),
+                        "owner_id": str(r["owner_id"]),
+                        "visibility": str(r["visibility"]),
+                        "allowed_users": raw_allowed if isinstance(raw_allowed, list) else [],
+                        "chunk_count": int(r["chunk_count"]),
+                        "ingested_at": str(r["ingested_at"]),
+                        "is_sandbox_note": self.is_sandbox_source(src_path),
+                    }
+                )
+            return items
+
+        return await run_db(_query)
+
+    async def update_document_policy(
+        self,
+        doc_id: str,
+        *,
+        visibility: Visibility,
+        allowed_users: Sequence[str] | None = None,
+    ) -> dict[str, Any] | None:
+        def _update() -> dict[str, Any] | None:
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT * FROM knowledge_documents WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchone()
+                if row is None:
+                    return None
+                src_path = str(row["source_path"])
+                if self.is_sandbox_source(src_path):
+                    raise ValueError(
+                        "Sandbox Note đồng bộ từ thư mục cá nhân luôn cố định mức 'private'."
+                    )
+                owner_id = str(row["owner_id"])
+                _, clean_vis, clean_allowed = normalize_access_policy(
+                    owner_id, visibility, allowed_users
+                )
+                allowed_json = json.dumps(clean_allowed, ensure_ascii=False)
+                new_hash = str(row["content_hash"])
+                src_file = Path(src_path)
+                if src_file.is_file():
+                    new_hash = hashlib.sha256(
+                        src_file.read_bytes() + f"|{clean_vis}|{allowed_json}".encode("utf-8")
+                    ).hexdigest()
+
+                collection = self.get_collection()
+                existing = collection.get(where={"doc_id": doc_id}, include=["metadatas"])
+                ids = existing.get("ids") or []
+                metas = existing.get("metadatas") or []
+                if ids and metas:
+                    updated_metas = [{**dict(m), "visibility": clean_vis} for m in metas]
+                    collection.update(ids=ids, metadatas=updated_metas)
+
+                conn.execute(
+                    "UPDATE knowledge_documents SET visibility = ?, allowed_users_json = ?, "
+                    "content_hash = ? WHERE doc_id = ?",
+                    (clean_vis, allowed_json, new_hash, doc_id),
+                )
+                conn.commit()
+                return {
+                    "doc_id": doc_id,
+                    "display_source": str(row["display_source"]),
+                    "owner_id": owner_id,
+                    "visibility": clean_vis,
+                    "allowed_users": clean_allowed,
+                    "chunk_count": int(row["chunk_count"]),
+                    "ingested_at": str(row["ingested_at"]),
+                    "is_sandbox_note": False,
+                }
+
+        return await run_db(_update)
+
+    async def delete_document_by_id(self, doc_id: str) -> bool:
+        uploads_root = (self.settings.data_dir / "knowledge_uploads").resolve()
+
+        def _delete() -> bool:
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT source_path FROM knowledge_documents WHERE doc_id = ?",
+                    (doc_id,),
+                ).fetchone()
+                if row is None:
+                    return False
+                src_path = str(row["source_path"])
+                collection = self.get_collection()
+                collection.delete(where={"doc_id": doc_id})
+                conn.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?", (doc_id,))
+                conn.execute("DELETE FROM knowledge_documents WHERE doc_id = ?", (doc_id,))
+                other_refs = conn.execute(
+                    "SELECT 1 FROM knowledge_documents WHERE source_path = ? LIMIT 1",
+                    (src_path,),
+                ).fetchone()
+                conn.commit()
+
+            if other_refs is None:
+                try:
+                    resolved = Path(src_path).resolve()
+                    if resolved != uploads_root and uploads_root in resolved.parents and resolved.is_file():
+                        resolved.unlink()
+                except OSError:
+                    pass
+            return True
+
+        return await run_db(_delete)

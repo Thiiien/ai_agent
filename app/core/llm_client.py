@@ -86,3 +86,91 @@ async def embed_texts(
         if len(items) != len(texts):
             raise ValueError(f"Expected {len(texts)} embeddings, received {len(items)}")
         return [list(item["embedding"]) for item in items]
+
+
+def _ollama_root_url(settings: Settings) -> str:
+    base = settings.local_llm_base_url.rstrip("/")
+    return base[:-3] if base.endswith("/v1") else base
+
+
+async def inspect_ollama_runtime(
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> dict[str, Any]:
+    health = await check_local_llm_health(settings, transport=transport)
+    root = _ollama_root_url(settings)
+    installed: list[dict[str, Any]] = []
+    running: list[dict[str, Any]] = []
+    active_details: dict[str, Any] = {}
+
+    if health.get("reachable"):
+        async with httpx.AsyncClient(timeout=4.0, transport=transport) as client:
+            try:
+                tags_resp = await client.get(f"{root}/api/tags")
+                if tags_resp.status_code == 200:
+                    for m in tags_resp.json().get("models", []):
+                        details = m.get("details") or {}
+                        installed.append(
+                            {
+                                "name": str(m.get("name", "")),
+                                "size_bytes": int(m.get("size") or 0),
+                                "modified_at": str(m.get("modified_at", "")),
+                                "family": str(details.get("family", "")),
+                                "parameter_size": str(details.get("parameter_size", "")),
+                                "quantization_level": str(details.get("quantization_level", "")),
+                            }
+                        )
+            except (httpx.HTTPError, ValueError):
+                pass
+
+            try:
+                ps_resp = await client.get(f"{root}/api/ps")
+                if ps_resp.status_code == 200:
+                    for m in ps_resp.json().get("models", []):
+                        running.append(
+                            {
+                                "name": str(m.get("name", "")),
+                                "size_bytes": int(m.get("size") or 0),
+                                "size_vram_bytes": int(m.get("size_vram") or 0),
+                                "expires_at": str(m.get("expires_at", "")),
+                            }
+                        )
+            except (httpx.HTTPError, ValueError):
+                pass
+
+            try:
+                show_resp = await client.post(
+                    f"{root}/api/show",
+                    json={"model": settings.local_llm_model_id},
+                )
+                if show_resp.status_code == 200:
+                    raw_show = show_resp.json()
+                    active_details = {
+                        "parameters": str(raw_show.get("parameters", "")),
+                        "modelfile": str(raw_show.get("modelfile", ""))[:4000],
+                        "details": raw_show.get("details") or {},
+                    }
+            except (httpx.HTTPError, ValueError):
+                pass
+
+    if not installed and health.get("available_models"):
+        installed = [
+            {
+                "name": str(mid),
+                "size_bytes": 0,
+                "modified_at": "",
+                "family": "",
+                "parameter_size": "",
+                "quantization_level": "",
+            }
+            for mid in health["available_models"]
+        ]
+
+    return {
+        "health": health,
+        "active_chat_model": settings.local_llm_model_id,
+        "locked_embedding_model": settings.local_embedding_model_id,
+        "installed_models": installed,
+        "running_models": running,
+        "active_model_details": active_details,
+    }

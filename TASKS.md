@@ -680,3 +680,43 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 - **Nghiệm thu (`Done` khi — HOÀN THÀNH DỰ ÁN)**:
   1. Chạy `.\.venv\Scripts\pytest` (toàn bộ bộ unit & contract tests từ Phase 1–7) đạt **100% Pass** trong vài giây.
   2. Chạy `.\.venv\Scripts\python tests/eval_suite.py` với Ollama thật đạt tỷ lệ vượt qua **≥ 85% (tối thiểu 11/12 kịch bản)** và chuỗi kiểm toán mật mã `valid: true`.
+
+
+---
+
+## Phase 8: `Owner Console` (`/ui`), Quản trị `User` Động & Giả lập Kiểm thử (`ADR 0003`)
+
+### - [x] `P8-T01` — Bảng `users` Băm SHA-256, Khởi tạo Khóa `Owner` & CLI Khôi phục (`app/security/user_store.py`, `reset_owner_key.py`)
+- **Phụ thuộc**: `P2-T03`, `P5-T02`, `P7-T01`.
+- **Files chạm tới**: `app/memory/db.py`, `app/security/user_store.py`, `app/security/reset_owner_key.py`, `tests/test_user_store.py`.
+- **Chi tiết thực hiện**:
+  1. Bổ sung bảng `users(user_id TEXT PRIMARY KEY, display_name TEXT, is_owner INTEGER, token_hash TEXT, is_active INTEGER, created_at TEXT, updated_at TEXT)` vào `init_db`.
+  2. Xây dựng `UserStore`: lưu mã băm `SHA-256` (yêu cầu khóa dài `>= 12` ký tự hoặc tự sinh `ag_...`), kiểm tra/thiết lập khóa `Owner` lần đầu, tạo/khóa/xoay khóa `User`, thống kê dữ liệu theo `User`, và xóa `User` đồng bộ (`SQLite` + `ChromaDB` + `Sandbox` + gỡ khỏi `allowed_users_json`, giữ nguyên `audit_receipts.jsonl`).
+  3. Viết module CLI `python -m app.security.reset_owner_key` để chủ máy cấp lại khóa `Owner` cục bộ khi quên.
+
+---
+
+### - [x] `P8-T02` — Bắt buộc Bearer Auth Khi Có Khóa & Giả lập `X-Act-As-User` Có Ghi Vết `Receipt`
+- **Phụ thuộc**: `P8-T01`, `P7-T02`.
+- **Files chạm tới**: `app/security/access_policy.py`, `app/security/receipts.py`, `app/security/risk_gate.py`, `app/api/deps.py`, `app/api/routes_security.py`, `tests/test_owner_console.py`.
+- **Chi tiết thực hiện**:
+  1. Mở rộng `Principal` thêm `impersonated_by: str | None = None` và `ReceiptLedger` thêm loại `owner.admin.v1` + trường tùy chọn `impersonated_by`.
+  2. Cập nhật `get_current_user`: khi `API_TOKENS` hoặc bảng `users` đã có khóa hoạt động, bắt buộc Bearer Token hợp lệ cho mọi `/api/v1/*`; chỉ khi người gọi là `Owner` mới chấp nhận header `X-Act-As-User: <user_id>` (hạ xuống `is_owner=False`, gắn `impersonated_by="owner"`), còn `User` thường gửi header này bị chặn `403` và ký biên nhận `denied`.
+
+---
+
+### - [x] `P8-T03` — Bộ API Điều hành Toàn cục `/api/v1/owner/*` (`app/api/routes_owner.py`)
+- **Phụ thuộc**: `P8-T01`, `P8-T02`.
+- **Files chạm tới**: `app/rag/ingestor.py`, `app/api/schemas.py`, `app/api/routes_owner.py`, `app/main.py`, `tests/test_owner_console.py`.
+- **Chi tiết thực hiện**:
+  1. Bổ sung phương thức liệt kê, cập nhật đồng bộ `Access Policy` (SQLite + ChromaDB không cần re-embed, chặn sửa `Sandbox Note`) và xóa theo `doc_id` trong `KnowledgeIngestor`.
+  2. Mở nhóm `/api/v1/owner/*`: trạng thái/thiết lập/đăng nhập `Owner`; tổng quan hệ thống + thông tin Ollama (`/api/tags`, `/api/ps`, `/api/show`) + chuyển nóng Model Chat (khóa cứng `bge-m3`); CRUD `User` & xem dữ liệu `Memory`/`Task`/`Sandbox` theo `User`; quản trị chéo `Session`, `Knowledge Document`, `Approval Request`, `Receipt`; và trình duyệt bảng SQLite chỉ-đọc có whitelist tên bảng & ẩn `token_hash`.
+
+---
+
+### - [x] `P8-T04` — Giao diện `Owner Console` Thuần HTML5/CSS/ES Modules tại `ui/` & Gắn `/ui`
+- **Phụ thuộc**: `P8-T03`.
+- **Files chạm tới**: `ui/index.html`, `ui/styles.css`, `ui/app.js`, `app/main.py`, `README.md`, `tests/test_owner_console.py`.
+- **Chi tiết thực hiện**:
+  1. Xây dựng SPA không bước build, hoạt động 100% offline tại `ui/`: màn hình thiết lập/đăng nhập `Owner` (`sessionStorage`), cửa sổ **Test Chat** (SSE streaming, chọn `Act as User`, chọn `mode`, xem `tool_calls`/`citations`/`latency_ms` và nút `Approve`/`Reject` HITL ngay trong khung chat), cùng 6 phân khu giám sát (`System & Models`, `Users`, `Sessions`, `Knowledge & User Data`, `Approvals & Receipts`, `Database Inspector`).
+  2. Gắn `StaticFiles` tại `/ui` trong `app/main.py` và cập nhật hướng dẫn sử dụng trong `README.md`.

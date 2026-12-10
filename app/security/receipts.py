@@ -13,7 +13,7 @@ from jcs import canonicalize
 from nacl.exceptions import CryptoError
 from nacl.signing import SigningKey, VerifyKey
 
-ReceiptType = Literal["agent.tool_call.v1", "human.approval.v1"]
+ReceiptType = Literal["agent.tool_call.v1", "human.approval.v1", "owner.admin.v1"]
 ReceiptOutcome = Literal[
     "executed",
     "denied",
@@ -95,6 +95,7 @@ class ReceiptLedger:
         args_obj: Any,
         result_obj: Any,
         parent_approval_ref: str | None = None,
+        impersonated_by: str | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
             return await asyncio.to_thread(
@@ -108,6 +109,7 @@ class ReceiptLedger:
                 args_obj=args_obj,
                 result_obj=result_obj,
                 parent_approval_ref=parent_approval_ref,
+                impersonated_by=impersonated_by,
             )
 
     def _append_sync(
@@ -122,6 +124,7 @@ class ReceiptLedger:
         args_obj: Any,
         result_obj: Any,
         parent_approval_ref: str | None,
+        impersonated_by: str | None,
     ) -> dict[str, Any]:
         signing_key, pub_b64 = self._ensure_keys()
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -156,6 +159,8 @@ class ReceiptLedger:
             "sequence": sequence,
             "previous_receipt_hash": prev_hash,
         }
+        if impersonated_by is not None:
+            payload["impersonated_by"] = impersonated_by
         sig_bytes = signing_key.sign(canonicalize(payload)).signature
         full_receipt = {
             **payload,
@@ -226,3 +231,23 @@ def verify_receipt_chain(
             }
 
     return {"valid": True, "verified_receipts": len(lines), "error": None}
+
+
+def list_recent_receipts(jsonl_path: Path, *, limit: int = 100) -> list[dict[str, Any]]:
+    if not jsonl_path.is_file():
+        return []
+    lines = [
+        ln.strip()
+        for ln in jsonl_path.read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    sliced = lines[-max(1, min(limit, 500)) :]
+    parsed: list[dict[str, Any]] = []
+    for raw in reversed(sliced):
+        try:
+            obj = json.loads(raw)
+            if isinstance(obj, dict):
+                parsed.append(obj)
+        except json.JSONDecodeError:
+            continue
+    return parsed

@@ -21,16 +21,22 @@ def _build_probe_app(settings: Settings) -> FastAPI:
     return app
 
 
-def test_default_localhost_mode_resolves_to_owner() -> None:
-    client = TestClient(_build_probe_app(Settings(_env_file=None, API_TOKENS="")))
+def test_default_localhost_mode_resolves_to_owner(tmp_path) -> None:
+    client = TestClient(
+        _build_probe_app(Settings(_env_file=None, DATA_DIR=str(tmp_path), API_TOKENS=""))
+    )
     resp = client.get("/whoami")
     assert resp.status_code == 200
     assert resp.json() == {"user_id": "owner", "is_owner": True}
     assert client.post("/admin-only").status_code == 200
 
 
-def test_token_mode_resolves_users_and_enforces_owner_only() -> None:
-    settings = Settings(_env_file=None, API_TOKENS="tok_owner:owner,tok_alice:alice")
+def test_token_mode_resolves_users_and_enforces_owner_only(tmp_path) -> None:
+    settings = Settings(
+        _env_file=None,
+        DATA_DIR=str(tmp_path),
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+    )
     client = TestClient(_build_probe_app(settings))
 
     assert client.get("/whoami").status_code == 401

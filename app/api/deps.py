@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import hmac
 from functools import lru_cache
 from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
 
-from app.core.config import Settings
+from app.core.config import Settings, validate_user_id
 from app.core.llm_client import build_local_chat_client
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
@@ -15,6 +14,9 @@ from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
+from app.security.user_store import UserStore
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
 
 @lru_cache(maxsize=1)
@@ -29,6 +31,12 @@ def get_settings(request: Request) -> Settings:
     return _default_settings()
 
 
+def is_loopback_request(request: Request) -> bool:
+    client = request.client
+    host = (client.host if client else "").strip().lower()
+    return host in _LOOPBACK_HOSTS
+
+
 def _extract_bearer_token(authorization: str | None) -> str | None:
     if not authorization:
         return None
@@ -38,25 +46,90 @@ def _extract_bearer_token(authorization: str | None) -> str | None:
     return token.strip()
 
 
-def get_current_user(
-    authorization: Annotated[str | None, Header()] = None,
+def get_user_store(
+    request: Request,
     settings: Settings = Depends(get_settings),
+) -> UserStore:
+    store = getattr(request.app.state, "user_store", None)
+    if isinstance(store, UserStore):
+        return store
+    store = UserStore(settings.data_dir / "ai_agent.db")
+    request.app.state.user_store = store
+    return store
+
+
+def get_receipt_ledger(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> ReceiptLedger:
+    ledger = getattr(request.app.state, "receipt_ledger", None)
+    if isinstance(ledger, ReceiptLedger):
+        return ledger
+    ledger = ReceiptLedger(
+        settings.data_dir / "audit_receipts.jsonl",
+        settings.data_dir / "keys",
+    )
+    request.app.state.receipt_ledger = ledger
+    return ledger
+
+
+async def get_current_user(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    x_act_as_user: Annotated[str | None, Header(alias="X-Act-As-User")] = None,
+    settings: Settings = Depends(get_settings),
+    user_store: UserStore = Depends(get_user_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> Principal:
     token_map = settings.api_tokens
-    if not token_map:
-        return Principal.from_user_id(OWNER_USER_ID)
+    has_tokens = await user_store.has_any_configured_tokens(token_map)
 
-    provided = _extract_bearer_token(authorization)
-    if provided is not None:
-        for expected_token, mapped_user_id in token_map.items():
-            if hmac.compare_digest(provided, expected_token):
-                return Principal.from_user_id(mapped_user_id)
+    if not has_tokens and is_loopback_request(request):
+        actor = Principal.from_user_id(OWNER_USER_ID)
+    else:
+        provided = _extract_bearer_token(authorization)
+        actor_candidate = (
+            await user_store.authenticate_token(provided, token_map)
+            if provided is not None
+            else None
+        )
+        if actor_candidate is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing Bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        actor = actor_candidate
 
-    raise HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Invalid or missing Bearer token",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    if x_act_as_user is not None and x_act_as_user.strip():
+        try:
+            target_uid = validate_user_id(x_act_as_user.strip())
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
+        if not actor.is_owner:
+            await ledger.append_receipt(
+                receipt_type="owner.admin.v1",
+                user_id=actor.user_id,
+                session_id="http",
+                tool_name="impersonate_user",
+                risk_tier="high",
+                outcome="denied",
+                args_obj={"target_user_id": target_uid},
+                result_obj="Non-owner attempted X-Act-As-User impersonation",
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Only Owner may use X-Act-As-User",
+            )
+
+        if target_uid != OWNER_USER_ID:
+            return Principal.from_user_id(target_uid, impersonated_by=actor.user_id)
+
+    return actor
 
 
 def require_owner(user: Principal = Depends(get_current_user)) -> Principal:
@@ -116,21 +189,6 @@ def get_knowledge_retriever(
     return retriever
 
 
-def get_receipt_ledger(
-    request: Request,
-    settings: Settings = Depends(get_settings),
-) -> ReceiptLedger:
-    ledger = getattr(request.app.state, "receipt_ledger", None)
-    if isinstance(ledger, ReceiptLedger):
-        return ledger
-    ledger = ReceiptLedger(
-        settings.data_dir / "audit_receipts.jsonl",
-        settings.data_dir / "keys",
-    )
-    request.app.state.receipt_ledger = ledger
-    return ledger
-
-
 def get_approval_store(
     request: Request,
     settings: Settings = Depends(get_settings),
@@ -153,4 +211,3 @@ def get_chat_client(
     client = build_local_chat_client(settings)
     request.app.state.chat_client = client
     return client
-

@@ -1,6 +1,6 @@
 # Kế Hoạch Chi Tiết Xây Dựng Dự Án `ai_agent` (Backend API + Local AI)
 
-> **Mục tiêu dự án**: Xây dựng dự án **`ai_agent`** — một **Trợ lý AI Cá nhân & Nhóm nhỏ có Kiểm soát Truy cập** dưới dạng **Headless Backend API Service** (chưa làm giao diện UI, sẵn sàng để call từ `curl`, Postman, Web/Mobile App, CLI, hoặc Bot Telegram/Discord sau này), kết nối hoàn toàn với **Local LLM** chạy cục bộ trên máy (tối ưu mặc định CPU-first với `qwen2.5:3b` / `hermes3:3b` qua Ollama, dễ dàng nâng lên `7b`/`8b` hoặc trỏ sang endpoint `/v1` khác qua `.env`), vận dụng trọn vẹn kiến trúc chuẩn thực chiến từ khóa học **AI Agents for Beginners** (`Bài 00` – `Bài 18`) kết hợp nguyên tắc code tối giản **Ponytail** ([AGENTS.md](AGENTS.md)), từ điển miền ([GLOSSARY.md](GLOSSARY.md)) và các quyết định kiến trúc ([docs/adr/](docs/adr/)).
+> **Mục tiêu dự án**: Xây dựng dự án **`ai_agent`** — một **Trợ lý AI Cá nhân & Nhóm nhỏ có Kiểm soát Truy cập** gồm **Backend API Service** kết hợp **Owner Console** gọn nhẹ tại `/ui` (sẵn sàng để điều hành trực quan trên trình duyệt hoặc call từ `curl`, Postman, Web/Mobile App, CLI, Bot Telegram/Discord), kết nối hoàn toàn với **Local LLM** chạy cục bộ trên máy (tối ưu mặc định CPU-first với `qwen2.5:3b` / `hermes3:3b` qua Ollama, dễ dàng nâng lên `7b`/`8b` hoặc trỏ sang endpoint `/v1` khác qua `.env`), vận dụng trọn vẹn kiến trúc chuẩn thực chiến từ khóa học **AI Agents for Beginners** (`Bài 00` – `Bài 18`) kết hợp nguyên tắc code tối giản **Ponytail** ([AGENTS.md](AGENTS.md)), từ điển miền ([GLOSSARY.md](GLOSSARY.md)) và các quyết định kiến trúc ([docs/adr/](docs/adr/)).
 
 ---
 
@@ -18,6 +18,7 @@
    - [Phase 5: Kho Tri thức Cá nhân với Local Agentic RAG (`ChromaDB`)](#phase-5-kho-tri-thức-cá-nhân-với-local-agentic-rag-chromadb)
    - [Phase 6: Điều phối Đa bước (Planner → Executor → Reviewer) & Tự phản tư](#phase-6-điều-phối-đa-bước-planner--executor--reviewer--tự-phản-tư)
    - [Phase 7: Bảo mật HITL 3 Mức, Biên nhận Mật mã Ed25519 & Bộ Đánh giá Offline](#phase-7-bảo-mật-hitl-3-mức-biên-nhận-mật-mã-ed25519--bộ-đánh-giá-offline)
+   - [Phase 8: Owner Console (`/ui`), Quản trị User Động & Giả lập Kiểm thử](#phase-8-owner-console-ui-quản-trị-user-động--giả-lập-kiểm-thử)
 6. [Các Rủi Ro Thực Tế Khi Chạy Local AI & Giải Pháp Kỹ Thuật](#6-các-rủi-ro-thực-tế-khi-chạy-local-ai--giải-pháp-kỹ-thuật)
 7. [Lộ Trình Cắt Lát Dọc: Đạt Bản MVP Chạy Được Ngay Trong Ngày Đầu](#7-lộ-trình-cắt-lát-dọc-đạt-bản-mvp-chạy-được-ngay-trong-ngày-đầu)
 
@@ -184,14 +185,15 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 │   │   └── telemetry.py            # Cấu hình OpenTelemetry spans, đếm latency & tool calls (Bài 10)
 │   │
 │   ├── api/                        # Tầng giao tiếp HTTP / SSE (không chứa logic nghiệp vụ sâu)
-│   │   ├── deps.py                 # Xác định danh tính User từ Auth Token (mặc định 'owner' trên 127.0.0.1)
+│   │   ├── deps.py                 # Xác thực Bearer Token (.env + SQLite SHA-256) & giả lập X-Act-As-User
 │   │   ├── schemas.py              # Pydantic Request/Response DTOs chuẩn hóa cho mọi API
 │   │   ├── routes_health.py        # GET /health (kiểm tra cả Backend lẫn Local LLM Server)
 │   │   ├── routes_chat.py          # POST /api/v1/chat (đồng bộ) & POST /api/v1/chat/stream (SSE)
 │   │   ├── routes_sessions.py      # CRUD phiên trò chuyện theo User (/api/v1/sessions)
 │   │   ├── routes_memory.py        # CRUD bộ nhớ dài hạn & hồ sơ của User đang gọi (/api/v1/memory)
 │   │   ├── routes_knowledge.py     # Nạp tài liệu (Owner-only) & tra cứu RAG có lọc Access Policy (/api/v1/knowledge)
-│   │   └── routes_security.py      # Duyệt Approval Request (/api/v1/approvals) & kiểm tra chữ ký (/audit)
+│   │   ├── routes_security.py      # Duyệt Approval Request (/api/v1/approvals) & kiểm tra chữ ký (/audit)
+│   │   └── routes_owner.py         # API quản trị toàn cục cho Owner Console (/api/v1/owner/*)
 │   │
 │   ├── agents/                     # Lõi điều phối Microsoft Agent Framework (MAF)
 │   │   ├── assistant.py            # Khởi tạo Agent chính + lắp ghép Tools theo quyền User & Middleware
@@ -199,12 +201,12 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 │   │   └── workflows.py            # Đồ thị WorkflowBuilder: Planner -> Executor (<=4 bước) -> Reviewer
 │   │
 │   ├── memory/                     # Quản trị Ngữ cảnh 8K & Trí nhớ 3 tầng theo User (Bài 12, 13)
-│   │   ├── db.py                   # Kết nối SQLite + khởi tạo bảng có cột user_id & chỉ mục FTS5
+│   │   ├── db.py                   # Kết nối SQLite + khởi tạo bảng users, sessions, memories, knowledge, approvals
 │   │   ├── session_store.py        # Serialize/Deserialize AgentSession + nén cuốn chiếu ở ngưỡng 3.500 tokens
 │   │   └── memory_store.py         # Quản lý Profile & Episodic Facts theo user_id (remember/recall/forget)
 │   │
 │   ├── rag/                        # Hybrid Multilingual Agentic RAG + Pre-LLM Access Policy (Bài 05, 17)
-│   │   ├── ingestor.py             # Kiểm tra ALLOWED_INGEST_DIRS, chunking kèm metadata owner_id & visibility
+│   │   ├── ingestor.py             # Kiểm tra ALLOWED_INGEST_DIRS, chunking & đồng bộ sửa/xóa Access Policy
 │   │   └── retriever.py            # Hybrid Search (ChromaDB Vector + SQLite FTS5) lọc cứng theo User trước LLM
 │   │
 │   ├── tools/                      # Kho công cụ của ai_agent (Bài 04, 11, 17)
@@ -214,9 +216,16 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 │   │   └── mcp_bridge.py           # Cầu nối Local MCP Servers (chỉ mở cho Owner)
 │   │
 │   └── security/                   # Lớp Danh tính, Phân quyền, Phê duyệt & Chống giả mạo (Bài 06, 14, 18)
-│       ├── access_policy.py        # Kiểm tra quyền Owner/User và sinh bộ lọc Access Policy tất định trước LLM
+│       ├── access_policy.py        # Kiểm tra quyền Owner/User, giả lập Principal và lọc Access Policy trước LLM
+│       ├── user_store.py           # Quản lý bảng users băm token SHA-256, cấp/xoay khóa & xóa User đồng bộ
+│       ├── reset_owner_key.py      # Tiện ích CLI cục bộ khôi phục khóa đăng nhập Owner khi quên
 │       ├── risk_gate.py            # Phân loại Risk Tier 3 mức + tự hủy Approval Request quá hạn/chuyển lượt
-│       └── receipts.py             # Ký số RFC 8785 JCS + Ed25519 (ghi kèm user_id và cả sự kiện denied)
+│       └── receipts.py             # Ký số RFC 8785 JCS + Ed25519 (ghi kèm user_id, impersonated_by & denied)
+│
+├── ui/                             # Owner Console thuần HTML5/CSS/ES Modules (0 bước build, phục vụ tại /ui)
+│   ├── index.html                  # Khung đăng nhập Owner, 6 phân khu giám sát & cửa sổ Test Chat
+│   ├── styles.css                  # Giao diện quản trị tối giản, rõ ràng, hoạt động 100% offline
+│   └── app.js                      # Logic gọi REST/SSE API, chuyển nóng model, giả lập User & duyệt HITL
 │
 └── tests/                          # Kiểm thử tự động & Đánh giá chất lượng (Bài 10, 16, 18)
     ├── test_sandbox_and_receipts.py # Unit test cô lập sandbox theo User, lọc Access Policy & chữ ký số
@@ -546,6 +555,21 @@ Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiế
 - Gọi API phê duyệt `approve` → File được xóa, chỉ mục RAG được dọn tương ứng, biên nhận phê duyệt và biên nhận thực thi được liên kết mật mã trong `data/audit_receipts.jsonl`.
 - Gọi `GET /api/v1/audit/verify` → Trả về `{"valid": true, "verified_receipts": ...}`.
 - Chạy `pytest` và `python tests/eval_suite.py` đạt tỷ lệ vượt qua ≥ 85%.
+
+---
+
+### Phase 8: Owner Console (`/ui`), Quản trị `User` Động & Giả lập Kiểm thử
+*(Xem chi tiết quyết định kiến trúc tại [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md))*
+
+#### Công việc cần thực hiện
+- [x] **8.1. Quản lý `User` động băm SHA-256 & Thiết lập khóa `Owner` lần đầu (`app/security/user_store.py`, `reset_owner_key.py`)**:
+  - Lưu danh sách `User` và mã băm token SHA-256 trong bảng `users` của SQLite (tương thích ngược với `API_TOKENS` trong `.env`), tự bật bắt buộc xác thực Bearer Token trên toàn bộ `/api/v1/*` ngay khi có khóa được thiết lập.
+- [x] **8.2. Giả lập `X-Act-As-User` khóa riêng cho `Owner` kèm dấu vết `impersonated_by` trong `Receipt`**:
+  - Cho phép **Owner** test chat/tra cứu dưới quyền thật của bất kỳ **User** nào (`is_owner = False`) mà không cần lưu token dạng rõ, ghi nhận `"impersonated_by": "owner"` vào biên nhận `Ed25519`.
+- [x] **8.3. Bộ API Quản trị `/api/v1/owner/*` (`app/api/routes_owner.py`)**:
+  - Giám sát Ollama (`/api/tags`, `/api/ps`, `/api/show`) và đổi nóng Model Chat (khóa cứng `bge-m3`); CRUD `User` đồng bộ SQLite + ChromaDB + `Sandbox`; quản lý chéo `Session`, `Knowledge Document` (`Access Policy`), `Memory`, `Task`, `Approval Request`, `Receipt` và trình duyệt bảng SQLite chỉ-đọc (che trường `token_hash`).
+- [x] **8.4. Giao diện `Owner Console` 0-build tại `ui/` gắn trực tiếp vào FastAPI `/ui`**:
+  - Hoạt động 100% offline trên cùng tiến trình `uvicorn`, tích hợp màn hình thiết lập/đăng nhập **Owner**, 6 phân khu quản trị toàn hệ thống và cửa sổ **Test Chat** hỗ trợ SSE streaming, giả lập `User` và phê duyệt HITL trực tiếp trong khung hội thoại.
 
 ---
 

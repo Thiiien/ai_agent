@@ -217,6 +217,38 @@ class ApprovalStore:
 
         return await run_db(_list)
 
+    async def list_all_for_owner(
+        self,
+        *,
+        status_filter: str = "all",
+        limit: int = 100,
+    ) -> list[dict[str, Any]]:
+        await self.expire_stale()
+        capped = max(1, min(limit, 500))
+
+        def _list_all() -> list[dict[str, Any]]:
+            with connect_db(self.db_path) as conn:
+                if status_filter and status_filter != "all":
+                    rows = conn.execute(
+                        "SELECT * FROM pending_approvals WHERE status = ? "
+                        "ORDER BY created_at DESC LIMIT ?",
+                        (status_filter, capped),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        "SELECT * FROM pending_approvals ORDER BY created_at DESC LIMIT ?",
+                        (capped,),
+                    ).fetchall()
+                results: list[dict[str, Any]] = []
+                for r in rows:
+                    item = dict(r)
+                    item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
+                    item["requires_owner"] = bool(item["requires_owner"])
+                    results.append(item)
+                return results
+
+        return await run_db(_list_all)
+
     async def mark_decided(
         self,
         approval_id: str,
@@ -289,6 +321,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 outcome=outcome,
                 args_obj=args_dict,
                 result_obj=result_obj,
+                impersonated_by=self.user.impersonated_by,
             )
             record.receipt_seq = int(rec["sequence"])
 
@@ -391,7 +424,9 @@ class RiskGateMiddleware(FunctionMiddleware):
                         },
                     )
                 )
-                self.sse_events.append(("approval_required", appr.model_dump()))
+                self.sse_events.append(
+                    ("approval_required", {**appr.model_dump(), "session_id": self.session_id})
+                )
                 raise MiddlewareTermination()
 
         outcome: ReceiptOutcome = "executed"

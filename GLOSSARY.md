@@ -1,6 +1,6 @@
 ﻿# Personal AI Assistant (`ai_agent`)
 
-Hệ thống trợ lý AI cục bộ không giao diện (headless), quản lý hội thoại, trí nhớ cá nhân, kho tri thức có kiểm soát truy cập và thực thi công cụ an toàn.
+Hệ thống trợ lý AI cục bộ quản lý hội thoại, trí nhớ cá nhân, kho tri thức có kiểm soát truy cập và thực thi công cụ an toàn, vận hành qua giao diện lập trình và **Owner Console**.
 
 ## Language
 
@@ -9,6 +9,10 @@ Hệ thống trợ lý AI cục bộ không giao diện (headless), quản lý h
 **Owner**:
 Chủ thể quản trị tối cao sở hữu hệ thống **Assistant**, có toàn quyền cấu hình, nạp tài liệu chung, thiết lập **Access Policy** và phê duyệt các hành động nhạy cảm.
 _Avoid_: Admin, Superuser, Root
+
+**Owner Console**:
+Không gian điều hành dành riêng cho **Owner** để giám sát toàn bộ trạng thái hệ thống, quản lý **User**, **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, **Approval Request**, **Receipt** và kiểm thử **Assistant** dưới tư cách bất kỳ **User** nào.
+_Avoid_: Admin UI, Admin panel, Backoffice, Dashboard
 
 **User**:
 Chủ thể đã định danh tương tác với **Assistant** qua các **Session** (trong đó **Owner** là **User** mặc định); mỗi **User** có không gian ngữ cảnh riêng và chỉ tiếp cận được tài nguyên nằm trong phạm vi **Access Policy** cho phép.

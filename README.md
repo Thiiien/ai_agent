@@ -1,11 +1,11 @@
-# `ai_agent` — Headless Personal AI Assistant (Local LLM + Hybrid RAG + Pre-LLM ACL)
+# `ai_agent` — Personal AI Assistant + Owner Console (Local LLM + Hybrid RAG + Pre-LLM ACL)
 
-Backend API trợ lý AI cá nhân chạy cục bộ (FastAPI + Microsoft Agent Framework v1.26 + Ollama + SQLite WAL/FTS5 + ChromaDB), hỗ trợ:
+Backend API trợ lý AI cá nhân chạy cục bộ đi kèm **Owner Console** tại `/ui` (FastAPI + Microsoft Agent Framework v1.26 + Ollama + SQLite WAL/FTS5 + ChromaDB), hỗ trợ:
 - **CPU-First Local AI**: Mặc định tối ưu cho máy thuần CPU với `qwen2.5:3b` (`num_ctx = 8192`) và model embedding đa ngôn ngữ `bge-m3` qua cổng `/v1` của Ollama (xem [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md)).
 - **Phân quyền tất định trước LLM (`Access Policy`)**: Cô lập `Session`, `Memory`, `Task` và `Sandbox` theo từng `User` (`owner` mặc định trên localhost), lọc cứng quyền đọc tài liệu (`private` | `restricted` | `public`) ở tầng dữ liệu trước khi chạm tới LLM (xem [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md)).
 - **3-Tier Memory & Nén ngữ cảnh cuốn chiếu**: `Profile` cố định + `Episodic Facts` (SQLite FTS5) + `RollingContextMiddleware` tự nén lịch sử ở ngưỡng `3.500 tokens`.
 - **Hybrid Multilingual RAG**: Kết hợp ChromaDB Vector + SQLite FTS5 bằng Reciprocal Rank Fusion (RRF), hỗ trợ `.md`/`.txt`/`.pdf`, tự đồng bộ `Sandbox Note` vào `Knowledge Base`.
-- **Quản trị tin cậy**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên và sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`).
+- **Quản trị tin cậy & Owner Console (`/ui`)**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`), và giao diện điều hành **Owner Console** cho phép **Owner** đăng nhập, quản lý `User` động, kiểm soát Model/Session/Knowledge/Database và chat kiểm thử dưới tư cách bất kỳ `User` nào (xem [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md)).
 
 Tài liệu thiết kế chi tiết: [GLOSSARY.md](GLOSSARY.md) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
 
@@ -26,16 +26,24 @@ ollama create ai-agent-llm -f Modelfile.ai-agent
 # 3. Tạo file cấu hình .env từ mẫu
 Copy-Item .env.example .env
 
-# 4. Bật Backend API (Swagger UI có sẵn tại http://127.0.0.1:8000/docs)
+# 4. Bật Backend API & Owner Console
+#    - Owner Console: http://127.0.0.1:8000/ui/
+#    - Swagger API:   http://127.0.0.1:8000/docs
 .\.venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
 ```
 
 ---
 
-## 2. Cấu hình Đa người dùng & Hàng rào Nạp Tri thức (`.env`)
+## 2. Đăng nhập `Owner Console`, Quản lý Đa người dùng & Hàng rào Nạp Tri thức
 
-- **Chế độ cá nhân mặc định (`API_TOKENS=""`)**: Mọi request trên `127.0.0.1` tự động chạy dưới danh tính `Owner` (`user_id="owner"`).
-- **Chế độ đa người dùng**: Đặt `API_TOKENS="secret_owner:owner,secret_alice:alice"` và gửi header `Authorization: Bearer <token>`. Hệ thống không bao giờ nhận `user_id` từ JSON body.
+- **Thiết lập & đăng nhập `Owner Console` (`http://127.0.0.1:8000/ui/`)**:
+  - Lần đầu mở `/ui/` trên máy cục bộ khi chưa đặt `API_TOKENS`, giao diện sẽ cho phép bạn khởi tạo **Owner Access Key** (băm SHA-256 lưu trong SQLite). Ngay sau khi có khóa, toàn bộ `/api/v1/*` chuyển sang bắt buộc xác thực `Authorization: Bearer <token>`.
+  - Trên **Owner Console**, bạn có thể tạo/khóa `User` mới, xoay token, đổi nóng Model Chat, chỉnh sửa `Access Policy` của tài liệu, duyệt bảng SQLite chỉ-đọc và dùng cửa sổ **Test Chat** để giả lập bất kỳ `User` nào (`X-Act-As-User`) kèm dấu vết kiểm toán `"impersonated_by": "owner"`.
+  - Nếu quên khóa `Owner`, chạy lệnh khôi phục cục bộ trên máy chủ:
+    ```powershell
+    .\.venv\Scripts\python -m app.security.reset_owner_key
+    ```
+- **Chế độ cấu hình tĩnh qua `.env` (tùy chọn)**: Đặt `API_TOKENS="secret_owner:owner,secret_alice:alice"` (vẫn hoạt động song song với bảng `users` trong SQLite). Hệ thống không bao giờ nhận `user_id` từ JSON body.
 - **Thư mục được phép nạp RAG**: Khai báo trong `ALLOWED_INGEST_DIRS="./data/knowledge_uploads"` (chỉ `Owner` mới được gọi `/api/v1/knowledge/ingest` và `/api/v1/knowledge/upload`).
 
 ---

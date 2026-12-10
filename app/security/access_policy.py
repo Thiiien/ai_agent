@@ -19,11 +19,22 @@ class Principal:
 
     user_id: str
     is_owner: bool
+    impersonated_by: str | None = None
 
     @classmethod
-    def from_user_id(cls, user_id: str) -> Principal:
+    def from_user_id(
+        cls,
+        user_id: str,
+        *,
+        impersonated_by: str | None = None,
+    ) -> Principal:
         clean_id = validate_user_id(user_id)
-        return cls(user_id=clean_id, is_owner=(clean_id == OWNER_USER_ID))
+        clean_imp = validate_user_id(impersonated_by) if impersonated_by else None
+        return cls(
+            user_id=clean_id,
+            is_owner=(clean_id == OWNER_USER_ID),
+            impersonated_by=clean_imp,
+        )
 
 
 def normalize_access_policy(

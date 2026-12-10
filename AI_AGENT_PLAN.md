@@ -10,7 +10,7 @@
 2. [Chuẩn Bị Hạ Tầng Local LLM (Không Cần Fine-Tuning)](#2-chuẩn-bị-hạ-tầng-local-llm-không-cần-fine-tuning)
 3. [Cấu Trúc Thư Mục Dự Án `ai_agent`](#3-cấu-trúc-thư-mục-dự-án-ai_agent)
 4. [Thiết Kế Đặc Tả REST & SSE Streaming API (Backend Contract)](#4-thiết-kế-đặc-tả-rest--sse-streaming-api-backend-contract)
-5. [Lộ Trình Triển Khai Chi Tiết 7 Giai Đoạn (Phases)](#5-lộ-trình-triển-khai-chi-tiết-7-giai-đoạn-phases)
+5. [Lộ Trình Triển Khai Chi Tiết 8 Giai Đoạn (Phases)](#5-lộ-trình-triển-khai-chi-tiết-8-giai-đoạn-phases)
    - [Phase 1: Môi trường, Local LLM Server & MAF Client Adapter](#phase-1-môi-trường-local-llm-server--maf-client-adapter)
    - [Phase 2: Khung FastAPI Backend, Quản lý Session bền vững & Persona (`SOUL.md`)](#phase-2-khung-fastapi-backend-quản-lý-session-bền-vững--persona-soulmd)
    - [Phase 3: Công cụ Cá nhân An toàn (Sandboxed Tools) & Kết nối Local MCP](#phase-3-công-cụ-cá-nhân-an-toàn-sandboxed-tools--kết-nối-local-mcp)
@@ -20,14 +20,14 @@
    - [Phase 7: Bảo mật HITL 3 Mức, Biên nhận Mật mã Ed25519 & Bộ Đánh giá Offline](#phase-7-bảo-mật-hitl-3-mức-biên-nhận-mật-mã-ed25519--bộ-đánh-giá-offline)
    - [Phase 8: Owner Console (`/ui`), Quản trị User Động & Giả lập Kiểm thử](#phase-8-owner-console-ui-quản-trị-user-động--giả-lập-kiểm-thử)
 6. [Các Rủi Ro Thực Tế Khi Chạy Local AI & Giải Pháp Kỹ Thuật](#6-các-rủi-ro-thực-tế-khi-chạy-local-ai--giải-pháp-kỹ-thuật)
-7. [Lộ Trình Cắt Lát Dọc: Đạt Bản MVP Chạy Được Ngay Trong Ngày Đầu](#7-lộ-trình-cắt-lát-dọc-đạt-bản-mvp-chạy-được-ngay-trong-ngày-đầu)
+7. [Trình Tự Thực Thi Tuần Tự Không Đập Đi Xây Lại & Cột Mốc MVP](#7-trình-tự-thực-thi-tuần-tự-không-đập-đi-xây-lại--cột-mốc-mvp)
 
 ---
 
 ## 1. Tổng Quan Kiến Trúc & Ánh Xạ Kiến Thức Khóa Học
 
 ### 1.1. Triết lý thiết kế dự án `ai_agent`
-- **Tách biệt hoàn toàn Backend (Headless Agent Engine)**: Toàn bộ trí tuệ, trạng thái hội thoại, bộ nhớ, kho tài liệu, công cụ và cổng phê duyệt bảo mật nằm gọn sau một lớp **REST + Server-Sent Events (SSE) API** viết bằng **FastAPI + Uvicorn**. Sau này bạn muốn gắn Web UI, Desktop App, VS Code Extension hay Telegram Bot đều chỉ cần gọi HTTP vào Backend `ai_agent` mà không phải sửa một dòng logic Agent nào.
+- **Tách biệt lõi Agent Backend & Gắn kèm Owner Console 0-Build**: Toàn bộ trí tuệ, trạng thái hội thoại, bộ nhớ, kho tài liệu, công cụ và cổng phê duyệt bảo mật nằm gọn sau một lớp **REST + Server-Sent Events (SSE) API** viết bằng **FastAPI + Uvicorn**, đồng thời phục vụ trực tiếp **Owner Console** (`/ui/`) không bước build trên cùng tiến trình. Nhờ vậy cả **Owner Console**, Web/Desktop App, VS Code/Cursor MCP Wrapper hay Telegram Bot đều gọi chung vào một hợp đồng HTTP duy nhất mà không phải sửa logic Agent.
 - **Độc lập mô hình & Tối ưu thực tế phần cứng (CPU-First Model-Agnostic Local AI)**: Dự án kết nối với bất kỳ Local LLM nào phát cổng chuẩn OpenAI (`/v1/chat/completions`). Trên máy chạy thuần CPU (như Intel Core i7-6700, 32 GB RAM, không GPU rời), hệ thống mặc định dùng model gọi hàm gọn nhẹ **`qwen2.5:3b`** hoặc **`hermes3:3b`** (`num_ctx = 8192`) để phản hồi nhanh hằng ngày, đồng thời chuyển sang `hermes3:8b` / `qwen2.5:7b` hoặc máy GPU khác chỉ bằng cấu hình `.env`. Áp dụng nguyên tắc thiết kế từ **Bài 17**: *"Để Local LLM đảm nhận việc hiểu ý định và chọn công cụ; để code Python, SQLite và ChromaDB gánh phần kiểm quyền, tra cứu & xử lý dữ liệu nặng"*.
 - **Phân quyền tất định trước LLM (Deterministic Pre-LLM Access Control)**: Khởi đầu phục vụ một **Owner** mặc định (`user_id = "owner"`), nhưng đặt sẵn đường nối danh tính **User** và **Access Policy** (`private` | `restricted` | `public`) trên mọi bảng dữ liệu, phân vùng `Sandbox` và tài liệu RAG. Việc xét quyền luôn do tầng Python/SQLite/ChromaDB lọc cứng *trước khi* dữ liệu đi vào ngữ cảnh của LLM — tuyệt đối không giao việc xét quyền cho prompt của model (xem [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md)).
 - **Quản lý phụ thuộc độc lập & Tinh gọn theo Ponytail**: Khai báo trực tiếp các gói thực dùng (`agent-framework-core`, `agent-framework-openai`, `agent-framework-orchestrations`, `fastapi`, `uvicorn`, `pydantic-settings`, `chromadb`, `mcp`, `httpx`, `pynacl`, `jcs`) trong `pyproject.toml` trên môi trường **Python 3.13**, loại bỏ hoàn toàn các SDK đám mây Azure không dùng tới; triển khai cuốn chiếu từng Phase, không viết code chờ hay lớp trừu tượng thừa.
@@ -36,11 +36,11 @@
 
 ```mermaid
 flowchart TD
-    Clients["Clients tương lai (cURL / Postman / Web UI / Telegram / CLI)"]
+    Clients["Clients & Giao diện (Owner Console /ui · cURL · Web/Bot · MCP Wrapper)"]
 
     subgraph BE["Dự án ai_agent Backend (FastAPI + Uvicorn, Python 3.13)"]
-        API["REST & SSE Endpoints (/api/v1/chat, /sessions, /memory, /knowledge, /approvals)"]
-        Auth["Auth & Identity Seam: Token -> user_id (default 'owner' on 127.0.0.1)"]
+        API["REST & SSE Endpoints (/api/v1/chat, /sessions, /memory, /knowledge, /approvals, /owner)"]
+        Auth["Auth & Identity Seam: Bearer Token (.env + SQLite SHA-256) + Owner X-Act-As-User"]
         MW["Middleware Layer: Pre-LLM Access Policy + OTel Tracing + HITL Risk Gate + Receipts"]
         Router["CPU-Aware Router: Fast Single-Agent Default vs. Bounded Multi-Step Workflow"]
 
@@ -159,7 +159,10 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 ├── README.md                       # Hướng dẫn chạy Backend & tài liệu gọi API
 │
 ├── docs/
-│   └── adr/                        # Architectural Decision Records (0001, 0002...)
+│   ├── TECHNICAL_ARCHITECTURE.md   # Hồ sơ kiến trúc hiện trạng (As-Built) & 12 kỹ thuật cốt lõi
+│   ├── INTEGRATION_AND_MCP_GUIDE.md# Cẩm nang quản lý Key, tích hợp REST/SSE & MCP 2 chiều
+│   ├── GPU_UPGRADE_AND_MODEL_GUIDE.md # Cẩm nang nâng cấp máy chủ GPU & quy trình QLoRA -> GGUF
+│   └── adr/                        # Architectural Decision Records (0001, 0002, 0003)
 │
 ├── prompts/                        # Tách biệt Prompt khỏi code Python (Bài 06, 12)
 │   ├── SOUL.md                     # Tính cách cốt lõi, nguyên tắc ứng xử, giới hạn an toàn của Assistant
@@ -227,9 +230,15 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 │   ├── styles.css                  # Giao diện quản trị tối giản, rõ ràng, hoạt động 100% offline
 │   └── app.js                      # Logic gọi REST/SSE API, chuyển nóng model, giả lập User & duyệt HITL
 │
-└── tests/                          # Kiểm thử tự động & Đánh giá chất lượng (Bài 10, 16, 18)
-    ├── test_sandbox_and_receipts.py # Unit test cô lập sandbox theo User, lọc Access Policy & chữ ký số
-    ├── test_api_contracts.py       # Kiểm thử FastAPI endpoints, HITL auto-cancel & auth seam với mock LLM
+└── tests/                          # Kiểm thử tự động 2 lớp (60 In-Process Tests + 12 Live Eval Scenarios)
+    ├── test_user_store.py          # Kiểm thử bảng users SHA-256, khóa/xoay token, xóa User đồng bộ & CLI reset
+    ├── test_owner_console.py       # Kiểm thử /ui/, bootstrap khóa Owner, giả lập X-Act-As-User & DB Inspector
+    ├── test_access_policy.py       # Kiểm thử ma trận phân quyền Pre-LLM Access Policy (private/restricted/public)
+    ├── test_rag_ingestor.py        # Kiểm thử nạp .md/.txt/.pdf vào ChromaDB + SQLite FTS5
+    ├── test_rag_retriever.py       # Kiểm thử Hybrid Search (Vector + FTS5 RRF) có lọc quyền trước LLM
+    ├── test_risk_gate.py           # Kiểm thử cổng HITL 3 mức, đóng SSE tức thì & tự giải phóng phiên
+    ├── test_receipts.py            # Kiểm thử ký số và xác thực chuỗi biên nhận RFC 8785 JCS + Ed25519
+    ├── test_*.py                   # Các bộ unit & contract tests còn lại cho config, session, memory, router, workflow
     └── eval_suite.py               # Bộ 12 kịch bản đánh giá chất lượng Local LLM thực tế (Evaluation Gate)
 ```
 
@@ -238,26 +247,22 @@ Dự án là một Git repository độc lập đặt phẳng ngay tại thư m�
 ## 4. Thiết Kế Đặc Tả REST & SSE Streaming API (Backend Contract)
 
 Vì giai đoạn đầu `ai_agent` hoạt động ở dạng **Backend để call**, hợp đồng API (API Contract) và quy tắc định danh được chuẩn hóa ngay từ đầu:
-- **Quy tắc định danh `User` an toàn**: Không một endpoint nào nhận `user_id` tự khai từ JSON body hay query string. Khi chạy cục bộ trên `127.0.0.1` chưa cấu hình bảng token đa người dùng, mọi request mặc định ánh xạ về `user_id = "owner"`. Khi bật chế độ đa người dùng (hoặc nối Bot/cầu nối bên ngoài), danh tính `user_id` được suy ra tất định từ header `Authorization: Bearer <token>`.
+- **Quy tắc định danh `User` an toàn**: Không một endpoint nào nhận `user_id` tự khai từ JSON body hay query string. Khi chạy cục bộ trên loopback `127.0.0.1` chưa cấu hình khóa trong `API_TOKENS` hay bảng `users`, mọi request mặc định ánh xạ về `user_id = "owner"`. Ngay khi **Owner** khởi tạo khóa trên **Owner Console** (`/ui/`) hoặc khai báo `API_TOKENS`, toàn bộ `/api/v1/*` bắt buộc xác thực qua header `Authorization: Bearer <token>`; riêng **Owner** có thể đính kèm `X-Act-As-User: <user_id>` để giả lập kiểm thử phân quyền kèm dấu vết `"impersonated_by": "owner"` trong **Receipt** (xem [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md)).
 
 ### 4.1. Danh mục Endpoints
 
 | Nhóm | Method & Đường dẫn | Chức năng chính |
 |---|---|---|
-| **Hệ thống** | `GET /health` | Kiểm tra trạng thái SQLite/Chroma cục bộ, kết nối tới Local LLM Server (`/v1/models`), tên model đang chạy và độ trễ ping. |
+| **Hệ thống & UI** | `GET /health` · `GET /ui/` | Kiểm tra trạng thái SQLite/Ollama (`/v1/models`), độ trễ ping; phục vụ giao diện điều hành **Owner Console** 100% offline tại `/ui/`. |
 | **Hội thoại** | `POST /api/v1/chat` | Gửi tin nhắn dưới danh tính **User** hiện hành và nhận phản hồi JSON (câu trả lời, tool đã dùng, nguồn RAG hợp lệ theo `Access Policy`, `session_id`, hoặc `Approval Request` nếu chạm mức `HIGH`). |
-| **Hội thoại (Stream)** | `POST /api/v1/chat/stream` | Trả về luồng **SSE (`text/event-stream`)**: token văn bản, sự kiện gọi tool và hoàn tất. Nếu gặp hành động mức `HIGH`, phát sự kiện `approval_required` (kèm `approval_id`) và **đóng kết nối SSE ngay** (không treo socket chờ duyệt). |
-| **Phiên (Sessions)** | `GET /api/v1/sessions` | Liệt kê các `Session` thuộc riêng **User** đang gọi kèm tiêu đề và thời gian cập nhật. |
-| **Phiên (Sessions)** | `GET /api/v1/sessions/{session_id}` | Xem lịch sử tin nhắn và bản tóm tắt ngữ cảnh của một `Session` thuộc **User** đang gọi. |
-| **Phiên (Sessions)** | `DELETE /api/v1/sessions/{session_id}` | Xóa một `Session` thuộc **User** đang gọi. |
-| **Trí nhớ (Memory)** | `GET /api/v1/memory` | Xem hồ sơ cá nhân và các ký ức dài hạn của riêng **User** đang gọi (lọc theo `?q=...`). |
-| **Trí nhớ (Memory)** | `POST /api/v1/memory` | Chủ động nạp thêm một sự thật/sở thích vào `Memory` của **User** đang gọi. |
-| **Trí nhớ (Memory)** | `DELETE /api/v1/memory/{memory_id}` | Xóa một ký ức cụ thể của **User** đang gọi (**Quyền được quên — Right to Forget**, Bài 03). |
-| **Tri thức (RAG)** | `POST /api/v1/knowledge/ingest` | *(Chỉ **Owner**)* Nạp file upload hoặc đường dẫn nằm trong `ALLOWED_INGEST_DIRS` (có lọc chặn tệp nhạy cảm) vào **Knowledge Base** kèm `visibility` (`private` \| `restricted` + `allowed_users` \| `public`). |
-| **Tri thức (RAG)** | `POST /api/v1/knowledge/search` | Gọi thử trực tiếp bộ Hybrid Search (ChromaDB + FTS5) đã áp bộ lọc `Access Policy` của **User** đang gọi. |
-| **Phê duyệt (HITL)** | `GET /api/v1/approvals/pending` | Danh sách các `Approval Request` chưa hết hạn đang chờ duyệt. |
-| **Phê duyệt (HITL)** | `POST /api/v1/approvals/{approval_id}/decide` | *(Các hành động cấp hệ thống khóa riêng cho **Owner**)* Gửi `{"decision": "approve"}` hoặc `{"decision": "reject", "reason": "..."}` để tiếp tục `Session`. |
-| **Kiểm toán (Audit)** | `GET /api/v1/audit/verify` | *(Chỉ **Owner**)* Kiểm chứng chữ ký Ed25519 và tính liên tục chuỗi băm trên toàn bộ `audit_receipts.jsonl` (Bài 18). |
+| **Hội thoại (Stream)** | `POST /api/v1/chat/stream` | Trả về luồng **SSE (`text/event-stream`)**: token văn bản, sự kiện gọi tool, tiến độ `stage` và hoàn tất. Nếu gặp hành động mức `HIGH`, phát sự kiện `approval_required` (kèm `approval_id`) rồi **đóng kết nối SSE ngay**. |
+| **Phiên (Sessions)** | `GET / DELETE /api/v1/sessions*` | Liệt kê, xem lịch sử tin nhắn + bản tóm tắt ngữ cảnh, hoặc xóa `Session` thuộc riêng **User** đang gọi. |
+| **Trí nhớ (Memory)** | `GET / POST / DELETE /api/v1/memory*` | Xem hồ sơ `Profile` và ký ức FTS5 (`?q=...`), nạp thêm sự thật/sở thích, hoặc xóa ký ức (**Right to Forget**). |
+| **Tri thức (RAG)** | `POST /api/v1/knowledge/ingest` · `/upload` | *(Chỉ **Owner**)* Nạp đường dẫn trong `ALLOWED_INGEST_DIRS` hoặc upload tệp `.md`/`.txt`/`.pdf`/`.json`/`.csv` (≤ 20 MB) vào **Knowledge Base** kèm `visibility` (`private` \| `restricted` \| `public`). |
+| **Tri thức (RAG)** | `POST /api/v1/knowledge/search` | Gọi trực tiếp bộ Hybrid Search (ChromaDB + FTS5 RRF) đã áp bộ lọc `Access Policy` của **User** đang gọi. |
+| **Phê duyệt (HITL)** | `GET /api/v1/approvals/pending` · `POST /approvals/{id}/decide` | Xem danh sách `Approval Request` đang chờ và gửi quyết định `approve` / `reject` để tiếp tục `Session`. |
+| **Kiểm toán (Audit)** | `GET /api/v1/audit/verify` | *(Chỉ **Owner**)* Kiểm chứng chữ ký Ed25519 và tính liên tục chuỗi băm trên toàn bộ `audit_receipts.jsonl`. |
+| **Điều hành (Owner)** | `/api/v1/owner/*` (`auth`, `overview`, `models`, `users`, `sessions`, `knowledge`, `approvals`, `receipts`, `db/tables`) | *(Chỉ **Owner**)* Thiết lập/đăng nhập khóa `Owner`, xem/chuyển nóng Model Chat Ollama, CRUD `User` & xoay khóa `SHA-256`, sửa `Access Policy` đồng bộ SQLite+Chroma, và duyệt bảng SQLite chỉ-đọc. |
 
 ### 4.2. Mẫu Payload JSON chuẩn cho `/api/v1/chat`
 
@@ -318,7 +323,7 @@ Vì giai đoạn đầu `ai_agent` hoạt động ở dạng **Backend để cal
 
 ---
 
-## 5. Lộ Trình Triển Khai Chi Tiết 7 Giai Đoạn (Phases)
+## 5. Lộ Trình Triển Khai Chi Tiết 8 Giai Đoạn (Phases)
 
 Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một mốc kiểm chứng bằng `curl` hoặc script test rõ ràng trước khi bước sang Phase kế tiếp.
 
@@ -328,14 +333,14 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 *(Áp dụng kiến thức: Bài 00, Bài 01, Bài 02, Bài 14, Bài 17)*
 
 #### Công việc cần thực hiện
-- [ ] **1.1. Khởi tạo môi trường ảo khóa ở Python 3.13 và cài đặt từ `pyproject.toml`**:
+- [x] **1.1. Khởi tạo môi trường ảo khóa ở Python 3.13 và cài đặt từ `pyproject.toml`**:
   ```powershell
   py -3.13 -m venv .venv
   .\.venv\Scripts\Activate.ps1
   pip install -e ".[dev]"
   ```
   *(Dùng Python 3.13 để đảm bảo đầy đủ prebuilt wheels trên Windows cho `chromadb`, `onnxruntime`, `pynacl`; chỉ khai báo đúng các gói `ai_agent` sử dụng trong `pyproject.toml`, không kéo các gói Azure Cloud không dùng).*
-- [ ] **1.2. Thiết lập file `.env` tại gốc repo**:
+- [x] **1.2. Thiết lập file `.env` tại gốc repo**:
   ```dotenv
   # Kết nối Local LLM & Multilingual Embedding chuẩn OpenAI /v1 (Ollama: 11434)
   LOCAL_LLM_BASE_URL="http://localhost:11434/v1"
@@ -354,7 +359,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
   BACKEND_PORT=8000
   API_TOKENS=""
   ```
-- [ ] **1.3. Viết Adapter kết nối MAF với Local LLM (`app/core/llm_client.py`)**:
+- [x] **1.3. Viết Adapter kết nối MAF với Local LLM (`app/core/llm_client.py`)**:
   > **Điểm kỹ thuật quan trọng từ Bài 00 & Bài 14**: Các server chạy model local (Ollama, LM Studio, llama.cpp, Foundry Local) phục vụ chuẩn **Chat Completions API** (`/v1/chat/completions`), không phải stateful Responses API của Azure. Do đó trong `agent-framework-openai`, bạn **phải dùng `OpenAIChatCompletionClient`** thay vì `OpenAIChatClient`!
 
   ```python
@@ -392,10 +397,10 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 *(Áp dụng kiến thức: Bài 02, Bài 03, Bài 06, Bài 14)*
 
 #### Công việc cần thực hiện
-- [ ] **2.1. Xây dựng nhân cách cốt lõi trong `prompts/SOUL.md`** (theo khung System Message 4 bước ở Bài 06):
+- [x] **2.1. Xây dựng nhân cách cốt lõi trong `prompts/SOUL.md`** (theo khung System Message 4 bước ở Bài 06):
   - Xác định rõ vai trò: *Trợ lý AI riêng tư (`ai_agent`), chạy cục bộ, tôn trọng ranh giới quyền hạn của từng `User`*.
   - Quy tắc vàng: (1) Ưu tiên tra cứu công cụ/bộ nhớ/tài liệu trước khi suy đoán; (2) Nếu không chắc chắn hoặc không tìm thấy tài liệu trong phạm vi quyền hiện tại, nói rõ giới hạn thông tin (*Transparency* — Bài 03); (3) Không bao giờ tự ý thực hiện thao tác phá hủy dữ liệu khi chưa được phép (*Control* — Bài 03); (4) Trả lời súc tích, đúng trọng tâm, mặc định bằng ngôn ngữ người dùng đang hỏi.
-- [ ] **2.2. Đường nối danh tính `User` (`app/api/deps.py`) & Lưu trữ bền vững `AgentSession` (`app/memory/session_store.py`)**:
+- [x] **2.2. Đường nối danh tính `User` (`app/api/deps.py`) & Lưu trữ bền vững `AgentSession` (`app/memory/session_store.py`)**:
   - Mọi request đi qua dependency xác định `current_user` (`user_id = "owner"` khi chạy local không bật `API_TOKENS`, hoặc tra cứu từ Bearer Token khi bật; từ chối `401` nếu token sai).
   - Sử dụng tính năng serialize gốc của MAF v1.26 (Bài 14):
     ```python
@@ -409,7 +414,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
         return AgentSession.from_dict(json.loads(raw_json))
     ```
   - Lưu vào bảng `sessions(session_id TEXT PRIMARY KEY, user_id TEXT NOT NULL, title TEXT, state_json TEXT, summary TEXT, updated_at TEXT)` trong `data/ai_agent.db` (luôn lọc `WHERE user_id = ?`). Nhờ vậy khi tắt/bật lại Backend Uvicorn, cuộc trò chuyện nối tiếp liền mạch và không bao giờ lẫn phiên giữa các `User`!
-- [ ] **2.3. Mở các endpoints nền tảng trên FastAPI (`app/main.py`, `routes_health.py`, `routes_chat.py`, `routes_sessions.py`)**:
+- [x] **2.3. Mở các endpoints nền tảng trên FastAPI (`app/main.py`, `routes_health.py`, `routes_chat.py`, `routes_sessions.py`)**:
   - Hỗ trợ cả `POST /api/v1/chat` (`await agent.run(prompt, session=session)`) lẫn `POST /api/v1/chat/stream` sử dụng `StreamingResponse(..., media_type="text/event-stream")` bọc vòng lặp `async for update in agent.run(prompt, session=session, stream=True):`.
 
 #### Tiêu chí hoàn thành Phase 2
@@ -424,7 +429,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 *(Áp dụng kiến thức: Bài 04, Bài 11, Bài 17)*
 
 #### Công việc cần thực hiện
-- [ ] **3.1. Lớp khóa phân vùng `Sandbox` theo từng `User` (`app/tools/sandbox.py`)** (bắt buộc theo Bài 17 & ADR 0001):
+- [x] **3.1. Lớp khóa phân vùng `Sandbox` theo từng `User` (`app/tools/sandbox.py`)** (bắt buộc theo Bài 17 & ADR 0001):
   - Mỗi `User` được cô lập cứng trong thư mục con `data/workspace_sandbox/{user_id}/` (mặc định của Owner là `data/workspace_sandbox/owner/`). Chặn tuyệt đối Path Traversal (`../../`) và chặn truy cập các mẫu tên/đuôi tệp nhạy cảm (`.env`, `.git`, `.ssh`, `keys/`, `*.pem`, `*.key`, `*.db`):
     ```python
     from pathlib import Path
@@ -443,7 +448,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
             raise PermissionError(f"Truy cập bị từ chối tới tài nguyên được bảo vệ: '{relative_path}'.")
         return target
     ```
-- [ ] **3.2. Bộ công cụ cốt lõi tinh gọn cho model 3B (`notes_files.py` & `tasks_time.py`)**:
+- [x] **3.2. Bộ công cụ cốt lõi tinh gọn cho model 3B (`notes_files.py` & `tasks_time.py`)**:
   - Khai báo bằng `@tool` + `Annotated[type, Field(description=...)]` (giữ tổng số công cụ hoạt động ≤ 8–10 công cụ, kết quả trả về cắt gọn **≤ 1.500 ký tự** để bảo vệ cửa sổ 8K):
     1. `get_current_datetime()` — Lấy ngày, giờ, thứ hiện tại theo múi giờ máy.
     2. `list_sandbox_files(sub_dir: str = ".")` — Liệt kê tệp trong `workspace_sandbox/{user_id}/`.
@@ -451,7 +456,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
     4. `write_personal_note(filename: str, content: str, append: bool = True)` — Tạo hoặc ghi nối **Sandbox Note** Markdown (mặc định gắn `owner_id = user_id`, `visibility = "private"` và tự động đồng bộ vào **Knowledge Base** khi Phase 5 bật).
     5. `delete_sandbox_file(path: str)` — Xóa tệp trong sandbox của `User` *(mức rủi ro `HIGH` chờ duyệt ở Phase 7, đồng thời gỡ khỏi chỉ mục **Knowledge Base** sau khi xóa)*.
     6. `manage_todo_task(action: str, title: str = "", task_id: int = 0, due_date: str = "")` — Quản lý **Task** thụ động (thêm / liệt kê / hoàn thành đầu việc có hạn `due_date` trong SQLite gắn theo `user_id`; không chạy daemon bắn thông báo nền).
-- [ ] **3.3. Cầu nối mở rộng Local MCP khóa riêng cho `Owner` (`app/tools/mcp_bridge.py`)**:
+- [x] **3.3. Cầu nối mở rộng Local MCP khóa riêng cho `Owner` (`app/tools/mcp_bridge.py`)**:
   - Cho phép cấu hình trong `.env` danh sách MCP servers chạy cục bộ qua `stdio` hoặc `MCPStreamableHTTPTool`. Vì Local MCP chạy trực tiếp dưới quyền tài khoản hệ điều hành của chủ máy, các công cụ MCP **chỉ được gắn và cho phép thực thi khi `user_id == "owner"`** (với `User` khác sẽ không nạp vào danh sách tool và chặn cứng ở tầng kiểm quyền). Nếu không cấu hình MCP nào, hệ thống tự bỏ qua êm ái.
 
 #### Tiêu chí hoàn thành Phase 3
@@ -466,7 +471,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 Đây là phần biến một chatbot gọi hàm thông thường thành một **Trợ lý Riêng thực thụ** hiểu bạn qua thời gian dài sử dụng mà không cần fine-tune model.
 
 #### Công việc cần thực hiện
-- [ ] **4.1. Thiết kế Bộ nhớ 3 Tầng cô lập theo `user_id` (`app/memory/memory_store.py`)**:
+- [x] **4.1. Thiết kế Bộ nhớ 3 Tầng cô lập theo `user_id` (`app/memory/memory_store.py`)**:
   1. **Tầng 1 — Hồ sơ Cố định của từng `User` (`user_profiles`)**: Lưu các thuộc tính cốt lõi gắn với `user_id` (Tên, vai trò/công việc, ngôn ngữ, phong cách giải thích ưa thích, công nghệ đang dùng). Được ghép gọn (~150–250 tokens) vào đầu ngữ cảnh phiên của đúng `User` đó.
   2. **Tầng 2 — Trí nhớ Sự kiện & Sở thích Dài hạn (SQLite + FTS5)**: Lưu trong bảng `memories(id, user_id, category, fact, tags, created_at)` kết hợp chỉ mục tìm kiếm toàn văn `memories_fts`, luôn lọc cứng `WHERE user_id = ?`. Cung cấp 3 `@tool`:
      - `remember_user_fact(category: str, fact: str)` — Lưu thông tin đáng nhớ về `User` hiện tại (kiểm tra độ dài & tránh trùng lặp để chống *Context Poisoning* — Bài 12).
@@ -474,7 +479,7 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
      - `forget_user_fact(memory_id: int)` — Xóa ký ức lỗi thời thuộc `User` hiện tại.
   3. **Tầng 3 — Working Memory & Nén Ngữ cảnh Cuốn chiếu cho cửa sổ 8K (`session_store.py`)**:
      - Theo dõi ước lượng số lượt chat / tổng tokens trong một `session_id`. Khi một phiên vượt quá ngưỡng **`> 8–10 lượt` hoặc `> 3.500 tokens`**, kích hoạt bước nén các lượt cũ thành bản `Rolling Scratchpad Summary` để tổng ngữ cảnh (System Prompt + Tool Schemas + RAG + History) luôn nằm gọn dưới trần `num_ctx = 8192`, không bao giờ làm đứt định nghĩa công cụ.
-- [ ] **4.2. Mở API quản trị trực tiếp `routes_memory.py`** (`GET / POST / DELETE /api/v1/memory`) phạm vi theo `current_user`.
+- [x] **4.2. Mở API quản trị trực tiếp `routes_memory.py`** (`GET / POST / DELETE /api/v1/memory`) phạm vi theo `current_user`.
 
 #### Tiêu chí hoàn thành Phase 4
 - Ở `session_A`, bạn nói: *"Hãy nhớ rằng tôi là Backend Developer, đang làm việc trên Windows và thích ví dụ bằng FastAPI."* → `ai_agent` gọi `remember_user_fact`.
@@ -486,16 +491,16 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 *(Áp dụng kiến thức: Bài 05, Bài 09, Bài 17, ADR 0001 & ADR 0002)*
 
 #### Công việc cần thực hiện
-- [ ] **5.1. Bộ nạp an toàn, tự đồng bộ `Sandbox Note` & gắn `Access Policy` (`app/rag/ingestor.py`)**:
+- [x] **5.1. Bộ nạp an toàn, tự đồng bộ `Sandbox Note` & gắn `Access Policy` (`app/rag/ingestor.py`)**:
   - **Hàng rào đường dẫn nạp**: Chỉ **Owner** mới được gọi `POST /api/v1/knowledge/ingest`; chỉ chấp nhận tệp upload vào `data/knowledge_uploads/` hoặc đường dẫn cục bộ nằm trong danh sách trắng `ALLOWED_INGEST_DIRS` (cộng với `data/workspace_sandbox/`), đồng thời áp dụng cùng bộ lọc cấm tệp nhạy cảm (`.env`, `.git`, `.ssh`, `keys/`, `*.pem`, `*.key`, `*.db`) như `sandbox.py`.
   - **Tự động đồng bộ `Sandbox Note`**: Mỗi khi `write_personal_note` hoặc `delete_sandbox_file` hoàn tất trong `workspace_sandbox/{user_id}/`, hệ thống tự động cập nhật/xóa các chunk tương ứng trong **Knowledge Base** với `owner_id = user_id` và `visibility = "private"`.
   - **Chunking & Embedding đa ngôn ngữ Việt–Anh (`.md`, `.txt`, `.pdf`)**: Hỗ trợ trọn gói `.md`, `.txt` và `.pdf` (qua `pypdf`). Chia đoạn theo tiêu đề Markdown / số trang PDF kết hợp cửa sổ trượt ~700 ký tự (overlap 100 ký tự). Gọi trực tiếp endpoint `/v1/embeddings` của Ollama với model **`bge-m3`** qua `httpx` và mở ChromaDB với `embedding_function=None` (tránh hoàn toàn việc tải `onnxruntime` / `all-MiniLM-L6-v2` tiếng Anh mặc định trong tiến trình Python), đồng thời ghi bản văn bản vào bảng chỉ mục từ khóa **SQLite FTS5** (`knowledge_chunks_fts`).
   - Mỗi chunk lưu metadata bắt buộc: `{"source_file": ..., "section": ..., "owner_id": ..., "visibility": "private|restricted|public", "allowed_users": ...}`. Dùng `asyncio.to_thread(...)` cho các thao tác I/O đồng bộ.
-- [ ] **5.2. Công cụ truy xuất Hybrid Search lọc quyền tất định trước LLM (`app/rag/retriever.py`)**:
+- [x] **5.2. Công cụ truy xuất Hybrid Search lọc quyền tất định trước LLM (`app/rag/retriever.py`)**:
   - Cung cấp `@tool def search_personal_knowledge(query: str, top_k: int = 4) -> str` kết hợp điểm xếp hạng từ **ChromaDB Vector** (ngữ nghĩa Việt–Anh) và **SQLite FTS5** (khớp chính xác mã định danh, tên hàm, con số).
   - **Lọc `Access Policy` cứng trước LLM**: Truy vấn SQLite/Chroma luôn đính kèm điều kiện quyền của `current_user` (`owner_id == current_user OR visibility == 'public' OR current_user IN allowed_users`). Những tài liệu `current_user` không có quyền sẽ bị loại bỏ hoàn toàn trước khi trả kết quả về cho Agent (tối đa 1.500 ký tự).
   - Cho phép Agent tự viết lại câu truy vấn tối đa **1 lần** nếu lần tìm đầu tiên không có đoạn trích nào vượt ngưỡng liên quan.
-- [ ] **5.3. Mở API `/api/v1/knowledge/ingest` (Owner-only) và `/api/v1/knowledge/search` (lọc theo quyền `current_user`)**.
+- [x] **5.3. Mở API `/api/v1/knowledge/ingest` (Owner-only) và `/api/v1/knowledge/search` (lọc theo quyền `current_user`)**.
 
 #### Tiêu chí hoàn thành Phase 5
 - Gọi `POST /api/v1/knowledge/ingest` trỏ vào tài liệu cá nhân của bạn (ví dụ nạp các file ghi chú kỹ thuật hoặc `STUDY_GUIDE.md`).
@@ -509,16 +514,16 @@ Thực hiện tuần tự từng Phase. Kết thúc mỗi Phase đều có một
 Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiếp cho mọi câu hỏi sẽ làm tăng độ trễ không cần thiết. Do đó hệ thống ưu tiên **Agent đơn (`fast`)** làm mặc định và chỉ kích hoạt **MAF Workflow** có trần giới hạn bước cho các bài toán tổng hợp đa nguồn thực sự.
 
 #### Công việc cần thực hiện
-- [ ] **6.1. Bộ định tuyến tiết kiệm CPU (`app/agents/router.py` — Bài 16)**:
+- [x] **6.1. Bộ định tuyến tiết kiệm CPU (`app/agents/router.py` — Bài 16)**:
   - Mặc định `mode == "fast"` và phần lớn yêu cầu `mode == "auto"` thông thường → chạy thẳng `PersonalAssistant` đơn để phản hồi tức thì.
   - Chỉ chuyển sang đồ thị `WorkflowBuilder` khi client truyền rõ `mode == "plan"` **hoặc** khi `mode == "auto"` phát hiện yêu cầu phức hợp đòi hỏi phối hợp nhiều nguồn/nhiều giai đoạn rõ rệt.
-- [ ] **6.2. Đồ thị 3 tác tử có trần bước trên cùng một Local LLM (`app/agents/workflows.py`)**:
+- [x] **6.2. Đồ thị 3 tác tử có trần bước trên cùng một Local LLM (`app/agents/workflows.py`)**:
   - Cùng dùng chung `local_chat_client`, khởi tạo 3 `AgentExecutor` nhẹ với System Prompt chuyên biệt:
     1. **`PlannerAgent`**: Không gắn tool thực thi; phân rã yêu cầu thành `AssistantPlan(goal: str, steps: list[PlanStep])` với trần **tối đa 4 bước (`len(steps) <= 4`)**.
     2. **`ExecutorAgent`**: Chỉ gắn các công cụ hợp lệ với quyền của `current_user`, thực thi tuần tự từng `PlanStep`.
     3. **`ReviewerAgent` (Metacognition — Bài 09)**: Đối chiếu kết quả với yêu cầu gốc và kiểm tra trích dẫn nguồn trước khi xuất câu trả lời cuối.
   - Kết nối bằng `WorkflowBuilder(start_executor=planner).add_edge(planner, executor_agent).add_edge(executor_agent, reviewer).build()` và phát sự kiện tiến độ qua SSE (`planning`, `executing`, `reviewing`).
-- [ ] **6.3. Xử lý lỗi công cụ tự phục hồi có giới hạn (`Self-Healing Tool Wrapper` — Bài 09)**:
+- [x] **6.3. Xử lý lỗi công cụ tự phục hồi có giới hạn (`Self-Healing Tool Wrapper` — Bài 09)**:
   - Bắt ngoại lệ bên trong `@tool` / Middleware và trả về chuỗi hướng dẫn sửa lỗi gọn rõ (giới hạn tự gọi sửa lỗi **tối đa 1 lần retry** cho mỗi tool bị lỗi để tránh vòng lặp vô tận trên model 3B).
 
 #### Tiêu chí hoàn thành Phase 6
@@ -530,7 +535,7 @@ Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiế
 *(Áp dụng kiến thức: Bài 06, Bài 10, Bài 14, Bài 16, Bài 18)*
 
 #### Công việc cần thực hiện
-- [ ] **7.1. Cổng phê duyệt Human-in-the-Loop 3 tầng rủi ro & Tự giải phóng `Session` (`app/security/risk_gate.py`)**:
+- [x] **7.1. Cổng phê duyệt Human-in-the-Loop 3 tầng rủi ro & Tự giải phóng `Session` (`app/security/risk_gate.py`)**:
   - Gắn nhãn `Risk Tier` cho từng công cụ (Bài 06):
     - `LOW` (`get_current_datetime`, `list_sandbox_files`, `read_sandbox_file`, `search_personal_knowledge`, `recall_user_facts`): Tự động thực thi trong phạm vi quyền của `User`.
     - `MEDIUM` (`write_personal_note`, `manage_todo_task`, `remember_user_fact`, `forget_user_fact`): Tự động thực thi trong phân vùng riêng của `User` + đánh dấu trong nhật ký hoạt động.
@@ -539,14 +544,14 @@ Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiế
     - Trên luồng SSE (`/api/v1/chat/stream`), phát sự kiện `approval_required` kèm `approval_id` rồi **đóng kết nối HTTP ngay** (không giữ socket treo chờ).
     - Nếu `Approval Request` quá hạn 15 phút hoặc `User` gửi luôn một tin nhắn mới vào cùng `session_id` khi chưa gọi `/decide`, hệ thống **tự động chuyển trạng thái sang `expired`/`cancelled`** và chèn kết quả tool giả lập an toàn (*"Hành động đã bị hủy do quá hạn hoặc người dùng chuyển sang yêu cầu mới"*) vào `AgentSession` trước khi chạy lượt chat mới.
     - Các phê duyệt nhạy cảm cấp hệ thống/MCP khóa cứng chỉ dành cho **Owner**.
-- [ ] **7.2. Chuỗi biên nhận mật mã chống sửa đổi (`app/security/receipts.py` — Bài 18)**:
+- [x] **7.2. Chuỗi biên nhận mật mã chống sửa đổi (`app/security/receipts.py` — Bài 18)**:
   - Khi khởi động lần đầu, sinh cặp khóa Ed25519 bằng `pynacl` (`nacl.signing.SigningKey.generate()`), lưu khóa công khai để đối chiếu độc lập.
   - Mọi lần gọi tool, mọi quyết định `approve`/`reject`, **và cả mọi thao tác bị từ chối quyền/sandbox (`outcome: "denied"`)** đều đi qua hàm tạo biên nhận (đồng bộ hóa tuần tự qua `asyncio.Lock`):
     1. Ghi rõ `user_id`, `tool_name`, `outcome` (`executed` | `denied` | `pending_approval` | `approved` | `rejected`) và băm `sha256(jcs.canonicalize(...))` của đầu vào/đầu ra để bảo vệ quyền riêng tư.
     2. Ghi kèm số thứ tự `sequence` và mã băm của biên nhận liền trước `previous_receipt_hash`.
     3. Ký bằng **PureEdDSA (Ed25519)** và ghi nối vào `data/audit_receipts.jsonl`.
   - API `GET /api/v1/audit/verify` (Owner-only) đọc toàn bộ chuỗi và kiểm chứng offline tính toàn vẹn 100%.
-- [ ] **7.3. Giám sát OpenTelemetry & Bộ kiểm thử chất lượng (`telemetry.py` & `tests/eval_suite.py` — Bài 10 & 16)**:
+- [x] **7.3. Giám sát OpenTelemetry & Bộ kiểm thử chất lượng (`telemetry.py` & `tests/eval_suite.py` — Bài 10 & 16)**:
   - Bọc mỗi request bằng `agent_framework.observability.get_tracer()` để đo thời gian suy luận của Local LLM, số vòng gọi tool và tỷ lệ lỗi.
   - Xây dựng script `tests/eval_suite.py` gồm 12 kịch bản chuẩn (chào hỏi, nhớ thông tin theo `User`, tra cứu Hybrid RAG tiếng Việt có trích dẫn, chặn `User` không có quyền đọc tài liệu `private`/`restricted`, gọi chuỗi 2 tools, từ chối đọc file ngoài sandbox và ghi biên nhận `denied`, kích hoạt cổng phê duyệt khi xóa file). Chạy script này như một **Offline Evaluation Gate** mỗi khi đổi model local (ví dụ giữa `qwen2.5:3b`, `hermes3:3b`, `qwen2.5:7b`).
 
@@ -588,8 +593,8 @@ Trên CPU không GPU rời với model 3B, việc chạy 3 tác tử nối tiế
 
 ## 7. Trình Tự Thực Thi Tuần Tự Không Đập Đi Xây Lại & Cột Mốc MVP
 
-Để tuân thủ triệt để nguyên tắc *Ponytail* (mỗi dòng code viết ra dùng thẳng cho bản hoàn chỉnh, không viết bản nháp tạm trong RAM rồi phải xóa đi viết lại cho SQLite, và mỗi cụm logic đều có bài kiểm thử `pytest` đi kèm ngay lúc viết), toàn bộ dự án được thực thi tuần tự dứt điểm từ **Phase 1 → Phase 7** theo danh sách công việc chi tiết tại [TASKS.md](TASKS.md):
+Để tuân thủ triệt để nguyên tắc *Ponytail* (mỗi dòng code viết ra dùng thẳng cho bản hoàn chỉnh, không viết bản nháp tạm trong RAM rồi phải xóa đi viết lại cho SQLite, và mỗi cụm logic đều có bài kiểm thử `pytest` đi kèm ngay lúc viết), toàn bộ dự án đã được thực thi tuần tự dứt điểm từ **Phase 1 → Phase 8** theo danh sách công việc chi tiết tại [TASKS.md](TASKS.md) và tổng hợp kiến trúc hiện trạng tại [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md):
 
-1. **Cột mốc MVP Bền vững (Hoàn thành Phase 1 → Phase 2)**: Cài đặt Ollama (`qwen2.5:3b`, `num_ctx = 8192`) + `.venv` Python 3.13, dựng khung FastAPI kèm đường nối danh tính `user_id = "owner"`, `prompts/SOUL.md` và lưu trữ `AgentSession` bền vững trong SQLite (`GET /health`, `POST /api/v1/chat`, `POST /api/v1/chat/stream`, CRUD `/api/v1/sessions`). Ngay tại mốc này hệ thống đã chạy thật hoàn chỉnh và có bộ `pytest` kiểm chứng hợp đồng API.
+1. **Cột mốc MVP Bền vững (Phase 1 → Phase 2)**: Cài đặt Ollama (`qwen2.5:3b`, `num_ctx = 8192`) + `.venv` Python 3.13, dựng khung FastAPI kèm đường nối danh tính `user_id = "owner"`, `prompts/SOUL.md` và lưu trữ `AgentSession` bền vững trong SQLite (`GET /health`, `POST /api/v1/chat`, `POST /api/v1/chat/stream`, CRUD `/api/v1/sessions`).
 2. **Mở rộng Năng lực & Trí nhớ Cá nhân (Phase 3 → Phase 5)**: Lắp lần lượt phân vùng `workspace_sandbox/{user_id}/`, công cụ `Sandbox Note` + `Task` thụ động + `Owner`-only MCP, Bộ nhớ 3 tầng nén cuốn chiếu ở ngưỡng `3.500 tokens`, và kho tri thức Hybrid Multilingual RAG (`Ollama bge-m3` + `ChromaDB` + `SQLite FTS5` + `pypdf`) có lọc cứng `Access Policy` trước LLM.
-3. **Điều phối Đa bước & Quản trị Tin cậy (Phase 6 → Phase 7)**: Bổ sung `Complexity Router` tiết kiệm CPU + đồ thị `Planner -> Executor (≤ 4 bước) -> Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, chuỗi biên nhận mật mã `Ed25519 + JCS` (ghi nhận cả sự kiện `denied`), OpenTelemetry spans và cổng nghiệm thu 12 kịch bản thực tế `tests/eval_suite.py`.
+3. **Điều phối Đa bước, Quản trị Tin cậy & Owner Console (Phase 6 → Phase 8)**: Bổ sung `Complexity Router` tiết kiệm CPU + đồ thị `Planner -> Executor (≤ 4 bước) -> Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, chuỗi biên nhận mật mã `Ed25519 + JCS` (ghi nhận cả sự kiện `denied`), cổng nghiệm thu 12 kịch bản `tests/eval_suite.py`, và **Owner Console** (`/ui/`) hỗ trợ quản trị `User` băm `SHA-256` cùng giả lập kiểm thử `X-Act-As-User`.

@@ -1,10 +1,10 @@
 # Danh Sách Công Việc Thực Thi Chi Tiết (`TASKS.md`)
 
-Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md), [GLOSSARY.md](GLOSSARY.md), [AGENTS.md](AGENTS.md), [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md) và [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md) thành **34 Task nguyên tử** trải đều qua **7 Phase tuần tự**.
+Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md), [GLOSSARY.md](GLOSSARY.md), [AGENTS.md](AGENTS.md), [ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md), [ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md) và [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md) thành **38 Task nguyên tử** trải đều qua **8 Phase tuần tự** (cùng hồ sơ kỹ thuật hoàn chỉnh tại [docs/TECHNICAL_ARCHITECTURE.md](docs/TECHNICAL_ARCHITECTURE.md)).
 
 ---
 
-## Bảng Tổng Quan Lộ Trình 7 Phase
+## Bảng Tổng Quan Lộ Trình 8 Phase
 
 | Phase | Tên Giai Đoạn | Mã Task | Số Task | Cột Mốc Đạt Được |
 |---|---|---|---:|---|
@@ -14,16 +14,17 @@ Tài liệu này chia nhỏ toàn bộ kiến trúc đã thống nhất trong [A
 | **Phase 4** | Bộ nhớ 3 Tầng theo `User` & Nén Ngữ cảnh Cuốn chiếu (`3.500 tokens`) | `P4-T01` → `P4-T04` | 4 | Nhớ `Profile` & `Episodic Facts` FTS5 xuyên phiên, không bao giờ tràn cửa sổ 8K |
 | **Phase 5** | Hybrid Multilingual RAG (`bge-m3` + `ChromaDB` + `FTS5`) & `Access Policy` | `P5-T01` → `P5-T05` | 5 | Nạp `.md`/`.txt`/`.pdf`, tự đồng bộ `Sandbox Note`, lọc quyền tất định trước LLM |
 | **Phase 6** | CPU-Aware Router, Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer` | `P6-T01` → `P6-T04` | 4 | Ưu tiên `fast` trên CPU, điều phối đa bước có trần an toàn & tự sửa lỗi tool (1 retry) |
-| **Phase 7** | Cổng HITL 3 Mức, Chuỗi Biên nhận `Ed25519 + JCS`, OTel & `eval_suite.py` | `P7-T01` → `P7-T05` | 5 | Tạm dừng/tự hủy `Approval Request`, biên nhận bất biến (cả `denied`), vượt ≥ 85% Eval Gate |
+| **Phase 7** | Cổng HITL 3 Mức, Chuỗi Biên nhận `Ed25519 + JCS`, OTel & `eval_suite.py` | `P7-T01` → `P7-T05` | 5 | Tạm dừng/tự hủy `Approval Request`, biên nhận bất biến (cả `denied`), vượt 100% Eval Gate |
+| **Phase 8** | `Owner Console` (`/ui`), Quản trị `User` Băm `SHA-256` & Giả lập `X-Act-As-User` | `P8-T01` → `P8-T04` | 4 | Giao diện điều hành 0-build 100% offline, quản lý khóa động & Test Chat đa `User` có kiểm toán |
 
 ---
 
 ## 5 Quy Tắc Bất Biến Xuyên Suốt Mọi Task
 
 1. **Ponytail — Không viết code thừa ([AGENTS.md](AGENTS.md))**: Chỉ tạo bảng SQLite, hàm và cấu hình thuộc đúng Task đang làm; không viết khung rỗng hay wrapper "để dành cho Phase sau". Mọi logic mới không tầm thường phải có bài kiểm thử `pytest` chạy nhanh (< 2 giây, dùng `tmp_path` và mock LLM/HTTP) đi kèm ngay trong Task đó.
-2. **Ngôn ngữ miền thống nhất ([GLOSSARY.md](GLOSSARY.md))**: Dùng đúng tên chuẩn trong code, schema, log và docstring: `Owner`, `User`, `Access Policy`, `Assistant`, `Session`, `Memory`, `Task`, `Sandbox`, `Sandbox Note`, `Knowledge Document`, `Knowledge Base`, `Risk Tier`, `Approval Request`, `Receipt`.
-3. **Danh tính & Phân quyền tất định trước LLM ([ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md))**:
-   - Không một DTO Request hay tham số `@tool` nào được nhận `user_id` do client hoặc LLM truyền vào. `user_id` luôn được suy ra từ tầng xác thực (`app/api/deps.py`, mặc định `"owner"` trên `127.0.0.1` khi `API_TOKENS` rỗng) và khóa cứng vào closure của tool / mệnh đề `WHERE` của dữ liệu.
+2. **Ngôn ngữ miền thống nhất ([GLOSSARY.md](GLOSSARY.md))**: Dùng đúng tên chuẩn trong code, schema, log và docstring: `Owner`, `Owner Console`, `User`, `Access Policy`, `Assistant`, `Session`, `Memory`, `Task`, `Sandbox`, `Sandbox Note`, `Knowledge Document`, `Knowledge Base`, `Risk Tier`, `Approval Request`, `Receipt`.
+3. **Danh tính & Phân quyền tất định trước LLM ([ADR 0001](docs/adr/0001-pre-llm-access-control-and-user-seam.md), [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md))**:
+   - Không một DTO Request hay tham số `@tool` nào được nhận `user_id` do client hoặc LLM truyền vào. `user_id` luôn được suy ra từ tầng xác thực (`app/api/deps.py`, mặc định `"owner"` trên loopback `127.0.0.1` khi cả `API_TOKENS` lẫn bảng `users` đều chưa có khóa, và tự động bắt buộc Bearer Token ngay khi có khóa; riêng `Owner` được phép giả lập kiểm thử qua header `X-Act-As-User` có ghi vết `impersonated_by`) và khóa cứng vào closure của tool / mệnh đề `WHERE` của dữ liệu.
    - Mọi truy vấn tài liệu/ghi chú phải lọc theo `Access Policy` trước khi kết quả đi vào ngữ cảnh của LLM.
 4. **Ngân sách CPU-First & Cửa sổ 8K ([ADR 0002](docs/adr/0002-cpu-first-llm-and-hybrid-multilingual-rag.md))**:
    - `num_ctx = 8192`, nén cuốn chiếu ngay khi lịch sử vượt `3.500 tokens` hoặc `8 lượt` (16 messages), đầu ra mỗi tool cắt trần `≤ 1.500 ký tự`, tổng số tool gắn vào một lượt gọi giữ gọn `≤ 9–10 công cụ`.

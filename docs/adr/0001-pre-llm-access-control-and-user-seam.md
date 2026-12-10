@@ -10,5 +10,5 @@ Mặc dù `ai_agent` khởi đầu là trợ lý cục bộ phục vụ một **
 
 ## Consequences
 
-- Ở chế độ cá nhân mặc định trên `127.0.0.1`, không cần màn hình đăng nhập nhưng mọi bản ghi và chunk tài liệu đều mang `user_id = "owner"` và `visibility = "private"`.
+- Ở chế độ cá nhân mặc định trên loopback `127.0.0.1` khi chưa khởi tạo khóa nào trong `API_TOKENS` hoặc bảng `users`, không cần màn hình đăng nhập và mọi bản ghi / chunk tài liệu đều mang `user_id = "owner"`, `visibility = "private"`; ngay khi **Owner** thiết lập khóa truy cập qua **Owner Console** (xem mở rộng tại [ADR 0003](0003-owner-console-dynamic-auth-and-impersonation.md)), toàn bộ `/api/v1/*` chuyển sang bắt buộc xác thực Bearer Token.
 - Các đặc quyền chạm trực tiếp vào máy chủ của **Owner** (nạp thư mục ổ cứng nằm trong `ALLOWED_INGEST_DIRS`, gọi công cụ Local MCP bên ngoài, phê duyệt hành động hệ thống mức `HIGH`) bị khóa cứng chỉ dành cho **Owner**, và mọi lần từ chối quyền đều sinh biên nhận kiểm toán **Receipt** (`outcome: "denied"`).

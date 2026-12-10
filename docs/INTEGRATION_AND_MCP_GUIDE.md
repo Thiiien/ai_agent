@@ -2,7 +2,7 @@
 
 > **Mục đích tài liệu**: Hướng dẫn thực hành từ đầu đến cuối cách khởi tạo và quản lý khóa truy cập (**Bearer Token**), cách tích hợp **Assistant** vào các ứng dụng bên ngoài (Web App, Mobile, Bot Telegram/Zalo/Slack, Backend nội bộ) qua REST & `Server-Sent Events (SSE)`, và cách xây dựng cầu nối **MCP (*Model Context Protocol*)** theo cả hai chiều giao tiếp.
 >
-> **Từ điển miền chuẩn**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và hướng dẫn nâng cấp máy chủ GPU tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md).
 
 ---
 

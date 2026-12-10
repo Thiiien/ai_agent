@@ -2,7 +2,7 @@
 
 > **Mục đích tài liệu**: Cẩm nang thực hành từng bước (*Operational Runbook*) dùng khi bạn đầu tư máy chủ mới có **GPU NVIDIA rời** để: (1) di chuyển toàn vẹn dữ liệu & chuỗi kiểm toán từ máy CPU hiện tại sang máy chủ mới, (2) nâng cấp lên các **Local LLM** lớn hơn (`7B` → `14B` → `32B` → `72B`) trên **Ollama** hoặc **vLLM**, (3) khóa bảo mật mạng LAN/Internet, và (4) tự huấn luyện **QLoRA Fine-Tune → GGUF** ngay trên GPU riêng.
 >
-> **Từ điển miền chuẩn**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Tuân thủ nghiêm ngặt các thuật ngữ **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hồ sơ kiến trúc lõi tại [TECHNICAL_ARCHITECTURE.md](TECHNICAL_ARCHITECTURE.md) và cẩm nang quản lý Key & MCP tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md).
 
 ---
 

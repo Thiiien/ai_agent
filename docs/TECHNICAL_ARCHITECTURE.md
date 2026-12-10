@@ -2,7 +2,7 @@
 
 > **Phạm vi tài liệu**: Tài liệu này tổng hợp toàn bộ kiến trúc hiện trạng (*As-Built*), các kỹ thuật AI Agent, kỹ thuật ngữ cảnh (*Context Engineering*), truy xuất tri thức đa ngôn ngữ (*Hybrid RAG*), kiểm soát truy cập tất định trước LLM và cơ chế quản trị mật mã đã được triển khai thực tế từ **Phase 1 → Phase 8** trong dự án **`ai_agent`**.
 >
-> **Từ điển miền chuẩn**: Mọi thuật ngữ in đậm như **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tuân thủ nghiêm ngặt định nghĩa tại [../GLOSSARY.md](../GLOSSARY.md).
+> **Từ điển miền chuẩn & Tài liệu liên quan**: Mọi thuật ngữ in đậm như **Owner**, **Owner Console**, **User**, **Assistant**, **Session**, **Memory**, **Task**, **Sandbox**, **Sandbox Note**, **Knowledge Document**, **Knowledge Base**, **Access Policy**, **Risk Tier**, **Approval Request**, **Receipt** tuân thủ nghiêm ngặt định nghĩa tại [../GLOSSARY.md](../GLOSSARY.md). Xem thêm hướng dẫn kết nối thực tế tại [INTEGRATION_AND_MCP_GUIDE.md](INTEGRATION_AND_MCP_GUIDE.md) và hướng dẫn nâng cấp hạ tầng tại [GPU_UPGRADE_AND_MODEL_GUIDE.md](GPU_UPGRADE_AND_MODEL_GUIDE.md).
 
 ---
 

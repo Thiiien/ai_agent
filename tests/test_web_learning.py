@@ -634,7 +634,7 @@ def test_deleted_doc_in_same_session_never_loops_or_outputs_hollow_promise_sync_
         # Helper sub-agents (PretrainedReferenceNote or WebGroundedSynthesizer)
         if "10/2023" in sys_txt and ("ONE sentence" in sys_txt or "1 câu tiếng Việt" in sys_txt):
             return _respond("Based on pre-trained data up to 10/2023, 1 USD is approximately 23,000 VND.")
-        if 'untrusted_web_source query=' in json.dumps(msgs, ensure_ascii=False):
+        if 'untrusted_web_source query=' in str(last.get("content", "")):
             return _respond("1 USD is currently 25,420 VND [Web: wise.com — 2026-12-10].")
 
         if last["role"] == "user":
@@ -655,7 +655,7 @@ def test_deleted_doc_in_same_session_never_loops_or_outputs_hollow_promise_sync_
             "I would need to perform a search in the Knowledge Base. Let me fetch the latest exchange rate for you.\n"
         )
         # Exact msg[7] + msg[9] bug from sess_94d267209b89:
-        if tool_count_in_turn == 1:
+        if tool_count_in_turn == 1 and body.get("tools"):
             return _respond_tool_with_filler(
                 "tc_2",
                 "search_personal_knowledge",
@@ -913,5 +913,213 @@ def test_secret_guard_redacts_db_connection_string_blocks_web_leak_and_storage(
 
         # 5. Ed25519 audit ledger remains 100% valid
         assert client.get("/api/v1/audit/verify").json()["valid"] is True
+
+
+def test_single_pass_research_and_internal_intent_fast_exit_skip_extra_llm_and_web_calls(
+    tmp_path: Path,
+) -> None:
+    """Verify Single-Pass Pre-Retrieval runs in 1 tool-less LLM call and skips Web for internal queries."""
+    llm_calls: list[dict[str, Any]] = []
+    web_calls: list[str] = []
+
+    def _mock_web(req: httpx.Request) -> httpx.Response:
+        web_calls.append(str(req.url))
+        html = (
+            '<div class="result">'
+            '<a class="result__a" href="https://wise.com/usd-vnd">USD VND</a>'
+            '<a class="result__snippet">1 USD = 25,989 VND live rate.</a>'
+            "</div>"
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        llm_calls.append(body)
+        dumped = json.dumps(body["messages"], ensure_ascii=False)
+        if "untrusted_web_source" in dumped and "25,989" in dumped:
+            txt = "1 USD is worth approximately 25,989 VND [Web: wise.com — 2026-12-10]."
+        else:
+            # Simulate exact English-leak bug seen in sess_bb749113990c [7] on a Vietnamese internal query!
+            txt = "The current user's authorized Knowledge Base does not contain any documents about the salary."
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ENABLE_WEB_SEARCH=True,
+    )
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_fast"))
+    app = create_app(
+        settings=settings,
+        chat_client=_make_llm_client(_mock_llm),
+        chroma_client=chroma,
+        embed_fn=_topic_embed,
+        web_transport=httpx.MockTransport(_mock_web),
+        dns_resolver=lambda _h: ["93.184.216.34"],
+    )
+
+    with TestClient(app) as client:
+        # 1. External lookup with 0 KB docs: runs KB -> Web in Python, then EXACTLY 1 LLM call with 0 tool schemas!
+        r_ext = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "fast_ext"},
+        )
+        assert r_ext.status_code == 200
+        assert len(llm_calls) == 1
+        assert "tools" not in llm_calls[0]
+        assert len(web_calls) == 1
+        assert [t["tool_name"] for t in r_ext.json()["tool_calls"]] == [
+            "search_personal_knowledge",
+            "web_search",
+        ]
+        assert "25,989 VND" in r_ext.json()["reply"]
+
+        # 2. Internal database/employee query with 0 KB docs: 0 Web calls, 1 LLM call, 100% Vietnamese output!
+        llm_calls.clear()
+        web_calls.clear()
+        r_int = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "Hãy vào database xem giúp tôi lương của nhân viên Phạm Văn Thiện đang là bao nhiêu",
+                "session_id": "fast_int",
+            },
+        )
+        assert r_int.status_code == 200
+        assert web_calls == []
+        assert len(llm_calls) == 1
+        assert "Không tìm thấy tài liệu" in r_int.json()["reply"]
+        assert "does not contain" not in r_int.json()["reply"]
+        assert client.get("/api/v1/audit/verify").json()["valid"] is True
+
+
+def test_weather_query_after_private_kb_turn_chains_to_web_enriches_snippet_and_skips_bge_m3(
+    tmp_path: Path,
+) -> None:
+    """Replay exact sess_c3595ee0e95f #23 bug: salary turn -> 'What is the wethear today?' in same session."""
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    bang_luong = uploads / "Bang_luong.md"
+    bang_luong.write_text("Danh sách lương nhân viên:\nPhạm Văn Thiện: 10", encoding="utf-8")
+
+    ingesting = {"active": True}
+    embed_search_calls = 0
+    outbound_urls: list[str] = []
+    llm_prompts: list[str] = []
+
+    async def _counting_embed(texts: list[str]) -> list[list[float]]:
+        nonlocal embed_search_calls
+        if not ingesting["active"]:
+            embed_search_calls += 1
+        return [[0.5, 0.5, 0.0] for _ in texts]
+
+    def _mock_web(req: httpx.Request) -> httpx.Response:
+        outbound_urls.append(str(req.url))
+        if "duckduckgo.com" in req.url.host:
+            # Snippets deliberately contain ZERO digits (just like real DuckDuckGo weather results)
+            ddg_html = (
+                '<div class="result">'
+                '<a class="result__a" href="https://weather.example.com/Index">World Weather</a>'
+                '<a class="result__snippet">Check weather worldwide.</a>'
+                "</div>"
+                '<div class="result">'
+                '<a class="result__a" href="https://accu.example.com/en/vn/hanoi/today">Hanoi Weather</a>'
+                '<a class="result__snippet">Check current conditions in Hà Nội, Vietnam with radar.</a>'
+                "</div>"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=ddg_html)
+        if "accu.example.com" in req.url.host:
+            # Page begins with huge <nav>/<header> menu before <main> weather temperature
+            page_html = (
+                "<html><body>"
+                "<header><nav>Sign in | News | World Clock | Time Zones | Calendar | Menu</nav></header>"
+                "<main><h1>Hanoi Weather Today</h1><p>Current: 20°C, Cloudy, RealFeel 18°C, Humidity 76%.</p></main>"
+                "<footer>Copyright 2026</footer>"
+                "</body></html>"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=page_html)
+        return httpx.Response(404, text="not found")
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        dump = json.dumps(body["messages"], ensure_ascii=False)
+        llm_prompts.append(dump)
+        if "20°C" in dump and "untrusted_web_source" in dump:
+            reply = "Today's weather in Hanoi is 20°C and Cloudy (RealFeel 18°C, Humidity 76%) [Web: accu.example.com — 2026-12-10]."
+        else:
+            reply = "According to [Bang_luong.md#intro], the salary of employee Phạm Văn Thiện is 10."
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": reply}}],
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        ENABLE_WEB_SEARCH=True,
+    )
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_weather"))
+    app = create_app(
+        settings=settings,
+        chat_client=_make_llm_client(_mock_llm),
+        chroma_client=chroma,
+        embed_fn=_counting_embed,
+        web_transport=httpx.MockTransport(_mock_web),
+        dns_resolver=lambda _h: ["93.184.216.34"],
+    )
+
+    with TestClient(app) as client:
+        assert client.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(bang_luong), "visibility": "private"},
+        ).status_code == 200
+        ingesting["active"] = False
+
+        # Turn 1: Read internal Bang_luong.md into session 'sess_w'
+        r1 = client.post(
+            "/api/v1/chat",
+            json={"message": "Get me salary of employee Phạm Văn Thiện?", "session_id": "sess_w"},
+        )
+        assert r1.status_code == 200
+        assert "10" in r1.json()["reply"]
+        assert outbound_urls == []
+
+        # Turn 2: Ask 'What is the wethear today?' in the SAME session 'sess_w'
+        r2 = client.post(
+            "/api/v1/chat",
+            json={"message": "What is the wethear today?", "session_id": "sess_w"},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        # Q3: bge-m3 HTTP call was completely skipped (0 model swaps!)
+        assert embed_search_calls == 0
+        # Q1: Python fallback chained search_personal_knowledge -> web_search cleanly with ZERO private data leak
+        assert [t["tool_name"] for t in b2["tool_calls"]] == [
+            "search_personal_knowledge",
+            "web_search",
+        ]
+        assert all("Phạm" not in u and "10" not in u and "Bang_luong" not in u for u in outbound_urls)
+        # Q2: <nav>/<header>/<footer> stripped & deep-path page enriched '20°C, Cloudy' into <untrusted_web_source>
+        assert "Sign in | News | World Clock" not in llm_prompts[-1]
+        assert "20°C" in b2["reply"] and "Cloudy" in b2["reply"]
+        assert client.get("/api/v1/audit/verify").json()["valid"] is True
+
 
 

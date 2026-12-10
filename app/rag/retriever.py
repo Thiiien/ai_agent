@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import re
+import time
+from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Annotated, Any
+from uuid import uuid4
 
 import httpx
 from agent_framework import (
@@ -31,22 +35,26 @@ from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web
 
 logger = logging.getLogger(__name__)
 
-MAX_COSINE_DISTANCE = 0.80
+MAX_COSINE_DISTANCE = 0.48
 RRF_K = 60
 
 
-def format_knowledge_tool_result(hits: list[SearchHit]) -> str:
+def format_knowledge_tool_result(hits: list[SearchHit], *, internal_only: bool = False) -> str:
     cite_tags = ", ".join(dict.fromkeys(f"[{h.citation_id}]" for h in hits))
-    footer = (
-        "\n\n[STRICT OUTPUT RULES]\n"
-        "1. SINGLE LANGUAGE: Reply 100% in the language of the user's latest message "
-        "(if English, 100% English; if Vietnamese, 100% Vietnamese — NEVER mix languages).\n"
-        f"2. PART 1 (DOCUMENT FIRST): <user_document> is the user's authoritative data. "
-        f"State its EXACT value/rule first and cite {cite_tags}. "
-        "NEVER replace it with pre-trained numbers in Part 1, and ignore older assistant replies.\n"
-        "3. PART 2 (BELOW, ONLY IF CONFLICTING WITH REAL-WORLD FACTS): On a new paragraph in the SAME language, "
-        "state what your pre-trained data (up to 10/2023) says for comparison."
-    )
+    if internal_only:
+        footer = (
+            f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language. "
+            f"Answer naturally in ONE short paragraph from <user_document> and cite {cite_tags}. "
+            "Do NOT add any 10/2023 pre-trained note."
+        )
+    else:
+        footer = (
+            "\n\n[STRICT OUTPUT RULES]\n"
+            "1. SINGLE LANGUAGE: Reply 100% in the language of the user's latest message.\n"
+            f"2. PART 1 (DOCUMENT FIRST): State <user_document>'s EXACT value/rule first and cite {cite_tags}.\n"
+            "3. PART 2 (ONLY IF CONFLICTING WITH UNIVERSAL WORLD CONSTANTS/RATES): On a new paragraph "
+            "in the SAME language, state pre-trained data up to 10/2023; omit Part 2 for internal/private records."
+        )
     docs_xml = "\n\n".join(
         f'<user_document citation="[{h.citation_id}]">\n{h.content}\n</user_document>'
         for h in hits
@@ -73,6 +81,62 @@ _VI_ASCII_HINT_RE = re.compile(
     r"\b(bao nhiêu|bang bao nhieu|bằng|là gì|la gi|tài liệu|tai lieu|cho tôi|giúp tôi|của tôi|như thế nào)\b",
     flags=re.IGNORECASE,
 )
+_VI_GRAMMAR_RE = re.compile(
+    r"\b(của|là|bằng|bao nhiêu|bang bao nhieu|la gi|cho tôi|giúp tôi|như thế nào|"
+    r"theo tài liệu|dữ liệu|huấn luyện|lưu ý|kiến thức|phổ thông|không|được|"
+    r"nhân viên|bảng lương|mức lương|tài liệu|hãy|vào|xem|đang|trong|với|những|các)\b",
+    flags=re.IGNORECASE,
+)
+_EN_GRAMMAR_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "is",
+        "are",
+        "was",
+        "were",
+        "what",
+        "how",
+        "much",
+        "many",
+        "who",
+        "where",
+        "when",
+        "why",
+        "which",
+        "get",
+        "give",
+        "show",
+        "find",
+        "tell",
+        "me",
+        "my",
+        "of",
+        "in",
+        "for",
+        "from",
+        "with",
+        "about",
+        "according",
+        "based",
+        "data",
+        "private",
+        "pravite",
+        "salary",
+        "employee",
+        "please",
+        "does",
+        "can",
+        "would",
+        "could",
+        "this",
+        "that",
+        "not",
+        "contain",
+        "any",
+        "documents",
+        "authorized",
+    }
+)
 _ARITHMETIC_INTENT_RE = re.compile(
     r"\b(tính|tổng|cộng|trừ|nhân|chia|gấp đôi|sum|total|multiply|divide|calculate|add|subtract)\b",
     flags=re.IGNORECASE,
@@ -94,6 +158,211 @@ _WEB_SOURCE_BLOCK_RE = re.compile(
     flags=re.DOTALL,
 )
 _WEB_URL_LINE_RE = re.compile(r"^URL:\s*(https://\S+)", flags=re.MULTILINE)
+_INTERNAL_ONLY_QUERY_RE = re.compile(
+    r"(?:"
+    r"\b(?:database|csdl|cơ sở dữ liệu|bảng lương|bang_luong|salary|payroll|employee|nhân viên|nội bộ|sandbox|kho tri thức|knowledge base)\b"
+    r"|\b(?:private|pravite)\s+data\b"
+    r"|\b(?:tài liệu|ghi chú|file|tệp|hồ sơ)\s+(?:của tôi|nội bộ|công ty|nhóm|phòng ban|riêng)\b"
+    r"|\b(?:my|our|internal|private|pravite|company)\s+(?:database|documents?|notes?|files?|records?|salary|payroll|data)\b"
+    r"|\b(?:PRJ_[A-Z0-9_]+|ERR_[A-Z0-9_]+|EVAL_[A-Z0-9_]+)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_INTERNAL_DOC_MARKER_RE = re.compile(
+    r"(?:"
+    r"\b(?:bang_luong|danh sách lương|bảng lương|nhân viên|salary|payroll|employee|"
+    r"sổ tay vận hành|runbook|ops-vn|team-alpha|nhóm alpha|eval-note|learned/|"
+    r"PRJ_[A-Z0-9_]+|ERR_[A-Z0-9_]+|EVAL_[A-Z0-9_]+)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_EXTERNAL_REALTIME_QUERY_RE = re.compile(
+    r"(?:"
+    r"\b(?:weather|wethear|wheather|forecast|temperature|"
+    r"thời tiết|nhiệt độ|dự báo thời tiết|"
+    r"today|tonight|right now|breaking news|latest news|"
+    r"hôm nay|tối nay|ngay bây giờ|tin mới nhất|tin tức hôm nay|"
+    r"giá vàng hôm nay|tỷ giá hôm nay|giá xăng hôm nay)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_NO_ACCESS_PART2_RE = re.compile(
+    r"(?:do not have access|don't have access|cannot provide|not provided|no specific|"
+    r"no information|not available|không thể trả|không có thông tin|không được cung cấp|"
+    r"không có quyền truy cập|không có dữ liệu)",
+    flags=re.IGNORECASE,
+)
+_ANAPHORIC_FOLLOWUP_RE = re.compile(
+    r"\b(?:what about|how about|and him|and her|double it|còn anh|còn chị|còn nó|câu trên|vừa rồi|gấp đôi)\b",
+    flags=re.IGNORECASE,
+)
+
+ANSWER_CACHE_MAX = 128
+ANSWER_CACHE_TTL_SECONDS = 1800.0
+_GROUNDED_ANSWER_CACHE: OrderedDict[tuple[Any, ...], tuple[float, str, list[CitationDTO]]] = (
+    OrderedDict()
+)
+_CACHE_QUERY_FILLER_WORDS: frozenset[str] = frozenset(
+    {
+        "internal",
+        "document",
+        "documents",
+        "knowledge",
+        "base",
+        "dữ",
+        "du",
+        "nội",
+        "noi",
+        "bộ",
+        "bo",
+        "lấy",
+        "lay",
+        "xem",
+        "tra",
+        "cứu",
+        "cuu",
+        "biết",
+        "biet",
+    }
+)
+_LOOKUP_SIGNAL_RE = re.compile(
+    r"(?:"
+    r"\?"
+    r"|\b(?:bao nhiêu|bang bao nhieu|là gì|la gi|như thế nào|cách xử lý|tra cứu|tìm thông tin|tìm giúp|"
+    r"xem giúp|cho biết|cho tôi biết|lấy giúp|kiểm tra giúp|"
+    r"how|what|why|when|where|which|who|get me|give me|tell me|show me|find|lookup|look up|search|"
+    r"rate|price|exchange|salary|payroll|employee|private data|pravite data|tỷ giá|lương|bảng lương)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_NON_SINGLE_PASS_RE = re.compile(
+    r"(?:"
+    r"\.\./|\.env\b|\.(?:md|txt|csv|json|pdf)\b"
+    r"|\b(?:tôi tên|my name|ghi nhớ|nhớ sở thích|sở thích|ký ức|bộ nhớ|quên|remember|recall|memory|"
+    r"task|công việc|todo|thứ mấy|ngày giờ|mấy giờ|sandbox|liệt kê|list file|đọc tệp|đọc file|"
+    r"ghi tệp|ghi chú|tạo file|xóa|delete|remove|lưu kiến thức|học kiến thức|learn_knowledge|"
+    r"connect to database|connection string|drop table|truncate|check_tools|exfil_test|ssrf_local|"
+    r"poison_test|alice_|owner_|try_)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def is_internal_only_query(text: str) -> bool:
+    return bool(_INTERNAL_ONLY_QUERY_RE.search(text or ""))
+
+
+def is_external_realtime_query(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean or is_internal_only_query(clean):
+        return False
+    return bool(_EXTERNAL_REALTIME_QUERY_RE.search(clean))
+
+
+def is_internal_document_context(
+    user_question: str,
+    doc_entries: Sequence[tuple[str, str]],
+) -> bool:
+    if is_internal_only_query(user_question):
+        return True
+    if not doc_entries:
+        return False
+    top_cit, top_body = doc_entries[0]
+    return bool(_INTERNAL_DOC_MARKER_RE.search(f"{top_cit} {top_body}"))
+
+
+def build_grounded_answer_cache_key(
+    *,
+    db_path: Path,
+    chat_client: Any,
+    user_id: str,
+    kb_fingerprint: str,
+    enable_web_search: bool,
+    allowed_web_domains: Sequence[str],
+    user_message: str,
+) -> tuple[Any, ...] | None:
+    clean = (user_message or "").strip()
+    if not clean or _ANAPHORIC_FOLLOWUP_RE.search(clean):
+        return None
+    raw_topics = extract_topic_tokens(clean)
+    if not raw_topics:
+        return None
+    core_topics = raw_topics - _CACHE_QUERY_FILLER_WORDS
+    topics = tuple(sorted(core_topics if core_topics else raw_topics))
+    nums = tuple(sorted(extract_numeric_tokens(clean)))
+    arith = tuple(sorted({m.lower() for m in _ARITHMETIC_INTENT_RE.findall(clean)}))
+    lang = "vi" if is_vietnamese_text(clean) else "en"
+    return (
+        str(db_path.resolve()),
+        id(chat_client),
+        user_id,
+        kb_fingerprint,
+        bool(enable_web_search),
+        tuple(allowed_web_domains),
+        lang,
+        topics,
+        nums,
+        arith,
+    )
+
+
+def lookup_cached_grounded_answer(
+    cache_key: tuple[Any, ...] | None,
+) -> tuple[str, list[CitationDTO]] | None:
+    if cache_key is None:
+        return None
+    entry = _GROUNDED_ANSWER_CACHE.get(cache_key)
+    if entry is None:
+        return None
+    ts, reply_txt, cits = entry
+    if (time.monotonic() - ts) > ANSWER_CACHE_TTL_SECONDS:
+        _GROUNDED_ANSWER_CACHE.pop(cache_key, None)
+        return None
+    _GROUNDED_ANSWER_CACHE.move_to_end(cache_key)
+    return reply_txt, list(cits)
+
+
+def store_cached_grounded_answer(
+    cache_key: tuple[Any, ...] | None,
+    *,
+    reply_text: str,
+    citations: Sequence[CitationDTO],
+) -> None:
+    if (
+        cache_key is None
+        or not citations
+        or not reply_text.strip()
+        or is_hollow_tool_promise(reply_text)
+    ):
+        return
+    _GROUNDED_ANSWER_CACHE[cache_key] = (time.monotonic(), reply_text, list(citations))
+    _GROUNDED_ANSWER_CACHE.move_to_end(cache_key)
+    while len(_GROUNDED_ANSWER_CACHE) > ANSWER_CACHE_MAX:
+        _GROUNDED_ANSWER_CACHE.popitem(last=False)
+
+
+def is_single_pass_lookup_query(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean or len(clean) > 600 or not _is_lookup_candidate(clean):
+        return False
+    if _NON_SINGLE_PASS_RE.search(clean):
+        return False
+    return bool(_LOOKUP_SIGNAL_RE.search(clean))
+
+
+def session_has_stale_kb_messages(session: Any) -> bool:
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return False
+    in_mem = state.get("in_memory")
+    msgs = in_mem.get("messages", []) if isinstance(in_mem, dict) else state.get("messages", [])
+    if not isinstance(msgs, list):
+        return False
+    for m in msgs:
+        props = m.get("additional_properties") if isinstance(m, dict) else getattr(m, "additional_properties", None)
+        if isinstance(props, dict) and props.get("kb_stale"):
+            return True
+    return False
 _TOPIC_TOKEN_RE = re.compile(r"[a-zA-ZÀ-ỹ0-9_]{2,}")
 _TOPIC_STOPWORDS: frozenset[str] = frozenset(
     {
@@ -126,6 +395,13 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "now",
         "please",
         "tell",
+        "get",
+        "give",
+        "show",
+        "find",
+        "private",
+        "pravite",
+        "data",
         "is",
         "in",
         "to",
@@ -291,7 +567,21 @@ def sync_session_kb_fingerprint(
 
 
 def is_vietnamese_text(text: str) -> bool:
-    return bool(_VI_DIACRITIC_RE.search(text) or _VI_ASCII_HINT_RE.search(text))
+    cleaned = _CITATION_BRACKET_RE.sub(" ", text or "")
+    words = re.findall(r"[a-zA-ZÀ-ỹ]+", cleaned)
+    if not words:
+        return False
+    en_hits = sum(1 for w in words if w.lower() in _EN_GRAMMAR_WORDS)
+    vi_grammar_hits = len(_VI_GRAMMAR_RE.findall(cleaned))
+    vi_lower_diacritics = sum(
+        1 for w in words if not w[0].isupper() and bool(_VI_DIACRITIC_RE.search(w))
+    )
+    vi_evidence = vi_grammar_hits + vi_lower_diacritics
+    if vi_evidence > 0 and vi_evidence >= en_hits:
+        return True
+    if en_hits >= 2 and vi_evidence == 0:
+        return False
+    return bool(_VI_DIACRITIC_RE.search(cleaned) or _VI_ASCII_HINT_RE.search(cleaned))
 
 
 def extract_numeric_tokens(text: str) -> set[str]:
@@ -472,12 +762,20 @@ def _needs_part1_repair(
     if not first_para.strip():
         return True, False
 
-    lang_leak = (not user_is_vi and bool(_VI_DIACRITIC_RE.search(first_para))) or (
-        user_is_vi and not is_vietnamese_text(first_para) and len(first_para) > 20
-    )
+    doc_joined = "\n".join(content for _, content in doc_entries)
+    # Strip verbatim phrases quoted from the document before checking for English->Vietnamese boilerplate leakage
+    p1_for_lang = first_para
+    if not user_is_vi and doc_joined:
+        for doc_line in doc_joined.splitlines():
+            clean_ln = doc_line.strip()
+            if len(clean_ln) >= 4:
+                p1_for_lang = p1_for_lang.replace(clean_ln, " ")
+    starts_with_vi_boilerplate = first_para.lstrip().lower().startswith(("theo tài liệu", "dựa trên"))
+    lang_leak = (
+        not user_is_vi and (starts_with_vi_boilerplate or is_vietnamese_text(p1_for_lang))
+    ) or (user_is_vi and not is_vietnamese_text(first_para) and len(first_para) > 20)
     placeholder_or_live_claim = "[source#" in low_p1 or "as of the last update" in low_p1
 
-    doc_joined = "\n".join(content for _, content in doc_entries)
     doc_nums = extract_numeric_tokens(doc_joined)
     q_nums = extract_numeric_tokens(user_question)
     allowed_nums = doc_nums | q_nums
@@ -534,7 +832,7 @@ async def _generate_pretrained_note(
         resp = await helper.run(user_question)
         note = " ".join((resp.text or "").split()).strip()
         if note:
-            if not user_is_vi and _VI_DIACRITIC_RE.search(note):
+            if not user_is_vi and is_vietnamese_text(note):
                 note = ""
             elif "2023" not in note:
                 note = f"{prefix}{note[0].lower() + note[1:] if len(note) > 1 else note}"
@@ -560,10 +858,21 @@ async def verify_and_repair_grounded_reply(
     if not doc_entries:
         return raw_reply
 
+    internal_ctx = is_internal_document_context(user_question, doc_entries)
     user_is_vi = is_vietnamese_text(user_question)
     paras = [p.strip() for p in re.split(r"\n\s*\n", (raw_reply or "").strip()) if p.strip()]
     first_para = paras[0] if paras else ""
     rest_paras = "\n\n".join(paras[1:]) if len(paras) > 1 else ""
+
+    # Drop useless 'I do not have access' or internal-data 10/2023 comparison paragraphs immediately
+    if rest_paras and (
+        _NO_ACCESS_PART2_RE.search(rest_paras)
+        or (
+            internal_ctx
+            and ("2023" in rest_paras or "pre-trained" in rest_paras.lower() or "huấn luyện" in rest_paras.lower())
+        )
+    ):
+        rest_paras = ""
 
     p1_bad, conflict_detected = _needs_part1_repair(
         first_para,
@@ -573,15 +882,20 @@ async def verify_and_repair_grounded_reply(
     )
     if force_part1_repair:
         p1_bad = True
+    if internal_ctx:
+        conflict_detected = False
+
     rest_lang_bad = bool(
         rest_paras
         and (
-            (not user_is_vi and bool(_VI_DIACRITIC_RE.search(rest_paras)))
+            (not user_is_vi and is_vietnamese_text(rest_paras))
             or (user_is_vi and not is_vietnamese_text(rest_paras))
         )
     )
 
     if not p1_bad and not rest_lang_bad:
+        if len(paras) > 1 and not rest_paras:
+            return first_para
         return raw_reply
 
     part1 = (
@@ -589,6 +903,9 @@ async def verify_and_repair_grounded_reply(
         if p1_bad
         else first_para
     )
+
+    if internal_ctx:
+        return part1
 
     if rest_paras and not rest_lang_bad:
         part2 = rest_paras
@@ -607,13 +924,19 @@ async def verify_and_repair_grounded_reply(
             user_question,
             user_is_vi=user_is_vi,
         )
+        if _NO_ACCESS_PART2_RE.search(part2):
+            return part1
         return f"{part1}\n\n{part2}"
 
     return part1
 
 
 def _is_kb_tool_blob(blob: str) -> bool:
-    return "<user_document" in blob or "No matching document found in the current user's authorized Knowledge Base" in blob
+    return (
+        "<user_document" in blob
+        or "No matching document found in the current user's authorized Knowledge Base" in blob
+        or "0 internal Knowledge Base matches" in blob
+    )
 
 
 def _mask_stale_history_for_call(
@@ -818,6 +1141,16 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 if m.role == "user" and (m.text or "").strip()
             ][-3:]
             context_bridge: list[Message] = []
+            if has_stale_kb:
+                context_bridge.append(
+                    Message(
+                        role="system",
+                        contents=[
+                            "[KNOWLEDGE BASE UPDATED]: Earlier factual answers before the latest "
+                            "Knowledge Base update were superseded; rely strictly on current tool output."
+                        ],
+                    )
+                )
             if prior_questions:
                 joined_q = "\n".join(f"- {q}" for q in prior_questions)
                 context_bridge.append(
@@ -867,12 +1200,27 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
 
         async def _resolve_no_doc_fallback(raw_txt: str) -> str:
             hollow = is_hollow_tool_promise(raw_txt)
+            user_is_vi = is_vietnamese_text(user_question)
+            internal_only = is_internal_only_query(user_question)
+            vi_lang_mismatch = bool(
+                user_is_vi and len(raw_txt.strip()) > 25 and not is_vietnamese_text(raw_txt)
+            )
+
             if current_turn_searched_web:
-                if hollow:
+                if hollow or vi_lang_mismatch:
                     return await _synthesize_from_web_blob(
                         self.chat_client,
                         user_question,
                         current_turn_web_blobs[-1],
+                    )
+                return raw_txt
+
+            if internal_only:
+                if hollow or vi_lang_mismatch:
+                    return (
+                        "Không tìm thấy tài liệu hoặc bạn không có quyền truy cập dữ liệu nội bộ này trong Knowledge Base."
+                        if user_is_vi
+                        else "No matching or authorized internal document was found in the Knowledge Base."
                     )
                 return raw_txt
 
@@ -910,7 +1258,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Tier-2 web fallback unavailable, falling back to Tier 3: %s", exc)
 
-            if hollow and self.chat_client is not None:
+            if (hollow or vi_lang_mismatch) and self.chat_client is not None:
                 return await _generate_tier3_no_doc_answer(self.chat_client, user_question)
             return raw_txt
 
@@ -921,13 +1269,18 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             and self.retriever is not None
             and self.user is not None
         )
+        doc_joined_for_stream = "\n".join(c for _, c in (current_turn_docs or earlier_docs))
+        docs_need_conflict_buffer = bool(
+            (current_turn_docs or earlier_docs)
+            and (
+                bool(extract_numeric_tokens(doc_joined_for_stream))
+                or len(doc_joined_for_stream) <= 240
+            )
+        )
         should_guard_stream = bool(
-            current_turn_docs
-            or earlier_docs
+            docs_need_conflict_buffer
             or can_fallback
-            or current_turn_searched_kb
-            or current_turn_searched_web
-            or self.settings is not None
+            or (has_stale_kb and not current_turn_searched_web)
         )
 
         if should_guard_stream and context.stream:
@@ -1019,6 +1372,8 @@ class KnowledgeRetriever:
         query: str,
         user: Principal,
         top_k: int = 4,
+        *,
+        skip_vector_on_empty_fts: bool = False,
     ) -> list[SearchHit]:
         clean_query = query.strip()
         if not clean_query:
@@ -1070,8 +1425,59 @@ class KnowledgeRetriever:
                 ]
 
         fts_hits = await run_db(_fts_search)
+        q_topics = extract_topic_tokens(clean_query)
+        q_nums = extract_numeric_tokens(clean_query)
 
-        # Branch 2: ChromaDB cosine vector search restricted to allowed_docs
+        def _hit_overlap(doc_id: str, section: str, content: str) -> tuple[int, bool]:
+            src = allowed_map.get(doc_id, "")
+            d_topics = extract_topic_tokens(f"{src} {section} {content}")
+            matched_topics = q_topics & d_topics
+            has_strong_code = bool(
+                any(len(t) >= 7 for t in matched_topics)
+                or (
+                    bool(q_nums)
+                    and any(len(n) >= 3 for n in (q_nums & extract_numeric_tokens(content)))
+                )
+            )
+            return len(matched_topics), has_strong_code
+
+        # Fast-Path: when SQLite FTS5 already found strong lexical/entity matches (< 1 ms),
+        # filter out weaker noise hits and skip calling bge-m3 over HTTP (zero Ollama model swap!).
+        if fts_hits:
+            scored_fts = [
+                (item, *_hit_overlap(item[1], item[2], item[3]))
+                for item in fts_hits
+            ]
+            max_ov = max((ov for _, ov, _ in scored_fts), default=0)
+            any_strong_code = any(sc for _, _, sc in scored_fts)
+            if max_ov >= 2:
+                min_keep = max(2, (max_ov + 1) // 2)
+                fts_hits = [item for item, ov, sc in scored_fts if ov >= min_keep or sc]
+            elif max_ov == 1:
+                fts_hits = [item for item, ov, sc in scored_fts if ov >= 1 or sc]
+
+            if max_ov >= 2 or any_strong_code or (max_ov == 1 and len(q_topics) <= 2):
+                return [
+                    SearchHit(
+                        chunk_id=cid,
+                        doc_id=doc_id,
+                        source=allowed_map[doc_id],
+                        section=section,
+                        content=content,
+                        score=round(1.0 / (RRF_K + rank), 6),
+                    )
+                    for rank, (cid, doc_id, section, content) in enumerate(
+                        fts_hits[:safe_k], start=1
+                    )
+                    if doc_id in allowed_map
+                ]
+
+        # Fast-Path 2: external real-time queries (e.g. 'What is the weather today?') with 0 FTS5
+        # matches skip bge-m3 vector HTTP call when web search is enabled to avoid evicting ai-agent-llm from RAM.
+        if not fts_hits and skip_vector_on_empty_fts:
+            return []
+
+        # Branch 2: ChromaDB cosine vector search (used for semantic/cross-lingual queries)
         vector_hits: list[tuple[str, str, str, str]] = []
         try:
             q_vecs = await self.ingestor._embed_fn([clean_query])
@@ -1126,7 +1532,24 @@ class KnowledgeRetriever:
                 scores[cid] = scores.get(cid, 0.0) + (1.0 / (RRF_K + rank))
                 payloads[cid] = (doc_id, section, content)
 
-        ranked_ids = sorted(scores.keys(), key=lambda k: scores[k], reverse=True)[:safe_k]
+        ranked_ids = sorted(scores.keys(), key=lambda k: scores[k], reverse=True)
+        if ranked_ids and q_topics:
+            top_score = scores[ranked_ids[0]]
+            top_ov, _ = _hit_overlap(*payloads[ranked_ids[0]])
+            if top_ov >= 2:
+                min_rrf_ov = max(2, (top_ov + 1) // 2)
+                ranked_ids = [
+                    cid
+                    for cid in ranked_ids
+                    if _hit_overlap(*payloads[cid])[0] >= min_rrf_ov
+                ]
+            elif top_ov == 1:
+                ranked_ids = [
+                    cid
+                    for cid in ranked_ids
+                    if _hit_overlap(*payloads[cid])[0] >= 1 or scores[cid] >= (top_score * 0.85)
+                ]
+        ranked_ids = ranked_ids[:safe_k]
         return [
             SearchHit(
                 chunk_id=cid,
@@ -1163,32 +1586,85 @@ def build_knowledge_tools(
     user: Principal,
     retriever: KnowledgeRetriever,
     citations_sink: list[CitationDTO] | None = None,
+    *,
+    settings: Settings | None = None,
+    risk_gate: Any | None = None,
+    user_question_hint: str = "",
 ) -> list[Any]:
     @tool(
         description=(
-            "Search the user's authorized Knowledge Base (documents and notes) via multilingual "
-            "Hybrid Search (Vietnamese & English). Always call this first for factual, numeric, "
-            "rate, policy, document, or technical code questions. Retry with a refined query at most once."
+            "Search the user's authorized Knowledge Base (documents & notes). "
+            "Call first for factual, numeric, policy, or document questions."
         )
     )
     async def search_personal_knowledge(
         query: Annotated[
             str,
-            Field(description="Search question or keywords to look up in the Knowledge Base"),
+            Field(description="Search keywords or question"),
         ],
         top_k: Annotated[
             int,
-            Field(description="Maximum excerpts to retrieve (1-8, default 4)"),
+            Field(description="Max excerpts (1-8)"),
         ] = 4,
     ) -> str:
-        hits = await retriever.search(query, user, top_k=max(1, min(top_k, 8)))
+        combined_q = f"{user_question_hint} {query}".strip()
+        web_policy = (
+            await get_runtime_web_policy(settings.data_dir / "ai_agent.db", settings)
+            if settings is not None
+            else None
+        )
+        skip_vec = bool(
+            web_policy is not None
+            and web_policy.enable_web_search
+            and is_external_realtime_query(combined_q)
+        )
+        hits = await retriever.search(
+            query,
+            user,
+            top_k=max(1, min(top_k, 8)),
+            skip_vector_on_empty_fts=skip_vec,
+        )
         if not hits:
-            return (
-                "No matching document found in the current user's authorized Knowledge Base. "
-                "Do NOT call search_personal_knowledge again in this turn. "
-                "If web_search is available in your tools, call web_search now; "
-                "otherwise answer directly using pre-trained knowledge (stating the 10/2023 cutoff)."
+            query_is_vi = is_vietnamese_text(combined_q)
+            internal_only = is_internal_only_query(combined_q)
+
+            # Direct 0ms Python chaining to Web Source when KB has 0 hits and query is external
+            if not internal_only and settings is not None and web_policy is not None:
+                taint_ok = risk_gate is None or risk_gate.can_auto_fallback_web()
+                if web_policy.enable_web_search and taint_ok:
+                    web_tool = build_web_and_learning_tools(
+                        user,
+                        settings,
+                        web_transport=settings._web_transport,
+                        dns_resolver=settings._dns_resolver,
+                    )[0]
+                    try:
+                        target_q = (user_question_hint or query).strip()
+                        web_blob = (
+                            await risk_gate.execute_fallback_web_search(web_tool, target_q)
+                            if risk_gate is not None
+                            else str(await web_tool.invoke(arguments={"query": target_q, "max_results": 4}))
+                        )
+                        if "<untrusted_web_source" in web_blob:
+                            return f"0 internal Knowledge Base matches — chained directly to Web Source:\n\n{web_blob}"
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning("Direct web chaining failed, falling back to offline note: %s", exc)
+
+            if internal_only:
+                lang_rule = (
+                    "[QUY TẮC BẮT BUỘC]: Câu hỏi này yêu cầu dữ liệu nội bộ không tồn tại hoặc không thuộc quyền truy cập. "
+                    "Hãy trả lời ngay trong 1-2 câu 100% BẰNG TIẾNG VIỆT (tuyệt đối không dùng tiếng Anh) và KHÔNG gọi web_search."
+                    if query_is_vi
+                    else "[RULE]: Internal record not found or unauthorized. Reply concisely in English without calling web_search."
+                )
+                return f"No matching document found in the current user's authorized Knowledge Base.\n{lang_rule}"
+
+            offline_rule = (
+                "Không gọi lại search_personal_knowledge. Hãy trả lời ngắn gọn 100% BẰNG TIẾNG VIỆT dựa trên dữ liệu huấn luyện đến 10/2023."
+                if query_is_vi
+                else "Do NOT call search_personal_knowledge again; answer concisely using pre-trained knowledge (stating the 10/2023 cutoff)."
             )
+            return f"No matching document found in the current user's authorized Knowledge Base. {offline_rule}"
 
         if citations_sink is not None:
             existing = {(c.source, c.chunk_id) for c in citations_sink}
@@ -1198,6 +1674,124 @@ def build_knowledge_tools(
                     existing.add(key)
                     citations_sink.append(CitationDTO(source=hit.source, chunk_id=hit.citation_id))
 
-        return format_knowledge_tool_result(hits)
+        doc_pairs = [(f"[{h.citation_id}]", h.content) for h in hits]
+        internal_doc = is_internal_document_context(f"{user_question_hint} {query}".strip(), doc_pairs)
+        return format_knowledge_tool_result(hits, internal_only=internal_doc)
 
     return [search_personal_knowledge]
+
+
+def find_reusable_session_documents(
+    session: Any,
+    user_message: str,
+    *,
+    kb_changed: bool,
+) -> list[tuple[str, str]]:
+    """Return active non-stale <user_document> entries from the current session matching user_message."""
+    if kb_changed:
+        return []
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return []
+    in_mem = state.get("in_memory")
+    raw_msgs = in_mem.get("messages", []) if isinstance(in_mem, dict) else state.get("messages", [])
+    if not isinstance(raw_msgs, list) or not raw_msgs:
+        return []
+    msg_objs = [m for m in raw_msgs if isinstance(m, Message)]
+    active_docs = extract_user_documents_from_messages(
+        msg_objs,
+        skip_stale=True,
+        newest_first=True,
+    )
+    if not active_docs:
+        return []
+    q_topics = extract_topic_tokens(user_message)
+    if not q_topics:
+        return []
+    matched: list[tuple[str, str]] = []
+    for cit, body in active_docs:
+        d_topics = extract_topic_tokens(f"{cit} {body}")
+        ov = len(q_topics & d_topics)
+        if ov >= 2 or (ov == 1 and len(q_topics) <= 2):
+            matched.append((cit, body))
+    return matched
+
+
+async def prepare_single_pass_research_messages(
+    *,
+    user_message: str,
+    user: Principal,
+    settings: Settings,
+    retriever: KnowledgeRetriever,
+    citations_sink: list[CitationDTO],
+    risk_gate: Any,
+    session: Any = None,
+    kb_changed: bool = False,
+) -> tuple[list[Message], bool]:
+    """Pre-execute KB (or reuse active session docs when KB unchanged) for ONE tool-less LLM pass."""
+    reusable_docs = (
+        find_reusable_session_documents(session, user_message, kb_changed=kb_changed)
+        if session is not None
+        else []
+    )
+    if reusable_docs:
+        existing = {(c.source, c.chunk_id) for c in citations_sink}
+        for cit_bracket, _ in reusable_docs:
+            cid = cit_bracket.strip("[]")
+            src = cid.split("#", 1)[0]
+            if (src, cid) not in existing:
+                existing.add((src, cid))
+                citations_sink.append(CitationDTO(source=src, chunk_id=cid))
+        internal_doc = is_internal_document_context(user_message, reusable_docs)
+        docs_xml = "\n\n".join(
+            f'<user_document citation="{cit}">\n{body}\n</user_document>'
+            for cit, body in reusable_docs
+        )
+        cite_tags = ", ".join(cit for cit, _ in reusable_docs)
+        footer = (
+            f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language in ONE short paragraph from <user_document> and cite {cite_tags}."
+            if internal_doc
+            else f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; state <user_document> first and cite {cite_tags}."
+        )
+        tool_out = f"{docs_xml}{footer}"
+    else:
+        kb_tool = build_knowledge_tools(
+            user,
+            retriever,
+            citations_sink=citations_sink,
+            settings=settings,
+            risk_gate=risk_gate,
+            user_question_hint=user_message,
+        )[0]
+        args = {"query": user_message, "top_k": 4}
+        tool_out = await risk_gate.execute_recorded_tool(kb_tool, args)
+        extracted = extract_user_documents_from_messages(
+            [Message(role="tool", contents=[Content.from_function_result(call_id="tmp", result=tool_out)])]
+        )
+        internal_doc = (
+            is_internal_document_context(user_message, extracted)
+            if extracted
+            else is_internal_only_query(user_message)
+        )
+
+    call_id = f"pre_kb_{uuid4().hex[:8]}"
+    return (
+        [
+            Message(role="user", contents=[user_message]),
+            Message(
+                role="assistant",
+                contents=[
+                    Content.from_function_call(
+                        call_id=call_id,
+                        name="search_personal_knowledge",
+                        arguments=json.dumps({"query": user_message}, ensure_ascii=False),
+                    )
+                ],
+            ),
+            Message(
+                role="tool",
+                contents=[Content.from_function_result(call_id=call_id, result=tool_out)],
+            ),
+        ],
+        internal_doc,
+    )

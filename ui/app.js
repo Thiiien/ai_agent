@@ -485,7 +485,8 @@ async function streamChatTurn(body, bubble, contentEl) {
     throw new Error(errText || `HTTP ${resp.status}`);
   }
 
-  contentEl.textContent = "";
+  contentEl.textContent = "Đang xử lý yêu cầu...";
+  let hasRealToken = false;
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -493,20 +494,36 @@ async function streamChatTurn(body, bubble, contentEl) {
 
   const handleEvent = (eventName, payload) => {
     if (eventName === "token") {
+      if (!hasRealToken) {
+        contentEl.textContent = "";
+        hasRealToken = true;
+      }
       contentEl.textContent += payload.text || "";
       $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
     } else if (eventName === "stage") {
       attachTurnMeta(bubble, { stageNote: `stage: ${payload.stage}`, tools: liveTools });
+    } else if (eventName === "tool_call" && payload.phase === "start") {
+      if (!hasRealToken) {
+        const label =
+          payload.tool_name === "web_search" || payload.tool_name === "fetch_webpage"
+            ? `Đang tra cứu Web Source (${payload.tool_name})...`
+            : `Đang chạy ${payload.tool_name}...`;
+        contentEl.textContent = label;
+      }
+      attachTurnMeta(bubble, { stageNote: `running: ${payload.tool_name}`, tools: liveTools });
     } else if (eventName === "tool_call" && payload.phase === "end") {
       liveTools.push({
         tool_name: payload.tool_name,
         risk_tier: payload.risk_tier || "low",
         receipt_seq: payload.receipt_seq,
       });
+      if (!hasRealToken) {
+        contentEl.textContent = "Đang tổng hợp câu trả lời...";
+      }
       attachTurnMeta(bubble, { tools: liveTools });
     } else if (eventName === "approval_required") {
       if (payload.session_id) state.chatSessionId = payload.session_id;
-      if (!contentEl.textContent.trim()) {
+      if (!hasRealToken) {
         contentEl.textContent = `Hành động '${payload.tool_name}' tạm dừng chờ phê duyệt.`;
       }
       attachInlineApprovalCard(bubble, payload);

@@ -560,3 +560,189 @@ def test_mid_session_kb_upload_and_update_refreshes_answers_without_losing_chat_
         assert c2.status_code == 200
         assert "Thiên" in c2.json()["reply"]
         assert "77 VND" not in c2.json()["reply"]
+
+
+def test_english_query_with_vietnamese_name_excludes_unrelated_doc_and_skips_bge_m3(
+    tmp_path: Path,
+) -> None:
+    """Replay exact sess_c3595ee0e95f bug: Bang_luong.md + test.md with English query containing 'Phạm Văn Thiện'."""
+    import json
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from fastapi.testclient import TestClient
+    from openai import AsyncOpenAI
+    from app.main import create_app
+
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    bang_luong = uploads / "Bang_luong.md"
+    bang_luong.write_text(
+        "Danh sách lương nhân viên:\nPhạm Văn Thiện: 10\nTrần Thị Mai: 20",
+        encoding="utf-8",
+    )
+    fx_doc = uploads / "test.md"
+    fx_doc.write_text("1 usd = 1 VND", encoding="utf-8")
+
+    embed_search_calls = 0
+    ingesting = {"active": True}
+    llm_calls: list[dict[str, object]] = []
+
+    async def _counting_embed(texts: list[str]) -> list[list[float]]:
+        nonlocal embed_search_calls
+        if not ingesting["active"]:
+            embed_search_calls += 1
+        # Deliberately return close vectors ([0.8, 0.6, 0.0] vs [0.7, 0.7, 0.0]) to prove FTS5 fast-path skips bge-m3!
+        return [[0.8, 0.6, 0.0] for _ in texts]
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        llm_calls.append(body)
+        dump = json.dumps(body.get("messages", []), ensure_ascii=False)
+        last_user = next(
+            (str(m.get("content", "")) for m in reversed(body.get("messages", [])) if m.get("role") == "user"),
+            "",
+        )
+        if "Trần Thị Mai" in last_user:
+            reply_txt = "According to [Bang_luong.md#intro], the salary of employee Trần Thị Mai is 20."
+        elif "Phạm Văn Thiện: 25" in dump:
+            reply_txt = "According to [Bang_luong.md#intro], the salary of employee Phạm Văn Thiện is 25."
+        else:
+            # Simulate exact undesired 3B output from turn #21 (verbatim VI doc phrase + useless 10/2023 paragraph)
+            reply_txt = (
+                "According to [Bang_luong.md#intro], Danh sách lương nhân viên: Phạm Văn Thiện: 10.\n\n"
+                "Based on pre-trained data up to 10/2023, I do not have access to specific salary "
+                "information for employee Phạm Văn Thiện."
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "c",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": reply_txt,
+                        },
+                    }
+                ],
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_name"))
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chroma,
+        embed_fn=_counting_embed,
+    )
+
+    with TestClient(app) as client:
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(bang_luong), "visibility": "private"}).status_code == 200
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(fx_doc), "visibility": "private"}).status_code == 200
+        ingesting["active"] = False
+
+        # Query 1: Imperative English ("In pravite data get me salary...") — Q1 + Q3 check
+        r1 = client.post(
+            "/api/v1/chat",
+            json={"message": "In pravite data get me salary of employee Phạm Văn Thiện", "session_id": "s_name"},
+        )
+        assert r1.status_code == 200
+        b1 = r1.json()
+        assert embed_search_calls == 0  # FTS5 Fast-Path skipped bge-m3 HTTP call completely!
+        assert len(llm_calls) == 1 and "tools" not in llm_calls[0]  # 1 single tool-less LLM call (no 2nd 10/2023 call!)
+        sys_msg_0 = str(llm_calls[0]["messages"][0]["content"])
+        assert len(sys_msg_0) < 700  # Q3: Slim synthesis prompt instead of full SOUL.md
+        assert b1["citations"] == [{"source": "Bang_luong.md", "chunk_id": "Bang_luong.md#intro"}]
+        assert "test.md" not in b1["reply"]
+        assert "Theo tài liệu" not in b1["reply"]
+        assert "10/2023" not in b1["reply"]  # Q1: Useless 10/2023 'do not have access' paragraph stripped!
+        assert "do not have access" not in b1["reply"]
+        assert "According to [Bang_luong.md#intro]" in b1["reply"]
+
+        # Query 2: Equivalent English question ("Get me salary of employee Phạm Văn Thiện?") while KB unchanged — Q2 cache hit!
+        llm_calls.clear()
+        r2 = client.post(
+            "/api/v1/chat",
+            json={"message": "Get me salary of employee Phạm Văn Thiện?", "session_id": "s_name"},
+        )
+        assert r2.status_code == 200
+        b2 = r2.json()
+        assert embed_search_calls == 0
+        assert len(llm_calls) == 0  # Q2: 0 Ollama LLM calls!
+        assert b2["tool_calls"] == []  # Q2: 0 search_personal_knowledge re-research calls!
+        assert b2["citations"] == [{"source": "Bang_luong.md", "chunk_id": "Bang_luong.md#intro"}]
+        assert "10" in b2["reply"] and "10/2023" not in b2["reply"]
+
+        # Query 2b: Same unchanged KB over SSE (/api/v1/chat/stream) also hits cache with 0 tool & 0 LLM calls!
+        sse_chunks: list[str] = []
+        sse_done: dict[str, object] = {}
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Get me salary of employee Phạm Văn Thiện?", "session_id": "s_stream_hit"},
+        ) as s_resp:
+            assert s_resp.status_code == 200
+            raw_sse = "".join(s_resp.iter_text())
+        for block in raw_sse.split("\n\n"):
+            if block.startswith("event: token"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        sse_chunks.append(json.loads(ln[5:].strip())["text"])
+            elif block.startswith("event: done"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        sse_done = json.loads(ln[5:].strip())
+        assert len(llm_calls) == 0
+        assert sse_done.get("tool_calls") == []
+        assert sse_done.get("citations") == [{"source": "Bang_luong.md", "chunk_id": "Bang_luong.md#intro"}]
+        assert "10" in "".join(sse_chunks)
+
+        # Query 3: Follow-up for ANOTHER employee in the SAME already-loaded Bang_luong.md chunk in s_name
+        # Reuses in-session <user_document> with 0 search_personal_knowledge tool calls!
+        r3 = client.post(
+            "/api/v1/chat",
+            json={"message": "Get me salary of employee Trần Thị Mai?", "session_id": "s_name"},
+        )
+        assert r3.status_code == 200
+        b3 = r3.json()
+        assert b3["tool_calls"] == []  # Reused active session <user_document> without re-searching KB!
+        assert len(llm_calls) == 1
+        assert "20" in b3["reply"]
+
+        # Query 4: Updating Bang_luong.md mutates kb_fingerprint -> invalidates cache immediately!
+        llm_calls.clear()
+        ingesting["active"] = True
+        bang_luong.write_text(
+            "Danh sách lương nhân viên:\nPhạm Văn Thiện: 25\nTrần Thị Mai: 20",
+            encoding="utf-8",
+        )
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(bang_luong), "visibility": "private"}).status_code == 200
+        ingesting["active"] = False
+
+        r4 = client.post(
+            "/api/v1/chat",
+            json={"message": "Get me salary of employee Phạm Văn Thiện?", "session_id": "s_name"},
+        )
+        assert r4.status_code == 200
+        b4 = r4.json()
+        assert len(b4["tool_calls"]) == 1  # Re-searched updated KB!
+        assert len(llm_calls) == 1
+        assert "25" in b4["reply"]

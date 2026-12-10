@@ -1,12 +1,35 @@
 from __future__ import annotations
 
 import time
+from collections import OrderedDict
 from typing import Any
 
 import httpx
 from agent_framework.openai import OpenAIChatCompletionClient
 
 from app.core.config import Settings
+
+EMBED_CACHE_MAX = 256
+OLLAMA_KEEP_ALIVE = "30m"
+_EMBED_LRU_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
+_SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def _get_shared_http_client(timeout_seconds: float) -> httpx.AsyncClient:
+    global _SHARED_HTTP_CLIENT  # noqa: PLW0603
+    if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
+        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+            timeout=timeout_seconds,
+            limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+        )
+    return _SHARED_HTTP_CLIENT
+
+
+async def close_shared_http_client() -> None:
+    global _SHARED_HTTP_CLIENT  # noqa: PLW0603
+    if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
+        await _SHARED_HTTP_CLIENT.aclose()
+    _SHARED_HTTP_CLIENT = None
 
 
 def build_local_chat_client(settings: Settings) -> OpenAIChatCompletionClient:
@@ -70,22 +93,64 @@ async def embed_texts(
 ) -> list[list[float]]:
     if not texts:
         return []
-    url = f"{settings.local_llm_base_url.rstrip('/')}/embeddings"
-    headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
-    body = {
-        "model": settings.local_embedding_model_id,
-        "input": texts,
-    }
-    async with httpx.AsyncClient(
-        timeout=settings.local_llm_timeout_seconds,
-        transport=transport,
-    ) as client:
-        resp = await client.post(url, headers=headers, json=body)
-        resp.raise_for_status()
-        items = sorted(resp.json().get("data", []), key=lambda item: item.get("index", 0))
-        if len(items) != len(texts):
-            raise ValueError(f"Expected {len(texts)} embeddings, received {len(items)}")
-        return [list(item["embedding"]) for item in items]
+
+    use_cache = transport is None
+    base_key = settings.local_llm_base_url.rstrip("/")
+    model_id = settings.local_embedding_model_id
+    results: list[list[float] | None] = [None] * len(texts)
+    missing_indices: list[int] = []
+    missing_texts: list[str] = []
+
+    if use_cache:
+        for idx, raw in enumerate(texts):
+            cache_key = (base_key, model_id, " ".join(raw.split()))
+            cached = _EMBED_LRU_CACHE.get(cache_key)
+            if cached is not None:
+                _EMBED_LRU_CACHE.move_to_end(cache_key)
+                results[idx] = list(cached)
+            else:
+                missing_indices.append(idx)
+                missing_texts.append(raw)
+    else:
+        missing_indices = list(range(len(texts)))
+        missing_texts = list(texts)
+
+    if missing_texts:
+        url = f"{base_key}/embeddings"
+        headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
+        body = {
+            "model": model_id,
+            "input": missing_texts,
+        }
+        if transport is not None:
+            async with httpx.AsyncClient(
+                timeout=settings.local_llm_timeout_seconds,
+                transport=transport,
+            ) as client:
+                resp = await client.post(url, headers=headers, json=body)
+                resp.raise_for_status()
+                payload = resp.json()
+        else:
+            client = _get_shared_http_client(settings.local_llm_timeout_seconds)
+            resp = await client.post(url, headers=headers, json=body)
+            resp.raise_for_status()
+            payload = resp.json()
+
+        items = sorted(payload.get("data", []), key=lambda item: item.get("index", 0))
+        if len(items) != len(missing_texts):
+            raise ValueError(f"Expected {len(missing_texts)} embeddings, received {len(items)}")
+
+        for orig_idx, raw_txt, item in zip(missing_indices, missing_texts, items, strict=True):
+            vec = list(item["embedding"])
+            results[orig_idx] = vec
+            if use_cache:
+                cache_key = (base_key, model_id, " ".join(raw_txt.split()))
+                _EMBED_LRU_CACHE[cache_key] = vec
+                _EMBED_LRU_CACHE.move_to_end(cache_key)
+                while len(_EMBED_LRU_CACHE) > EMBED_CACHE_MAX:
+                    _EMBED_LRU_CACHE.popitem(last=False)
+
+    return [v for v in results if v is not None]
 
 
 def _ollama_root_url(settings: Settings) -> str:
@@ -174,3 +239,25 @@ async def inspect_ollama_runtime(
         "running_models": running,
         "active_model_details": active_details,
     }
+
+
+async def warmup_ollama_models(
+    settings: Settings,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> None:
+    """Best-effort Ollama keep_alive pre-load for the active chat model without evicting single-slot RAM."""
+    root = _ollama_root_url(settings)
+    payload = {
+        "model": settings.local_llm_model_id,
+        "prompt": "",
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+    }
+    try:
+        if transport is not None:
+            async with httpx.AsyncClient(timeout=10.0, transport=transport) as temp_client:
+                await temp_client.post(f"{root}/api/generate", json=payload)
+        else:
+            client = _get_shared_http_client(30.0)
+            await client.post(f"{root}/api/generate", json=payload)
+    except Exception:  # noqa: BLE001
+        pass

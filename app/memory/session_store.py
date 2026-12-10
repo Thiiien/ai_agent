@@ -15,11 +15,11 @@ from app.memory.db import connect_db, run_db
 from app.security.secret_guard import redact_inline_secrets
 
 _SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
-MAX_HISTORY_APPROX_TOKENS = 3500
-TARGET_POST_COMPACT_TOKENS = 2000
+MAX_HISTORY_APPROX_TOKENS = 2200
+TARGET_POST_COMPACT_TOKENS = 1200
 MAX_HISTORY_MESSAGES = 16
 RETAIN_TAIL_MESSAGES = 6
-MAX_SUMMARY_CHARS = 1200
+MAX_SUMMARY_CHARS = 1000
 
 
 def _utc_now_iso() -> str:

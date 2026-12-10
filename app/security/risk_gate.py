@@ -368,28 +368,35 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.untrusted_web_tainted = False
 
     def can_auto_fallback_web(self) -> bool:
-        return bool(
-            not self.private_data_tainted
-            and not self.session_has_private_data
-            and not self.secret_input_detected
-        )
+        # Per-turn Taint Lock (GLOSSARY.md): Python direct fallback sends ONLY the raw user_message
+        # (never an LLM-generated query), so prior-turn session history cannot leak into the request.
+        # LLM-initiated web_search/fetch_webpage calls remain strictly gated in process().
+        return bool(not self.private_data_tainted and not self.secret_input_detected)
 
-    async def execute_fallback_web_search(self, web_tool: Any, query: str) -> str:
-        if not self.can_auto_fallback_web():
-            raise PermissionError("Taint Lock active: cannot auto-run web_search after private data access.")
-        args_dict = {"query": query, "max_results": 4}
-        record = ToolCallDTO(tool_name="web_search", risk_tier="low")
+    async def execute_recorded_tool(
+        self,
+        tool_obj: Any,
+        args_dict: dict[str, Any],
+        *,
+        mark_web_tainted: bool = False,
+    ) -> str:
+        fn_name = str(getattr(tool_obj, "name", "tool"))
+        tier = get_tool_risk_tier(fn_name, tool_obj)
+        record = ToolCallDTO(tool_name=fn_name, risk_tier=tier)
         self.calls.append(record)
         self.sse_events.append(
-            ("tool_call", {"tool_name": "web_search", "risk_tier": "low", "phase": "start"})
+            ("tool_call", {"tool_name": fn_name, "risk_tier": tier, "phase": "start"})
         )
         outcome: ReceiptOutcome = "executed"
         sse_outcome = "ok"
         res_str = ""
         try:
-            raw_res = await web_tool.invoke(arguments=args_dict)
+            raw_res = await tool_obj.invoke(arguments=args_dict)
             res_str = _stringify_result(raw_res)
-            self.untrusted_web_tainted = True
+            if mark_web_tainted or fn_name in _WEB_EGRESS_TOOLS:
+                self.untrusted_web_tainted = True
+            elif fn_name == "search_personal_knowledge" and "<user_document" in res_str:
+                self.private_data_tainted = True
         except PermissionError as exc:
             outcome = "denied"
             sse_outcome = "denied"
@@ -402,8 +409,8 @@ class RiskGateMiddleware(FunctionMiddleware):
             raise
         finally:
             await self._record_receipt(
-                fn_name="web_search",
-                tier="low",
+                fn_name=fn_name,
+                tier=tier,
                 outcome=outcome,
                 args_dict=args_dict,
                 result_obj=res_str,
@@ -413,8 +420,8 @@ class RiskGateMiddleware(FunctionMiddleware):
                 (
                     "tool_call",
                     {
-                        "tool_name": "web_search",
-                        "risk_tier": "low",
+                        "tool_name": fn_name,
+                        "risk_tier": tier,
                         "phase": "end",
                         "outcome": sse_outcome,
                         "receipt_seq": record.receipt_seq,
@@ -422,6 +429,15 @@ class RiskGateMiddleware(FunctionMiddleware):
                 )
             )
         return res_str
+
+    async def execute_fallback_web_search(self, web_tool: Any, query: str) -> str:
+        if not self.can_auto_fallback_web():
+            raise PermissionError("Taint Lock active: cannot auto-run web_search after private data access.")
+        return await self.execute_recorded_tool(
+            web_tool,
+            {"query": query, "max_results": 4},
+            mark_web_tainted=True,
+        )
 
     async def _deny_tool_call(
         self,

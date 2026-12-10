@@ -4,7 +4,12 @@ import httpx
 import pytest
 
 from app.core.config import Settings
-from app.core.llm_client import build_local_chat_client, check_local_llm_health, embed_texts
+from app.core.llm_client import (
+    build_local_chat_client,
+    check_local_llm_health,
+    embed_texts,
+    warmup_ollama_models,
+)
 
 
 async def test_healthcheck_reports_models_ready() -> None:
@@ -69,3 +74,20 @@ def test_build_local_chat_client_returns_maf_client() -> None:
     client = build_local_chat_client(settings)
     agent = client.as_agent(name="PersonalAssistant", instructions="Xin chào.")
     assert agent.name == "PersonalAssistant"
+
+
+async def test_warmup_ollama_models_preloads_only_chat_model() -> None:
+    called_paths: list[tuple[str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append((request.url.path, json.loads(request.content.decode("utf-8"))))
+        return httpx.Response(200, json={"done": True})
+
+    settings = Settings(_env_file=None)
+    await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
+    assert called_paths == [
+        (
+            "/api/generate",
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "30m"},
+        )
+    ]

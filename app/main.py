@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -18,7 +19,11 @@ from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.core.config import Settings
-from app.core.llm_client import build_local_chat_client
+from app.core.llm_client import (
+    build_local_chat_client,
+    close_shared_http_client,
+    warmup_ollama_models,
+)
 from app.memory.db import init_db, run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
@@ -71,11 +76,15 @@ def create_app(
             app.state.knowledge_ingestor = ingestor
             app.state.knowledge_retriever = KnowledgeRetriever(ingestor)
         owns_client = getattr(app.state, "chat_client", None) is None
+        warmup_task: asyncio.Task[None] | None = None
         if owns_client:
             app.state.chat_client = build_local_chat_client(resolved_settings)
+            warmup_task = asyncio.create_task(warmup_ollama_models(resolved_settings))
         try:
             yield
         finally:
+            if warmup_task is not None and not warmup_task.done():
+                warmup_task.cancel()
             if owns_client:
                 active_client = getattr(app.state, "chat_client", None)
                 close_fn = getattr(active_client, "close", None)
@@ -83,6 +92,7 @@ def create_app(
                     maybe_coro = close_fn()
                     if inspect.isawaitable(maybe_coro):
                         await maybe_coro
+                await close_shared_http_client()
 
     application = FastAPI(
         title="ai_agent Personal AI Assistant & Owner Console",

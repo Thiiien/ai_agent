@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.agents.assistant import (
     assistant_session_tools,
+    create_fast_synthesis_assistant,
     create_personal_assistant,
     format_profile_context,
 )
@@ -43,9 +44,15 @@ from app.memory.session_store import (
 from app.rag.retriever import (
     GroundedKnowledgeMiddleware,
     KnowledgeRetriever,
+    build_grounded_answer_cache_key,
     compute_user_kb_fingerprint,
+    is_single_pass_lookup_query,
+    lookup_cached_grounded_answer,
+    prepare_single_pass_research_messages,
+    store_cached_grounded_answer,
     sync_session_kb_fingerprint,
 )
+from app.tools.web_learning import get_runtime_web_policy
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import (
@@ -157,34 +164,84 @@ async def chat_sync(
             risk_gate=gate,
         )
 
-        async with assistant_session_tools(
-            user,
-            settings,
-            memory_store=memory_store,
-            knowledge_retriever=retriever,
-            citations_sink=citations,
-        ) as tools:
-            if exec_mode == "workflow_plan":
-                wf_ctx = _build_workflow_context(loaded, profile_ctx)
-                workflow, _ = build_plan_execute_review_workflow(
-                    chat_client,
-                    instructions_extra=wf_ctx,
-                    tools=tools,
-                    executor_middleware=[gate],
-                    grounded_middleware=grounded_mw,
-                )
-                reply_text = await run_plan_workflow_sync(workflow, safe_message)
-                if gate.pending_approval is None:
-                    append_turn_to_session(loaded.session, safe_message, reply_text)
+        use_single_pass = bool(
+            exec_mode == "fast"
+            and not secret_in_msg
+            and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
+            and is_single_pass_lookup_query(safe_message)
+        )
+
+        if use_single_pass:
+            web_policy = await get_runtime_web_policy(retriever.db_path, settings)
+            cache_key = build_grounded_answer_cache_key(
+                db_path=retriever.db_path,
+                chat_client=chat_client,
+                user_id=user.user_id,
+                kb_fingerprint=kb_fp,
+                enable_web_search=web_policy.enable_web_search,
+                allowed_web_domains=web_policy.allowed_web_domains,
+                user_message=safe_message,
+            )
+            cached_hit = lookup_cached_grounded_answer(cache_key)
+            if cached_hit is not None:
+                reply_text, cached_cits = cached_hit
+                citations.extend(cached_cits)
+                append_turn_to_session(loaded.session, safe_message, reply_text)
             else:
-                agent = create_personal_assistant(
+                pre_msgs, internal_doc = await prepare_single_pass_research_messages(
+                    user_message=safe_message,
+                    user=user,
+                    settings=settings,
+                    retriever=retriever,
+                    citations_sink=citations,
+                    risk_gate=gate,
+                    session=loaded.session,
+                    kb_changed=kb_changed,
+                )
+                fast_agent = create_fast_synthesis_assistant(
                     chat_client,
                     instructions_extra=profile_ctx,
-                    tools=tools,
-                    middleware=[rolling_mw, gate, grounded_mw],
+                    internal_only=internal_doc,
+                    middleware=[rolling_mw, grounded_mw],
                 )
-                resp = await agent.run(safe_message, session=loaded.session)
+                resp = await fast_agent.run(pre_msgs, session=loaded.session)
                 reply_text = resp.text
+                store_cached_grounded_answer(
+                    cache_key,
+                    reply_text=reply_text,
+                    citations=citations,
+                )
+        else:
+            async with assistant_session_tools(
+                user,
+                settings,
+                memory_store=memory_store,
+                knowledge_retriever=retriever,
+                citations_sink=citations,
+                risk_gate=gate,
+                user_question_hint=safe_message,
+            ) as tools:
+                if exec_mode == "workflow_plan":
+                    wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                    workflow, _ = build_plan_execute_review_workflow(
+                        chat_client,
+                        instructions_extra=wf_ctx,
+                        tools=tools,
+                        executor_middleware=[gate],
+                        grounded_middleware=grounded_mw,
+                    )
+                    reply_text = await run_plan_workflow_sync(workflow, safe_message)
+                    if gate.pending_approval is None:
+                        append_turn_to_session(loaded.session, safe_message, reply_text)
+                else:
+                    agent = create_personal_assistant(
+                        chat_client,
+                        instructions_extra=profile_ctx,
+                        tools=tools,
+                        middleware=[rolling_mw, gate, grounded_mw],
+                    )
+                    resp = await agent.run(safe_message, session=loaded.session)
+                    reply_text = resp.text
 
         if rolling_mw.compacted:
             compact_agent_session_history(loaded.session)
@@ -293,51 +350,109 @@ async def chat_stream(
             )
             collected_reply: list[str] = []
 
-            async with assistant_session_tools(
-                user,
-                settings,
-                memory_store=memory_store,
-                knowledge_retriever=retriever,
-                citations_sink=citations,
-            ) as tools:
-                if exec_mode == "workflow_plan":
-                    wf_ctx = _build_workflow_context(loaded, profile_ctx)
-                    workflow, _ = build_plan_execute_review_workflow(
-                        chat_client,
-                        instructions_extra=wf_ctx,
-                        tools=tools,
-                        executor_middleware=[gate],
-                        grounded_middleware=grounded_mw,
-                    )
-                    async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
-                        while gate.sse_events:
-                            ev_name, ev_data = gate.sse_events.pop(0)
-                            yield _format_sse(ev_name, ev_data)
-                        if gate.pending_approval is not None:
-                            break
-                        if ev_type == "token":
-                            collected_reply.append(str(payload.get("text", "")))
-                        yield _format_sse(ev_type, payload)
-                    if gate.pending_approval is None:
-                        append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
+            use_single_pass = bool(
+                exec_mode == "fast"
+                and not secret_in_msg
+                and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
+                and is_single_pass_lookup_query(safe_message)
+            )
+
+            if use_single_pass:
+                web_policy = await get_runtime_web_policy(retriever.db_path, settings)
+                cache_key = build_grounded_answer_cache_key(
+                    db_path=retriever.db_path,
+                    chat_client=chat_client,
+                    user_id=user.user_id,
+                    kb_fingerprint=kb_fp,
+                    enable_web_search=web_policy.enable_web_search,
+                    allowed_web_domains=web_policy.allowed_web_domains,
+                    user_message=safe_message,
+                )
+                cached_hit = lookup_cached_grounded_answer(cache_key)
+                if cached_hit is not None:
+                    cached_reply, cached_cits = cached_hit
+                    citations.extend(cached_cits)
+                    append_turn_to_session(loaded.session, safe_message, cached_reply)
+                    yield _format_sse("token", {"text": cached_reply})
                 else:
-                    agent = create_personal_assistant(
+                    pre_msgs, internal_doc = await prepare_single_pass_research_messages(
+                        user_message=safe_message,
+                        user=user,
+                        settings=settings,
+                        retriever=retriever,
+                        citations_sink=citations,
+                        risk_gate=gate,
+                        session=loaded.session,
+                        kb_changed=kb_changed,
+                    )
+                    while gate.sse_events:
+                        ev_name, ev_data = gate.sse_events.pop(0)
+                        yield _format_sse(ev_name, ev_data)
+                    fast_agent = create_fast_synthesis_assistant(
                         chat_client,
                         instructions_extra=profile_ctx,
-                        tools=tools,
-                        middleware=[rolling_mw, gate, grounded_mw],
+                        internal_only=internal_doc,
+                        middleware=[rolling_mw, grounded_mw],
                     )
-                    async for update in agent.run(safe_message, session=loaded.session, stream=True):
-                        while gate.sse_events:
-                            ev_name, ev_data = gate.sse_events.pop(0)
-                            yield _format_sse(ev_name, ev_data)
+                    streamed_parts: list[str] = []
+                    async for update in fast_agent.run(pre_msgs, session=loaded.session, stream=True):
                         chunk = update.text
                         if chunk:
+                            streamed_parts.append(chunk)
                             yield _format_sse("token", {"text": chunk})
+                    store_cached_grounded_answer(
+                        cache_key,
+                        reply_text="".join(streamed_parts),
+                        citations=citations,
+                    )
+            else:
+                async with assistant_session_tools(
+                    user,
+                    settings,
+                    memory_store=memory_store,
+                    knowledge_retriever=retriever,
+                    citations_sink=citations,
+                    risk_gate=gate,
+                    user_question_hint=safe_message,
+                ) as tools:
+                    if exec_mode == "workflow_plan":
+                        wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                        workflow, _ = build_plan_execute_review_workflow(
+                            chat_client,
+                            instructions_extra=wf_ctx,
+                            tools=tools,
+                            executor_middleware=[gate],
+                            grounded_middleware=grounded_mw,
+                        )
+                        async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
+                            while gate.sse_events:
+                                ev_name, ev_data = gate.sse_events.pop(0)
+                                yield _format_sse(ev_name, ev_data)
+                            if gate.pending_approval is not None:
+                                break
+                            if ev_type == "token":
+                                collected_reply.append(str(payload.get("text", "")))
+                            yield _format_sse(ev_type, payload)
+                        if gate.pending_approval is None:
+                            append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
+                    else:
+                        agent = create_personal_assistant(
+                            chat_client,
+                            instructions_extra=profile_ctx,
+                            tools=tools,
+                            middleware=[rolling_mw, gate, grounded_mw],
+                        )
+                        async for update in agent.run(safe_message, session=loaded.session, stream=True):
+                            while gate.sse_events:
+                                ev_name, ev_data = gate.sse_events.pop(0)
+                                yield _format_sse(ev_name, ev_data)
+                            chunk = update.text
+                            if chunk:
+                                yield _format_sse("token", {"text": chunk})
 
-                while gate.sse_events:
-                    ev_name, ev_data = gate.sse_events.pop(0)
-                    yield _format_sse(ev_name, ev_data)
+                    while gate.sse_events:
+                        ev_name, ev_data = gate.sse_events.pop(0)
+                        yield _format_sse(ev_name, ev_data)
 
             if rolling_mw.compacted:
                 compact_agent_session_history(loaded.session)

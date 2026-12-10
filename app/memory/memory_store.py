@@ -168,19 +168,16 @@ def build_memory_tools(user: Principal, store: MemoryStore) -> list[Any]:
     bound_uid = user.user_id
 
     @tool(
-        description=(
-            "Ghi nhớ một thông tin, sở thích, thói quen hoặc quy tắc làm việc đáng nhớ "
-            "về người dùng hiện tại để dùng xuyên suốt các phiên sau."
-        )
+        description="Lưu sở thích, thói quen hoặc thông tin đáng nhớ của người dùng cho các phiên sau."
     )
     async def remember_user_fact(
         fact: Annotated[
             str,
-            Field(description="Sự thật hoặc sở thích ngắn gọn cần ghi nhớ về người dùng"),
+            Field(description="Thông tin ngắn gọn cần nhớ"),
         ],
         category: Annotated[
             str,
-            Field(description="Nhóm phân loại (ví dụ: 'preference', 'work', 'tech_stack')"),
+            Field(description="Nhóm ('preference', 'work', 'tech')"),
         ] = "general",
     ) -> str:
         mem_id, created = await store.remember_fact(bound_uid, category, fact)
@@ -188,16 +185,11 @@ def build_memory_tools(user: Principal, store: MemoryStore) -> list[Any]:
             return f"Ký ức này đã tồn tại (#{mem_id}), không lưu trùng lặp."
         return f"Đã ghi nhớ ký ức #{mem_id} [{category}]: {fact.strip()[:MAX_FACT_CHARS]}"
 
-    @tool(
-        description=(
-            "Tìm lại các ký ức, sở thích và thông tin cá nhân đã lưu về người dùng hiện tại "
-            "theo từ khóa liên quan."
-        )
-    )
+    @tool(description="Tìm lại ký ức và sở thích cá nhân đã lưu của người dùng.")
     async def recall_user_facts(
         query: Annotated[
             str,
-            Field(description="Từ khóa tìm kiếm ký ức liên quan về người dùng"),
+            Field(description="Từ khóa tìm ký ức"),
         ],
     ) -> str:
         items = await store.recall_facts(bound_uid, query, limit=6)
@@ -206,11 +198,11 @@ def build_memory_tools(user: Principal, store: MemoryStore) -> list[Any]:
         lines = [f"#{item['id']} [{item['category']}] {item['fact']}" for item in items]
         return truncate_tool_output("\n".join(lines))
 
-    @tool(description="Xóa một ký ức lỗi thời hoặc không còn đúng theo mã ID.")
+    @tool(description="Xóa một ký ức đã lưu theo ID.")
     async def forget_user_fact(
         memory_id: Annotated[
             int,
-            Field(description="Mã số ID của ký ức cần xóa"),
+            Field(description="ID ký ức"),
         ],
     ) -> str:
         if memory_id <= 0:

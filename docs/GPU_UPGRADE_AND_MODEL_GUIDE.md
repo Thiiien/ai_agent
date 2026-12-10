@@ -190,7 +190,7 @@ Khi đã nâng `num_ctx` lên `16384` hoặc `32768` trên GPU, bạn có thể 
 
 | Tệp mã nguồn | Hằng số | Giá trị CPU hiện tại (`8K`) | Giá trị khuyến nghị trên GPU (`16K–32K`) | Tác dụng |
 |---|---|---|---|---|
-| [../app/memory/session_store.py](../app/memory/session_store.py) | `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `3500` / `2000` / `16` | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~3 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
+| [../app/memory/session_store.py](../app/memory/session_store.py) | `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `2200` / `1200` / `16` (`4K` CPU) | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~4 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
 | [../app/tools/notes_files.py](../app/tools/notes_files.py) | `MAX_TOOL_OUTPUT_CHARS` | `1500` | `4500` | Cho phép mỗi lượt đọc tệp **Sandbox** hoặc kết quả tra cứu RAG lấy nhiều ngữ cảnh chi tiết hơn gấp 3 lần. |
 | [../app/agents/workflows.py](../app/agents/workflows.py) | `MAX_PLAN_STEPS` | `4` | `6` hoặc `8` | Cho phép đồ thị `Planner → Executor → Reviewer` lập kế hoạch sâu hơn cho các bài toán tổng hợp lớn. |
 

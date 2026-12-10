@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 from datetime import datetime, timezone
 from pathlib import Path
@@ -36,6 +37,7 @@ from app.core.llm_client import (
     build_local_chat_client,
     check_local_llm_health,
     inspect_ollama_runtime,
+    warmup_ollama_models,
 )
 from app.memory.db import connect_db, init_db, run_db
 from app.memory.memory_store import MemoryStore
@@ -292,6 +294,7 @@ async def owner_select_chat_model(
     old_client = getattr(request.app.state, "chat_client", None)
     if old_client is None or isinstance(old_client, OpenAIChatCompletionClient):
         request.app.state.chat_client = build_local_chat_client(settings)
+        asyncio.create_task(warmup_ollama_models(settings))
         if old_client is not None:
             close_fn = getattr(old_client, "close", None)
             if callable(close_fn):

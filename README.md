@@ -7,7 +7,7 @@ Backend API trợ lý AI cá nhân chạy cục bộ đi kèm **Owner Console** 
 - **Hybrid Multilingual RAG**: Kết hợp ChromaDB Vector + SQLite FTS5 bằng Reciprocal Rank Fusion (RRF), hỗ trợ `.md`/`.txt`/`.pdf`, tự đồng bộ `Sandbox Note` vào `Knowledge Base`.
 - **Quản trị tin cậy & Owner Console (`/ui`)**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`), và giao diện điều hành **Owner Console** cho phép **Owner** đăng nhập, quản lý `User` động, kiểm soát Model/Session/Knowledge/Database và chat kiểm thử dưới tư cách bất kỳ `User` nào (xem [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md)).
 
-Tài liệu thiết kế & vận hành chi tiết: [Hồ sơ Kiến trúc & Kỹ thuật (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Nâng cấp GPU & Fine-Tune (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
+Tài liệu thiết kế & vận hành chi tiết: [Hồ sơ Kiến trúc & Kỹ thuật (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Tích hợp API & MCP (`docs/INTEGRATION_AND_MCP_GUIDE.md`)](docs/INTEGRATION_AND_MCP_GUIDE.md) · [Cẩm nang Nâng cấp GPU & Fine-Tune (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
 
 ---
 

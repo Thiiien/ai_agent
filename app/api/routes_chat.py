@@ -121,7 +121,10 @@ async def chat_sync(
     approval_store: ApprovalStore = Depends(get_approval_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse | JSONResponse:
-    probe_agent = create_personal_assistant(chat_client)
+    probe_agent = create_personal_assistant(
+        chat_client,
+        knowledge_cutoff=settings.model_knowledge_cutoff,
+    )
     loaded = await _prepare_session(req, user, store, probe_agent)
     kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
     kb_changed = sync_session_kb_fingerprint(
@@ -208,6 +211,7 @@ async def chat_sync(
                     chat_client,
                     instructions_extra=profile_ctx,
                     internal_only=internal_doc,
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
                     middleware=[rolling_mw, grounded_mw],
                 )
                 resp = await fast_agent.run(pre_msgs, session=loaded.session)
@@ -236,6 +240,7 @@ async def chat_sync(
                         executor_middleware=[gate],
                         grounded_middleware=grounded_mw,
                         max_plan_steps=settings.max_plan_steps,
+                        knowledge_cutoff=settings.model_knowledge_cutoff,
                     )
                     reply_text = await run_plan_workflow_sync(workflow, safe_message)
                     if gate.pending_approval is None:
@@ -246,6 +251,7 @@ async def chat_sync(
                         instructions_extra=profile_ctx,
                         tools=tools,
                         middleware=[rolling_mw, gate, grounded_mw],
+                        knowledge_cutoff=settings.model_knowledge_cutoff,
                     )
                     resp = await agent.run(safe_message, session=loaded.session)
                     reply_text = resp.text
@@ -315,7 +321,10 @@ async def chat_stream(
     approval_store: ApprovalStore = Depends(get_approval_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
-    probe_agent = create_personal_assistant(chat_client)
+    probe_agent = create_personal_assistant(
+        chat_client,
+        knowledge_cutoff=settings.model_knowledge_cutoff,
+    )
     loaded = await _prepare_session(req, user, store, probe_agent)
     kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
     kb_changed = sync_session_kb_fingerprint(
@@ -408,6 +417,7 @@ async def chat_stream(
                         chat_client,
                         instructions_extra=profile_ctx,
                         internal_only=internal_doc,
+                        knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
                     )
                     streamed_parts: list[str] = []
@@ -440,6 +450,7 @@ async def chat_stream(
                             executor_middleware=[gate],
                             grounded_middleware=grounded_mw,
                             max_plan_steps=settings.max_plan_steps,
+                            knowledge_cutoff=settings.model_knowledge_cutoff,
                         )
                         async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
                             while gate.sse_events:
@@ -458,6 +469,7 @@ async def chat_stream(
                             instructions_extra=profile_ctx,
                             tools=tools,
                             middleware=[rolling_mw, gate, grounded_mw],
+                            knowledge_cutoff=settings.model_knowledge_cutoff,
                         )
                         async for update in agent.run(safe_message, session=loaded.session, stream=True):
                             while gate.sse_events:

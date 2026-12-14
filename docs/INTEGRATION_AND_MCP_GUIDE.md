@@ -69,7 +69,7 @@ Vì [../app/security/user_store.py](../app/security/user_store.py) chỉ lưu **
 ### 2.1. Cách 1 — Quản lý trực quan trên `Owner Console` (`http://127.0.0.1:8000/ui/`) *(Khuyên dùng)*
 
 1. **Khởi tạo Key `Owner` lần đầu**:
-   - Bật server: `.\.venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000`
+   - Bật server: `.\.venv\Scripts\python -m app.main --reload`
    - Mở trình duyệt vào `http://127.0.0.1:8000/ui/`.
    - Để trống ô nhập để hệ thống tự sinh khóa mạnh (`ag_<chuỗi_ngẫu_nhiên_32+_ký_tự>`) hoặc tự đặt khóa `>= 12` ký tự → bấm **Khởi tạo khóa Owner & Mở Console** → bấm **Sao chép** và cất vào trình quản lý mật khẩu / biến môi trường của ứng dụng.
 2. **Tạo Key riêng cho từng ứng dụng / người dùng (`User`)**:
@@ -93,15 +93,9 @@ Khi bạn đứng trực tiếp trên máy chủ (hoặc quên Key `Owner` khôn
 .\.venv\Scripts\python -m app.security.reset_owner_key --token "owner_custom_secret_2026"
 ```
 
-### 2.3. Cách 3 — Khai báo Key tĩnh qua biến môi trường `.env`
+### 2.3. Nguyên tắc Một Nguồn Cấu Hình Duy Nhất (`Single Source of Truth`)
 
-Phù hợp cho môi trường tự động hóa CI/CD hoặc container nơi hai dịch vụ chia sẻ chung biến môi trường bí mật:
-
-```dotenv
-# Cú pháp: API_TOKENS="<token_1>:<user_id_1>,<token_2>:<user_id_2>"
-API_TOKENS="ag_owner_static_key_998877:owner,ag_bot_static_key_112233:bot_cskh"
-```
-*(Lưu ý: Nếu một `user_id` bị bấm **Khóa** trên **Owner Console**, cả Key trong SQLite lẫn Key tĩnh trong `.env` của `user_id` đó đều bị chặn cho tới khi được mở khóa lại).*
+Toàn bộ danh sách `User` và mã băm `SHA-256` của Key chỉ quản lý duy nhất trong bảng `users` của SQLite thông qua **Owner Console** (`/ui/`) hoặc CLI cục bộ (không lưu khóa dạng rõ trong tệp `.env`). Nếu một `user_id` bị bấm **Khóa** trên **Owner Console**, mọi request dùng Key của `user_id` đó lập tức bị chặn cho tới khi được mở khóa lại.
 
 ---
 

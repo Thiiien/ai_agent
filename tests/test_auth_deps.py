@@ -52,3 +52,41 @@ def test_token_mode_resolves_users_and_enforces_owner_only(tmp_path) -> None:
     owner_admin = client.post("/admin-only", headers={"Authorization": "Bearer tok_owner"})
     assert owner_admin.status_code == 200
     assert owner_admin.json() == {"ok": True, "user_id": "owner"}
+
+
+def test_reverse_proxy_iis_x_forwarded_for_blocks_unauthenticated_loopback_bypass(
+    tmp_path,
+) -> None:
+    """Requests forwarded by IIS ARR / Nginx from remote LAN IPs must never be treated as local loopback."""
+    from app.main import create_app
+
+    settings = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+    )
+    app = create_app(settings=settings)
+    with TestClient(app) as client:
+        # Remote client forwarded through IIS ARR (with port suffix '192.168.1.50:54321') is blocked before Owner setup
+        remote_setup = client.post(
+            "/api/v1/owner/auth/setup",
+            headers={"X-Forwarded-For": "192.168.1.50:54321"},
+            json={"token": "attacker_token_12345"},
+        )
+        assert remote_setup.status_code == 403
+
+        remote_chat = client.get(
+            "/api/v1/sessions",
+            headers={"X-Forwarded-For": "192.168.1.50:54321"},
+        )
+        assert remote_chat.status_code == 401
+
+        # Genuine local loopback (including IIS forwarding 127.0.0.1:50000 or [::1]:50000 on the server itself) succeeds
+        local_setup = client.post(
+            "/api/v1/owner/auth/setup",
+            headers={"X-Forwarded-For": "127.0.0.1:50000, [::1]:50001"},
+            json={"token": "legit_owner_token_2026"},
+        )
+        assert local_setup.status_code == 200
+

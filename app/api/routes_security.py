@@ -121,7 +121,10 @@ async def decide_approval(
         )
 
     session_principal = Principal.from_user_id(target_uid)
-    agent = create_personal_assistant(chat_client)
+    agent = create_personal_assistant(
+        chat_client,
+        knowledge_cutoff=settings.model_knowledge_cutoff,
+    )
     loaded = await session_store.load_or_create(str(item["session_id"]), target_uid, agent)
 
     tool_output = ""

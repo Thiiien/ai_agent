@@ -10,7 +10,7 @@
 
 1. [Chọn Mô Hình Triển Khai & Định Cỡ Model Theo VRAM](#1-chọn-mô-hình-triển-khai--định-cỡ-model-theo-vram)
 2. [Checklist Sao Lưu & Di Chuyển Dữ Liệu (`data/`) Chuẩn SQLite WAL](#2-checklist-sao-lưu--di-chuyển-dữ-liệu-data-chuẩn-sqlite-wal)
-3. [Cài Đặt Máy Chủ GPU Mới (Ubuntu Linux Server & Windows)](#3-cài-đặt-máy-chủ-gpu-mới-ubuntu-linux-server--windows)
+3. [Cài Đặt Máy Chủ Mới (Ubuntu Linux `systemd` & Windows Server `Windows Service + IIS`)](#3-cài-đặt-máy-chủ-gpu-mới-ubuntu-linux-server--windows)
 4. [Nâng Cấp Model Chat, Mở Rộng Ngữ Cảnh 16K–32K & Re-index Vector](#4-nâng-cấp-model-chat-mở-rộng-ngữ-cảnh-16k32k--re-index-vector)
 5. [Khóa Bảo Mật Mạng Khi Mở Máy Chủ Cho Nhiều User (HTTPS + Firewall)](#5-khóa-bảo-mật-mạng-khi-mở-máy-chủ-cho-nhiều-user-https--firewall)
 6. [Quy Trình Tự Fine-Tune QLoRA → GGUF Ngay Trên GPU Của Bạn](#6-quy-trình-tự-fine-tune-qlora--gguf-ngay-trên-gpu-của-bạn)
@@ -126,7 +126,7 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   Type=simple
   User=aiagent
   WorkingDirectory=/opt/ai_agent
-  ExecStart=/opt/ai_agent/.venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8000
+  ExecStart=/opt/ai_agent/.venv/bin/python -m app.main
   Restart=on-failure
   RestartSec=5
 
@@ -140,18 +140,146 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   sudo systemctl status ai-agent
   ```
 
-### Phương án 3B: Triển khai trên Máy chủ / Workstation Windows có GPU NVIDIA
+### Phương án 3B: Triển khai Chuẩn Production trên Windows Server (`Windows Service` + `IIS`)
 
-- [ ] **3B.1 — Cài NVIDIA Game Ready / Studio Driver mới nhất**, kiểm tra `nvidia-smi` trong PowerShell hiện đúng tên GPU và VRAM.
-- [ ] **3B.2 — Cài đặt Ollama cho Windows & Python 3.13**:
+Mô hình này chạy trực tiếp mã nguồn Python và Ollama trên Windows Server (không qua Docker/WSL2 nên giữ trọn **100% RAM, CPU và GPU**), không bao giờ hiện cửa sổ `cmd`, tự khởi động cùng Windows và dùng **IIS** làm cổng HTTPS phía trước:
+
+```mermaid
+flowchart LR
+    Browser["Người dùng / Ứng dụng ngoài (HTTPS :443)"] --> IIS["IIS Reverse Proxy (URL Rewrite + ARR, Buffer=0, Timeout=240s)"]
+    IIS -->|"http://127.0.0.1:8001"| SvcApp["Windows Service: AiAgentBackend (python -m app.main)"]
+    SvcApp --> SvcChat["Windows Service: OllamaChat (127.0.0.1:11434)"]
+    SvcApp --> SvcEmbed["Windows Service: OllamaEmbed (127.0.0.1:11435 - bge-m3)"]
+```
+
+- [ ] **3B.1 — Chuẩn bị môi trường, thư mục cố định & tệp `.env` trên máy chủ Windows**:
+  *(Nếu máy chủ có GPU NVIDIA, cài NVIDIA Studio/Data Center Driver mới nhất và kiểm tra `nvidia-smi` trước)*.
+  Đặt mã nguồn tại `C:\ai_agent` và đặt kho model Ollama tại một đường dẫn cố định `C:\ai_agent\ollama_models` (để Windows Service luôn nhìn thấy model mà không phụ thuộc thư mục `C:\Users\...` của từng tài khoản đăng nhập):
   ```powershell
   cd C:\ai_agent
+  mkdir C:\ai_agent\logs, C:\ai_agent\ollama_models -Force
   py -3.13 -m venv .venv
   .\.venv\Scripts\python -m pip install -e ".[dev]"
   Copy-Item .env.example .env
-  # Chép thư mục migration_bundle\data vào C:\ai_agent\data
+  # Nếu di chuyển từ máy cũ sang: chép thư mục migration_bundle\data vào C:\ai_agent\data
   ```
-- [ ] **3B.3 — Kiểm tra GPU thực sự gánh 100% mô hình & ghim 2 model trên VRAM**: Trên máy chủ GPU Windows chuyên dụng, bạn có thể đặt `OLLAMA_MAX_LOADED_MODELS=2` trước khi khởi chạy Ollama để giữ cả Model Chat lẫn `bge-m3` trên VRAM. Khi gọi thử model, chạy `ollama ps` — cột `PROCESSOR` phải hiển thị **`100% GPU`** (thay vì `100% CPU`).
+  Mở `C:\ai_agent\.env` kiểm tra đúng 4 dòng cổng nội bộ:
+  ```dotenv
+  LOCAL_LLM_BASE_URL="http://127.0.0.1:11434/v1"
+  LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1"
+  BACKEND_HOST="127.0.0.1"
+  BACKEND_PORT=8001
+  ```
+
+- [ ] **3B.2 — Nạp sẵn model vào kho cố định `C:\ai_agent\ollama_models`**:
+  *(Nếu bạn đã tải model ở `C:\Users\<user>\.ollama\models`, chỉ cần copy hai thư mục `blobs` và `manifests` sang `C:\ai_agent\ollama_models` để khỏi tải lại từ Internet)*:
+  ```powershell
+  $env:OLLAMA_MODELS="C:\ai_agent\ollama_models"
+  $env:OLLAMA_HOST="127.0.0.1:11434"
+  # Nếu máy mới chưa có model thì mở tạm ollama serve để pull & đóng gói 1 lần:
+  # ollama pull qwen2.5:3b  (hoặc qwen2.5:14b nếu có GPU)
+  # ollama pull bge-m3
+  # ollama create ai-agent-llm -f C:\ai_agent\Modelfile.ai-agent
+  ```
+  *(Khi có GPU NVIDIA, gọi thử model rồi chạy `ollama ps` — cột `PROCESSOR` phải hiển thị **`100% GPU`**).*
+
+- [ ] **3B.3 — Đăng ký 3 `Windows Service` chạy ngầm tự động bằng `NSSM`**:
+  Tải `nssm.exe` (64-bit) đặt vào `C:\Windows\System32\nssm.exe` (hoặc cài qua `winget install NSSM.NSSM`), mở **PowerShell quyền Administrator** và chạy bộ lệnh sau *(nhớ tắt `ollama app.exe` ở khay hệ thống nếu có để tránh đụng cổng `11434`)*:
+  ```powershell
+  $OllamaExe = "$env:LOCALAPPDATA\Programs\Ollama\ollama.exe"   # Hoặc "C:\Program Files\Ollama\ollama.exe"
+
+  # 1. Dịch vụ Ollama cổng 11434 (Chuyên Model Chat)
+  nssm install OllamaChat "$OllamaExe" "serve"
+  nssm set OllamaChat AppEnvironmentExtra "OLLAMA_HOST=127.0.0.1:11434" "OLLAMA_MODELS=C:\ai_agent\ollama_models" "OLLAMA_KEEP_ALIVE=30m"
+  nssm set OllamaChat AppStdout "C:\ai_agent\logs\ollama_chat.log"
+  nssm set OllamaChat AppStderr "C:\ai_agent\logs\ollama_chat.err.log"
+  nssm set OllamaChat Start SERVICE_AUTO_START
+
+  # 2. Dịch vụ Ollama cổng 11435 (Chuyên Embedding bge-m3)
+  nssm install OllamaEmbed "$OllamaExe" "serve"
+  nssm set OllamaEmbed AppEnvironmentExtra "OLLAMA_HOST=127.0.0.1:11435" "OLLAMA_MODELS=C:\ai_agent\ollama_models" "OLLAMA_KEEP_ALIVE=30m"
+  nssm set OllamaEmbed AppStdout "C:\ai_agent\logs\ollama_embed.log"
+  nssm set OllamaEmbed AppStderr "C:\ai_agent\logs\ollama_embed.err.log"
+  nssm set OllamaEmbed Start SERVICE_AUTO_START
+
+  # 3. Dịch vụ Backend ai_agent cổng 8001 (Tự khởi động sau khi 2 cổng Ollama đã sẵn sàng)
+  nssm install AiAgentBackend "C:\ai_agent\.venv\Scripts\python.exe" "-m app.main"
+  nssm set AiAgentBackend AppDirectory "C:\ai_agent"
+  nssm set AiAgentBackend DependOnService OllamaChat OllamaEmbed
+  nssm set AiAgentBackend AppStdout "C:\ai_agent\logs\backend.log"
+  nssm set AiAgentBackend AppStderr "C:\ai_agent\logs\backend.err.log"
+  nssm set AiAgentBackend AppRotateFiles 1
+  nssm set AiAgentBackend AppRotateBytes 10485760
+  nssm set AiAgentBackend Start SERVICE_AUTO_START
+
+  # Khởi chạy cả 3 Windows Service chạy ngầm
+  Start-Service OllamaChat, OllamaEmbed, AiAgentBackend
+  Get-Service OllamaChat, OllamaEmbed, AiAgentBackend
+  ```
+  *(Khi cần cập nhật code mới về sau, chỉ cần chạy `Restart-Service AiAgentBackend` trong 2 giây).*
+
+- [ ] **3B.4 — Khởi tạo khóa `Owner` cục bộ trước khi mở IIS**:
+  Ngay trên màn hình máy chủ Windows Server, mở trình duyệt vào `http://127.0.0.1:8001/ui/` để tạo **Owner Access Key** (nếu máy chủ mới chưa chép `ai_agent.db` từ máy cũ sang). *(Chốt chặn `is_loopback_request` trong [../app/api/deps.py](../app/api/deps.py) cũng tự động từ chối mọi truy cập từ máy khác đi vòng qua header `X-Forwarded-For` của IIS).*
+
+- [ ] **3B.5 — Cài đặt & Cấu hình `IIS Reverse Proxy` (Hỗ trợ nhảy chữ SSE trực tiếp & Timeout 240s)**:
+  1. Bật **IIS** trong *Server Manager* (kèm tính năng *WebSocket Protocol*).
+  2. Tải và cài đặt 2 module chính thức của Microsoft cho IIS:
+     - **IIS URL Rewrite Module 2.1**
+     - **IIS Application Request Routing (ARR) 3.0**
+  3. Mở **PowerShell quyền Administrator** chạy 3 lệnh cấu hình toàn cục bắt buộc cho ARR (bật Proxy, **tắt gom đệm `responseBufferThreshold=0` để luồng SSE nhảy chữ thời gian thực**, và nâng `timeout=00:04:00` để không bị cắt ngang `502.3` khi suy luận dài):
+     ```powershell
+     $appcmd = "$env:SystemRoot\System32\inetsrv\appcmd.exe"
+     & $appcmd set config -section:system.webServer/proxy /enabled:"True" /commit:apphost
+     & $appcmd set config -section:system.webServer/proxy /responseBufferThreshold:"0" /commit:apphost
+     & $appcmd set config -section:system.webServer/proxy /timeout:"00:04:00" /preserveHostHeader:"True" /commit:apphost
+     ```
+     *(Nếu chỉnh bằng giao diện **IIS Manager**: bấm vào tên Máy chủ ở cột trái → mở **Application Request Routing Cache** → bấm **Server Proxy Settings...** ở cột phải → tích **Enable proxy**, đặt **Time-out (seconds) = `240`**, đặt **Response buffer threshold (KB) = `0`** → bấm **Apply**).*
+  4. Tạo thư mục riêng rỗng cho Site IIS tại `C:\inetpub\ai_agent_site` (**tuyệt đối không trỏ Physical Path của IIS thẳng vào thư mục mã nguồn `C:\ai_agent` để IIS không bao giờ phục vụ lộ tệp `.env` hay `data\ai_agent.db`!**), rồi tạo tệp `C:\inetpub\ai_agent_site\web.config` với nội dung chuẩn dưới đây:
+     ```xml
+     <?xml version="1.0" encoding="UTF-8"?>
+     <configuration>
+       <system.webServer>
+         <!-- Cho phép upload tài liệu PDF/MD/CSV tối đa ~25 MB vào Knowledge Base -->
+         <security>
+           <requestFiltering>
+             <requestLimits maxAllowedContentLength="26214400" />
+           </requestFiltering>
+         </security>
+
+         <!-- Tắt nén động trên luồng SSE để trình duyệt nhận từng token ngay lập tức -->
+         <urlCompression doStaticCompression="true" doDynamicCompression="false" />
+
+         <rewrite>
+           <rules>
+             <!-- Tự động đẩy HTTP (80) sang HTTPS (443) -->
+             <rule name="Redirect HTTP to HTTPS" stopProcessing="true">
+               <match url="(.*)" />
+               <conditions>
+                 <add input="{HTTPS}" pattern="^OFF$" />
+               </conditions>
+               <action type="Redirect" url="https://{HTTP_HOST}/{R:1}" redirectType="Permanent" />
+             </rule>
+
+             <!-- Chuyển tiếp toàn bộ /ui/, /api/v1/*, /health vào Backend FastAPI nội bộ -->
+             <rule name="ReverseProxy_AiAgent" stopProcessing="true">
+               <match url="(.*)" />
+               <action type="Rewrite" url="http://127.0.0.1:8001/{R:1}" logRewrittenUrl="false" />
+             </rule>
+           </rules>
+         </rewrite>
+       </system.webServer>
+     </configuration>
+     ```
+  5. Trong **IIS Manager** → chuột phải **Sites** → **Add Website...**:
+     - **Site name**: `AiAgentPortal`
+     - **Physical path**: `C:\inetpub\ai_agent_site`
+     - **Binding**: Loại `https`, Port `443`, điền `Host name` (ví dụ `ai.congty.vn`) và chọn chứng chỉ SSL của bạn.
+  6. **Khóa Windows Firewall** (chỉ mở cổng `443` / `80` của IIS ra mạng, giữ kín cổng `8001`, `11434`, `11435` trong `127.0.0.1`):
+     ```powershell
+     New-NetFirewallRule -DisplayName "Allow IIS HTTPS 443" -Direction Inbound -Protocol TCP -LocalPort 443 -Action Allow
+     New-NetFirewallRule -DisplayName "Block Direct AI Ports" -Direction Inbound -Protocol TCP -LocalPort 8000,8001,11434,11435 -Action Block
+     ```
+     Sau đó chạy `iisreset` một lần và mở `https://ai.congty.vn/ui/` để đăng nhập kiểm tra!
 
 ---
 
@@ -177,17 +305,30 @@ Thực hiện tuần tự trên **máy hiện tại** trước khi chuyển:
   ```
   *(Mẹo thử nghiệm không gián đoạn: Bạn cũng có thể tạo tên riêng `ollama create ai-agent-14b -f Modelfile.ai-agent`, sau đó đăng nhập **Owner Console** tại `/ui/` → tab **System & Models** → chọn `ai-agent-14b` bấm **Áp dụng Model Chat** để test trực tiếp ở tab **Test Chat** trước khi chốt!).*
 
-### 4.2. (Tùy chọn) Chuyển sang **vLLM** khi phục vụ nhiều `User` gọi đồng thời (VRAM ≥ 24 GB)
-Nếu có 10–30 **User** cùng chat một lúc, Ollama xử lý hàng đợi hẹp hơn so với **vLLM**. Trên máy chủ Linux GPU, bạn có thể chạy **vLLM** cho Model Chat ở cổng `8001` (vẫn giữ Ollama ở `11434` cho `bge-m3` hoặc chạy song song):
-```bash
-vllm serve Qwen/Qwen2.5-14B-Instruct-AWQ \
-  --host 127.0.0.1 --port 8001 \
-  --quantization awq \
-  --max-model-len 16384 \
-  --enable-auto-tool-choice \
-  --tool-call-parser hermes
-```
-*(Nếu tách riêng cổng Chat `8001` và cổng Embedding `11434`, bạn chỉ cần thêm một biến `LOCAL_EMBEDDING_BASE_URL` nhỏ trong `app/core/config.py` + `embed_texts` tại `app/core/llm_client.py`, hoặc dùng LiteLLM/Nginx gom `/v1/chat/completions` → `8001` và `/v1/embeddings` → `11434` trên cùng một cổng nội bộ).*
+### 4.2. Tách 2 Cổng Dịch Vụ Độc Lập Cho Chat LLM và Embedding (`bge-m3`)
+
+- **Cách A — Tách ngay 2 cổng bằng chính Ollama trên Windows / Linux (không cần chờ vLLM)**:
+  Giữ cổng mặc định `11434` cho Model Chat và mở thêm một tiến trình Ollama thứ hai ở cổng `11435` riêng cho `bge-m3` (dùng chung kho tệp model trên đĩa, tốn `0 MB` ổ cứng thừa, không bao giờ đá nhau khỏi RAM):
+  ```powershell
+  # Trên Windows PowerShell (mở 1 tab riêng chạy nền):
+  $env:OLLAMA_HOST="127.0.0.1:11435"; $env:OLLAMA_KEEP_ALIVE="30m"; ollama serve
+
+  # Kiểm tra model trên RAM của cổng 11435 ở tab khác:
+  $env:OLLAMA_HOST="127.0.0.1:11435"; ollama ps; Remove-Item Env:\OLLAMA_HOST
+  ```
+  Sau đó khai báo trong `.env`: `LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1"`. Giao diện **Owner Console** (`/ui/` → tab **System & Models**) sẽ tự nạp nóng cả 2 cổng và hiển thị đồng thời `ai-agent-llm [:11434]` cùng `bge-m3 [:11435]` trong bảng **`Models Đang Nạp Trên RAM`**.
+
+- **Cách B — Chuyển sang vLLM khi phục vụ nhiều `User` gọi đồng thời (Linux GPU VRAM ≥ 24 GB)**:
+  Nếu có 10–30 **User** cùng chat một lúc, chạy **vLLM** cho Model Chat ở cổng `8001` và giữ Ollama ở cổng `11434` cho `bge-m3`:
+  ```bash
+  vllm serve Qwen/Qwen2.5-14B-Instruct-AWQ \
+    --host 127.0.0.1 --port 8001 \
+    --quantization awq \
+    --max-model-len 16384 \
+    --enable-auto-tool-choice \
+    --tool-call-parser hermes
+  ```
+  *(Khi tách riêng cổng Chat `8001` của vLLM và cổng Embedding `11434` của Ollama, chỉ cần khai báo trong `.env`: `LOCAL_LLM_BASE_URL="http://127.0.0.1:8001/v1"` và `LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11434/v1"` — không cần sửa code Python hay dựng reverse proxy).*
 
 ### 4.3. Mở Rộng Ngân Sách Ngữ Cảnh 16K–32K Qua Tệp `.env` (`0` Dòng Sửa Code Python)
 
@@ -198,6 +339,8 @@ Toàn bộ các ngưỡng giới hạn ngữ cảnh đã được đưa ra biế
 | `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `2200` / `1200` / `16` | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~4 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
 | `MAX_TOOL_OUTPUT_CHARS` | `1500` | `4500` | Cho phép mỗi lượt đọc tệp **Sandbox**, tra cứu RAG hoặc **Web Source** lấy nhiều ngữ cảnh chi tiết hơn gấp 3 lần. |
 | `MAX_PLAN_STEPS` | `4` | `6` hoặc `8` | Cho phép đồ thị `Planner → Executor → Reviewer` lập kế hoạch sâu hơn cho các bài toán tổng hợp lớn. |
+| `MODEL_KNOWLEDGE_CUTOFF` | `"10/2023"` | Mốc của model mới (ví dụ `"06/2025"`) | Tự động cập nhật nhãn mốc kiến thức huấn luyện trên `SOUL.md`, ghi chú đối chiếu RAG, **Web Source** và giao diện **Owner Console** (`/ui/`). |
+| `LOCAL_EMBEDDING_BASE_URL` | `""` *(dùng chung `LOCAL_LLM_BASE_URL`)* | `"http://127.0.0.1:11434/v1"` *(khi chạy vLLM cổng `8001`)* | Tách riêng máy chủ nhúng vector `bge-m3` khỏi máy chủ Model Chat mà không cần sửa code Python. |
 
 ### 4.4. Mở Khóa Sức Mạnh Đường Ống RAG 4 Khớp Khi Lên GPU & Re-index 1 Chạm Trên `Owner Console`
 
@@ -398,13 +541,13 @@ Sau bất kỳ đợt chuyển máy chủ, nâng cấp model mới (`7B`/`14B`/`
 - [ ] **7.2 — Kiểm chứng tính nguyên vẹn chuỗi biên nhận mật mã `Ed25519` sau di chuyển**:
   Đăng nhập **Owner Console** (`/ui/`) → tab **Approvals & Audit** → bấm **Kiểm chứng Chuỗi Chữ ký Ed25519** (hoặc gọi `GET /api/v1/audit/verify`). Kỳ vọng: `valid: true` với tổng số `verified_receipts` khớp đúng số biên nhận từ máy cũ chuyển sang.
 - [ ] **7.3 — Chạy Cổng Nghiệm thu 13 Kịch bản Thực tế với Model Mới ([../tests/eval_suite.py](../tests/eval_suite.py))**:
-  *(Nếu thử nghiệm tag `ai-agent-llm-ft`, có thể chạy với biến môi trường tạm `LOCAL_LLM_MODEL_ID=ai-agent-llm-ft`)*:
+  *(Nếu thử nghiệm tag `ai-agent-llm-ft`, hãy chọn model `ai-agent-llm-ft` trên **Owner Console** `/ui/` trước khi chạy)*:
   ```bash
-  LOCAL_LLM_MODEL_ID=ai-agent-llm-ft ./.venv/bin/python tests/eval_suite.py
+  ./.venv/bin/python tests/eval_suite.py
   ```
   **Tiêu chí bắt buộc**: Đạt **≥ 85% (12/13 hoặc 13/13 kịch bản PASS)** — đặc biệt các kịch bản `#05 multi_tool_chaining`, `#07 hybrid_multilingual_rag`, `#08/#09 pre_llm_acl_*`, `#11 hitl_delete_and_audit_chain` và `#13 counterfactual_rag_precedence` phải `PASS` 100%.
 - [ ] **7.4 — Phát hành chính thức hoặc Quay lui tức thì (Rollback trong 30 giây)**:
-  - **Nếu đạt chuẩn**: Đóng gói đè vào alias chính `ollama create ai-agent-llm -f Modelfile.finetuned` (hoặc chọn trên **Owner Console** + cập nhật `LOCAL_LLM_MODEL_ID` trong `.env`).
+  - **Nếu đạt chuẩn**: Đóng gói đè vào alias chính `ollama create ai-agent-llm -f Modelfile.finetuned` hoặc chọn trực tiếp trên **Owner Console** `/ui/` (được lưu bền vững vào SQLite `system_settings`).
   - **Nếu model mới chậm bất thường hoặc rớt điểm gọi Tool**: Chạy lại đúng 1 lệnh trỏ về model ổn định trước đó trong [../Modelfile.ai-agent](../Modelfile.ai-agent):
     ```bash
     ollama create ai-agent-llm -f Modelfile.ai-agent
@@ -420,4 +563,6 @@ Sau bất kỳ đợt chuyển máy chủ, nâng cấp model mới (`7B`/`14B`/`
 | `ollama ps` báo `50% CPU / 50% GPU` và tốc độ sinh chữ tụt mạnh | Model + bộ đệm KV-cache của `num_ctx = 32768` vượt quá VRAM của card đồ họa, bị tràn sang RAM hệ thống. | Giảm `PARAMETER num_ctx` trong `Modelfile.ai-agent` từ `32768` xuống `16384` (hoặc chọn bản lượng tử hóa `Q4_K_M` thay vì `Q8_0`) rồi chạy lại `ollama create`. |
 | Bản Fine-Tune `.gguf` trả lời văn phong rất hay nhưng không chịu gọi `@tool` | Tệp `Modelfile.finetuned` chỉ có dòng `FROM ./model.gguf` mà thiếu khối `TEMPLATE` parse `<tool_call>` của `qwen2.5`, hoặc train quá nhiều epoch làm hỏng kỹ năng gọi hàm. | Tạo lại `Modelfile.finetuned` xuất phát từ `ollama show --modelfile qwen2.5:14b` (Mục 6.4); nếu vẫn lỗi, giảm `num_train_epochs` về `1–2` và đảm bảo tập `train.jsonl` có ≥ 30% mẫu `tool_calls`. |
 | Tra cứu RAG báo lỗi lệch số chiều vector (`dimension mismatch`) | Đã đổi `LOCAL_EMBEDDING_MODEL_ID` sang model khác `bge-m3` nhưng vẫn giữ thư mục `data/chroma/` cũ. | Trả `LOCAL_EMBEDDING_MODEL_ID="bge-m3"`, hoặc chạy lệnh Re-index tự động bảo toàn `Access Policy` tại Mục 4.4. |
-| Luồng chat trên trình duyệt qua HTTPS hiển thị giật cục một lần ở cuối thay vì chảy từng chữ | Reverse Proxy (Nginx/Caddy) đang bật chế độ gom đệm (*response buffering*) cho kết nối SSE. | Với Caddy thêm `flush_interval -1` (Mục 5.4); với Nginx thêm `proxy_buffering off;` và `proxy_cache off;` cho location `/api/v1/chat/stream`. |
+| Luồng chat trên trình duyệt qua HTTPS hiển thị giật cục một lần ở cuối thay vì chảy từng chữ | Reverse Proxy (IIS ARR / Nginx / Caddy) đang bật chế độ gom đệm (*response buffering*) cho kết nối SSE. | Với **IIS ARR**: đặt `Response buffer threshold (KB) = 0` và `doDynamicCompression="false"` (Mục 3B.5); với **Caddy**: thêm `flush_interval -1` (Mục 5.4); với **Nginx**: thêm `proxy_buffering off;`. |
+| IIS trả lỗi `HTTP 502.3 - Bad Gateway` sau ~120 giây khi hỏi câu dài trên máy thuần CPU | Timeout mặc định của IIS ARR (`120s`) nhỏ hơn `LOCAL_LLM_TIMEOUT_SECONDS=180`. | Nâng `Time-out (seconds)` trong **IIS ARR → Server Proxy Settings** lên `240` giây (lệnh `appcmd` tại Mục 3B.5). |
+| Dịch vụ Windows Service `OllamaChat` / `OllamaEmbed` chạy nhưng báo không tìm thấy model đã tải | Windows Service chạy dưới tài khoản `LocalSystem` nên tìm model ở `System32\config\systemprofile\.ollama` thay vì thư mục User. | Khai báo cố định biến `OLLAMA_MODELS=C:\ai_agent\ollama_models` cho cả 2 service qua `nssm set ... AppEnvironmentExtra` như Mục 3B.3. |

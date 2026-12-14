@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+import json
 import time
 from collections import OrderedDict
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
+
+from urllib.parse import urlparse
 
 import httpx
 from agent_framework.openai import OpenAIChatCompletionClient
+from openai import AsyncOpenAI
 
 from app.core.config import Settings
+from app.memory.db import connect_db, init_db, run_db
 
+ACTIVE_CHAT_MODEL_SETTING_KEY = "active_chat_model"
 EMBED_CACHE_MAX = 256
 OLLAMA_KEEP_ALIVE = "30m"
 _EMBED_LRU_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
 _SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
 
 
-def _get_shared_http_client(timeout_seconds: float) -> httpx.AsyncClient:
+def _get_shared_http_client(timeout_seconds: float = 180.0) -> httpx.AsyncClient:
     global _SHARED_HTTP_CLIENT  # noqa: PLW0603
     if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
         _SHARED_HTTP_CLIENT = httpx.AsyncClient(
@@ -23,6 +31,54 @@ def _get_shared_http_client(timeout_seconds: float) -> httpx.AsyncClient:
             limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
         )
     return _SHARED_HTTP_CLIENT
+
+
+def get_persisted_chat_model_sync(db_path: Path) -> str | None:
+    if not db_path.is_file():
+        return None
+    with connect_db(db_path) as conn:
+        table_exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'"
+        ).fetchone()
+        if table_exists is None:
+            return None
+        row = conn.execute(
+            "SELECT value_json FROM system_settings WHERE key = ?",
+            (ACTIVE_CHAT_MODEL_SETTING_KEY,),
+        ).fetchone()
+        if row is None:
+            return None
+        data = json.loads(str(row["value_json"]) or "{}")
+        model_id = str(data.get("model_id", "")).strip()
+        return model_id or None
+
+
+async def save_persisted_chat_model(db_path: Path, model_id: str) -> str:
+    clean = model_id.strip()
+    if not clean:
+        raise ValueError("model_id cannot be empty")
+    now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def _write() -> None:
+        init_db(db_path)
+        with connect_db(db_path) as conn:
+            conn.execute(
+                """
+                INSERT INTO system_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    ACTIVE_CHAT_MODEL_SETTING_KEY,
+                    json.dumps({"model_id": clean}, ensure_ascii=False),
+                    now_iso,
+                ),
+            )
+
+    await run_db(_write)
+    return clean
 
 
 async def close_shared_http_client() -> None:
@@ -33,12 +89,18 @@ async def close_shared_http_client() -> None:
 
 
 def build_local_chat_client(settings: Settings) -> OpenAIChatCompletionClient:
-    """Create a MAF Chat Completions client pointing to the local /v1 server."""
-    return OpenAIChatCompletionClient(
+    """Create a MAF Chat Completions client pointing to the local /v1 server with configured timeout."""
+    oa_client = AsyncOpenAI(
         base_url=settings.local_llm_base_url,
         api_key=settings.local_llm_api_key,
-        model=settings.local_llm_model_id,
+        timeout=settings.local_llm_timeout_seconds,
     )
+    client = OpenAIChatCompletionClient(
+        model=settings.local_llm_model_id,
+        async_client=oa_client,
+    )
+    client._owns_client = True
+    return client
 
 
 def _is_model_listed(target: str, available: list[str]) -> bool:
@@ -74,14 +136,29 @@ async def check_local_llm_health(
 
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
     models = [str(m.get("id")) for m in payload.get("data", []) if m.get("id")]
+    embed_models = models
+    emb_base = settings.effective_embedding_base_url
+    if emb_base != settings.local_llm_base_url.rstrip("/"):
+        try:
+            emb_headers = {"Authorization": f"Bearer {settings.effective_embedding_api_key}"}
+            async with httpx.AsyncClient(timeout=5.0, transport=transport) as client:
+                emb_resp = await client.get(f"{emb_base}/models", headers=emb_headers)
+                emb_resp.raise_for_status()
+                embed_models = [
+                    str(m.get("id")) for m in emb_resp.json().get("data", []) if m.get("id")
+                ]
+        except (httpx.HTTPError, ValueError):
+            embed_models = []
+
     return {
         "reachable": True,
         "latency_ms": latency_ms,
         "configured_model": settings.local_llm_model_id,
         "embedding_model": settings.local_embedding_model_id,
+        "embedding_base_url": emb_base,
         "available_models": models,
         "chat_model_ready": _is_model_listed(settings.local_llm_model_id, models),
-        "embedding_model_ready": _is_model_listed(settings.local_embedding_model_id, models),
+        "embedding_model_ready": _is_model_listed(settings.local_embedding_model_id, embed_models),
         "error": None,
     }
 
@@ -95,7 +172,7 @@ async def embed_texts(
         return []
 
     use_cache = transport is None
-    base_key = settings.local_llm_base_url.rstrip("/")
+    base_key = settings.effective_embedding_base_url
     model_id = settings.local_embedding_model_id
     results: list[list[float] | None] = [None] * len(texts)
     missing_indices: list[int] = []
@@ -117,7 +194,7 @@ async def embed_texts(
 
     if missing_texts:
         url = f"{base_key}/embeddings"
-        headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
+        headers = {"Authorization": f"Bearer {settings.effective_embedding_api_key}"}
         body = {
             "model": model_id,
             "input": missing_texts,
@@ -132,7 +209,12 @@ async def embed_texts(
                 payload = resp.json()
         else:
             client = _get_shared_http_client(settings.local_llm_timeout_seconds)
-            resp = await client.post(url, headers=headers, json=body)
+            resp = await client.post(
+                url,
+                headers=headers,
+                json=body,
+                timeout=settings.local_llm_timeout_seconds,
+            )
             resp.raise_for_status()
             payload = resp.json()
 
@@ -153,9 +235,24 @@ async def embed_texts(
     return [v for v in results if v is not None]
 
 
-def _ollama_root_url(settings: Settings) -> str:
-    base = settings.local_llm_base_url.rstrip("/")
+def _strip_v1_root(raw_url: str) -> str:
+    base = raw_url.rstrip("/")
     return base[:-3] if base.endswith("/v1") else base
+
+
+def _ollama_root_url(settings: Settings) -> str:
+    return _strip_v1_root(settings.local_llm_base_url)
+
+
+def _ollama_embedding_root_url(settings: Settings) -> str:
+    return _strip_v1_root(settings.effective_embedding_base_url)
+
+
+def _port_badge(root_url: str) -> str:
+    parsed = urlparse(root_url)
+    if parsed.port:
+        return f" [:{parsed.port}]"
+    return f" [{parsed.hostname}]" if parsed.hostname else ""
 
 
 async def inspect_ollama_runtime(
@@ -164,6 +261,10 @@ async def inspect_ollama_runtime(
 ) -> dict[str, Any]:
     health = await check_local_llm_health(settings, transport=transport)
     root = _ollama_root_url(settings)
+    emb_root = _ollama_embedding_root_url(settings)
+    is_split_ports = emb_root != root
+    chat_badge = _port_badge(root) if is_split_ports else ""
+    emb_badge = _port_badge(emb_root) if is_split_ports else ""
     installed: list[dict[str, Any]] = []
     running: list[dict[str, Any]] = []
     active_details: dict[str, Any] = {}
@@ -194,7 +295,7 @@ async def inspect_ollama_runtime(
                     for m in ps_resp.json().get("models", []):
                         running.append(
                             {
-                                "name": str(m.get("name", "")),
+                                "name": f"{m.get('name', '')}{chat_badge}",
                                 "size_bytes": int(m.get("size") or 0),
                                 "size_vram_bytes": int(m.get("size_vram") or 0),
                                 "expires_at": str(m.get("expires_at", "")),
@@ -202,6 +303,22 @@ async def inspect_ollama_runtime(
                         )
             except (httpx.HTTPError, ValueError):
                 pass
+
+            if is_split_ports:
+                try:
+                    emb_ps_resp = await client.get(f"{emb_root}/api/ps")
+                    if emb_ps_resp.status_code == 200:
+                        for m in emb_ps_resp.json().get("models", []):
+                            running.append(
+                                {
+                                    "name": f"{m.get('name', '')}{emb_badge}",
+                                    "size_bytes": int(m.get("size") or 0),
+                                    "size_vram_bytes": int(m.get("size_vram") or 0),
+                                    "expires_at": str(m.get("expires_at", "")),
+                                }
+                            )
+                except (httpx.HTTPError, ValueError):
+                    pass
 
             try:
                 show_resp = await client.post(
@@ -245,19 +362,30 @@ async def warmup_ollama_models(
     settings: Settings,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
-    """Best-effort Ollama keep_alive pre-load for the active chat model without evicting single-slot RAM."""
+    """Best-effort Ollama keep_alive pre-load (warms both ports when split; only chat model on single port)."""
     root = _ollama_root_url(settings)
+    emb_root = _ollama_embedding_root_url(settings)
     payload = {
         "model": settings.local_llm_model_id,
         "prompt": "",
+        "keep_alive": OLLAMA_KEEP_ALIVE,
+    }
+    emb_payload = {
+        "model": settings.local_embedding_model_id,
+        "input": "warmup",
         "keep_alive": OLLAMA_KEEP_ALIVE,
     }
     try:
         if transport is not None:
             async with httpx.AsyncClient(timeout=10.0, transport=transport) as temp_client:
                 await temp_client.post(f"{root}/api/generate", json=payload)
+                if emb_root != root:
+                    await temp_client.post(f"{emb_root}/api/embed", json=emb_payload)
         else:
-            client = _get_shared_http_client(30.0)
-            await client.post(f"{root}/api/generate", json=payload)
+            client = _get_shared_http_client(settings.local_llm_timeout_seconds)
+            warmup_timeout = min(30.0, settings.local_llm_timeout_seconds)
+            await client.post(f"{root}/api/generate", json=payload, timeout=warmup_timeout)
+            if emb_root != root:
+                await client.post(f"{emb_root}/api/embed", json=emb_payload, timeout=warmup_timeout)
     except Exception:  # noqa: BLE001
         pass

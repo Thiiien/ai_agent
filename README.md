@@ -7,7 +7,7 @@ Backend API trợ lý AI cá nhân chạy cục bộ đi kèm **Owner Console** 
 - **Đường ống RAG 4 khớp cắm-rút (`Parent-Child` + `Pluggable Reranker`) & Tự học có kiểm soát (`Learned Knowledge` + `Web Source`)**: Cắt tài liệu `Parent-Child` tự bảo toàn tiêu đề phân cấp và tiêu đề cột bảng biểu (`.md`/`.csv`), kết hợp ChromaDB Vector + SQLite FTS5 (`RRF`) với cổng `Reranker` cắm-rút (CPU `heuristic` `< 2 ms` → GPU `cross_encoder` `/v1/rerank` theo [ADR 0005](docs/adr/0005-modular-four-slot-rag-pipeline.md)), tự làm mới giữa phiên (`kb_fingerprint`), hỗ trợ tra cứu Web trực tuyến chống SSRF có khóa luồng **Taint Lock** và thu nạp **Learned Knowledge** theo [ADR 0004](docs/adr/0004-taint-locked-web-and-curated-learning.md).
 - **Quản trị tin cậy & Owner Console (`/ui`)**: Đồ thị `Planner → Executor (≤ 4 bước) → Reviewer`, cổng phê duyệt HITL 3 mức tự giải phóng phiên, sổ cái biên nhận mật mã `RFC 8785 JCS + Ed25519` (`audit_receipts.jsonl`), và giao diện điều hành **Owner Console** cho phép **Owner** đăng nhập, quản lý `User` động, kiểm soát Model/Session/Knowledge/Database và chat kiểm thử dưới tư cách bất kỳ `User` nào (xem [ADR 0003](docs/adr/0003-owner-console-dynamic-auth-and-impersonation.md)).
 
-Tài liệu thiết kế, vận hành & lộ trình mở rộng về sau: [Hồ sơ Kiến trúc & Lộ trình Nâng cấp (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Tích hợp API & MCP (`docs/INTEGRATION_AND_MCP_GUIDE.md`)](docs/INTEGRATION_AND_MCP_GUIDE.md) · [Cẩm nang Nâng cấp GPU & Fine-Tune (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
+Tài liệu thiết kế, vận hành & lộ trình mở rộng về sau: [Hồ sơ Kiến trúc & Lộ trình Nâng cấp (`docs/TECHNICAL_ARCHITECTURE.md`)](docs/TECHNICAL_ARCHITECTURE.md) · [Cẩm nang Tích hợp API & MCP (`docs/INTEGRATION_AND_MCP_GUIDE.md`)](docs/INTEGRATION_AND_MCP_GUIDE.md) · [Cẩm nang Triển khai Máy chủ (Linux / Windows Service + IIS) & Nâng cấp GPU (`docs/GPU_UPGRADE_AND_MODEL_GUIDE.md`)](docs/GPU_UPGRADE_AND_MODEL_GUIDE.md) · [GLOSSARY.md](GLOSSARY.md) · [docs/adr/](docs/adr/) · [AI_AGENT_PLAN.md](AI_AGENT_PLAN.md) · [TASKS.md](TASKS.md).
 
 ---
 
@@ -26,10 +26,10 @@ ollama create ai-agent-llm -f Modelfile.ai-agent
 # 3. Tạo file cấu hình .env từ mẫu
 Copy-Item .env.example .env
 
-# 4. Bật Backend API & Owner Console
-#    - Owner Console: http://127.0.0.1:8000/ui/
+# 4. Bật Backend API & Owner Console (tự đọc BACKEND_HOST / BACKEND_PORT và tự theo dõi .env)
+#    - Owner Console: http://127.0.0.1:8000/ui/ (hoặc cổng bạn đặt ở BACKEND_PORT)
 #    - Swagger API:   http://127.0.0.1:8000/docs
-.\.venv\Scripts\uvicorn app.main:app --host 127.0.0.1 --port 8000 --reload
+.\.venv\Scripts\python -m app.main --reload
 ```
 
 ---
@@ -37,13 +37,12 @@ Copy-Item .env.example .env
 ## 2. Đăng nhập `Owner Console`, Quản lý Đa người dùng & Hàng rào Nạp Tri thức
 
 - **Thiết lập & đăng nhập `Owner Console` (`http://127.0.0.1:8000/ui/`)**:
-  - Lần đầu mở `/ui/` trên máy cục bộ khi chưa đặt `API_TOKENS`, giao diện sẽ cho phép bạn khởi tạo **Owner Access Key** (băm SHA-256 lưu trong SQLite). Ngay sau khi có khóa, toàn bộ `/api/v1/*` chuyển sang bắt buộc xác thực `Authorization: Bearer <token>`.
-  - Trên **Owner Console**, bạn có thể tạo/khóa `User` mới, xoay token, đổi nóng Model Chat, chỉnh sửa `Access Policy` của tài liệu, duyệt bảng SQLite chỉ-đọc và dùng cửa sổ **Test Chat** để giả lập bất kỳ `User` nào (`X-Act-As-User`) kèm dấu vết kiểm toán `"impersonated_by": "owner"`.
+  - Lần đầu mở `/ui/` trên máy cục bộ, giao diện sẽ cho phép bạn khởi tạo **Owner Access Key** (băm `SHA-256` lưu trong bảng `users` của SQLite). Ngay sau khi có khóa, toàn bộ `/api/v1/*` chuyển sang bắt buộc xác thực `Authorization: Bearer <token>`. Hệ thống không bao giờ nhận `user_id` từ JSON body.
+  - **Phân tách rõ cấu hình**: Các thiết lập vận hành động (**Users & Access Keys**, **Model Chat đang dùng**, **Bật/Tắt Web Source & Tên miền cho phép**) được quản lý 100% trên **Owner Console** (`/ui/` → lưu bền vững vào SQLite `system_settings` / `users`), trong khi tệp `.env` chỉ chứa **26 biến hạ tầng & giới hạn phần cứng khởi động** (`BACKEND_HOST`, `BACKEND_PORT`, `DATA_DIR`, `LOCAL_LLM_BASE_URL`, `RAG_*`, `MAX_*`...).
   - Nếu quên khóa `Owner`, chạy lệnh khôi phục cục bộ trên máy chủ:
     ```powershell
     .\.venv\Scripts\python -m app.security.reset_owner_key
     ```
-- **Chế độ cấu hình tĩnh qua `.env` (tùy chọn)**: Đặt `API_TOKENS="secret_owner:owner,secret_alice:alice"` (vẫn hoạt động song song với bảng `users` trong SQLite). Hệ thống không bao giờ nhận `user_id` từ JSON body.
 - **Thư mục được phép nạp RAG**: Khai báo trong `ALLOWED_INGEST_DIRS="./data/knowledge_uploads"` (chỉ `Owner` mới được gọi `/api/v1/knowledge/ingest` và `/api/v1/knowledge/upload`).
 
 ---

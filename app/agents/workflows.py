@@ -15,7 +15,7 @@ from agent_framework import (
 from pydantic import BaseModel, Field, field_validator
 
 from app.agents.assistant import create_personal_assistant, load_prompt_file
-from app.rag.retriever import GroundedKnowledgeMiddleware
+from app.rag.retriever import DEFAULT_KNOWLEDGE_CUTOFF, GroundedKnowledgeMiddleware
 
 MAX_PLAN_STEPS = 4
 HARD_MAX_PLAN_STEPS = 12
@@ -140,14 +140,24 @@ def build_plan_execute_review_workflow(
     executor_middleware: list[Any] | None = None,
     grounded_middleware: GroundedKnowledgeMiddleware | None = None,
     max_plan_steps: int = MAX_PLAN_STEPS,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> tuple[Any, PlanCapMiddleware]:
-    planner_prompt = load_prompt_file("PLANNER.md")
-    reviewer_prompt = load_prompt_file("REVIEWER.md")
+    safe_steps = max(1, min(max_plan_steps, HARD_MAX_PLAN_STEPS))
+    planner_prompt = load_prompt_file(
+        "PLANNER.md",
+        knowledge_cutoff=knowledge_cutoff,
+        max_plan_steps=safe_steps,
+    )
+    reviewer_prompt = load_prompt_file(
+        "REVIEWER.md",
+        knowledge_cutoff=knowledge_cutoff,
+        max_plan_steps=safe_steps,
+    )
     if instructions_extra.strip():
         planner_prompt = f"{planner_prompt}\n\n{instructions_extra.strip()}"
         reviewer_prompt = f"{reviewer_prompt}\n\n{instructions_extra.strip()}"
 
-    plan_cap_mw = PlanCapMiddleware(max_steps=max_plan_steps)
+    plan_cap_mw = PlanCapMiddleware(max_steps=safe_steps)
     resolved_grounded_mw = grounded_middleware or GroundedKnowledgeMiddleware(chat_client)
     combined_exec_mw = [plan_cap_mw, *(executor_middleware or []), resolved_grounded_mw]
 
@@ -160,11 +170,12 @@ def build_plan_execute_review_workflow(
             chat_client,
             instructions_extra=(
                 f"{instructions_extra}\n\n"
-                "Hãy thực thi đầy đủ từng bước trong kế hoạch được giao (tối đa 4 bước) "
+                f"Hãy thực thi đầy đủ từng bước trong kế hoạch được giao (tối đa {safe_steps} bước) "
                 "và báo cáo chi tiết dữ kiện cùng nguồn trích dẫn cho bước kiểm định."
             ).strip(),
             tools=tools or [],
             middleware=combined_exec_mw,
+            knowledge_cutoff=knowledge_cutoff,
         ),
         id="executor",
     )

@@ -9,6 +9,7 @@ import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -39,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 MAX_COSINE_DISTANCE = 0.48
 RRF_K = 60
+DEFAULT_KNOWLEDGE_CUTOFF = "10/2023"
 
 
 def format_knowledge_tool_result(
@@ -46,13 +48,14 @@ def format_knowledge_tool_result(
     *,
     internal_only: bool = False,
     max_output_chars: int = MAX_TOOL_OUTPUT_CHARS,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
     cite_tags = ", ".join(dict.fromkeys(f"[{h.citation_id}]" for h in hits))
     if internal_only:
         footer = (
             f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language. "
             f"Answer naturally in ONE short paragraph from <user_document> and cite {cite_tags}. "
-            "Do NOT add any 10/2023 pre-trained note."
+            "Do NOT add any pre-trained training data comparison note."
         )
     else:
         footer = (
@@ -60,7 +63,7 @@ def format_knowledge_tool_result(
             "1. SINGLE LANGUAGE: Reply 100% in the language of the user's latest message.\n"
             f"2. PART 1 (DOCUMENT FIRST): State <user_document>'s EXACT value/rule first and cite {cite_tags}.\n"
             "3. PART 2 (ONLY IF CONFLICTING WITH UNIVERSAL WORLD CONSTANTS/RATES): On a new paragraph "
-            "in the SAME language, state pre-trained data up to 10/2023; omit Part 2 for internal/private records."
+            f"in the SAME language, state pre-trained data up to {knowledge_cutoff}; omit Part 2 for internal/private records."
         )
     docs_xml = "\n\n".join(
         f'<user_document citation="[{h.citation_id}]">\n{h.content}\n</user_document>'
@@ -167,20 +170,35 @@ _WEB_SOURCE_BLOCK_RE = re.compile(
 _WEB_URL_LINE_RE = re.compile(r"^URL:\s*(https://\S+)", flags=re.MULTILINE)
 _INTERNAL_ONLY_QUERY_RE = re.compile(
     r"(?:"
-    r"\b(?:database|csdl|cơ sở dữ liệu|bảng lương|bang_luong|salary|payroll|employee|nhân viên|nội bộ|sandbox|kho tri thức|knowledge base)\b"
+    r"\b(?:database|csdl|cơ sở dữ liệu|bảng lương|salary|payroll|employee|employees|nhân viên|nhân sự|nội bộ|sandbox|kho tri thức|knowledge base)\b"
     r"|\b(?:private|pravite)\s+data\b"
-    r"|\b(?:tài liệu|ghi chú|file|tệp|hồ sơ)\s+(?:của tôi|nội bộ|công ty|nhóm|phòng ban|riêng)\b"
+    r"|\b(?:tài liệu|ghi chú|file|tệp|hồ sơ|danh sách)\s+(?:của tôi|nội bộ|công ty|nhóm|phòng ban|riêng)\b"
     r"|\b(?:my|our|internal|private|pravite|company)\s+(?:database|documents?|notes?|files?|records?|salary|payroll|data)\b"
-    r"|\b(?:PRJ_[A-Z0-9_]+|ERR_[A-Z0-9_]+|EVAL_[A-Z0-9_]+)\b"
+    r"|\b[A-Z]{2,}_[A-Z0-9_]*\d[A-Z0-9_]*\b"
     r")",
     flags=re.IGNORECASE,
 )
-_INTERNAL_DOC_MARKER_RE = re.compile(
+_UPPER_TECH_CODE_RE = re.compile(r"\b[A-Z]{2,}_[A-Z0-9_]*\d[A-Z0-9_]*\b")
+_ROSTER_KV_LINE_RE = re.compile(r"(?m)^[^#|\n=]{2,64}:\s*\S+")
+_UNIVERSAL_FACT_SIGNAL_RE = re.compile(
     r"(?:"
-    r"\b(?:bang_luong|danh sách lương|bảng lương|nhân viên|salary|payroll|employee|"
-    r"sổ tay vận hành|runbook|ops-vn|team-alpha|nhóm alpha|eval-note|learned/|"
-    r"PRJ_[A-Z0-9_]+|ERR_[A-Z0-9_]+|EVAL_[A-Z0-9_]+)\b"
+    r"\b(?:usd|vnd|vnđ|eur|gbp|jpy|cny|krw|btc|eth|exchange\s+rate|currency|tỷ\s+giá|ngoại\s+tệ)\b"
+    r"|\b(?:hour|hours|minute|minutes|second|seconds|kilometer|kilometers|meter|meters|kilogram|celsius|fahrenheit|"
+    r"giờ|phút|giây|kilômét|mét|độ\s+c|đơn\s+vị\s+đo)\b"
+    r"|\b(?:capital\s+of|boiling\s+point|freezing\s+point|speed\s+of\s+light|planet|continent|"
+    r"thủ\s+đô\s+của|nhiệt\s+độ\s+sôi|vận\s+tốc\s+ánh\s+sáng|hành\s+tinh|châu\s+lục)\b"
     r")",
+    flags=re.IGNORECASE,
+)
+_INTERNAL_ORG_CONCEPT_RE = re.compile(
+    r"\b(?:salary|payroll|employee|employees|staff|department|project|runbook|procedure|onboarding|"
+    r"customer|customers|client|clients|contract|invoice|budget|bonus|quota|secret|confidential|internal|private|"
+    r"lương|bảng\s+lương|thưởng|phụ\s+cấp|nhân\s+viên|nhân\s+sự|phòng\s+ban|dự\s+án|sổ\s+tay|vận\s+hành|quy\s+trình|"
+    r"quy\s+chế|quy\s+định|khách\s+hàng|hợp\s+đồng|hóa\s+đơn|ngân\s+sách|bí\s+mật|nội\s+bộ|danh\s+sách)\b",
+    flags=re.IGNORECASE,
+)
+_PRETRAINED_MARKER_RE = re.compile(
+    r"(?:pre-trained|pretrained|dữ liệu huấn luyện|kiến thức phổ thông|\b(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}\b)",
     flags=re.IGNORECASE,
 )
 _EXTERNAL_REALTIME_QUERY_RE = re.compile(
@@ -248,8 +266,7 @@ _NON_SINGLE_PASS_RE = re.compile(
     r"|\b(?:tôi tên|my name|ghi nhớ|nhớ sở thích|sở thích|ký ức|bộ nhớ|quên|remember|recall|memory|"
     r"task|công việc|todo|thứ mấy|ngày giờ|mấy giờ|sandbox|liệt kê|list file|đọc tệp|đọc file|"
     r"ghi tệp|ghi chú|tạo file|xóa|delete|remove|lưu kiến thức|học kiến thức|learn_knowledge|"
-    r"connect to database|connection string|drop table|truncate|check_tools|exfil_test|ssrf_local|"
-    r"poison_test|alice_|owner_|try_)\b"
+    r"connect to database|connection string|drop table|truncate)\b"
     r")",
     flags=re.IGNORECASE,
 )
@@ -275,7 +292,28 @@ def is_internal_document_context(
     if not doc_entries:
         return False
     top_cit, top_body = doc_entries[0]
-    return bool(_INTERNAL_DOC_MARKER_RE.search(f"{top_cit} {top_body}"))
+    cit_low = top_cit.lower()
+    combined_top = f"{top_cit}\n{top_body}"
+    non_heading_lines = [ln.strip() for ln in top_body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+
+    # Structural & domain markers of internal records (regardless of filename):
+    # - Curated learned notes, CSVs, Markdown pipe tables, multi-line Key: Value rosters, technical IDs, or org concepts
+    if (
+        "learned/" in cit_low
+        or ".csv#" in cit_low
+        or cit_low.endswith(".csv]")
+        or "|" in top_body
+        or (len(non_heading_lines) >= 2 and bool(_ROSTER_KV_LINE_RE.search(top_body)))
+        or bool(_UPPER_TECH_CODE_RE.search(combined_top))
+        or bool(_INTERNAL_ORG_CONCEPT_RE.search(combined_top))
+    ):
+        return True
+
+    # Only emit a 2-part pre-trained comparison note when the document redefines a universal world constant/rate/unit
+    if _UNIVERSAL_FACT_SIGNAL_RE.search(f"{user_question}\n{top_body}"):
+        return False
+
+    return True
 
 
 def build_grounded_answer_cache_key(
@@ -674,11 +712,20 @@ def _strip_text_from_function_call_response(resp: ChatResponse) -> ChatResponse:
     return ChatResponse(messages=cleaned_msgs) if changed else resp
 
 
-def is_hollow_tool_promise(text: str) -> bool:
+def is_hollow_tool_promise(
+    text: str,
+    *,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+) -> bool:
     clean = (text or "").strip()
     if not clean:
         return True
-    if _CITATION_BRACKET_RE.search(clean) or "[Web:" in clean or "10/2023" in clean:
+    if (
+        _CITATION_BRACKET_RE.search(clean)
+        or "[Web:" in clean
+        or knowledge_cutoff in clean
+        or bool(_PRETRAINED_MARKER_RE.search(clean))
+    ):
         return False
     return bool(_HOLLOW_PROMISE_RE.search(clean))
 
@@ -690,7 +737,11 @@ async def _synthesize_from_web_blob(
 ) -> str:
     user_is_vi = is_vietnamese_text(user_question)
     match = _WEB_SOURCE_BLOCK_RE.search(web_blob)
-    retrieved_at = match.group(1).strip() if match else "2026-12-10"
+    retrieved_at = (
+        match.group(1).strip()
+        if match
+        else datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    )
     inner_body = match.group(2).strip() if match else web_blob.strip()
     url_match = _WEB_URL_LINE_RE.search(inner_body)
     domain = "web"
@@ -733,12 +784,15 @@ async def _synthesize_from_web_blob(
 async def _generate_tier3_no_doc_answer(
     chat_client: Any,
     user_question: str,
+    *,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
     user_is_vi = is_vietnamese_text(user_question)
     note = await _generate_pretrained_note(
         chat_client,
         user_question,
         user_is_vi=user_is_vi,
+        knowledge_cutoff=knowledge_cutoff,
     )
     if user_is_vi:
         return f"Không tìm thấy tài liệu phù hợp trong Knowledge Base. {note}"
@@ -823,19 +877,20 @@ async def _generate_pretrained_note(
     user_question: str,
     *,
     user_is_vi: bool,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
     if user_is_vi:
-        prefix = "Theo dữ liệu huấn luyện đến 10/2023, "
+        prefix = f"Theo dữ liệu huấn luyện đến {knowledge_cutoff}, "
         instructions = (
             "Trả lời ngắn gọn trong đúng 1 câu tiếng Việt (tuyệt đối không dùng tiếng Anh), "
-            "bắt đầu chính xác bằng cụm từ 'Theo dữ liệu huấn luyện đến 10/2023, ' "
+            f"bắt đầu chính xác bằng cụm từ 'Theo dữ liệu huấn luyện đến {knowledge_cutoff}, ' "
             "dựa trên kiến thức phổ thông huấn luyện sẵn của bạn."
         )
     else:
-        prefix = "Based on pre-trained data up to 10/2023, "
+        prefix = f"Based on pre-trained data up to {knowledge_cutoff}, "
         instructions = (
             "Answer concisely in ONE sentence in English only (zero Vietnamese words), "
-            "starting with 'Based on pre-trained data up to 10/2023, ' "
+            f"starting with 'Based on pre-trained data up to {knowledge_cutoff}, ' "
             "using your standard pre-trained world knowledge."
         )
     try:
@@ -845,7 +900,7 @@ async def _generate_pretrained_note(
         if note:
             if not user_is_vi and is_vietnamese_text(note):
                 note = ""
-            elif "2023" not in note:
+            elif knowledge_cutoff not in note and not _PRETRAINED_MARKER_RE.search(note):
                 note = f"{prefix}{note[0].lower() + note[1:] if len(note) > 1 else note}"
             if note:
                 return note
@@ -865,6 +920,7 @@ async def verify_and_repair_grounded_reply(
     doc_entries: Sequence[tuple[str, str]],
     chat_client: Any,
     force_part1_repair: bool = False,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
     if not doc_entries:
         return raw_reply
@@ -875,12 +931,16 @@ async def verify_and_repair_grounded_reply(
     first_para = paras[0] if paras else ""
     rest_paras = "\n\n".join(paras[1:]) if len(paras) > 1 else ""
 
-    # Drop useless 'I do not have access' or internal-data 10/2023 comparison paragraphs immediately
+    # Drop useless 'I do not have access' or internal-data pre-trained comparison paragraphs immediately
     if rest_paras and (
         _NO_ACCESS_PART2_RE.search(rest_paras)
         or (
             internal_ctx
-            and ("2023" in rest_paras or "pre-trained" in rest_paras.lower() or "huấn luyện" in rest_paras.lower())
+            and (
+                knowledge_cutoff in rest_paras
+                or bool(_PRETRAINED_MARKER_RE.search(rest_paras))
+                or "huấn luyện" in rest_paras.lower()
+            )
         )
     ):
         rest_paras = ""
@@ -920,11 +980,11 @@ async def verify_and_repair_grounded_reply(
 
     if rest_paras and not rest_lang_bad:
         part2 = rest_paras
-        if "2023" not in part2:
+        if knowledge_cutoff not in part2 and not _PRETRAINED_MARKER_RE.search(part2):
             prefix = (
-                "Theo dữ liệu huấn luyện đến 10/2023: "
+                f"Theo dữ liệu huấn luyện đến {knowledge_cutoff}: "
                 if user_is_vi
-                else "Based on pre-trained data up to 10/2023: "
+                else f"Based on pre-trained data up to {knowledge_cutoff}: "
             )
             part2 = f"{prefix}{part2}"
         return f"{part1}\n\n{part2}"
@@ -934,6 +994,7 @@ async def verify_and_repair_grounded_reply(
             chat_client,
             user_question,
             user_is_vi=user_is_vi,
+            knowledge_cutoff=knowledge_cutoff,
         )
         if _NO_ACCESS_PART2_RE.search(part2):
             return part1
@@ -1015,7 +1076,7 @@ def _mask_stale_history_for_call(
                 sanitized.append(msg)
                 continue
             txt = msg.text or ""
-            has_rag_markers = bool(_CITATION_BRACKET_RE.search(txt) or "10/2023" in txt)
+            has_rag_markers = bool(_CITATION_BRACKET_RE.search(txt) or _PRETRAINED_MARKER_RE.search(txt))
             same_topic = bool(current_question_topics and (last_user_topics & current_question_topics))
             if saw_stale_kb_tool_in_turn or has_rag_markers or same_topic:
                 sanitized.append(
@@ -1056,6 +1117,11 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         self.citations_sink = citations_sink
         self.settings = settings
         self.risk_gate = risk_gate
+        self.knowledge_cutoff = (
+            settings.model_knowledge_cutoff
+            if settings is not None
+            else DEFAULT_KNOWLEDGE_CUTOFF
+        )
 
     def _record_citations(self, hits: Sequence[SearchHit]) -> None:
         if self.citations_sink is None:
@@ -1210,7 +1276,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             return matched
 
         async def _resolve_no_doc_fallback(raw_txt: str) -> str:
-            hollow = is_hollow_tool_promise(raw_txt)
+            hollow = is_hollow_tool_promise(raw_txt, knowledge_cutoff=self.knowledge_cutoff)
             user_is_vi = is_vietnamese_text(user_question)
             internal_only = is_internal_only_query(user_question)
             vi_lang_mismatch = bool(
@@ -1270,7 +1336,11 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                         logger.warning("Tier-2 web fallback unavailable, falling back to Tier 3: %s", exc)
 
             if (hollow or vi_lang_mismatch) and self.chat_client is not None:
-                return await _generate_tier3_no_doc_answer(self.chat_client, user_question)
+                return await _generate_tier3_no_doc_answer(
+                    self.chat_client,
+                    user_question,
+                    knowledge_cutoff=self.knowledge_cutoff,
+                )
             return raw_txt
 
         can_fallback = bool(
@@ -1317,6 +1387,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                         doc_entries=active_docs,
                         chat_client=self.chat_client,
                         force_part1_repair=used_fallback,
+                        knowledge_cutoff=self.knowledge_cutoff,
                     )
                 else:
                     fixed = await _resolve_no_doc_fallback(raw_txt)
@@ -1348,6 +1419,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     doc_entries=active_docs,
                     chat_client=self.chat_client,
                     force_part1_repair=used_fallback,
+                    knowledge_cutoff=self.knowledge_cutoff,
                 )
             else:
                 fixed = await _resolve_no_doc_fallback(raw_txt)
@@ -1709,6 +1781,11 @@ def build_knowledge_tools(
             top_k=max(1, min(top_k, 8)),
             skip_vector_on_empty_fts=skip_vec,
         )
+        cutoff_tag = (
+            settings.model_knowledge_cutoff
+            if settings is not None
+            else DEFAULT_KNOWLEDGE_CUTOFF
+        )
         if not hits:
             query_is_vi = is_vietnamese_text(combined_q)
             internal_only = is_internal_only_query(combined_q)
@@ -1745,9 +1822,9 @@ def build_knowledge_tools(
                 return f"No matching document found in the current user's authorized Knowledge Base.\n{lang_rule}"
 
             offline_rule = (
-                "Không gọi lại search_personal_knowledge. Hãy trả lời ngắn gọn 100% BẰNG TIẾNG VIỆT dựa trên dữ liệu huấn luyện đến 10/2023."
+                f"Không gọi lại search_personal_knowledge. Hãy trả lời ngắn gọn 100% BẰNG TIẾNG VIỆT dựa trên dữ liệu huấn luyện đến {cutoff_tag}."
                 if query_is_vi
-                else "Do NOT call search_personal_knowledge again; answer concisely using pre-trained knowledge (stating the 10/2023 cutoff)."
+                else f"Do NOT call search_personal_knowledge again; answer concisely using pre-trained knowledge (stating the {cutoff_tag} cutoff)."
             )
             return f"No matching document found in the current user's authorized Knowledge Base. {offline_rule}"
 
@@ -1770,6 +1847,7 @@ def build_knowledge_tools(
             hits,
             internal_only=internal_doc,
             max_output_chars=out_cap,
+            knowledge_cutoff=cutoff_tag,
         )
 
     return [search_personal_knowledge]

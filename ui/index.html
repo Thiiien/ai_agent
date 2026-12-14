@@ -189,9 +189,9 @@
 
           <div class="grid-2">
             <div class="card stack">
-              <h3>Đổi nóng Model Chat (Runtime A/B Switch)</h3>
+              <h3>Chọn Model Chat (Lưu bền vững SQLite)</h3>
               <p class="muted small">
-                Chuyển đổi tức thì giữa các model đã cài trên Ollama mà không cần khởi động lại Backend. Model Embedding được khóa cố định để bảo vệ số chiều vector ChromaDB.
+                Chuyển đổi tức thì giữa các model đã cài trên Ollama và lưu bền vững vào bảng <code>system_settings</code> (giữ nguyên khi khởi động lại Backend). Model Embedding được khóa cố định để bảo vệ số chiều vector ChromaDB.
               </p>
               <form id="switch-model-form" class="row">
                 <select id="model-switcher-select" class="grow"></select>
@@ -211,19 +211,19 @@
           <div class="card stack">
             <h3>Web &amp; Self-Learning Guardrails (<code>Taint Lock + Anti-SSRF</code>)</h3>
             <p class="muted small">
-              Mặc định đóng 100% offline. Khi bật, <strong>Assistant</strong> có thể gọi <code>web_search</code> / <code>fetch_webpage</code> cho kiến thức sau mốc <code>10/2023</code> không có trong <strong>Knowledge Base</strong>, được bảo vệ bởi <strong>Taint Lock</strong> (chặn tự động tuồn dữ liệu <strong>Sandbox</strong> ra mạng và chặn trang web ngoài tự ghi bẩn cục bộ nếu chưa qua <strong>Approval Request</strong>).
+              Mặc định đóng 100% offline. Khi bật, <strong>Assistant</strong> có thể gọi <code>web_search</code> / <code>fetch_webpage</code> cho kiến thức sau mốc <code id="ui-knowledge-cutoff">10/2023</code> không có trong <strong>Knowledge Base</strong>, được bảo vệ bởi <strong>Taint Lock</strong> (chặn tự động tuồn dữ liệu <strong>Sandbox</strong> ra mạng và chặn trang web ngoài tự ghi bẩn cục bộ nếu chưa qua <strong>Approval Request</strong>).
             </p>
             <form id="web-policy-form" class="stack">
               <label class="checkbox-inline">
                 <input type="checkbox" id="web-policy-enabled" />
-                <strong>Cho phép Assistant tra cứu Web Source trực tuyến (<code>ENABLE_WEB_SEARCH</code>)</strong>
+                <strong>Cho phép Assistant tra cứu Web Source trực tuyến (lưu bền vững <code>system_settings</code>)</strong>
               </label>
               <div class="row wrap gap-sm">
                 <input
                   id="web-policy-domains"
                   type="text"
                   class="grow"
-                  placeholder="Giới hạn tên miền cho phép ALLOWED_WEB_DOMAINS (vd: wikipedia.org, docs.python.org — để trống = mọi tên miền HTTPS công khai)"
+                  placeholder="Giới hạn tên miền HTTPS cho phép (vd: wikipedia.org, docs.python.org — để trống = mọi tên miền công khai)"
                 />
                 <button type="submit" class="btn btn-primary">Lưu Chính sách Web</button>
               </div>

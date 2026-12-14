@@ -66,7 +66,21 @@ class Settings(BaseSettings):
     local_llm_api_key: str = "local-not-required"
     local_llm_model_id: str = "ai-agent-llm"
     local_embedding_model_id: str = "bge-m3"
+    local_embedding_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("local_embedding_base_url", "LOCAL_EMBEDDING_BASE_URL"),
+    )
+    local_embedding_api_key: str = Field(
+        default="",
+        validation_alias=AliasChoices("local_embedding_api_key", "LOCAL_EMBEDDING_API_KEY"),
+    )
     local_llm_timeout_seconds: float = 180.0
+    model_knowledge_cutoff: str = Field(
+        default="10/2023",
+        min_length=2,
+        max_length=32,
+        validation_alias=AliasChoices("model_knowledge_cutoff", "MODEL_KNOWLEDGE_CUTOFF"),
+    )
 
     data_dir: Path = Path("./data")
     sandbox_dir: Path = Path("./data/workspace_sandbox")
@@ -100,6 +114,10 @@ class Settings(BaseSettings):
     searxng_base_url: str = Field(
         default="",
         validation_alias=AliasChoices("searxng_base_url", "SEARXNG_BASE_URL"),
+    )
+    web_search_html_url: str = Field(
+        default="https://html.duckduckgo.com/html/",
+        validation_alias=AliasChoices("web_search_html_url", "WEB_SEARCH_HTML_URL"),
     )
     rag_child_max_chars: int = Field(
         default=450,
@@ -162,6 +180,14 @@ class Settings(BaseSettings):
     _web_transport: Any = PrivateAttr(default=None)
     _dns_resolver: Any = PrivateAttr(default=None)
     _rerank_transport: Any = PrivateAttr(default=None)
+
+    @property
+    def effective_embedding_base_url(self) -> str:
+        return (self.local_embedding_base_url.strip() or self.local_llm_base_url).rstrip("/")
+
+    @property
+    def effective_embedding_api_key(self) -> str:
+        return self.local_embedding_api_key.strip() or self.local_llm_api_key
 
     @property
     def allowed_web_domains(self) -> list[str]:
@@ -234,10 +260,18 @@ class Settings(BaseSettings):
         _ = self.mcp_http_servers
         _ = self.mcp_stdio_servers
         _ = self.allowed_web_domains
+        if self.local_embedding_base_url.strip() and not self.local_embedding_base_url.strip().startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("LOCAL_EMBEDDING_BASE_URL must start with http:// or https://")
         if self.searxng_base_url.strip() and not self.searxng_base_url.strip().startswith(
             ("http://", "https://")
         ):
             raise ValueError("SEARXNG_BASE_URL must start with http:// or https://")
+        if self.web_search_html_url.strip() and not self.web_search_html_url.strip().startswith(
+            "https://"
+        ):
+            raise ValueError("WEB_SEARCH_HTML_URL must start with https://")
         if self.rag_reranker_url.strip() and not self.rag_reranker_url.strip().startswith(
             ("http://", "https://")
         ):

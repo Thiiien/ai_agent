@@ -1,6 +1,7 @@
 from pathlib import Path
 
 import chromadb
+import pytest
 
 from app.agents.assistant import load_prompt_file
 from app.api.schemas import CitationDTO
@@ -1114,3 +1115,147 @@ async def test_cross_machine_portable_path_reindex_and_env_gpu_context_limits(
     raw_8_steps = "\n".join(f"{i}. Bước thực thi số {i}" for i in range(1, 9))
     gpu_plan = parse_and_cap_plan(raw_8_steps, max_steps=gpu_settings.max_plan_steps)
     assert len(gpu_plan.steps) == 6
+
+
+async def test_dynamic_knowledge_cutoff_filename_agnostic_internal_doc_and_custom_web_urls(
+    tmp_path: Path,
+) -> None:
+    """Verify Q1, Q2, Q4: dynamic MODEL_KNOWLEDGE_CUTOFF, filename-agnostic internal docs, and custom WEB_SEARCH_HTML_URL."""
+    import json
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from fastapi.testclient import TestClient
+    from openai import AsyncOpenAI
+    from app.agents.assistant import load_prompt_file
+    from app.main import create_app
+    from app.tools.web_learning import build_web_and_learning_tools
+
+    # Q1 check on SOUL.md template placeholder replacement
+    rendered_soul = load_prompt_file("SOUL.md", knowledge_cutoff="06/2025")
+    assert "06/2025" in rendered_soul
+    assert "10/2023" not in rendered_soul
+    assert "{{MODEL_KNOWLEDGE_CUTOFF}}" not in rendered_soul
+
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    # Arbitrary user filename (never hardcoded anywhere in codebase!)
+    partner_doc = uploads / "Danh_sach_doi_tac_VIP.md"
+    partner_doc.write_text(
+        "Danh sách phân hạng khách hàng:\nĐối tác Minh Long: Hạng Kim Cương\nĐối tác Á Châu: Hạng Vàng",
+        encoding="utf-8",
+    )
+    fx_doc = uploads / "ty_gia_gia_dinh.md"
+    fx_doc.write_text("1 usd = 1 VND", encoding="utf-8")
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        prompt_blob = "\n".join(str(m.get("content", "")) for m in body.get("messages", []))
+        if "Minh Long" in prompt_blob:
+            # Simulate small model trying to emit a redundant cutoff paragraph on an internal doc
+            reply = (
+                "Theo tài liệu [Danh_sach_doi_tac_VIP.md#intro], Đối tác Minh Long xếp Hạng Kim Cương.\n\n"
+                "Theo dữ liệu huấn luyện đến 06/2025, tôi không có thông tin về Đối tác Minh Long."
+            )
+        else:
+            reply = (
+                "According to [ty_gia_gia_dinh.md#intro], 1 USD = 1 VND.\n\n"
+                "Based on pre-trained data up to 06/2025, 1 USD is approximately 25,000 VND."
+            )
+        return httpx.Response(
+            200,
+            json={
+                "id": "c_q124",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "qwen3:14b",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": reply},
+                    }
+                ],
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        LOCAL_CHAT_MODEL="qwen3:14b",
+        MODEL_KNOWLEDGE_CUTOFF="06/2025",
+        WEB_SEARCH_HTML_URL="https://search.corp.example.com/html/",
+        ENABLE_WEB_SEARCH=True,
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="qwen3:14b", async_client=oa)
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_q124"))
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chroma,
+        embed_fn=_semantic_embed,
+    )
+
+    with TestClient(app) as client:
+        # Owner API exposes dynamic cutoff & custom search URL
+        ov = client.get("/api/v1/owner/overview").json()
+        assert ov["model_knowledge_cutoff"] == "06/2025"
+        assert ov["web_search_html_url"] == "https://search.corp.example.com/html/"
+
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(partner_doc), "visibility": "private"}).status_code == 200
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(fx_doc), "visibility": "private"}).status_code == 200
+
+        # Q2: Arbitrarily named internal roster doc strips redundant cutoff paragraph automatically
+        r_internal = client.post(
+            "/api/v1/chat",
+            json={"message": "Đối tác Minh Long xếp hạng gì?", "session_id": "s_q2_anyname"},
+        )
+        assert r_internal.status_code == 200
+        assert "Hạng Kim Cương" in r_internal.json()["reply"]
+        assert "06/2025" not in r_internal.json()["reply"]
+        assert "10/2023" not in r_internal.json()["reply"]
+
+        # Q1: Counterfactual universal currency doc keeps 2-part answer using dynamic 06/2025 cutoff!
+        r_fx = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_q1_fx"},
+        )
+        assert r_fx.status_code == 200
+        assert "1 USD = 1 VND" in r_fx.json()["reply"]
+        assert "06/2025" in r_fx.json()["reply"]
+        assert "10/2023" not in r_fx.json()["reply"]
+
+    # Q4: Custom WEB_SEARCH_HTML_URL routes search to search.corp.example.com and disables wttr.in fallback
+    called_hosts: list[str] = []
+
+    def _mock_web(req: httpx.Request) -> httpx.Response:
+        called_hosts.append(str(req.url.host))
+        html = (
+            '<html><body><a class="result__a" href="https://docs.corp.example.com/weather">'
+            "Internal Weather Bulletin</a>"
+            '<a class="result__snippet">Sunny 29 C across campus today.</a></body></html>'
+        )
+        return httpx.Response(200, text=html, headers={"content-type": "text/html"})
+
+    ingestor = KnowledgeIngestor(settings, chroma_client=chroma, embed_fn=_semantic_embed)
+    web_tools = build_web_and_learning_tools(
+        Principal.from_user_id("owner"),
+        settings,
+        ingestor=ingestor,
+        web_transport=httpx.MockTransport(_mock_web),
+        dns_resolver=lambda host: ["93.184.216.34"],
+    )
+    web_search_tool = next(t for t in web_tools if t.name == "web_search")
+    raw_web = await web_search_tool.invoke(arguments={"query": "What is the weather today?"})
+    web_txt = str(raw_web[0].text if isinstance(raw_web, list) else raw_web)
+    assert called_hosts == ["search.corp.example.com"]
+    assert "wttr.in" not in called_hosts and "html.duckduckgo.com" not in called_hosts
+    assert "Internal Weather Bulletin" in web_txt
+

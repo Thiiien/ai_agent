@@ -31,10 +31,38 @@ def get_settings(request: Request) -> Settings:
     return _default_settings()
 
 
+def _normalize_host_token(raw: str) -> str:
+    token = raw.strip().lower()
+    if token.startswith("[") and "]" in token:
+        return token[1 : token.index("]")]
+    if token.count(":") == 1:
+        host_part, port_part = token.rsplit(":", 1)
+        if port_part.isdigit():
+            return host_part
+    return token
+
+
 def is_loopback_request(request: Request) -> bool:
     client = request.client
-    host = (client.host if client else "").strip().lower()
-    return host in _LOOPBACK_HOSTS
+    host = _normalize_host_token(client.host if client else "")
+    if host not in _LOOPBACK_HOSTS:
+        return False
+    for hdr_name in ("x-forwarded-for", "x-real-ip"):
+        raw_hdr = request.headers.get(hdr_name, "").strip()
+        if raw_hdr:
+            hops = [_normalize_host_token(p) for p in raw_hdr.split(",") if p.strip()]
+            if any(h not in _LOOPBACK_HOSTS for h in hops):
+                return False
+    fwd = request.headers.get("forwarded", "").strip().lower()
+    if fwd and "for=" in fwd:
+        for seg in fwd.split(";"):
+            for item in seg.split(","):
+                part = item.strip()
+                if part.startswith("for="):
+                    val = _normalize_host_token(part[4:].strip('"'))
+                    if val not in _LOOPBACK_HOSTS:
+                        return False
+    return True
 
 
 def _extract_bearer_token(authorization: str | None) -> str | None:

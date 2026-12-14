@@ -120,10 +120,6 @@ _REALTIME_OR_NUMERIC_WEB_QUERY_RE = re.compile(
     r"tỷ giá|giá vàng|giá xăng|chứng khoán)\b",
     flags=re.IGNORECASE,
 )
-_WEATHER_WEB_QUERY_RE = re.compile(
-    r"\b(?:weather|wethear|wheather|forecast|temperature|thời tiết|nhiệt độ|dự báo)\b",
-    flags=re.IGNORECASE,
-)
 
 DnsResolverFn = Callable[[str], Sequence[str]]
 
@@ -596,8 +592,12 @@ def build_web_and_learning_tools(
 ) -> list[Any]:
     db_path = settings.data_dir / "ai_agent.db"
 
+    cutoff_label = settings.model_knowledge_cutoff
+
     @tool(
-        description="Search external Web Sources for post-10/2023 or public facts missing from Knowledge Base."
+        description=(
+            f"Search external Web Sources for post-{cutoff_label} or public facts missing from Knowledge Base."
+        )
     )
     async def web_search(
         query: Annotated[
@@ -624,6 +624,7 @@ def build_web_and_learning_tools(
         today = _utc_today_str()
         cache_key = (
             policy.searxng_base_url,
+            settings.web_search_html_url.strip(),
             tuple(policy.allowed_web_domains),
             clean_q.lower(),
             cap,
@@ -670,7 +671,13 @@ def build_web_and_learning_tools(
                 if len(results) >= cap:
                     break
         else:
-            ddg_url = f"https://html.duckduckgo.com/html/?{urlencode({'q': effective_q})}"
+            html_provider = settings.web_search_html_url.strip()
+            if not html_provider:
+                raise RuntimeError(
+                    "No web search endpoint configured (set SEARXNG_BASE_URL or WEB_SEARCH_HTML_URL)."
+                )
+            q_sep = "&" if "?" in html_provider else "?"
+            ddg_url = f"{html_provider}{q_sep}{urlencode({'q': effective_q})}"
             _, _, html_body = await fetch_external_url_safe(
                 ddg_url,
                 allowed_domains=policy.allowed_web_domains,
@@ -692,21 +699,7 @@ def build_web_and_learning_tools(
             )
             return f"No matching HTTPS Web Source results found for '{clean_q}'{domain_note}."
 
-        is_weather_q = bool(_WEATHER_WEB_QUERY_RE.search(clean_q))
-        snippets_have_digits = (
-            any(
-                bool(
-                    re.search(
-                        r"\d+\s*°|\b\d+\s*(?:c|f|celsius|fahrenheit)\b",
-                        r.get("snippet", ""),
-                        re.IGNORECASE,
-                    )
-                )
-                for r in results
-            )
-            if is_weather_q
-            else any(bool(re.search(r"\d", r.get("snippet", ""))) for r in results)
-        )
+        snippets_have_digits = any(bool(re.search(r"\d", r.get("snippet", ""))) for r in results)
         live_excerpt_block = ""
         if not snippets_have_digits and _REALTIME_OR_NUMERIC_WEB_QUERY_RE.search(clean_q):
             ranked_candidates = sorted(
@@ -716,9 +709,6 @@ def build_web_and_learning_tools(
                 else 1,
             )
             for cand in ranked_candidates[:3]:
-                path_parts = [p for p in urlparse(cand["url"]).path.split("/") if p]
-                if is_weather_q and len(path_parts) < 2:
-                    continue
                 try:
                     fin_u, ctype, raw_page = await fetch_external_url_safe(
                         cand["url"],
@@ -727,36 +717,13 @@ def build_web_and_learning_tools(
                         resolver_fn=dns_resolver,
                     )
                     page_txt = extract_clean_web_text(raw_page, content_type=ctype)
-                    has_signal = (
-                        bool(re.search(r"\d+\s*°", page_txt[:800]))
-                        if is_weather_q
-                        else bool(re.search(r"\d", page_txt[:600]))
-                    )
-                    if page_txt and has_signal:
+                    if page_txt and re.search(r"\d", page_txt[:800]):
                         host_label = (urlparse(fin_u).hostname or fin_u).lower()
                         excerpt = truncate_tool_output(page_txt, limit=420)
                         live_excerpt_block = f"\n\n[Live Page Excerpt — {host_label}]\n{excerpt}"
                         break
                 except Exception:  # noqa: BLE001
                     continue
-
-            if not live_excerpt_block and is_weather_q:
-                try:
-                    wttr_u, wttr_ct, wttr_raw = await fetch_external_url_safe(
-                        "https://wttr.in/?format=%l:+%C+%t,+feels+like+%f,+humidity+%h,+wind+%w",
-                        allowed_domains=policy.allowed_web_domains,
-                        transport=web_transport,
-                        resolver_fn=dns_resolver,
-                    )
-                    wttr_txt = extract_clean_web_text(wttr_raw, content_type=wttr_ct)
-                    if wttr_txt and re.search(r"\d", wttr_txt):
-                        wttr_host = (urlparse(wttr_u).hostname or "wttr.in").lower()
-                        live_excerpt_block = (
-                            f"\n\n[Live Page Excerpt — {wttr_host}]\n"
-                            f"{truncate_tool_output(wttr_txt, limit=240)}"
-                        )
-                except Exception:  # noqa: BLE001
-                    pass
 
         formatted = "\n\n".join(
             f"[{idx}] {r['title']}\nURL: {r['url']}\nSnippet: {r['snippet'] or '(no snippet)'}"

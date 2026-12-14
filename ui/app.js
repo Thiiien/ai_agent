@@ -653,14 +653,25 @@ async function loadModelsTab() {
     : `<div class="small muted">Không lấy được danh sách model (kiểm tra Ollama đang chạy chưa).</div>`;
 
   const wp = info.web_policy || {};
+  if ($("ui-knowledge-cutoff") && info.model_knowledge_cutoff) {
+    $("ui-knowledge-cutoff").textContent = info.model_knowledge_cutoff;
+  }
   if ($("web-policy-enabled")) {
     $("web-policy-enabled").checked = Boolean(wp.enable_web_search);
     $("web-policy-domains").value = (wp.allowed_web_domains || []).join(", ");
     const srcLabel = wp.source === "database" ? `SQLite (${formatTime(wp.updated_at)})` : ".env mặc định";
     const modeLabel = wp.enable_web_search ? "ĐANG MỞ (Taint Lock + Anti-SSRF kích hoạt)" : "ĐANG TẮT (100% Air-Gapped)";
-    $("web-policy-meta").textContent = `Trạng thái: ${modeLabel} · Nguồn cấu hình: ${srcLabel}${
-      wp.searxng_base_url ? ` · SearXNG: ${wp.searxng_base_url}` : " · Search Engine: DuckDuckGo HTTPS"
-    }`;
+    let engineLabel = " · Search Engine: HTTPS Web";
+    if (wp.searxng_base_url) {
+      engineLabel = ` · SearXNG: ${wp.searxng_base_url}`;
+    } else if (info.web_search_html_url) {
+      try {
+        engineLabel = ` · Search Engine: ${new URL(info.web_search_html_url).hostname}`;
+      } catch {
+        engineLabel = ` · Search Engine: ${info.web_search_html_url}`;
+      }
+    }
+    $("web-policy-meta").textContent = `Trạng thái: ${modeLabel} · Nguồn cấu hình: ${srcLabel}${engineLabel}`;
   }
 }
 

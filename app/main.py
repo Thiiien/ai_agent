@@ -22,6 +22,7 @@ from app.core.config import Settings
 from app.core.llm_client import (
     build_local_chat_client,
     close_shared_http_client,
+    get_persisted_chat_model_sync,
     warmup_ollama_models,
 )
 from app.memory.db import init_db, run_db
@@ -57,6 +58,9 @@ def create_app(
         resolved_settings.ensure_data_dirs()
         db_path = resolved_settings.data_dir / "ai_agent.db"
         await run_db(init_db, db_path)
+        persisted_model = await run_db(get_persisted_chat_model_sync, db_path)
+        if persisted_model:
+            resolved_settings.local_llm_model_id = persisted_model
         app.state.user_store = UserStore(db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
@@ -100,6 +104,9 @@ def create_app(
         lifespan=lifespan,
     )
     db_file = resolved_settings.data_dir / "ai_agent.db"
+    persisted_boot_model = get_persisted_chat_model_sync(db_file)
+    if persisted_boot_model:
+        resolved_settings.local_llm_model_id = persisted_boot_model
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
     application.state.user_store = UserStore(db_file)
@@ -142,3 +149,34 @@ def create_app(
 
 
 app = create_app()
+
+
+def build_uvicorn_run_kwargs(
+    settings: Settings | None = None,
+    *,
+    reload: bool = False,
+) -> dict[str, Any]:
+    cfg = settings or Settings()
+    kwargs: dict[str, Any] = {
+        "app": "app.main:app",
+        "host": cfg.backend_host,
+        "port": cfg.backend_port,
+        "reload": reload,
+    }
+    if reload:
+        kwargs["reload_includes"] = ["*.py", ".env"]
+    return kwargs
+
+
+def run_server(*, reload: bool = False) -> None:
+    import uvicorn
+
+    kwargs = build_uvicorn_run_kwargs(reload=reload)
+    app_target = kwargs.pop("app")
+    uvicorn.run(app_target, **kwargs)
+
+
+if __name__ == "__main__":
+    import sys
+
+    run_server(reload="--reload" in sys.argv[1:])

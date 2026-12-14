@@ -37,6 +37,7 @@ from app.core.llm_client import (
     build_local_chat_client,
     check_local_llm_health,
     inspect_ollama_runtime,
+    save_persisted_chat_model,
     warmup_ollama_models,
 )
 from app.memory.db import connect_db, init_db, run_db
@@ -215,9 +216,15 @@ async def owner_overview(
         "llm": llm_health,
         "active_chat_model": settings.local_llm_model_id,
         "locked_embedding_model": settings.local_embedding_model_id,
+        "embedding_base_url": settings.effective_embedding_base_url,
+        "model_knowledge_cutoff": settings.model_knowledge_cutoff,
+        "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
         "rag_pipeline": _rag_pipeline_summary(settings),
-        "soul_prompt": load_prompt_file("SOUL.md"),
+        "soul_prompt": load_prompt_file(
+            "SOUL.md",
+            knowledge_cutoff=settings.model_knowledge_cutoff,
+        ),
     }
 
 
@@ -230,9 +237,15 @@ async def owner_models_status(
     web_policy = await get_runtime_web_policy(settings.data_dir / "ai_agent.db", settings)
     return {
         **runtime,
+        "embedding_base_url": settings.effective_embedding_base_url,
+        "model_knowledge_cutoff": settings.model_knowledge_cutoff,
+        "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
         "rag_pipeline": _rag_pipeline_summary(settings),
-        "soul_prompt": load_prompt_file("SOUL.md"),
+        "soul_prompt": load_prompt_file(
+            "SOUL.md",
+            knowledge_cutoff=settings.model_knowledge_cutoff,
+        ),
     }
 
 
@@ -305,6 +318,7 @@ async def owner_select_chat_model(
 
     previous_model = settings.local_llm_model_id
     settings.local_llm_model_id = clean_model
+    await save_persisted_chat_model(settings.data_dir / "ai_agent.db", clean_model)
 
     old_client = getattr(request.app.state, "chat_client", None)
     if old_client is None or isinstance(old_client, OpenAIChatCompletionClient):

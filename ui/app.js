@@ -568,13 +568,21 @@ async function streamChatTurn(body, bubble, contentEl) {
 
 function renderOverviewKpis(overview) {
   const c = overview.counts || {};
+  const vecCol = overview.vector_collection || "knowledge_base";
+  const sqlChunks = overview.sqlite_chunks ?? c.knowledge_chunks ?? 0;
+  const vecCount = overview.chroma_vectors ?? c.chroma_vectors ?? 0;
+  const syncNote = overview.vector_sync_in_progress
+    ? "Đang đồng bộ…"
+    : vecCount === sqlChunks
+      ? "Đã đồng bộ"
+      : "Chờ đồng bộ";
   const items = [
     ["Users", c.users ?? 0],
     ["Sessions", c.sessions ?? 0],
     ["Memories", c.memories ?? 0],
     ["Tasks", c.tasks ?? 0],
     ["Knowledge Docs", c.knowledge_documents ?? 0],
-    ["Chroma Vectors", c.chroma_vectors ?? 0],
+    [`Vectors (${vecCol})`, `${vecCount} / ${sqlChunks} (${syncNote})`],
     ["Pending Approvals", c.pending_approvals ?? 0],
     ["SQLite Size", formatBytes(c.db_size_bytes)],
   ];

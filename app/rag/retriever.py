@@ -1644,7 +1644,7 @@ class KnowledgeRetriever:
         vector_lists: list[list[tuple[str, str, str, str]]] = []
         try:
             q_vecs = await self.ingestor._embed_fn(planned_queries)
-        except httpx.HTTPError as exc:
+        except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
             logger.warning("Embedding endpoint unavailable during search, using FTS5 only: %s", exc)
             q_vecs = []
 
@@ -1683,7 +1683,15 @@ class KnowledgeRetriever:
                     grouped_vec.append(single_out)
                 return grouped_vec
 
-            vector_lists = await run_db(_vector_search)
+            try:
+                vector_lists = await run_db(_vector_search)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Vector collection '%s' query unavailable during search, using FTS5 only: %s",
+                    getattr(self.ingestor, "collection_name", "knowledge_base"),
+                    exc,
+                )
+                vector_lists = []
 
         # Reciprocal Rank Fusion + Defense-in-depth ACL verification -> Slot 4 (Parent-Child Dedup + Reranker)
         scores: dict[str, float] = {}

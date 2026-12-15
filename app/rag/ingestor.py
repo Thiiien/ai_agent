@@ -25,10 +25,37 @@ CHUNK_OVERLAP_CHARS = 100
 DEFAULT_CHILD_MAX_CHARS = 450
 DEFAULT_PARENT_MAX_CHARS = 1600
 COLLECTION_NAME = "knowledge_base"
+SYNC_BATCH_SIZE = 32
 _HEADING_RE = re.compile(r"^(#{1,3})\s+(.+)$")
 _MD_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{2,}:?(?:\s*\|\s*:?-{2,}:?)+\s*\|?$")
 
 EmbedFn = Callable[[list[str]], Awaitable[list[list[float]]]]
+
+
+def _normalize_embedding_model_id(raw_model_id: str) -> str:
+    clean = (raw_model_id or "").strip().lower()
+    if clean.endswith(":latest"):
+        clean = clean[: -len(":latest")].strip()
+    return clean or "bge-m3"
+
+
+def resolve_collection_name(embedding_model_id: str) -> str:
+    norm = _normalize_embedding_model_id(embedding_model_id)
+    if norm == "bge-m3":
+        return COLLECTION_NAME
+    slug = re.sub(r"[^a-z0-9]+", "_", norm).strip("_") or "custom"
+    max_slug = 63 - len(f"{COLLECTION_NAME}__")
+    if len(slug) > max_slug:
+        digest = hashlib.sha256(norm.encode("utf-8")).hexdigest()[:8]
+        head = slug[: max_slug - 9].rstrip("_") or "m"
+        slug = f"{head}_{digest}"
+    return f"{COLLECTION_NAME}__{slug}"
+
+
+def _is_dimension_mismatch_error(exc: BaseException) -> bool:
+    if exc.__class__.__name__ == "InvalidDimensionException":
+        return True
+    return "dimension" in str(exc).lower()
 
 
 def _utc_now_iso() -> str:
@@ -394,13 +421,29 @@ class KnowledgeIngestor:
             path=str(settings.data_dir / "chroma")
         )
         self._embed_fn: EmbedFn = embed_fn or (lambda texts: embed_texts(texts, settings))
+        self.vector_sync_in_progress: bool = False
+        self._sync_lock = asyncio.Lock()
+
+    @property
+    def collection_name(self) -> str:
+        return resolve_collection_name(self.settings.local_embedding_model_id)
 
     def get_collection(self) -> Any:
         return self._chroma.get_or_create_collection(
-            name=COLLECTION_NAME,
+            name=self.collection_name,
             embedding_function=None,
             metadata={"hnsw:space": "cosine"},
         )
+
+    def _content_fingerprint(self, raw_bytes: bytes, visibility: str, allowed_json: str) -> str:
+        norm_embed = _normalize_embedding_model_id(self.settings.local_embedding_model_id)
+        embed_tag = "" if norm_embed == "bge-m3" else f":{norm_embed}"
+        chunk_cfg = (
+            f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}{embed_tag}"
+        )
+        return hashlib.sha256(
+            raw_bytes + f"|{visibility}|{allowed_json}|{chunk_cfg}".encode("utf-8")
+        ).hexdigest()
 
     def _allowed_roots_for(self, owner_id: str) -> list[Path]:
         return [
@@ -430,10 +473,7 @@ class KnowledgeIngestor:
 
         raw_bytes = await asyncio.to_thread(target.read_bytes)
         allowed_json = json.dumps(clean_allowed, ensure_ascii=False)
-        chunk_cfg = f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}"
-        fingerprint = hashlib.sha256(
-            raw_bytes + f"|{clean_vis}|{allowed_json}|{chunk_cfg}".encode("utf-8")
-        ).hexdigest()
+        fingerprint = self._content_fingerprint(raw_bytes, clean_vis, allowed_json)
         doc_id = compute_doc_id(clean_owner, target)
         display_source = _compute_display_source(target, roots)
 
@@ -444,9 +484,22 @@ class KnowledgeIngestor:
                         "SELECT content_hash, chunk_count FROM knowledge_documents WHERE doc_id = ?",
                         (doc_id,),
                     ).fetchone()
-                    if row and row["content_hash"] == fingerprint:
-                        return int(row["chunk_count"])
-                    return None
+                    if not row or row["content_hash"] != fingerprint:
+                        return None
+                    expected = int(row["chunk_count"])
+                if expected > 0:
+                    try:
+                        existing_ids = (
+                            self.get_collection()
+                            .get(where={"doc_id": doc_id}, include=[])
+                            .get("ids")
+                            or []
+                        )
+                        if len(existing_ids) != expected:
+                            return None
+                    except Exception:  # noqa: BLE001
+                        return None
+                return expected
 
             existing_chunks = await run_db(_check_unchanged)
             if existing_chunks is not None:
@@ -726,10 +779,11 @@ class KnowledgeIngestor:
                     str(row["display_source"]),
                 )
                 if src_file is not None and src_file.is_file():
-                    chunk_cfg = f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}"
-                    new_hash = hashlib.sha256(
-                        src_file.read_bytes() + f"|{clean_vis}|{allowed_json}|{chunk_cfg}".encode("utf-8")
-                    ).hexdigest()
+                    new_hash = self._content_fingerprint(
+                        src_file.read_bytes(),
+                        clean_vis,
+                        allowed_json,
+                    )
 
                 collection = self.get_collection()
                 existing = collection.get(where={"doc_id": doc_id}, include=["metadatas"])
@@ -865,4 +919,133 @@ class KnowledgeIngestor:
             "removed_missing": removed_missing,
             "child_max_chars": self.settings.rag_child_max_chars,
             "parent_max_chars": self.settings.rag_parent_max_chars,
+        }
+
+    async def sync_missing_vectors(self) -> dict[str, int]:
+        """Backfill missing SQLite chunks into the active Chroma collection and prune orphaned IDs."""
+        async with self._sync_lock:
+            self.vector_sync_in_progress = True
+            try:
+                return await self._sync_missing_vectors_locked()
+            finally:
+                self.vector_sync_in_progress = False
+
+    async def _sync_missing_vectors_locked(self) -> dict[str, int]:
+        def _inspect_state() -> tuple[list[dict[str, str]], dict[str, str]]:
+            if not self.db_path.is_file():
+                rows_out: list[dict[str, str]] = []
+            else:
+                from app.memory.db import init_db
+
+                init_db(self.db_path)
+                with connect_db(self.db_path) as conn:
+                    db_rows = conn.execute(
+                        """
+                        SELECT c.chunk_id, c.doc_id, c.section, c.content,
+                               d.display_source, d.owner_id, d.visibility
+                        FROM knowledge_chunks AS c
+                        JOIN knowledge_documents AS d ON d.doc_id = c.doc_id
+                        ORDER BY c.id ASC
+                        """
+                    ).fetchall()
+                rows_out = [
+                    {
+                        "chunk_id": str(r["chunk_id"]),
+                        "doc_id": str(r["doc_id"]),
+                        "section": str(r["section"]),
+                        "content": str(r["content"]),
+                        "source": str(r["display_source"]),
+                        "owner_id": str(r["owner_id"]),
+                        "visibility": str(r["visibility"]),
+                    }
+                    for r in db_rows
+                ]
+            collection = self.get_collection()
+            existing = collection.get(include=["documents"])
+            ex_ids = existing.get("ids") or []
+            ex_docs = existing.get("documents") or []
+            chroma_map = {
+                str(cid): str(doc or "")
+                for cid, doc in zip(ex_ids, ex_docs, strict=False)
+            }
+            return rows_out, chroma_map
+
+        rows, chroma_map = await run_db(_inspect_state)
+        sqlite_ids = {r["chunk_id"] for r in rows}
+        orphan_ids = sorted(set(chroma_map.keys()) - sqlite_ids)
+        if orphan_ids:
+            def _delete_orphans() -> None:
+                col = self.get_collection()
+                for start in range(0, len(orphan_ids), 500):
+                    col.delete(ids=orphan_ids[start : start + 500])
+
+            await run_db(_delete_orphans)
+
+        missing = [
+            r
+            for r in rows
+            if r["chunk_id"] not in chroma_map
+            or (chroma_map[r["chunk_id"]] and chroma_map[r["chunk_id"]] != r["content"])
+        ]
+
+        async def _sync_rows(
+            target_rows: list[dict[str, str]],
+            *,
+            allow_recreate: bool,
+        ) -> tuple[int, bool]:
+            synced = 0
+            for start in range(0, len(target_rows), SYNC_BATCH_SIZE):
+                batch = target_rows[start : start + SYNC_BATCH_SIZE]
+                vectors = await self._embed_fn([item["content"] for item in batch])
+                if len(vectors) != len(batch):
+                    raise RuntimeError("Embedding count mismatch during vector sync.")
+                ids = [item["chunk_id"] for item in batch]
+                docs = [item["content"] for item in batch]
+                metas = [
+                    {
+                        "doc_id": item["doc_id"],
+                        "source": item["source"],
+                        "section": item["section"],
+                        "owner_id": item["owner_id"],
+                        "visibility": item["visibility"],
+                    }
+                    for item in batch
+                ]
+                try:
+                    await run_db(
+                        lambda ids=ids, vectors=vectors, docs=docs, metas=metas: (
+                            self.get_collection().upsert(
+                                ids=ids,
+                                embeddings=vectors,
+                                documents=docs,
+                                metadatas=metas,
+                            )
+                        )
+                    )
+                except Exception as exc:
+                    if (
+                        allow_recreate
+                        and self.collection_name != COLLECTION_NAME
+                        and _is_dimension_mismatch_error(exc)
+                    ):
+                        await run_db(
+                            lambda: self._chroma.delete_collection(name=self.collection_name)
+                        )
+                        return 0, True
+                    raise
+                synced += len(batch)
+            return synced, False
+
+        synced_chunks = 0
+        if missing:
+            synced_chunks, recreated = await _sync_rows(missing, allow_recreate=True)
+            if recreated:
+                synced_chunks, _ = await _sync_rows(rows, allow_recreate=False)
+
+        chroma_total = await run_db(lambda: int(self.get_collection().count()))
+        return {
+            "sqlite_chunks": len(rows),
+            "chroma_vectors": chroma_total,
+            "synced_chunks": synced_chunks,
+            "deleted_orphans": len(orphan_ids),
         }

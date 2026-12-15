@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from fastapi.responses import RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from app.api.routes_bridges import router as bridges_router
 from app.api.routes_chat import router as chat_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
@@ -18,6 +19,7 @@ from app.api.routes_memory import router as memory_router
 from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
+from app.bridges.store import BridgeStore
 from app.core.config import Settings, is_loopback_host
 from app.core.llm_client import (
     build_local_chat_client,
@@ -61,12 +63,15 @@ def create_app(
     embed_fn: EmbedFn | None = None,
     web_transport: Any | None = None,
     dns_resolver: Any | None = None,
+    bridge_transport: Any | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
         resolved_settings._web_transport = web_transport
     if dns_resolver is not None:
         resolved_settings._dns_resolver = dns_resolver
+    if bridge_transport is not None:
+        resolved_settings._bridge_transport = bridge_transport
 
     db_file = resolved_settings.data_dir / "ai_agent.db"
     boot_config_loaded = db_file.is_file()
@@ -96,6 +101,12 @@ def create_app(
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
+        existing_listeners = list(getattr(app.state, "bridge_alert_listeners", []))
+        bridge_store = BridgeStore(db_path)
+        bridge_store.alert_listeners = existing_listeners
+        app.state.bridge_store = bridge_store
+        app.state.bridge_alert_listeners = existing_listeners
+        app.state.bridge_alert_callbacks = existing_listeners
         app.state.receipt_ledger = ReceiptLedger(
             resolved_settings.data_dir / "audit_receipts.jsonl",
             resolved_settings.data_dir / "keys",
@@ -163,6 +174,12 @@ def create_app(
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
     application.state.approval_store = ApprovalStore(db_file)
+    alert_listeners: list[Any] = []
+    initial_bridge_store = BridgeStore(db_file)
+    initial_bridge_store.alert_listeners = alert_listeners
+    application.state.bridge_store = initial_bridge_store
+    application.state.bridge_alert_listeners = alert_listeners
+    application.state.bridge_alert_callbacks = alert_listeners
     application.state.receipt_ledger = ReceiptLedger(
         resolved_settings.data_dir / "audit_receipts.jsonl",
         resolved_settings.data_dir / "keys",
@@ -183,6 +200,7 @@ def create_app(
     application.include_router(knowledge_router)
     application.include_router(security_router)
     application.include_router(owner_router)
+    application.include_router(bridges_router)
 
     if _UI_DIR.is_dir():
         @application.get("/", include_in_schema=False)

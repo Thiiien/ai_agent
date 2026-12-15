@@ -1,0 +1,329 @@
+package vn.aegis.aegis_companion
+
+import android.Manifest
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Bundle
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.util.Base64
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.MethodChannel
+import org.json.JSONObject
+import java.security.KeyStore
+import java.util.Locale
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+
+class MainActivity : FlutterActivity() {
+    companion object {
+        private const val VAULT_CHANNEL = "vn.aegis.companion/vault"
+        private const val VOICE_CHANNEL = "vn.aegis.companion/voice"
+        private const val QR_CHANNEL = "vn.aegis.companion/qr"
+        private const val BIOMETRIC_CHANNEL = "vn.aegis.companion/biometric"
+        private const val CAPABILITIES_CHANNEL = "vn.aegis.companion/capabilities"
+        private const val DEEPLINK_CHANNEL = "vn.aegis.companion/deeplink"
+
+        private const val KEYSTORE_ALIAS = "aegis_companion_vault_aes"
+        private const val PREFS_NAME = "aegis_secure_vault"
+        private const val PREF_CIPHERTEXT = "creds_ct"
+        private const val PREF_IV = "creds_iv"
+        private const val REQ_RECORD_AUDIO = 4101
+    }
+
+    private var initialDeepLink: String? = null
+    private var deepLinkChannel: MethodChannel? = null
+    private var voiceChannel: MethodChannel? = null
+    private var pendingMicPermissionResult: MethodChannel.Result? = null
+    private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        initialDeepLink = extractAegisLink(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val link = extractAegisLink(intent)
+        if (!link.isNullOrBlank()) {
+            deepLinkChannel?.invokeMethod("onDeepLink", link)
+        }
+    }
+
+    private fun extractAegisLink(intent: Intent?): String? {
+        if (intent == null) return null
+        if (intent.action == Intent.ACTION_ASSIST) {
+            return "aegis://assist?mode=voice"
+        }
+        return intent.dataString
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+
+        // 1. Hardware-backed Android Keystore Vault (vn.aegis.companion/vault)
+        MethodChannel(messenger, VAULT_CHANNEL).setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "readCredentials" -> result.success(readEncryptedCredentials())
+                    "writeCredentials" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val map = call.arguments as? Map<String, Any?>
+                        if (map == null) {
+                            result.error("INVALID_ARGS", "Expected credentials map", null)
+                        } else {
+                            writeEncryptedCredentials(JSONObject(map).toString())
+                            result.success(null)
+                        }
+                    }
+                    "clearCredentials" -> {
+                        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                            .edit()
+                            .clear()
+                            .apply()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            } catch (e: Exception) {
+                result.error("VAULT_ERROR", e.message, null)
+            }
+        }
+
+        // 2. Native On-Device STT & TTS (vn.aegis.companion/voice)
+        tts = TextToSpeech(this) { status ->
+            ttsReady = (status == TextToSpeech.SUCCESS)
+        }
+        voiceChannel = MethodChannel(messenger, VOICE_CHANNEL).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                when (call.method) {
+                    "checkMicrophonePermission" -> {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        result.success(if (granted) "granted" else "denied")
+                    }
+                    "requestMicrophonePermission" -> {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this,
+                            Manifest.permission.RECORD_AUDIO
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (granted) {
+                            result.success("granted")
+                        } else {
+                            pendingMicPermissionResult = result
+                            ActivityCompat.requestPermissions(
+                                this,
+                                arrayOf(Manifest.permission.RECORD_AUDIO),
+                                REQ_RECORD_AUDIO
+                            )
+                        }
+                    }
+                    "startListening" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = call.arguments as? Map<String, Any?>
+                        val localeId = (args?.get("localeId") as? String) ?: "vi-VN"
+                        startNativeSpeechRecognition(localeId)
+                        result.success(null)
+                    }
+                    "stopListening" -> {
+                        speechRecognizer?.stopListening()
+                        speechRecognizer?.destroy()
+                        speechRecognizer = null
+                        result.success(null)
+                    }
+                    "speak" -> {
+                        @Suppress("UNCHECKED_CAST")
+                        val args = call.arguments as? Map<String, Any?>
+                        val text = (args?.get("text") as? String) ?: ""
+                        val localeId = (args?.get("localeId") as? String) ?: "vi-VN"
+                        if (ttsReady && text.isNotBlank()) {
+                            tts?.language = Locale.forLanguageTag(localeId)
+                            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "aegis_reply")
+                        }
+                        result.success(null)
+                    }
+                    "stopSpeaking" -> {
+                        tts?.stop()
+                        result.success(null)
+                    }
+                    else -> result.notImplemented()
+                }
+            }
+        }
+
+        // 3. Unified Deep-Link Channel (vn.aegis.companion/deeplink)
+        deepLinkChannel = MethodChannel(messenger, DEEPLINK_CHANNEL).also { channel ->
+            channel.setMethodCallHandler { call, result ->
+                if (call.method == "getInitialLink") {
+                    val link = initialDeepLink
+                    initialDeepLink = null
+                    result.success(link)
+                } else {
+                    result.notImplemented()
+                }
+            }
+        }
+
+        // 4. Camera QR Scanner Channel (vn.aegis.companion/qr)
+        // shortcut: returns CAMERA_UNAVAILABLE until native barcode intent/analyzer is attached, manual paste/fields fallback works offline
+        MethodChannel(messenger, QR_CHANNEL).setMethodCallHandler { call, result ->
+            if (call.method == "scanQrCode") {
+                result.error(
+                    "CAMERA_SCANNER_UNAVAILABLE",
+                    "Vui lòng dán gói Mã QR hoặc nhập thông tin ghép nối dự phòng.",
+                    null
+                )
+            } else {
+                result.notImplemented()
+            }
+        }
+
+        // 5. Biometric & Device Capability placeholders (extended in Tickets 05 & 06)
+        MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "isAvailable" -> result.success(false)
+                "authenticate" -> result.success(false)
+                else -> result.notImplemented()
+            }
+        }
+        MethodChannel(messenger, CAPABILITIES_CHANNEL).setMethodCallHandler { call, result ->
+            when (call.method) {
+                "getSupportedCapabilities" -> result.success(emptyList<Map<String, Any?>>())
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    private fun startNativeSpeechRecognition(localeId: String) {
+        speechRecognizer?.destroy()
+        if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+            voiceChannel?.invokeMethod("onError", "Thiết bị không hỗ trợ SpeechRecognizer.")
+            return
+        }
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(this)
+        speechRecognizer = recognizer
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) {}
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                voiceChannel?.invokeMethod("onError", "Mã lỗi nhận diện giọng nói: $error")
+            }
+
+            override fun onResults(results: Bundle?) {
+                val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val text = matches?.firstOrNull() ?: ""
+                voiceChannel?.invokeMethod(
+                    "onTranscript",
+                    mapOf("text" to text, "isFinal" to true)
+                )
+            }
+
+            override fun onPartialResults(partialResults: Bundle?) {
+                val matches =
+                    partialResults?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
+                val text = matches?.firstOrNull() ?: ""
+                if (text.isNotBlank()) {
+                    voiceChannel?.invokeMethod(
+                        "onTranscript",
+                        mapOf("text" to text, "isFinal" to false)
+                    )
+                }
+            }
+
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val recognizeIntent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(
+                RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+            )
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, localeId)
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+        }
+        recognizer.startListening(recognizeIntent)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO) {
+            val granted =
+                grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            pendingMicPermissionResult?.success(if (granted) "granted" else "denied")
+            pendingMicPermissionResult = null
+        }
+    }
+
+    private fun getOrCreateVaultSecretKey(): SecretKey {
+        val keyStore = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        val existing = keyStore.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry
+        if (existing != null) {
+            return existing.secretKey
+        }
+        val keyGenerator = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES,
+            "AndroidKeyStore"
+        )
+        val spec = KeyGenParameterSpec.Builder(
+            KEYSTORE_ALIAS,
+            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+        )
+            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+            .setKeySize(256)
+            .build()
+        keyGenerator.init(spec)
+        return keyGenerator.generateKey()
+    }
+
+    private fun writeEncryptedCredentials(plaintextJson: String) {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateVaultSecretKey())
+        val ciphertext = cipher.doFinal(plaintextJson.toByteArray(Charsets.UTF_8))
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(PREF_CIPHERTEXT, Base64.encodeToString(ciphertext, Base64.NO_WRAP))
+            .putString(PREF_IV, Base64.encodeToString(cipher.iv, Base64.NO_WRAP))
+            .apply()
+    }
+
+    private fun readEncryptedCredentials(): String? {
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val ctB64 = prefs.getString(PREF_CIPHERTEXT, null) ?: return null
+        val ivB64 = prefs.getString(PREF_IV, null) ?: return null
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        val iv = Base64.decode(ivB64, Base64.NO_WRAP)
+        cipher.init(Cipher.DECRYPT_MODE, getOrCreateVaultSecretKey(), GCMParameterSpec(128, iv))
+        val plaintext = cipher.doFinal(Base64.decode(ctB64, Base64.NO_WRAP))
+        return String(plaintext, Charsets.UTF_8)
+    }
+
+    override fun onDestroy() {
+        speechRecognizer?.destroy()
+        tts?.stop()
+        tts?.shutdown()
+        super.onDestroy()
+    }
+}

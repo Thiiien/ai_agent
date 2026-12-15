@@ -215,8 +215,15 @@ async def decide_approval(
         if m["role"] == "user" and not m["text"].startswith("[Hệ thống:")
     ]
     latest_user_msg = prior_user_msgs[-1] if prior_user_msgs else "Xin chào"
-    resp = await agent.run(followup_prompt, session=loaded.session)
-    clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
+    try:
+        resp = await agent.run(followup_prompt, session=loaded.session)
+        clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
+    except Exception:  # noqa: BLE001
+        clean_reply = (
+            f"Đã phê duyệt và thực thi '{item['tool_name']}' hoàn tất. {tool_output}".strip()
+            if req.decision == "approve"
+            else f"Đã từ chối thực hiện '{item['tool_name']}'."
+        )
     await session_store.save(
         session_id=loaded.session_id,
         user_id=target_uid,

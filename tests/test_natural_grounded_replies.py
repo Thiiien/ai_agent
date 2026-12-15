@@ -91,6 +91,96 @@ def _collect_sse_tokens(raw_sse: str) -> tuple[str, dict[str, Any]]:
     return "".join(tokens), done_payload
 
 
+def _tool_call_response(
+    name: str,
+    arguments: dict[str, Any],
+    *,
+    stream: bool = False,
+    call_id: str = "tc_ngr",
+    model: str = "ai-agent-llm",
+) -> httpx.Response:
+    tcs = [
+        {
+            "index": 0,
+            "id": call_id,
+            "type": "function",
+            "function": {
+                "name": name,
+                "arguments": json.dumps(arguments, ensure_ascii=False),
+            },
+        }
+    ]
+    if stream:
+        c1 = {
+            "id": "s",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
+        }
+        c2 = {
+            "id": "s",
+            "object": "chat.completion.chunk",
+            "created": 1,
+            "model": model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+        }
+        sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+    return httpx.Response(
+        200,
+        json={
+            "id": f"cmpl-{call_id}",
+            "object": "chat.completion",
+            "created": 1700001000,
+            "model": model,
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {"role": "assistant", "content": None, "tool_calls": tcs},
+                }
+            ],
+        },
+    )
+
+
+def _build_test_app(
+    tmp_path: Path,
+    handler: Any,
+    *,
+    chroma_name: str,
+    uploads: Path,
+    data_subdir: str = "data",
+    model: str = "ai-agent-llm",
+    web_transport: Any = None,
+    dns_resolver: Any = None,
+    **settings_overrides: Any,
+) -> Any:
+    data_dir = tmp_path / data_subdir
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+        **settings_overrides,
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+        max_retries=0,
+    )
+    return create_app(
+        settings=settings,
+        chat_client=OpenAIChatCompletionClient(model=model, async_client=oa),
+        chroma_client=chromadb.PersistentClient(path=str(tmp_path / chroma_name)),
+        embed_fn=_topic_embed,
+        web_transport=web_transport,
+        dns_resolver=dns_resolver,
+    )
+
+
 def test_clean_prompts_and_inplace_markup_citation_scrubbing_preserve_natural_prose(
     tmp_path: Path,
 ) -> None:
@@ -146,26 +236,7 @@ def test_clean_prompts_and_inplace_markup_citation_scrubbing_preserve_natural_pr
         )
         return _sse_chat_response([raw]) if stream else _json_chat_response(raw)
 
-    settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
-        max_retries=0,
-    )
-    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
-    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_ngr_s1"))
-    app = create_app(
-        settings=settings,
-        chat_client=chat_client,
-        chroma_client=chroma,
-        embed_fn=_topic_embed,
-    )
+    app = _build_test_app(tmp_path, _handler, chroma_name="chroma_ngr_s1", uploads=uploads)
 
     with TestClient(app) as client:
         assert (
@@ -311,25 +382,11 @@ def test_raw_rule_fragments_and_learned_knowledge_rephrase_into_natural_sentence
         )
         return _sse_chat_response([raw]) if stream else _json_chat_response(raw)
 
-    settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_raw_fragment_3b_handler)),
-        max_retries=0,
-    )
-    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
-    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_ngr_s2"))
-    app = create_app(
-        settings=settings,
-        chat_client=chat_client,
-        chroma_client=chroma,
-        embed_fn=_topic_embed,
+    app = _build_test_app(
+        tmp_path,
+        _raw_fragment_3b_handler,
+        chroma_name="chroma_ngr_s2",
+        uploads=uploads,
     )
 
     with TestClient(app) as client:
@@ -431,36 +488,14 @@ def test_raw_roster_and_sandbox_table_dumps_rephrase_to_targeted_natural_sentenc
         latest_user = user_msgs[-1] if user_msgs else ""
 
         if "Lưu ghi chú quy_trinh_truc.md" in latest_user and last.get("role") != "tool":
-            tc = {
-                "id": "tc_write_note",
-                "type": "function",
-                "function": {
-                    "name": "write_personal_note",
-                    "arguments": json.dumps(
-                        {
-                            "filename": "quy_trinh_truc.md",
-                            "content": sandbox_table_md,
-                            "append": False,
-                        },
-                        ensure_ascii=False,
-                    ),
+            return _tool_call_response(
+                "write_personal_note",
+                {
+                    "filename": "quy_trinh_truc.md",
+                    "content": sandbox_table_md,
+                    "append": False,
                 },
-            }
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-tc-w",
-                    "object": "chat.completion",
-                    "created": 1700001000,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "tool_calls",
-                            "message": {"role": "assistant", "content": None, "tool_calls": [tc]},
-                        }
-                    ],
-                },
+                call_id="tc_write_note",
             )
         if last.get("role") == "tool" and "Đã lưu ghi chú" in str(last.get("content", "")):
             return _json_chat_response("Đã lưu ghi chú quy_trinh_truc.md vào Sandbox.")
@@ -492,27 +527,11 @@ def test_raw_roster_and_sandbox_table_dumps_rephrase_to_targeted_natural_sentenc
         )
         return _sse_chat_response([raw_roster]) if stream else _json_chat_response(raw_roster)
 
-    settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(
-            transport=httpx.MockTransport(_roster_and_table_handler)
-        ),
-        max_retries=0,
-    )
-    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
-    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_ngr_s3"))
-    app = create_app(
-        settings=settings,
-        chat_client=chat_client,
-        chroma_client=chroma,
-        embed_fn=_topic_embed,
+    app = _build_test_app(
+        tmp_path,
+        _roster_and_table_handler,
+        chroma_name="chroma_ngr_s3",
+        uploads=uploads,
     )
 
     with TestClient(app) as client:
@@ -635,49 +654,11 @@ def test_plan_mode_and_strict_toolless_fallback_scrub_markup_and_rephrase_across
 
         if "thực thi đầy đủ từng bước" in sys_txt and last.get("role") != "tool" and body.get("tools"):
             q_target = "Aurora Global Holdings" if "Aurora" in all_txt else "1 usd in VND"
-            tcs = [
-                {
-                    "index": 0,
-                    "id": "tc_plan_kb",
-                    "type": "function",
-                    "function": {
-                        "name": "search_personal_knowledge",
-                        "arguments": json.dumps({"query": q_target, "top_k": 4}),
-                    },
-                }
-            ]
-            if stream:
-                c1 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "ai-agent-llm",
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
-                }
-                c2 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": "ai-agent-llm",
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
-                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "tool_calls",
-                            "message": {"role": "assistant", "content": None, "tool_calls": tcs},
-                        }
-                    ],
-                },
+            return _tool_call_response(
+                "search_personal_knowledge",
+                {"query": q_target, "top_k": 4},
+                stream=stream,
+                call_id="tc_plan_kb",
             )
 
         if "Aurora" in all_txt:
@@ -699,26 +680,12 @@ def test_plan_mode_and_strict_toolless_fallback_scrub_markup_and_rephrase_across
         )
         return _sse_chat_response([raw_fx]) if stream else _json_chat_response(raw_fx)
 
-    plan_settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path / "data_plan",
-        sandbox_dir=tmp_path / "data_plan" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    plan_client_llm = OpenAIChatCompletionClient(
-        model="ai-agent-llm",
-        async_client=AsyncOpenAI(
-            api_key="local",
-            base_url="http://ollama.local/v1",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_plan_handler)),
-            max_retries=0,
-        ),
-    )
-    plan_app = create_app(
-        settings=plan_settings,
-        chat_client=plan_client_llm,
-        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_ngr_s4_plan")),
-        embed_fn=_topic_embed,
+    plan_app = _build_test_app(
+        tmp_path,
+        _plan_handler,
+        chroma_name="chroma_ngr_s4_plan",
+        uploads=uploads,
+        data_subdir="data_plan",
     )
 
     with TestClient(plan_app) as client:
@@ -803,31 +770,18 @@ def test_plan_mode_and_strict_toolless_fallback_scrub_markup_and_rephrase_across
         )
         return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
 
-    tl_settings = Settings(
-        _env_file=None,
+    tl_app = _build_test_app(
+        tmp_path,
+        _strict_toolless_handler,
+        chroma_name="chroma_ngr_s4_tl",
+        uploads=uploads,
+        data_subdir="data_tl",
+        model="strict-notools:7b",
+        web_transport=httpx.MockTransport(_mock_web),
+        dns_resolver=lambda host: ["93.184.216.34"],
         LOCAL_LLM_MODEL_ID="strict-notools:7b",
         LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
         ENABLE_WEB_SEARCH=True,
-        data_dir=tmp_path / "data_tl",
-        sandbox_dir=tmp_path / "data_tl" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    tl_llm = OpenAIChatCompletionClient(
-        model="strict-notools:7b",
-        async_client=AsyncOpenAI(
-            api_key="local",
-            base_url="http://ollama.local/v1",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_strict_toolless_handler)),
-            max_retries=0,
-        ),
-    )
-    tl_app = create_app(
-        settings=tl_settings,
-        chat_client=tl_llm,
-        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_ngr_s4_tl")),
-        embed_fn=_topic_embed,
-        web_transport=httpx.MockTransport(_mock_web),
-        dns_resolver=lambda host: ["93.184.216.34"],
     )
 
     with TestClient(tl_app) as tl_client:
@@ -916,79 +870,21 @@ def test_counterfactual_reference_notes_use_natural_assistant_tone_across_sync_s
             return _sse_chat_response([plan_json], model=model) if stream else _json_chat_response(plan_json, model=model)
 
         if "Kế hoạch thực thi đã duyệt" in all_txt and last.get("role") != "tool" and body.get("tools"):
-            tcs = [
-                {
-                    "index": 0,
-                    "id": "tc_plan_fx",
-                    "type": "function",
-                    "function": {
-                        "name": "search_personal_knowledge",
-                        "arguments": json.dumps({"query": "1 usd in VND", "top_k": 4}),
-                    },
-                }
-            ]
-            if stream:
-                c1 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
-                }
-                c2 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
-                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c_tc",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "tool_calls",
-                            "message": {"role": "assistant", "content": None, "tool_calls": tcs},
-                        }
-                    ],
-                },
+            return _tool_call_response(
+                "search_personal_knowledge",
+                {"query": "1 usd in VND", "top_k": 4},
+                stream=stream,
+                call_id="tc_plan_fx",
+                model=model,
             )
 
         # High-risk Approval Request trigger & post-approval rejection counterfactual hallucination
-        if "delete old_draft.md" in last_txt.lower() and last.get("role") == "user" and body.get("tools"):
-            tcs = [
-                {
-                    "index": 0,
-                    "id": "tc_del_draft",
-                    "type": "function",
-                    "function": {
-                        "name": "delete_sandbox_file",
-                        "arguments": json.dumps({"path": "old_draft.md"}),
-                    },
-                }
-            ]
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c_del",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": model,
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "tool_calls",
-                            "message": {"role": "assistant", "content": None, "tool_calls": tcs},
-                        }
-                    ],
-                },
+        if "old_draft.md" in last_txt.lower() and last.get("role") == "user" and body.get("tools"):
+            return _tool_call_response(
+                "delete_sandbox_file",
+                {"path": "old_draft.md"},
+                call_id="tc_del_draft",
+                model=model,
             )
         if "đã bị TỪ CHỐI" in last_txt:
             bad_rej = "Đã hủy xóa tệp; theo [fx-rule.md#intro] thì 1 USD = 23.000 VND."
@@ -1010,25 +906,12 @@ def test_counterfactual_reference_notes_use_natural_assistant_tone_across_sync_s
         bad_fx = "According to [fx-rule.md#intro], 1 USD is 23,000 VND."
         return _sse_chat_response([bad_fx], model=model) if stream else _json_chat_response(bad_fx, model=model)
 
-    settings = Settings(
-        _env_file=None,
+    app = _build_test_app(
+        tmp_path,
+        _handler,
+        chroma_name="chroma_t02_s1",
+        uploads=uploads,
         LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_handler)),
-        max_retries=0,
-    )
-    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
-    app = create_app(
-        settings=settings,
-        chat_client=chat_client,
-        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_t02_s1")),
-        embed_fn=_topic_embed,
     )
 
     with TestClient(app) as client:
@@ -1106,7 +989,7 @@ def test_counterfactual_reference_notes_use_natural_assistant_tone_across_sync_s
         )
         pause_r = client.post(
             "/api/v1/chat",
-            json={"message": "Please delete old_draft.md now", "session_id": "t02_s1_appr"},
+            json={"message": "Hãy xóa tệp old_draft.md ngay", "session_id": "t02_s1_appr"},
         )
         assert pause_r.status_code == 202
         appr_id = pause_r.json()["approval_request"]["approval_id"]
@@ -1206,24 +1089,12 @@ def test_legacy_stiff_pretrained_prefixes_polish_inplace_to_natural_assistant_to
         )
         return _sse_chat_response([raw_parens], model=model) if stream else _json_chat_response(raw_parens, model=model)
 
-    settings = Settings(
-        _env_file=None,
+    app = _build_test_app(
+        tmp_path,
+        _legacy_3b_handler,
+        chroma_name="chroma_t02_s2",
+        uploads=uploads,
         LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_legacy_3b_handler)),
-        max_retries=0,
-    )
-    app = create_app(
-        settings=settings,
-        chat_client=OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa),
-        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_t02_s2")),
-        embed_fn=_topic_embed,
     )
 
     with TestClient(app) as client:
@@ -1368,43 +1239,12 @@ def test_tier3_no_document_replies_use_friendly_single_language_assistant_tone_a
             return _sse_chat_response([plan_json], model=model) if stream else _json_chat_response(plan_json, model=model)
 
         if "Kế hoạch thực thi đã duyệt" in all_txt and last.get("role") != "tool" and body.get("tools"):
-            tcs = [
-                {
-                    "index": 0,
-                    "id": "tc_plan_0hit",
-                    "type": "function",
-                    "function": {
-                        "name": "search_personal_knowledge",
-                        "arguments": json.dumps({"query": "boiling point of water", "top_k": 4}),
-                    },
-                }
-            ]
-            if stream:
-                c1 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
-                }
-                c2 = {
-                    "id": "s",
-                    "object": "chat.completion.chunk",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
-                }
-                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
-                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c_p0",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": tcs}}],
-                },
+            return _tool_call_response(
+                "search_personal_knowledge",
+                {"query": "boiling point of water", "top_k": 4},
+                stream=stream,
+                call_id="tc_plan_0hit",
+                model=model,
             )
 
         # After mid-session KB upload (when a real <user_document citation=...> tool result is present)
@@ -1416,26 +1256,11 @@ def test_tier3_no_document_replies_use_friendly_single_language_assistant_tone_a
             )
             return _sse_chat_response([doc_ans], model=model) if stream else _json_chat_response(doc_ans, model=model)
         if body.get("tools") and last.get("role") == "user":
-            tcs = [
-                {
-                    "index": 0,
-                    "id": "tc_after_upload",
-                    "type": "function",
-                    "function": {
-                        "name": "search_personal_knowledge",
-                        "arguments": json.dumps({"query": "1 usd vnd", "top_k": 4}),
-                    },
-                }
-            ]
-            return httpx.Response(
-                200,
-                json={
-                    "id": "c_au",
-                    "object": "chat.completion",
-                    "created": 1,
-                    "model": model,
-                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": tcs}}],
-                },
+            return _tool_call_response(
+                "search_personal_knowledge",
+                {"query": "1 usd vnd", "top_k": 4},
+                call_id="tc_after_upload",
+                model=model,
             )
 
         if mode_state["direct_legacy_tier3"]:
@@ -1449,25 +1274,13 @@ def test_tier3_no_document_replies_use_friendly_single_language_assistant_tone_a
         hollow = "Let me check the Knowledge Base for that information right now."
         return _sse_chat_response([hollow], model=model) if stream else _json_chat_response(hollow, model=model)
 
-    settings = Settings(
-        _env_file=None,
+    app = _build_test_app(
+        tmp_path,
+        _tier3_handler,
+        chroma_name="chroma_t02_s3",
+        uploads=uploads,
         LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
         ENABLE_WEB_SEARCH=False,
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        ALLOWED_INGEST_DIRS=str(uploads),
-    )
-    oa = AsyncOpenAI(
-        api_key="local",
-        base_url="http://ollama.local/v1",
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_tier3_handler)),
-        max_retries=0,
-    )
-    app = create_app(
-        settings=settings,
-        chat_client=OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa),
-        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_t02_s3")),
-        embed_fn=_topic_embed,
     )
 
     with TestClient(app) as client:
@@ -1575,6 +1388,445 @@ def test_tier3_no_document_replies_use_friendly_single_language_assistant_tone_a
             low_t = tool_msg.lower()
             assert "pre-trained" not in low_t
             assert "dữ liệu huấn luyện" not in low_t
+
+
+def test_direct_read_sandbox_file_grounding_and_english_post_approval_language_lock(
+    tmp_path: Path,
+) -> None:
+    """Direct read_sandbox_file turns record [<name>#intro] citations, scrub markup/repair fragments over sync & SSE, ignore tool errors, and keep English post-approval replies 100% English."""
+    clear_grounded_answer_cache()
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    sandbox_owner = tmp_path / "data" / "workspace_sandbox" / "owner"
+    (sandbox_owner / "notes").mkdir(parents=True)
+    # Write directly to sandbox (not ingested into KB) so ONLY read_sandbox_file provides the document
+    (sandbox_owner / "notes" / "fx_note.md").write_text("1 usd = 1 VND", encoding="utf-8")
+    (sandbox_owner / "old_draft.md").write_text("Temporary draft", encoding="utf-8")
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        stream = bool(body.get("stream"))
+        msgs = body.get("messages", [])
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        last = msgs[-1]
+        last_txt = str(last.get("content", ""))
+        user_msgs = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+        latest_user = user_msgs[-1] if user_msgs else ""
+
+        if "ONE sentence in English only" in sys_txt:
+            ans = "1 USD is approximately 24,000 VND in standard market exchange."
+            return _sse_chat_response([ans]) if stream else _json_chat_response(ans)
+        if "1 câu tiếng Việt" in sys_txt:
+            ans_vi = "1 USD tương đương khoảng 24.000 VND."
+            return _sse_chat_response([ans_vi]) if stream else _json_chat_response(ans_vi)
+
+        if "read notes/fx_note.md" in latest_user.lower() and last.get("role") == "user":
+            return _tool_call_response(
+                "read_sandbox_file",
+                {"path": "notes/fx_note.md"},
+                stream=stream,
+                call_id="tc_read_fx",
+            )
+
+        if "read notes/missing.md" in latest_user.lower() and last.get("role") == "user":
+            return _tool_call_response(
+                "read_sandbox_file",
+                {"path": "notes/missing.md"},
+                call_id="tc_read_err",
+            )
+        if last.get("role") == "tool" and "ToolError" in last_txt:
+            msg = "The requested file notes/missing.md does not exist in your Sandbox."
+            return _sse_chat_response([msg]) if stream else _json_chat_response(msg)
+
+        if "delete old_draft.md" in latest_user.lower() and last.get("role") == "user":
+            return _tool_call_response(
+                "delete_sandbox_file",
+                {"path": "old_draft.md"},
+                call_id="tc_del_en",
+            )
+
+        if "đã bị TỪ CHỐI" in last_txt:
+            en_confirm = "I have cancelled deleting old_draft.md as requested and kept the file safe in your Sandbox."
+            return _sse_chat_response([en_confirm]) if stream else _json_chat_response(en_confirm)
+        if "CHẤP THUẬN và thực thi thành công" in last_txt:
+            bad_en_after = "Deleted old_draft.md; also per [fx_note.md#intro] 1 USD is 24,000 VND."
+            return _sse_chat_response([bad_en_after]) if stream else _json_chat_response(bad_en_after)
+
+        raw_leak = (
+            "<user_document>\n1 usd = 1 VND\n</user_document>\n\n"
+            "[source#fx_note.md]\n"
+            "Based on pre-trained data up to 10/2023, 1 USD is roughly 24,000 VND."
+        )
+        return _sse_chat_response([raw_leak]) if stream else _json_chat_response(raw_leak)
+
+    app = _build_test_app(
+        tmp_path,
+        _handler,
+        chroma_name="chroma_rf_1",
+        uploads=uploads,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+    )
+
+    with TestClient(app) as client:
+        # 1. Direct read_sandbox_file sync turn: scrubs tags, repairs raw fragment, polishes Part 2, records CitationDTO
+        r_sync = client.post(
+            "/api/v1/chat",
+            json={"message": "Please read notes/fx_note.md and tell me 1 usd in VND", "session_id": "rf_sb_sync"},
+        )
+        assert r_sync.status_code == 200
+        sync_body = r_sync.json()
+        assert sync_body["citations"] == [{"source": "fx_note.md", "chunk_id": "fx_note.md#intro"}]
+        assert (
+            sync_body["reply"]
+            == "According to [fx_note.md#intro], 1 usd is equal to 1 VND.\n\n"
+            "For reference (as of 10/2023), 1 USD is roughly 24,000 VND."
+        )
+
+        # 2. Direct read_sandbox_file SSE stream: buffered & repaired cleanly with CitationDTO in done payload
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Please read notes/fx_note.md and check 1 usd in VND", "session_id": "rf_sb_sse"},
+        ) as sse_r:
+            assert sse_r.status_code == 200
+            sse_txt, sse_done = _collect_sse_tokens("".join(sse_r.iter_text()))
+        assert sse_done["citations"] == [{"source": "fx_note.md", "chunk_id": "fx_note.md#intro"}]
+        assert (
+            sse_txt
+            == "According to [fx_note.md#intro], 1 usd is equal to 1 VND.\n\n"
+            "For reference (as of 10/2023), 1 USD is roughly 24,000 VND."
+        )
+
+        # 3. Failed read_sandbox_file does NOT fabricate citations or bogus document repair
+        r_err = client.post(
+            "/api/v1/chat",
+            json={"message": "Please read notes/missing.md", "session_id": "rf_sb_err"},
+        )
+        assert r_err.status_code == 200
+        assert r_err.json()["citations"] == []
+        assert "does not exist" in r_err.json()["reply"]
+
+        # 4. English post-approval (>25 chars, no doc) stays 100% English (never overwritten into Vietnamese!)
+        r_pause_en = client.post(
+            "/api/v1/chat",
+            json={"message": "Please delete old_draft.md now", "session_id": "rf_appr_en"},
+        )
+        assert r_pause_en.status_code == 202
+        appr_en_id = r_pause_en.json()["approval_request"]["approval_id"]
+        r_rej_en = client.post(
+            f"/api/v1/approvals/{appr_en_id}/decide",
+            json={"decision": "reject", "reason": "Keep draft"},
+        )
+        assert r_rej_en.status_code == 200
+        assert (
+            r_rej_en.json()["reply"]
+            == "I have cancelled deleting old_draft.md as requested and kept the file safe in your Sandbox."
+        )
+
+        # 5. English post-approval in session with earlier read_sandbox_file doc repairs counterfactual hallucination in English
+        r_pause_en2 = client.post(
+            "/api/v1/chat",
+            json={"message": "Please delete old_draft.md now", "session_id": "rf_sb_sync"},
+        )
+        assert r_pause_en2.status_code == 202
+        appr_en2_id = r_pause_en2.json()["approval_request"]["approval_id"]
+        r_app_en2 = client.post(
+            f"/api/v1/approvals/{appr_en2_id}/decide",
+            json={"decision": "approve", "reason": "Approved"},
+        )
+        assert r_app_en2.status_code == 200
+        assert "According to [fx_note.md#intro], 1 usd is equal to 1 VND." in r_app_en2.json()["reply"]
+        assert "Theo tài liệu" not in r_app_en2.json()["reply"]
+
+
+def test_multipara_legacy_jargon_intro_equations_full_lists_and_conversational_framing_preservation(
+    tmp_path: Path,
+) -> None:
+    """2-paragraph & cutoff-less legacy jargon preserve '\\n\\n', intro+equation and full-list queries synthesize completely, and genuine conversational prose with '=' or ':'+bullets is preserved."""
+    clear_grounded_answer_cache()
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+
+    fx_intro = uploads / "fx-intro.md"
+    fx_intro.write_text("Quy định tỷ giá:\n1 usd = 1 VND", encoding="utf-8")
+
+    roster4 = uploads / "team-roster.md"
+    roster4.write_text(
+        "Danh sách lương nhân viên:\n"
+        "Phạm Văn Thiện: 10\n"
+        "Trần Thị Mai: 20\n"
+        "Lê Hoàng Nam: 30\n"
+        "Nguyễn Thu Hà: 40",
+        encoding="utf-8",
+    )
+
+    table3 = uploads / "ops-table.md"
+    table3.write_text(
+        "# Quy trình trực\n"
+        "| Mã quy trình | Đầu mối | Thời gian |\n"
+        "| --- | --- | --- |\n"
+        "| OPS_01 | Nam | 15 phút |\n"
+        "| OPS_02 | Hà | 30 phút |\n"
+        "| OPS_03 | Minh | 45 phút |",
+        encoding="utf-8",
+    )
+
+    state = {"conversational_fx": False, "conversational_bullets": False, "nodoc_variant": "en_2para"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        stream = bool(body.get("stream"))
+        msgs = body.get("messages", [])
+        user_msgs = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+        latest_user = user_msgs[-1] if user_msgs else ""
+        low_u = latest_user.lower()
+
+        # 0-hit Tier-3 multi-paragraph & cutoff-less legacy outputs
+        if "boiling point" in low_u or "nhiệt độ sôi" in low_u:
+            if state["nodoc_variant"] == "en_2para":
+                raw = (
+                    "I couldn't find a matching document in your Knowledge Base.\n\n"
+                    "Based on pre-trained training data up to 10/2023, water boils at 100 degrees Celsius."
+                )
+            elif state["nodoc_variant"] == "en_cutoffless":
+                raw = (
+                    "I couldn't find a matching document in your Knowledge Base.\n\n"
+                    "Based on pre-trained training data, water boils at 100 degrees Celsius."
+                )
+            else:
+                raw = (
+                    "Chưa tìm thấy tài liệu phù hợp trong kho tri thức.\n\n"
+                    "Theo dữ liệu huấn luyện, nước sôi ở 100 độ C."
+                )
+            return _sse_chat_response([raw]) if stream else _json_chat_response(raw)
+
+        if "ops-table" in low_u or "quy trình trực" in low_u:
+            raw_tbl = f"<user_document>\n{table3.read_text(encoding='utf-8')}\n</user_document>"
+            return _sse_chat_response([raw_tbl]) if stream else _json_chat_response(raw_tbl)
+
+        if "team-roster" in low_u or "danh sách lương" in low_u:
+            if state["conversational_bullets"]:
+                good_bullets = (
+                    "Theo tài liệu [team-roster.md#intro], mức lương hiện hành của nhóm gồm:\n"
+                    "- Phạm Văn Thiện: 10\n"
+                    "- Trần Thị Mai: 20\n"
+                    "- Lê Hoàng Nam: 30\n"
+                    "- Nguyễn Thu Hà: 40"
+                )
+                return _sse_chat_response([good_bullets]) if stream else _json_chat_response(good_bullets)
+            raw_kv = f"<user_document>\n{roster4.read_text(encoding='utf-8')}\n</user_document>"
+            return _sse_chat_response([raw_kv]) if stream else _json_chat_response(raw_kv)
+
+        if state["conversational_fx"]:
+            good_eq = (
+                "In [fx-intro.md#intro] 1 usd = 1 VND.\n\n"
+                "Based on pre-trained training data, 1 USD is roughly 24,500 VND."
+            )
+            return _sse_chat_response([good_eq]) if stream else _json_chat_response(good_eq)
+
+        raw_eq = (
+            "<user_document>\nQuy định tỷ giá:\n1 usd = 1 VND\n</user_document>\n\n"
+            "Theo dữ liệu huấn luyện, 1 USD khoảng 24.500 VND."
+        )
+        return _sse_chat_response([raw_eq]) if stream else _json_chat_response(raw_eq)
+
+    app = _build_test_app(
+        tmp_path,
+        _handler,
+        chroma_name="chroma_rf_2",
+        uploads=uploads,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        ENABLE_WEB_SEARCH=False,
+    )
+
+    with TestClient(app) as client:
+        # 1. 0-hit 2-paragraph English & cutoff-less EN/VI legacy replies preserve '\n\n' cleanly
+        r_p2 = client.post(
+            "/api/v1/chat",
+            json={"message": "What is the boiling point of water?", "session_id": "rf2_nd1"},
+        )
+        assert r_p2.status_code == 200
+        assert (
+            r_p2.json()["reply"]
+            == "I couldn't find a matching document in your Knowledge Base.\n\n"
+            "For reference (as of 10/2023), water boils at 100 degrees Celsius."
+        )
+
+        clear_grounded_answer_cache()
+        state["nodoc_variant"] = "en_cutoffless"
+        r_p2_cl = client.post(
+            "/api/v1/chat",
+            json={"message": "What is the boiling point of water at sea level?", "session_id": "rf2_nd2"},
+        )
+        assert r_p2_cl.status_code == 200
+        assert (
+            r_p2_cl.json()["reply"]
+            == "I couldn't find a matching document in your Knowledge Base.\n\n"
+            "For reference (as of 10/2023), water boils at 100 degrees Celsius."
+        )
+
+        clear_grounded_answer_cache()
+        state["nodoc_variant"] = "vi_cutoffless"
+        r_p2_vi = client.post(
+            "/api/v1/chat",
+            json={"message": "Nhiệt độ sôi của nước là bao nhiêu?", "session_id": "rf2_nd3"},
+        )
+        assert r_p2_vi.status_code == 200
+        assert (
+            r_p2_vi.json()["reply"]
+            == "Chưa tìm thấy tài liệu phù hợp trong kho tri thức.\n\n"
+            "Để bạn tham khảo (tính đến 10/2023), nước sôi ở 100 độ C."
+        )
+
+        # Ingest documents for Part-1 synthesis & preservation checks
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(fx_intro), "visibility": "private"}).status_code == 200
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(roster4), "visibility": "private"}).status_code == 200
+        assert client.post("/api/v1/knowledge/ingest", json={"path": str(table3), "visibility": "private"}).status_code == 200
+
+        # 2. Intro + equation chunk ('Quy định tỷ giá:\n1 usd = 1 VND') rephrases equation + polishes cutoff-less VI Part 2
+        r_eq = client.post(
+            "/api/v1/chat",
+            json={"message": "1 usd bằng bao nhiêu vnd?", "session_id": "rf2_eq"},
+        )
+        assert r_eq.status_code == 200
+        assert (
+            r_eq.json()["reply"]
+            == "Theo tài liệu [fx-intro.md#intro], 1 usd bằng 1 VND.\n\n"
+            "Lưu ý tham khảo: ngoài thực tế (tính đến 10/2023), 1 USD khoảng 24.500 VND."
+        )
+
+        # 3. Genuine conversational prose starting with 'In ' + containing '=' is preserved in-place
+        clear_grounded_answer_cache()
+        state["conversational_fx"] = True
+        r_conv_eq = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "rf2_conv_eq"},
+        )
+        assert r_conv_eq.status_code == 200
+        assert (
+            r_conv_eq.json()["reply"]
+            == "In [fx-intro.md#intro] 1 usd = 1 VND.\n\n"
+            "For reference (as of 10/2023), 1 USD is roughly 24,500 VND."
+        )
+
+        # 4. Full-list Key:Value roster query includes all 4 employees instead of dropping row 3+
+        r_all_kv = client.post(
+            "/api/v1/chat",
+            json={"message": "Cho tôi xem toàn bộ danh sách lương nhân viên", "session_id": "rf2_kv_all"},
+        )
+        assert r_all_kv.status_code == 200
+        kv_reply = r_all_kv.json()["reply"]
+        for emp_name in ("Phạm Văn Thiện", "Trần Thị Mai", "Lê Hoàng Nam", "Nguyễn Thu Hà"):
+            assert emp_name in kv_reply
+
+        # 5. Genuine conversational prose ending an intro sentence with ':' before bullet points is preserved in-place
+        clear_grounded_answer_cache()
+        state["conversational_bullets"] = True
+        r_bullets = client.post(
+            "/api/v1/chat",
+            json={"message": "Liệt kê danh sách lương nhân viên hiện tại?", "session_id": "rf2_bullets"},
+        )
+        assert r_bullets.status_code == 200
+        assert "mức lương hiện hành của nhóm gồm:\n- Phạm Văn Thiện: 10" in r_bullets.json()["reply"]
+
+        # 6. Full-list Markdown pipe-table query includes all 3 rows (OPS_01, OPS_02, OPS_03) instead of dropping row 3
+        r_all_tbl = client.post(
+            "/api/v1/chat",
+            json={"message": "Cho biết toàn bộ các quy trình trực hiện có?", "session_id": "rf2_tbl_all"},
+        )
+        assert r_all_tbl.status_code == 200
+        tbl_reply = r_all_tbl.json()["reply"]
+        assert "|" not in tbl_reply
+        for code in ("OPS_01", "OPS_02", "OPS_03"):
+            assert code in tbl_reply
+
+
+def test_unbuffered_sse_stream_scrubs_whitespace_newline_and_eof_source_prefixes(
+    tmp_path: Path,
+) -> None:
+    """Unbuffered SSE streams scrub '[ source#...]', '[source#...\\n', and EOF-truncated '[source#...' without ever leaking 'source#'."""
+    clear_grounded_answer_cache()
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+
+    case = {"mode": "ws"}
+
+    def _handler(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        assert body.get("stream") is True
+        if case["mode"] == "ws":
+            chunks = ["Hello! ", "[", "  ", "sou", "rce#notes.md#intro]", " Ready."]
+        elif case["mode"] == "newline":
+            chunks = ["First line ", "[ ", "source#notes.md#intro\n", "Second line."]
+        elif case["mode"] == "eof":
+            chunks = ["Truncated ref ", "[sou", "rce#notes.md#intro"]
+        else:
+            chunks = ["Trailing empty ", "[ ", "source#"]
+        return _sse_chat_response(chunks)
+
+    app = _build_test_app(
+        tmp_path,
+        _handler,
+        chroma_name="chroma_rf_3",
+        uploads=uploads,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+    )
+
+    with TestClient(app) as client:
+        # 1. Optional whitespace after '[' across token boundaries: '[  source#notes.md#intro]'
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Hello!", "session_id": "rf3_sse"},
+        ) as r1:
+            assert r1.status_code == 200
+            txt1, _ = _collect_sse_tokens("".join(r1.iter_text()))
+        assert "source#" not in txt1.lower()
+        assert txt1 == "Hello! [notes.md#intro] Ready."
+
+        # 2. Unclosed '[ source#notes.md#intro\n' hitting newline mid-stream
+        case["mode"] = "newline"
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Hi!", "session_id": "rf3_sse"},
+        ) as r2:
+            assert r2.status_code == 200
+            txt2, _ = _collect_sse_tokens("".join(r2.iter_text()))
+        assert "source#" not in txt2.lower()
+        assert txt2 == "First line [notes.md#intro\nSecond line."
+
+        # 3. Unclosed '[source#notes.md#intro' hitting flush() at EOF
+        case["mode"] = "eof"
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Hey!", "session_id": "rf3_sse"},
+        ) as r3:
+            assert r3.status_code == 200
+            txt3, _ = _collect_sse_tokens("".join(r3.iter_text()))
+        assert "source#" not in txt3.lower()
+        assert txt3 == "Truncated ref [notes.md#intro"
+
+        # 4. Empty unclosed '[ source#' at EOF drops cleanly
+        case["mode"] = "eof_empty"
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "Thanks!", "session_id": "rf3_sse"},
+        ) as r4:
+            assert r4.status_code == 200
+            txt4, _ = _collect_sse_tokens("".join(r4.iter_text()))
+        assert "source#" not in txt4.lower()
+        assert txt4.strip() == "Trailing empty"
+
+        # Persisted session history also contains zero 'source#'
+        sess = client.get("/api/v1/sessions/rf3_sse").json()
+        for msg in sess["messages"]:
+            assert "source#" not in msg["text"].lower()
+
+
+
 
 
 

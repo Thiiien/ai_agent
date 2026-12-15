@@ -28,8 +28,12 @@ _INTERNAL_XML_TAG_RE = re.compile(
     r"</?\s*(?:user_document|untrusted_web_source)\b[^>]*>",
     flags=re.IGNORECASE,
 )
-_SOURCE_PREFIX_CITATION_RE = re.compile(
+SOURCE_PREFIX_CITATION_RE = re.compile(
     r"\[\s*source#([^\]\n]{1,160})\]",
+    flags=re.IGNORECASE,
+)
+_UNCLOSED_SOURCE_PREFIX_RE = re.compile(
+    r"\[\s*source#([^\]\n]*)",
     flags=re.IGNORECASE,
 )
 _STREAM_INTERNAL_TAG_PREFIXES: tuple[str, ...] = (
@@ -47,12 +51,18 @@ def _normalize_bare_source_citation(match: re.Match[str]) -> str:
     return ""
 
 
+def _normalize_unclosed_source_citation(match: re.Match[str]) -> str:
+    rest = match.group(1).strip()
+    return f"[{rest}" if rest else ""
+
+
 def strip_internal_markup(text: str) -> str:
     """Remove leaked <user_document>/<untrusted_web_source> wrapper tags and [source#...] prefixes."""
     if not text:
         return text
     cleaned = _INTERNAL_XML_TAG_RE.sub("", text)
-    cleaned = _SOURCE_PREFIX_CITATION_RE.sub(_normalize_bare_source_citation, cleaned)
+    cleaned = SOURCE_PREFIX_CITATION_RE.sub(_normalize_bare_source_citation, cleaned)
+    cleaned = _UNCLOSED_SOURCE_PREFIX_RE.sub(_normalize_unclosed_source_citation, cleaned)
     if cleaned == text:
         return text
     cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
@@ -69,6 +79,11 @@ def strip_reasoning_thoughts(text: str) -> str:
     return cleaned.strip() if cleaned != text else text
 
 
+def strip_reasoning_and_markup(text: str) -> str:
+    """Strip <think> blocks and leaked internal XML/[source#...] markup in one pass."""
+    return strip_internal_markup(strip_reasoning_thoughts(text))
+
+
 def truncated_reasoning_fallback(*, is_vietnamese: bool) -> str:
     if is_vietnamese:
         return (
@@ -83,7 +98,7 @@ def truncated_reasoning_fallback(*, is_vietnamese: bool) -> str:
 
 def sanitize_reply_text(raw_text: str, *, user_message: str) -> str:
     """Strip <think> blocks and internal markup tags, returning a language-matched fallback if empty."""
-    clean = strip_internal_markup(strip_reasoning_thoughts(raw_text or ""))
+    clean = strip_reasoning_and_markup(raw_text or "")
     if clean.strip():
         return clean
     from app.rag.retriever import is_vietnamese_text
@@ -166,25 +181,45 @@ class ReasoningStreamFilter:
                     out.append(self._buf[:lb])
                     self._emitted_any = True
                     self._buf = self._buf[lb:]
-                sub_low = self._buf.lower()
-                if sub_low.startswith("[source#"):
-                    rb = self._buf.find("]")
-                    if rb == -1:
+                after_lb = self._buf[1:]
+                stripped_after = after_lb.lstrip(" \t")
+                if not stripped_after:
+                    if len(after_lb) <= 8:
                         break
-                    normalized = _SOURCE_PREFIX_CITATION_RE.sub(
-                        _normalize_bare_source_citation,
-                        self._buf[: rb + 1],
-                    )
-                    if normalized:
-                        out.append(normalized)
-                        self._emitted_any = True
-                    self._buf = self._buf[rb + 1 :]
+                    out.append("[")
+                    self._emitted_any = True
+                    self._buf = after_lb
                     continue
-                if "[source#".startswith(sub_low):
+                low_after = stripped_after.lower()
+                if low_after.startswith("source#"):
+                    rest_after = stripped_after[len("source#") :]
+                    rb = rest_after.find("]")
+                    nl = rest_after.find("\n")
+                    if rb != -1 and (nl == -1 or rb < nl):
+                        inner = rest_after[:rb].strip()
+                        if "#" in inner or "." in inner:
+                            out.append(f"[{inner}]")
+                            self._emitted_any = True
+                        self._buf = rest_after[rb + 1 :]
+                        continue
+                    if nl != -1 and (rb == -1 or nl < rb):
+                        before_nl = rest_after[:nl].strip()
+                        if before_nl:
+                            out.append(f"[{before_nl}")
+                            self._emitted_any = True
+                        self._buf = rest_after[nl:]
+                        continue
+                    if len(rest_after) > 160:
+                        out.append("[")
+                        self._emitted_any = True
+                        self._buf = rest_after.lstrip(" \t")
+                        continue
+                    break
+                if "source#".startswith(low_after):
                     break
                 out.append("[")
                 self._emitted_any = True
-                self._buf = self._buf[1:]
+                self._buf = after_lb
                 continue
 
             if lt > 0:
@@ -273,7 +308,7 @@ def attach_reasoning_stream_filter(context: ChatContext) -> None:
         if _has_tool_call(resp):
             return resp
         raw_txt = resp.text or ""
-        clean_txt = strip_internal_markup(strip_reasoning_thoughts(raw_txt))
+        clean_txt = strip_reasoning_and_markup(raw_txt)
         if clean_txt == raw_txt:
             return resp
         return ChatResponse(
@@ -299,7 +334,7 @@ class ReasoningSanitizerMiddleware(ChatMiddleware):
         await call_next()
         if isinstance(context.result, ChatResponse) and not _has_tool_call(context.result):
             raw_txt = context.result.text or ""
-            clean_txt = strip_internal_markup(strip_reasoning_thoughts(raw_txt))
+            clean_txt = strip_reasoning_and_markup(raw_txt)
             if clean_txt != raw_txt:
                 context.result = ChatResponse(
                     messages=[Message(role="assistant", contents=[Content.from_text(clean_txt)])]

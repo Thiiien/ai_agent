@@ -11,7 +11,7 @@ from uuid import uuid4
 
 from agent_framework import AgentSession, ChatContext, ChatMiddleware, Message
 
-from app.core.reasoning import strip_internal_markup, strip_reasoning_thoughts
+from app.core.reasoning import strip_reasoning_and_markup, strip_reasoning_thoughts
 from app.memory.db import connect_db, run_db
 from app.security.secret_guard import redact_inline_secrets
 
@@ -50,7 +50,7 @@ def _sanitize_assistant_messages_in_state(state_dict: dict[str, Any]) -> dict[st
                 continue
             for item in msg.get("contents") or []:
                 if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
-                    item["text"] = strip_internal_markup(strip_reasoning_thoughts(str(item["text"])))
+                    item["text"] = strip_reasoning_and_markup(str(item["text"]))
     return state_dict
 
 
@@ -93,7 +93,7 @@ def extract_readable_messages(
         ]
         text = "".join(parts)
         if role == "assistant":
-            text = strip_internal_markup(strip_reasoning_thoughts(text))
+            text = strip_reasoning_and_markup(text)
         if role and text:
             readable.append({"role": role, "text": text})
     return readable
@@ -227,7 +227,7 @@ def append_turn_to_session(
         return
     messages = in_mem.setdefault("messages", [])
     if isinstance(messages, list):
-        clean_reply = strip_internal_markup(strip_reasoning_thoughts(assistant_reply or ""))
+        clean_reply = strip_reasoning_and_markup(assistant_reply or "")
         messages.append(Message(role="user", contents=[user_message]))
         messages.append(
             Message(role="assistant", contents=[clean_reply], author_name="PersonalAssistant")

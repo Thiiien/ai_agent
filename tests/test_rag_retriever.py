@@ -1583,7 +1583,7 @@ def test_hot_swap_model_and_cutoff_evicts_answer_cache_and_propagates_across_fas
         )
         assert rej_res.status_code == 200
         assert all(m == "qwen3:72b" for m, _ in seen_calls)
-        assert "1 usd bằng 1 VND" in rej_res.json()["reply"]
+        assert "1 usd is equal to 1 VND" in rej_res.json()["reply"]
         assert "12/2025" in rej_res.json()["reply"]
         assert "10/2023" not in rej_res.json()["reply"]
 

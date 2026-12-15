@@ -8,7 +8,7 @@ import sqlite3
 import time
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
@@ -29,6 +29,7 @@ from pydantic import Field
 from app.api.schemas import CitationDTO
 from app.core.config import Settings
 from app.core.reasoning import (
+    SOURCE_PREFIX_CITATION_RE,
     attach_reasoning_stream_filter,
     strip_internal_markup,
     strip_reasoning_thoughts,
@@ -94,7 +95,6 @@ _USER_DOC_RE = re.compile(
     flags=re.DOTALL,
 )
 _CITATION_BRACKET_RE = re.compile(r"\[[^\]\n]{1,120}#[^\]\n]{1,80}\]")
-_SOURCE_PREFIX_BRACKET_RE = re.compile(r"\[\s*source#([^\]\n]{1,160})\]", flags=re.IGNORECASE)
 _ONLY_CITATIONS_LINE_RE = re.compile(
     r"^\s*\[[^\]\n]{1,120}#[^\]\n]{1,80}\](?:\s*[,;]\s*\[[^\]\n]{1,120}#[^\]\n]{1,80}\])*\s*\.?\s*$"
 )
@@ -197,7 +197,7 @@ _INTERNAL_ONLY_QUERY_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _UPPER_TECH_CODE_RE = re.compile(r"\b[A-Z]{2,}_[A-Z0-9_]*\d[A-Z0-9_]*\b")
-_ROSTER_KV_LINE_RE = re.compile(r"(?m)^[^#|\n=]{2,64}:\s*\S+")
+_ROSTER_KV_LINE_RE = re.compile(r"(?m)^[^#|\n=]{2,64}:[ \t]*\S+")
 _UNIVERSAL_FACT_SIGNAL_RE = re.compile(
     r"(?:"
     r"\b(?:usd|vnd|vnđ|eur|gbp|jpy|cny|krw|btc|eth|exchange\s+rate|currency|tỷ\s+giá|ngoại\s+tệ)\b"
@@ -215,7 +215,7 @@ _INTERNAL_ORG_CONCEPT_RE = re.compile(
     r"quy\s+chế|quy\s+định|khách\s+hàng|hợp\s+đồng|hóa\s+đơn|ngân\s+sách|bí\s+mật|nội\s+bộ|danh\s+sách)\b",
     flags=re.IGNORECASE,
 )
-_PRETRAINED_MARKER_RE = re.compile(
+_REFERENCE_NOTE_MARKER_RE = re.compile(
     r"(?:"
     r"\bfor\s+reference\b"
     r"|\bin\s+standard\s+(?:real-world|market)\b"
@@ -346,6 +346,10 @@ def is_internal_document_context(
     cit_low = top_cit.lower()
     combined_top = f"{top_cit}\n{top_body}"
     non_heading_lines = [ln.strip() for ln in top_body.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    has_universal_eq_rule = not ("learned/" in cit_low) and any(
+        _EQUATION_LINE_RE.match(ln) and _UNIVERSAL_FACT_SIGNAL_RE.search(ln)
+        for ln in non_heading_lines
+    )
 
     # Structural & domain markers of internal records (regardless of filename):
     # - Curated learned notes, CSVs, Markdown pipe tables, multi-line Key: Value rosters, technical IDs, or org concepts
@@ -356,7 +360,7 @@ def is_internal_document_context(
         or "|" in top_body
         or (len(non_heading_lines) >= 2 and bool(_ROSTER_KV_LINE_RE.search(top_body)))
         or bool(_UPPER_TECH_CODE_RE.search(combined_top))
-        or bool(_INTERNAL_ORG_CONCEPT_RE.search(combined_top))
+        or (not has_universal_eq_rule and bool(_INTERNAL_ORG_CONCEPT_RE.search(combined_top)))
     ):
         return True
 
@@ -717,12 +721,55 @@ def _extract_message_blob(msg: Message) -> str:
     return "\n".join(parts)
 
 
+_TOOL_ERROR_PREFIXES: tuple[str, ...] = (
+    "ToolError",
+    "AccessDenied:",
+    "PENDING_APPROVAL:",
+    "Error:",
+    "[Superseded ",
+)
+
+
+def _stringify_tool_result(raw_result: Any) -> str:
+    if isinstance(raw_result, list):
+        return "".join(str(getattr(item, "text", item)) for item in raw_result)
+    return str(raw_result) if raw_result is not None else ""
+
+
+def _extract_sandbox_read_source(raw_args: Any) -> str:
+    path_val = ""
+    if isinstance(raw_args, dict):
+        path_val = str(raw_args.get("path", "") or "").strip()
+    elif isinstance(raw_args, str) and raw_args.strip():
+        try:
+            parsed = json.loads(raw_args)
+            if isinstance(parsed, dict):
+                path_val = str(parsed.get("path", "") or "").strip()
+        except json.JSONDecodeError:
+            path_val = ""
+    return Path(path_val).name.strip() if path_val else ""
+
+
 def extract_user_documents_from_messages(
     messages: Sequence[Message],
     *,
     skip_stale: bool = False,
     newest_first: bool = False,
 ) -> list[tuple[str, str]]:
+    sandbox_calls: dict[str, str] = {}
+    for msg in messages:
+        if skip_stale and msg.additional_properties.get("kb_stale"):
+            continue
+        for item in msg.contents or []:
+            if (
+                getattr(item, "type", "") == "function_call"
+                and getattr(item, "name", "") == "read_sandbox_file"
+            ):
+                call_id = str(getattr(item, "call_id", "") or "").strip()
+                src = _extract_sandbox_read_source(getattr(item, "arguments", None))
+                if call_id and src:
+                    sandbox_calls[call_id] = src
+
     found: list[tuple[str, str]] = []
     seen: set[tuple[str, str]] = set()
     ordered = reversed(messages) if newest_first else messages
@@ -732,13 +779,36 @@ def extract_user_documents_from_messages(
         if msg.role not in ("tool", "user"):
             continue
         blob = _extract_message_blob(msg)
-        if "<user_document" not in blob:
-            continue
-        for match in _USER_DOC_RE.finditer(blob):
-            pair = (match.group(1).strip(), match.group(2).strip())
-            if pair[1] and pair not in seen:
-                seen.add(pair)
-                found.append(pair)
+        if "<user_document" in blob:
+            for match in _USER_DOC_RE.finditer(blob):
+                pair = (match.group(1).strip(), match.group(2).strip())
+                if pair[1] and pair not in seen:
+                    seen.add(pair)
+                    found.append(pair)
+        if sandbox_calls and msg.role == "tool":
+            for item in msg.contents or []:
+                if (
+                    getattr(item, "type", "") != "function_result"
+                    or getattr(item, "exception", None) is not None
+                ):
+                    continue
+                call_id = str(getattr(item, "call_id", "") or "").strip()
+                src = sandbox_calls.get(call_id)
+                if not src:
+                    continue
+                raw_body = _stringify_tool_result(getattr(item, "result", None)).strip()
+                if raw_body.endswith("...[truncated]"):
+                    raw_body = raw_body[: -len("...[truncated]")].rstrip()
+                if (
+                    not raw_body
+                    or raw_body.startswith(_TOOL_ERROR_PREFIXES)
+                    or _USER_DOC_RE.search(raw_body)
+                ):
+                    continue
+                pair = (f"[{src}#intro]", raw_body)
+                if pair not in seen:
+                    seen.add(pair)
+                    found.append(pair)
     return found
 
 
@@ -785,7 +855,7 @@ def is_hollow_tool_promise(
         _CITATION_BRACKET_RE.search(clean)
         or "[Web:" in clean
         or knowledge_cutoff in clean
-        or bool(_PRETRAINED_MARKER_RE.search(clean))
+        or bool(_REFERENCE_NOTE_MARKER_RE.search(clean))
     ):
         return False
     return bool(_HOLLOW_PROMISE_RE.search(clean))
@@ -849,7 +919,7 @@ async def _generate_tier3_no_doc_answer(
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
     user_is_vi = is_vietnamese_text(user_question)
-    note = await _generate_pretrained_note(
+    note = await _generate_reference_note(
         chat_client,
         user_question,
         user_is_vi=user_is_vi,
@@ -908,6 +978,25 @@ def _extract_pipe_table(body_lines: Sequence[str]) -> tuple[list[str], list[list
     return None
 
 
+_CONVERSATIONAL_FRAMING_RE = re.compile(
+    r"^\s*(?:"
+    r"according\s+to\b"
+    r"|based\s+on\b"
+    r"|in\s+(?:your|the|our|this|\[|[a-z0-9_.-]+\.(?:md|txt|csv|json|pdf)\b)"
+    r"|from\s+(?:your|the|our|this|\[)"
+    r"|per\s+(?:your|the|our|\[)"
+    r"|as\s+(?:stated|noted|recorded|defined|listed|shown)\s+in\b"
+    r"|your\s+(?:document|note|file|record)\b"
+    r"|theo\s+"
+    r"|dựa\s+(?:trên|vào)\b"
+    r"|trong\s+"
+    r"|căn\s+cứ\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+# shortcut: regex/line-shape detection of bare 3B echoes, remove when >=14B chat model follows synthesis formatting reliably
 def _is_raw_document_fragment(
     first_para: str,
     doc_entries: Sequence[tuple[str, str]],
@@ -919,23 +1008,34 @@ def _is_raw_document_fragment(
     ):
         return True
     p_lines = [ln.strip() for ln in first_para.splitlines() if ln.strip()]
-    if len(p_lines) >= 2 and any(_KV_ITEM_LINE_RE.match(ln) or ln.endswith(":") for ln in p_lines):
-        return True
     core = " ".join(_CITATION_BRACKET_RE.sub(" ", first_para).split()).strip().rstrip(".!?").strip()
     if not core:
         return True
     doc_body_groups = [_clean_doc_body_lines(body) for _, body in doc_entries]
     doc_lines_low = {
-        " ".join(ln.split()).rstrip(".!?").lower()
+        " ".join(ln.split()).rstrip(".!?:").lower()
         for group in doc_body_groups
         for ln in group
     }
+    lead_line = p_lines[0] if p_lines else ""
+    lead_core = " ".join(_CITATION_BRACKET_RE.sub(" ", lead_line).split()).strip().rstrip(".!?:").strip().lower()
+    if (
+        _CITATION_BRACKET_RE.search(first_para)
+        and _CONVERSATIONAL_FRAMING_RE.match(lead_line)
+        and lead_core not in doc_lines_low
+    ):
+        return False
+    if len(p_lines) >= 2 and any(
+        _KV_ITEM_LINE_RE.match(ln) or _EQUATION_LINE_RE.match(ln) or ln.endswith(":")
+        for ln in p_lines
+    ):
+        return True
     eq_m = _EQUATION_LINE_RE.match(core)
     if eq_m:
         lhs = eq_m.group(1).strip()
         if core.lower() in doc_lines_low or ("," not in lhs and len(lhs.split()) <= 3):
             return True
-    if _KV_ITEM_LINE_RE.match(core) and core.lower() in doc_lines_low:
+    if _KV_ITEM_LINE_RE.match(core) and core.rstrip(":").lower() in doc_lines_low:
         return True
     low_core = core.lower()
     for group in doc_body_groups:
@@ -957,6 +1057,24 @@ def _score_text_overlap(query: str, q_tokens: set[str], candidate: str) -> int:
     return score
 
 
+def _take_within_char_budget(
+    clauses: Sequence[str],
+    *,
+    budget: int = 400,
+    sep: str = "; ",
+) -> list[str]:
+    picked: list[str] = []
+    used = 0
+    for clause in clauses:
+        added = len(clause) if not picked else len(sep) + len(clause)
+        if picked and (used + added) > budget:
+            break
+        picked.append(clause)
+        used += added
+    return picked
+
+
+# shortcut: template prose builder for pipe-table/equation/KV chunks, upgrade to structured synthesis when moving off 3B
 def _build_natural_part1(
     doc_entries: Sequence[tuple[str, str]],
     *,
@@ -971,7 +1089,6 @@ def _build_natural_part1(
         lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
         body_lines = _clean_doc_body_lines(content)
 
-        # 1. Markdown pipe table -> targeted natural prose without pipes
         table_parsed = _extract_pipe_table(body_lines)
         if table_parsed is not None:
             headers, data_rows = table_parsed
@@ -980,22 +1097,23 @@ def _build_natural_part1(
                 for row in data_rows
             ]
             max_sc = max((sc for _, sc in scored_rows), default=0)
-            chosen_rows = (
-                [row for row, sc in scored_rows if sc == max_sc][:2]
-                if max_sc > 0
-                else data_rows[:2]
-            )
-            row_clauses: list[str] = []
-            for row in chosen_rows:
-                cell_parts = [
-                    (f"{hdr} là {val}" if user_is_vi else f"{hdr} is {val}")
-                    if hdr
-                    else val
-                    for hdr, val in zip(headers, row, strict=False)
-                    if val
+            best_rows = [row for row, sc in scored_rows if sc == max_sc] if max_sc > 0 else data_rows
+            chosen_rows = data_rows if len(best_rows) == len(data_rows) else best_rows
+            row_clauses = _take_within_char_budget(
+                [
+                    ", ".join(cell_parts)
+                    for row in chosen_rows
+                    if (
+                        cell_parts := [
+                            (f"{hdr} là {val}" if user_is_vi else f"{hdr} is {val}")
+                            if hdr
+                            else val
+                            for hdr, val in zip(headers, row, strict=False)
+                            if val
+                        ]
+                    )
                 ]
-                if cell_parts:
-                    row_clauses.append(", ".join(cell_parts))
+            )
             if row_clauses:
                 joined_rows = "; ".join(row_clauses)
                 if user_is_vi:
@@ -1004,23 +1122,42 @@ def _build_natural_part1(
                     segments.append(f"According to {citation}, the recorded details are {joined_rows}.")
                 continue
 
-        # 2. Single-line (or matched) A = B equation rule -> natural 'is equal to' / 'bằng'
         eq_lines = [m for ln in body_lines if (m := _EQUATION_LINE_RE.match(ln))]
-        if eq_lines and len(eq_lines) == len(body_lines):
-            scored_eq = [
-                (m, _score_text_overlap(user_question, q_tokens, m.group(0)))
-                for m in eq_lines
-            ]
-            best_eq = max(scored_eq, key=lambda item: item[1])[0]
-            lhs = best_eq.group(1).strip()
-            rhs = best_eq.group(2).strip().rstrip(". ")
-            if user_is_vi:
-                segments.append(f"Theo tài liệu {citation}, {lhs} bằng {rhs}.")
-            else:
-                segments.append(f"According to {citation}, {lhs} is equal to {rhs}.")
-            continue
+        non_eq_lines = [ln for ln in body_lines if not _EQUATION_LINE_RE.match(ln)]
+        scored_eq = [
+            (m, _score_text_overlap(user_question, q_tokens, m.group(0)))
+            for m in eq_lines
+        ]
+        max_eq = max((sc for _, sc in scored_eq), default=0)
+        only_intro_non_eq = all(
+            ln.endswith(":") or (len(ln.split()) <= 10 and ln[-1] not in ".!?")
+            for ln in non_eq_lines
+        )
+        if eq_lines and (
+            not non_eq_lines
+            or only_intro_non_eq
+            or (max_eq > 0 and not _extract_roster_kv_pairs(non_eq_lines))
+        ):
+            best_eqs = [m for m, sc in scored_eq if sc == max_eq] if max_eq > 0 else eq_lines
+            chosen_eqs = eq_lines if len(best_eqs) == len(eq_lines) else best_eqs
+            eq_clauses = _take_within_char_budget(
+                [
+                    (
+                        f"{m.group(1).strip()} bằng {m.group(2).strip().rstrip('. ')}"
+                        if user_is_vi
+                        else f"{m.group(1).strip()} is equal to {m.group(2).strip().rstrip('. ')}"
+                    )
+                    for m in chosen_eqs
+                ]
+            )
+            if eq_clauses:
+                joined_eq = "; ".join(eq_clauses)
+                if user_is_vi:
+                    segments.append(f"Theo tài liệu {citation}, {joined_eq}.")
+                else:
+                    segments.append(f"According to {citation}, {joined_eq}.")
+                continue
 
-        # 3. Key: Value roster/list -> targeted entity sentence
         kv_pairs = _extract_roster_kv_pairs(body_lines)
         if kv_pairs:
             scored_kv = [
@@ -1032,27 +1169,29 @@ def _build_natural_part1(
                 for k, v in kv_pairs
             ]
             max_kv = max((sc for _, sc in scored_kv), default=0)
-            chosen_kv = (
-                [pair for pair, sc in scored_kv if sc == max_kv][:2]
-                if max_kv > 0
-                else kv_pairs[:3]
-            )
+            best_kv = [pair for pair, sc in scored_kv if sc == max_kv] if max_kv > 0 else kv_pairs
+            chosen_kv = kv_pairs if len(best_kv) == len(kv_pairs) else best_kv
             is_salary = any(w in q_low for w in ("lương", "salary", "payroll"))
-            if user_is_vi:
-                clauses = [
-                    f"mức lương của {k} là {v}" if is_salary else f"{k} là {v}"
+            clauses = _take_within_char_budget(
+                [
+                    (
+                        f"mức lương của {k} là {v}"
+                        if (user_is_vi and is_salary)
+                        else f"{k} là {v}"
+                        if user_is_vi
+                        else f"the salary of {k} is {v}"
+                        if is_salary
+                        else f"{k} is {v}"
+                    )
                     for k, v in chosen_kv
                 ]
+            )
+            if user_is_vi:
                 segments.append(f"Theo tài liệu {citation}, {'; '.join(clauses)}.")
             else:
-                clauses = [
-                    f"the salary of {k} is {v}" if is_salary else f"{k} is {v}"
-                    for k, v in chosen_kv
-                ]
                 segments.append(f"According to {citation}, {'; '.join(clauses)}.")
             continue
 
-        # 4. General prose document
         excerpt = " ".join(body_lines if body_lines else [ln.lstrip("#").strip() for ln in lines])
         excerpt = excerpt[:360].rstrip(". ")
         if not excerpt:
@@ -1128,7 +1267,7 @@ _CUTOFFLESS_REF_LEAD_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _LEGACY_EN_PRETRAINED_PREFIX_RE = re.compile(
-    r"(?P<lead>^|(?<=[.!?]\s))"
+    r"(?P<lead>^|[.!?][ \t]+)"
     r"(?:based\s+on|according\s+to|from)\s+(?:my\s+|our\s+|the\s+)?"
     r"(?:(?:pre-?trained|pretrained)(?:\s+(?:training|general|world|model))*(?:\s+(?:data|knowledge))?|training\s+data)"
     r"(?:"
@@ -1136,19 +1275,19 @@ _LEGACY_EN_PRETRAINED_PREFIX_RE = re.compile(
     r"|\s+(?:up\s+to|as\s+of|through)\s+(?P<c2>[^,:\n]{2,32}?)"
     r")?"
     r"\s*[,:]\s*",
-    flags=re.IGNORECASE,
+    flags=re.IGNORECASE | re.MULTILINE,
 )
 _LEGACY_EN_PRETRAINED_INLINE_RE = re.compile(
-    r"\s+(?:based\s+on|according\s+to|from)\s+(?:my\s+|our\s+|the\s+)?"
+    r"[ \t]+(?:based\s+on|according\s+to|from)\s+(?:my\s+|our\s+|the\s+)?"
     r"(?:(?:pre-?trained|pretrained)(?:\s+(?:training|general|world|model))*(?:\s+(?:data|knowledge))?|training\s+data)"
     r"(?:"
     r"\s*\(\s*(?:(?:training\s+)?data\s+)?(?:up\s+to|as\s+of|cutoff:?)\s*(?P<c1>[^),:\n]{2,32}?)\s*\)"
     r"|\s+(?:up\s+to|as\s+of|through)\s+(?P<c2>[^.!?,:\n]{2,32})"
-    r")",
+    r")?",
     flags=re.IGNORECASE,
 )
 _LEGACY_VI_PRETRAINED_PREFIX_RE = re.compile(
-    r"(?P<lead>^|(?<=[.!?]\s))"
+    r"(?P<lead>^|[.!?][ \t]+)"
     r"(?:theo|dựa\s+(?:trên|vào))\s+"
     r"(?:dữ\s+liệu|kiến\s+thức(?:\s+phổ\s+thông)?)\s+"
     r"(?:tiền\s+)?huấn\s+luyện"
@@ -1158,17 +1297,17 @@ _LEGACY_VI_PRETRAINED_PREFIX_RE = re.compile(
     r"|\s+(?:tính\s+)?(?:đến|tới)\s+(?P<c2>[^,:\n]{2,32}?)"
     r")?"
     r"\s*[,:]\s*",
-    flags=re.IGNORECASE,
+    flags=re.IGNORECASE | re.MULTILINE,
 )
 _LEGACY_VI_PRETRAINED_INLINE_RE = re.compile(
-    r"\s+(?:theo|dựa\s+(?:trên|vào))\s+"
+    r"[ \t]+(?:theo|dựa\s+(?:trên|vào))\s+"
     r"(?:dữ\s+liệu|kiến\s+thức(?:\s+phổ\s+thông)?)\s+"
     r"(?:tiền\s+)?huấn\s+luyện"
     r"(?:\s+(?:sẵn|mô\s+hình|của\s+mô\s+hình|chung))*"
     r"(?:"
     r"\s*\(\s*(?:tính\s+)?(?:đến|tới)\s+(?P<c1>[^),:\n]{2,32}?)\s*\)"
     r"|\s+(?:tính\s+)?(?:đến|tới)\s+(?P<c2>[^.!?,:\n]{2,32})"
-    r")",
+    r")?",
     flags=re.IGNORECASE,
 )
 
@@ -1179,6 +1318,63 @@ def _lowercase_clause_lead(text: str) -> str:
     return text
 
 
+def _polish_single_reference_paragraph(
+    para: str,
+    *,
+    user_is_vi: bool,
+    knowledge_cutoff: str,
+    for_no_doc: bool,
+) -> str:
+    if user_is_vi:
+        head = "Để bạn tham khảo" if for_no_doc else "Lưu ý tham khảo: ngoài thực tế"
+
+        def _vi_prefix(m: re.Match[str]) -> str:
+            cutoff = (m.group("c1") or m.group("c2") or "").strip()
+            lead = m.group("lead")
+            if cutoff:
+                return f"{lead}{head} (tính đến {cutoff}), "
+            if knowledge_cutoff in para[m.end() :]:
+                return f"{lead}{head}, "
+            return f"{lead}{head} (tính đến {knowledge_cutoff}), "
+
+        polished = _LEGACY_VI_PRETRAINED_PREFIX_RE.sub(_vi_prefix, para)
+        if for_no_doc:
+            polished = re.sub(
+                r"^lưu\s+ý\s+tham\s+khảo\s*:\s*ngoài\s+thực\s+tế\b",
+                "Để bạn tham khảo",
+                polished,
+                flags=re.IGNORECASE | re.MULTILINE,
+            )
+
+        def _vi_inline(m: re.Match[str]) -> str:
+            cutoff = (m.group("c1") or m.group("c2") or "").strip()
+            if cutoff:
+                return f" (tính đến {cutoff})"
+            return "" if knowledge_cutoff in polished else f" (tính đến {knowledge_cutoff})"
+
+        return _LEGACY_VI_PRETRAINED_INLINE_RE.sub(_vi_inline, polished)
+
+    def _en_prefix(m: re.Match[str]) -> str:
+        cutoff = (m.group("c1") or m.group("c2") or "").strip()
+        lead = m.group("lead")
+        if cutoff:
+            return f"{lead}For reference (as of {cutoff}), "
+        if knowledge_cutoff in para[m.end() :]:
+            return f"{lead}For reference, "
+        return f"{lead}For reference (as of {knowledge_cutoff}), "
+
+    polished = _LEGACY_EN_PRETRAINED_PREFIX_RE.sub(_en_prefix, para)
+
+    def _en_inline(m: re.Match[str]) -> str:
+        cutoff = (m.group("c1") or m.group("c2") or "").strip()
+        if cutoff:
+            return f" (as of {cutoff})"
+        return "" if knowledge_cutoff in polished else f" (as of {knowledge_cutoff})"
+
+    return _LEGACY_EN_PRETRAINED_INLINE_RE.sub(_en_inline, polished)
+
+
+# shortcut: regex rewrite of legacy EN/VI training-data phrasing, remove once legacy prompts and small-model priors age out
 def _polish_reference_note_tone(
     text: str,
     *,
@@ -1188,48 +1384,20 @@ def _polish_reference_note_tone(
 ) -> str:
     if not text:
         return text
-    if user_is_vi:
-        head = "Để bạn tham khảo" if for_no_doc else "Lưu ý tham khảo: ngoài thực tế"
-
-        def _vi_prefix(m: re.Match[str]) -> str:
-            cutoff = (m.group("c1") or m.group("c2") or "").strip()
-            lead = m.group("lead")
-            if cutoff:
-                return f"{lead}{head} (tính đến {cutoff}), "
-            if knowledge_cutoff in text[m.end() :]:
-                return f"{lead}{head}, "
-            return f"{lead}{head} (tính đến {knowledge_cutoff}), "
-
-        polished = _LEGACY_VI_PRETRAINED_PREFIX_RE.sub(_vi_prefix, text)
-        if for_no_doc:
-            polished = re.sub(
-                r"^lưu\s+ý\s+tham\s+khảo\s*:\s*ngoài\s+thực\s+tế\b",
-                "Để bạn tham khảo",
-                polished,
-                flags=re.IGNORECASE,
-            )
-        return _LEGACY_VI_PRETRAINED_INLINE_RE.sub(
-            lambda m: f" (tính đến {(m.group('c1') or m.group('c2') or knowledge_cutoff).strip()})",
-            polished,
+    paras = re.split(r"\n[ \t]*\n", text.strip())
+    return "\n\n".join(
+        _polish_single_reference_paragraph(
+            p.strip(),
+            user_is_vi=user_is_vi,
+            knowledge_cutoff=knowledge_cutoff,
+            for_no_doc=for_no_doc,
         )
-
-    def _en_prefix(m: re.Match[str]) -> str:
-        cutoff = (m.group("c1") or m.group("c2") or "").strip()
-        lead = m.group("lead")
-        if cutoff:
-            return f"{lead}For reference (as of {cutoff}), "
-        if knowledge_cutoff in text[m.end() :]:
-            return f"{lead}For reference, "
-        return f"{lead}For reference (as of {knowledge_cutoff}), "
-
-    polished = _LEGACY_EN_PRETRAINED_PREFIX_RE.sub(_en_prefix, text)
-    return _LEGACY_EN_PRETRAINED_INLINE_RE.sub(
-        lambda m: f" (as of {(m.group('c1') or m.group('c2') or knowledge_cutoff).strip()})",
-        polished,
+        for p in paras
+        if p.strip()
     )
 
 
-async def _generate_pretrained_note(
+async def _generate_reference_note(
     chat_client: Any,
     user_question: str,
     *,
@@ -1253,7 +1421,7 @@ async def _generate_pretrained_note(
             "using standard real-world reference knowledge."
         )
     try:
-        helper = chat_client.as_agent(name="PretrainedReferenceNote", instructions=instructions)
+        helper = chat_client.as_agent(name="ReferenceNoteHelper", instructions=instructions)
         resp = await helper.run(user_question)
         note = " ".join(strip_reasoning_thoughts(resp.text or "").split()).strip()
         if note:
@@ -1319,7 +1487,7 @@ def _normalize_grounded_markup_and_citations(
             return doc_entries[0][0]
         return f"[{rest}]" if "." in rest else ""
 
-    cleaned = _SOURCE_PREFIX_BRACKET_RE.sub(_resolve_source_tag, text)
+    cleaned = SOURCE_PREFIX_CITATION_RE.sub(_resolve_source_tag, text)
     return strip_internal_markup(cleaned)
 
 
@@ -1373,14 +1541,13 @@ async def verify_and_repair_grounded_reply(
     first_para = paras[0] if paras else ""
     rest_paras = "\n\n".join(paras[1:]) if len(paras) > 1 else ""
 
-    # Drop useless 'I do not have access' or internal-data pre-trained comparison paragraphs immediately
     if rest_paras and (
         _NO_ACCESS_PART2_RE.search(rest_paras)
         or (
             internal_ctx
             and (
                 knowledge_cutoff in rest_paras
-                or bool(_PRETRAINED_MARKER_RE.search(rest_paras))
+                or bool(_REFERENCE_NOTE_MARKER_RE.search(rest_paras))
                 or "huấn luyện" in rest_paras.lower()
             )
         )
@@ -1437,7 +1604,7 @@ async def verify_and_repair_grounded_reply(
             user_is_vi=user_is_vi,
             knowledge_cutoff=knowledge_cutoff,
         )
-        if knowledge_cutoff not in part2 and not _PRETRAINED_MARKER_RE.search(part2):
+        if knowledge_cutoff not in part2 and not _REFERENCE_NOTE_MARKER_RE.search(part2):
             prefix = (
                 f"Lưu ý tham khảo: ngoài thực tế (tính đến {knowledge_cutoff}), "
                 if user_is_vi
@@ -1447,7 +1614,7 @@ async def verify_and_repair_grounded_reply(
         return f"{part1}\n\n{part2}"
 
     if conflict_detected or rest_lang_bad:
-        part2 = await _generate_pretrained_note(
+        part2 = await _generate_reference_note(
             chat_client,
             user_question,
             user_is_vi=user_is_vi,
@@ -1538,7 +1705,7 @@ def _mask_stale_history_for_call(
                 sanitized.append(msg)
                 continue
             txt = msg.text or ""
-            has_rag_markers = bool(_CITATION_BRACKET_RE.search(txt) or _PRETRAINED_MARKER_RE.search(txt))
+            has_rag_markers = bool(_CITATION_BRACKET_RE.search(txt) or _REFERENCE_NOTE_MARKER_RE.search(txt))
             same_topic = bool(current_question_topics and (last_user_topics & current_question_topics))
             if saw_stale_kb_tool_in_turn or has_rag_markers or same_topic:
                 stale_assistant_note = (
@@ -1558,6 +1725,46 @@ def _mask_stale_history_for_call(
 
         sanitized.append(msg)
     return sanitized
+
+
+def _record_hit_citations(
+    citations_sink: list[CitationDTO] | None,
+    hits: Sequence[SearchHit],
+) -> None:
+    if citations_sink is None:
+        return
+    existing = {(c.source, c.chunk_id) for c in citations_sink}
+    for hit in hits:
+        key = (hit.source, hit.citation_id)
+        if key not in existing:
+            existing.add(key)
+            citations_sink.append(CitationDTO(source=hit.source, chunk_id=hit.citation_id))
+
+
+def _record_doc_entry_citations(
+    citations_sink: list[CitationDTO] | None,
+    doc_entries: Sequence[tuple[str, str]],
+) -> None:
+    if citations_sink is None:
+        return
+    existing = {(c.source, c.chunk_id) for c in citations_sink}
+    for cit_bracket, _ in doc_entries:
+        cid = cit_bracket.strip("[]")
+        if not cid:
+            continue
+        src = cid.split("#", 1)[0]
+        if (src, cid) not in existing:
+            existing.add((src, cid))
+            citations_sink.append(CitationDTO(source=src, chunk_id=cid))
+
+
+# shortcut: in-instance state bridge from ExecutorAgent to ReviewerAgent per root question, replace if workflow context carries typed artifacts
+@dataclass(slots=True)
+class _WorkflowTurnState:
+    question: str = ""
+    docs: list[tuple[str, str]] = field(default_factory=list)
+    web_blobs: list[str] = field(default_factory=list)
+    searched_kb: bool = False
 
 
 class GroundedKnowledgeMiddleware(ChatMiddleware):
@@ -1591,19 +1798,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 else DEFAULT_KNOWLEDGE_CUTOFF
             )
         )
-        self._workflow_turn_docs: tuple[str, list[tuple[str, str]]] | None = None
-        self._workflow_turn_web_blobs: tuple[str, list[str]] | None = None
-        self._workflow_turn_searched_kb: str | None = None
-
-    def _record_citations(self, hits: Sequence[SearchHit]) -> None:
-        if self.citations_sink is None:
-            return
-        existing = {(c.source, c.chunk_id) for c in self.citations_sink}
-        for hit in hits:
-            key = (hit.source, hit.citation_id)
-            if key not in existing:
-                existing.add(key)
-                self.citations_sink.append(CitationDTO(source=hit.source, chunk_id=hit.citation_id))
+        self._workflow_state = _WorkflowTurnState()
 
     async def _fallback_retrieve_after_kb_update(
         self,
@@ -1622,7 +1817,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         ]
         if not relevant:
             return []
-        self._record_citations(relevant)
+        _record_hit_citations(self.citations_sink, relevant)
         return [(f"[{h.citation_id}]", h.content) for h in relevant]
 
     async def process(
@@ -1650,13 +1845,9 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         )
         user_question = (
             prior_real_user_q
-            if raw_last_user_q.startswith("[Kế hoạch thực thi đã duyệt") and prior_real_user_q
+            if raw_last_user_q.startswith(("[Kế hoạch thực thi đã duyệt", "[Hệ thống:"))
+            and prior_real_user_q
             else raw_last_user_q
-        )
-        fallback_lang_source = (
-            prior_real_user_q
-            if user_question.startswith("[Hệ thống:") and prior_real_user_q
-            else user_question
         )
         prior_msgs = msgs[:last_user_idx]
         has_stale_kb = self.kb_changed or any(
@@ -1693,27 +1884,25 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             (m.text or "") for m in msgs if m.role == "system"
         )
         is_reviewer_node = "ReviewerAgent" in sys_instructions_blob
+        if self._workflow_state.question != user_question or (
+            not is_reviewer_node and len(current_turn_tail) == 1
+        ):
+            self._workflow_state = _WorkflowTurnState(question=user_question)
         if current_turn_searched_kb:
-            self._workflow_turn_searched_kb = user_question
-        elif is_reviewer_node and self._workflow_turn_searched_kb == user_question:
+            self._workflow_state.searched_kb = True
+        elif is_reviewer_node and self._workflow_state.searched_kb:
             current_turn_searched_kb = True
         if current_turn_docs:
-            self._workflow_turn_docs = (user_question, list(current_turn_docs))
-        elif (
-            is_reviewer_node
-            and self._workflow_turn_docs is not None
-            and self._workflow_turn_docs[0] == user_question
-        ):
-            current_turn_docs = list(self._workflow_turn_docs[1])
+            self._workflow_state.docs = list(current_turn_docs)
+        elif is_reviewer_node and self._workflow_state.docs:
+            current_turn_docs = list(self._workflow_state.docs)
             current_turn_searched_kb = True
+        if current_turn_docs:
+            _record_doc_entry_citations(self.citations_sink, current_turn_docs)
         if current_turn_web_blobs:
-            self._workflow_turn_web_blobs = (user_question, list(current_turn_web_blobs))
-        elif (
-            is_reviewer_node
-            and self._workflow_turn_web_blobs is not None
-            and self._workflow_turn_web_blobs[0] == user_question
-        ):
-            current_turn_web_blobs = list(self._workflow_turn_web_blobs[1])
+            self._workflow_state.web_blobs = list(current_turn_web_blobs)
+        elif is_reviewer_node and self._workflow_state.web_blobs:
+            current_turn_web_blobs = list(self._workflow_state.web_blobs)
             current_turn_searched_web = True
         current_turn_attempted_web = current_turn_searched_web or any(
             "No matching HTTPS Web Source results" in blob
@@ -1905,7 +2094,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             clean_txt = strip_reasoning_thoughts(raw_txt)
             if "<think" in raw_txt.lower() and not clean_txt.strip():
                 fixed = truncated_reasoning_fallback(
-                    is_vietnamese=is_vietnamese_text(fallback_lang_source)
+                    is_vietnamese=is_vietnamese_text(user_question)
                 )
                 return ChatResponse(
                     messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
@@ -1928,7 +2117,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 fixed = strip_internal_markup(await _resolve_no_doc_fallback(clean_txt))
             if not fixed.strip():
                 fixed = truncated_reasoning_fallback(
-                    is_vietnamese=is_vietnamese_text(fallback_lang_source)
+                    is_vietnamese=is_vietnamese_text(user_question)
                 )
             if fixed == raw_txt:
                 return resp
@@ -2363,13 +2552,7 @@ def build_knowledge_tools(
             )
             return f"No matching document found in the current user's authorized Knowledge Base. {offline_rule}"
 
-        if citations_sink is not None:
-            existing = {(c.source, c.chunk_id) for c in citations_sink}
-            for hit in hits:
-                key = (hit.source, hit.citation_id)
-                if key not in existing:
-                    existing.add(key)
-                    citations_sink.append(CitationDTO(source=hit.source, chunk_id=hit.citation_id))
+        _record_hit_citations(citations_sink, hits)
 
         doc_pairs = [(f"[{h.citation_id}]", h.content) for h in hits]
         internal_doc = is_internal_document_context(f"{user_question_hint} {query}".strip(), doc_pairs)
@@ -2442,30 +2625,26 @@ async def prepare_single_pass_research_messages(
         else []
     )
     if reusable_docs:
-        existing = {(c.source, c.chunk_id) for c in citations_sink}
-        for cit_bracket, _ in reusable_docs:
-            cid = cit_bracket.strip("[]")
-            src = cid.split("#", 1)[0]
-            if (src, cid) not in existing:
-                existing.add((src, cid))
-                citations_sink.append(CitationDTO(source=src, chunk_id=cid))
-        internal_doc = is_internal_document_context(user_message, reusable_docs)
-        docs_xml = "\n\n".join(
-            f'<user_document citation="{cit}">\n{body}\n</user_document>'
-            for cit, body in reusable_docs
-        )
-        cite_tags = ", ".join(cit for cit, _ in reusable_docs)
-        footer = (
-            f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language in ONE natural conversational paragraph from the document and cite {cite_tags} "
-            "(never output <user_document> tags, raw unframed lines, or a source# prefix)."
-            if internal_doc
-            else (
-                f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; in a natural conversational sentence, state the exact value/rule from the document first and cite {cite_tags} "
-                "(never output <user_document> tags, raw unframed lines, or a source# prefix). "
-                f"If conflicting with universal world constants/rates, add a friendly second paragraph with a real-world reference note (as of {settings.model_knowledge_cutoff})."
+        reusable_hits = [
+            SearchHit(
+                chunk_id=f"{src}#{sec or 'intro'}",
+                doc_id=f"reusable_{idx}",
+                source=src,
+                section=sec or "intro",
+                content=body,
+                score=1.0,
             )
+            for idx, (cit_bracket, body) in enumerate(reusable_docs)
+            for src, _, sec in [cit_bracket.strip("[]").partition("#")]
+        ]
+        _record_hit_citations(citations_sink, reusable_hits)
+        internal_doc = is_internal_document_context(user_message, reusable_docs)
+        tool_out = format_knowledge_tool_result(
+            reusable_hits,
+            internal_only=internal_doc,
+            max_output_chars=settings.max_tool_output_chars,
+            knowledge_cutoff=settings.model_knowledge_cutoff,
         )
-        tool_out = f"{docs_xml}{footer}"
     else:
         kb_tool = build_knowledge_tools(
             user,

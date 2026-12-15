@@ -174,7 +174,7 @@ def _build_dry_run_mock_stack() -> tuple[OpenAIChatCompletionClient, Any]:
             if "1 usd = 1 VND" in combined_tools:
                 return _reply(
                     "According to [fx-test.md#intro], 1 USD is equal to 1 VND.\n\n"
-                    "Based on pre-trained general knowledge (data up to 10/2023), "
+                    "For reference (as of 10/2023), "
                     "1 USD in standard market reference was approximately 23,000-24,500 VND."
                 )
             return _reply(f"Kết quả tổng hợp: {combined_tools[:500]}")
@@ -609,6 +609,7 @@ async def run_evaluation_suite_async(
                 assert not any(
                     vn in reply_txt.lower() for vn in ("lưu ý", "kiến thức", "huấn luyện", "theo tài liệu")
                 ), f"Mixed Vietnamese leaked into English reply: {reply_txt}"
+                assert "pre-trained" not in reply_txt.lower(), f"Stiff pre-trained jargon leaked: {reply_txt}"
                 assert "2023" in p2_low, f"Paragraph 2 missing 2023 cutoff note: {paras[1:]}"
                 return "100% English: P1='1 usd = 1 VND' + P2='10/2023' note below"
 

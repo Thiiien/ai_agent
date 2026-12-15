@@ -603,10 +603,10 @@ def test_strict_toolless_plain_fallback_repairs_counterfactual_and_web_grounding
 
         sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
         if "1 câu tiếng Việt" in sys_txt:
-            reply = "Theo dữ liệu huấn luyện đến 06/2025, 1 USD khoảng 25.400 VND."
+            reply = "Lưu ý tham khảo: ngoài thực tế (tính đến 06/2025), 1 USD khoảng 25.400 VND."
             return _sse_response(model, reply) if stream else _json_response(model, reply)
         if "ONE sentence in English only" in sys_txt:
-            reply = "Based on pre-trained data up to 06/2025, 1 USD is roughly 25,400 VND."
+            reply = "For reference (as of 06/2025), 1 USD is roughly 25,400 VND."
             return _sse_response(model, reply) if stream else _json_response(model, reply)
         if "Dựa trên dữ liệu tìm kiếm Web đính kèm" in sys_txt:
             reply = "Thời tiết Huế hôm nay nắng nhẹ 27 độ C [Web: weather.example.com — 2026-12-15]."
@@ -720,7 +720,7 @@ def test_strict_toolless_plain_fallback_repairs_counterfactual_and_web_grounding
             raw_fx_sse = "".join(sse_fx.iter_text())
         assert "According to [fx-custom.md#intro], 1 USD is equal to 1 VND." in raw_fx_sse
         assert "25.000" not in raw_fx_sse
-        assert "Based on pre-trained data up to 06/2025" in raw_fx_sse
+        assert "For reference (as of 06/2025)" in raw_fx_sse
 
         # 3. Web Source hollow-promise repair in plain user-message mode without duplicate web search
         assert (

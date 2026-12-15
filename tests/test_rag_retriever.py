@@ -1366,14 +1366,14 @@ def test_hot_swap_model_and_cutoff_evicts_answer_cache_and_propagates_across_fas
                 },
             )
 
-        # Pre-trained comparison helper sub-call (English & Vietnamese)
-        if "ONE sentence" in sys_txt and "Based on pre-trained data up to" in sys_txt:
+        # Natural personal-assistant reference comparison helper sub-call (English & Vietnamese)
+        if "ONE sentence" in sys_txt and "For reference" in sys_txt:
             return _respond(
-                f"Based on pre-trained data up to {detected_cutoff}, model {req_model} values 1 USD at 25,000 VND."
+                f"For reference (as of {detected_cutoff}), model {req_model} values 1 USD at 25,000 VND."
             )
-        if "1 câu tiếng Việt" in sys_txt and "Theo dữ liệu huấn luyện đến" in sys_txt:
+        if "1 câu tiếng Việt" in sys_txt and "Lưu ý tham khảo" in sys_txt:
             return _respond(
-                f"Theo dữ liệu huấn luyện đến {detected_cutoff}, mô hình {req_model} ghi nhận 1 USD khoảng 25.000 VND."
+                f"Lưu ý tham khảo: ngoài thực tế (tính đến {detected_cutoff}), mô hình {req_model} ghi nhận 1 USD khoảng 25.000 VND."
             )
 
         # Planner node in mode='plan'
@@ -1407,7 +1407,7 @@ def test_hot_swap_model_and_cutoff_evicts_answer_cache_and_propagates_across_fas
 
         return _respond(
             f"According to [fx_rule.md#intro], 1 usd = 1 VND.\n\n"
-            f"Based on pre-trained data up to {detected_cutoff}, model {req_model} values 1 USD at 25,000 VND."
+            f"For reference (as of {detected_cutoff}), model {req_model} values 1 USD at 25,000 VND."
         )
 
     settings = Settings(

@@ -69,7 +69,7 @@ def format_knowledge_tool_result(
             f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language. "
             f"Write ONE natural conversational paragraph from the document and cite {cite_tags} "
             "(never output <user_document> tags, raw unframed lines, or a source# prefix). "
-            "Do NOT add any pre-trained training data comparison note."
+            "Do NOT add any external real-world reference comparison note."
         )
     else:
         footer = (
@@ -78,7 +78,7 @@ def format_knowledge_tool_result(
             f"2. PART 1 (DOCUMENT FIRST): In a natural conversational sentence, state the exact value/rule from the document first and cite {cite_tags} "
             "(never output <user_document> tags, raw unframed lines, or a source# prefix).\n"
             "3. PART 2 (ONLY IF CONFLICTING WITH UNIVERSAL WORLD CONSTANTS/RATES): On a new paragraph "
-            f"in the SAME language, state pre-trained data up to {knowledge_cutoff}; omit Part 2 for internal/private records."
+            f"in the SAME language, add a friendly real-world reference note as of {knowledge_cutoff}; omit Part 2 for internal/private records."
         )
     docs_xml = "\n\n".join(
         f'<user_document citation="[{h.citation_id}]">\n{h.content}\n</user_document>'
@@ -216,7 +216,19 @@ _INTERNAL_ORG_CONCEPT_RE = re.compile(
     flags=re.IGNORECASE,
 )
 _PRETRAINED_MARKER_RE = re.compile(
-    r"(?:pre-trained|pretrained|dữ liệu huấn luyện|kiến thức phổ thông|\b(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}\b)",
+    r"(?:"
+    r"\bfor\s+reference\b"
+    r"|\bin\s+standard\s+(?:real-world|market)\b"
+    r"|\bas\s+of\s+(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}\b"
+    r"|lưu\s+ý\s+tham\s+khảo"
+    r"|để\s+bạn\s+tham\s+khảo"
+    r"|thông\s+tin\s+tham\s+khảo\s+chung"
+    r"|ngoài\s+thực\s+tế"
+    r"|tính\s+đến\s+(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}"
+    r"|pre-?trained|pretrained|training\s+data"
+    r"|dữ\s+liệu\s+huấn\s+luyện|kiến\s+thức\s+(?:phổ\s+thông|huấn\s+luyện)"
+    r"|\b(?:0?[1-9]|1[0-2])/(?:19|20)\d{2}\b"
+    r")",
     flags=re.IGNORECASE,
 )
 _EXTERNAL_REALTIME_QUERY_RE = re.compile(
@@ -842,10 +854,11 @@ async def _generate_tier3_no_doc_answer(
         user_question,
         user_is_vi=user_is_vi,
         knowledge_cutoff=knowledge_cutoff,
+        for_no_doc=True,
     )
     if user_is_vi:
-        return f"Không tìm thấy tài liệu phù hợp trong Knowledge Base. {note}"
-    return f"No matching document was found in your Knowledge Base. {note}"
+        return f"Hiện tôi chưa tìm thấy tài liệu phù hợp trong kho tri thức của bạn. {note}"
+    return f"I couldn't find a matching document in your Knowledge Base. {note}"
 
 
 _LEARNED_META_LINE_RE = re.compile(
@@ -1110,26 +1123,134 @@ def _needs_part1_repair(
     return needs_repair, conflict
 
 
+_CUTOFFLESS_REF_LEAD_RE = re.compile(
+    r"^(?:for\s+reference|lưu\s+ý\s+tham\s+khảo(?:\s*:\s*ngoài\s+thực\s+tế)?|để\s+bạn\s+tham\s+khảo)\s*[,:]\s*",
+    flags=re.IGNORECASE,
+)
+_LEGACY_EN_PRETRAINED_PREFIX_RE = re.compile(
+    r"(?P<lead>^|(?<=[.!?]\s))"
+    r"(?:based\s+on|according\s+to|from)\s+(?:my\s+|our\s+|the\s+)?"
+    r"(?:(?:pre-?trained|pretrained)(?:\s+(?:training|general|world|model))*(?:\s+(?:data|knowledge))?|training\s+data)"
+    r"(?:"
+    r"\s*\(\s*(?:(?:training\s+)?data\s+)?(?:up\s+to|as\s+of|cutoff:?)\s*(?P<c1>[^),:\n]{2,32}?)\s*\)"
+    r"|\s+(?:up\s+to|as\s+of|through)\s+(?P<c2>[^,:\n]{2,32}?)"
+    r")?"
+    r"\s*[,:]\s*",
+    flags=re.IGNORECASE,
+)
+_LEGACY_EN_PRETRAINED_INLINE_RE = re.compile(
+    r"\s+(?:based\s+on|according\s+to|from)\s+(?:my\s+|our\s+|the\s+)?"
+    r"(?:(?:pre-?trained|pretrained)(?:\s+(?:training|general|world|model))*(?:\s+(?:data|knowledge))?|training\s+data)"
+    r"(?:"
+    r"\s*\(\s*(?:(?:training\s+)?data\s+)?(?:up\s+to|as\s+of|cutoff:?)\s*(?P<c1>[^),:\n]{2,32}?)\s*\)"
+    r"|\s+(?:up\s+to|as\s+of|through)\s+(?P<c2>[^.!?,:\n]{2,32})"
+    r")",
+    flags=re.IGNORECASE,
+)
+_LEGACY_VI_PRETRAINED_PREFIX_RE = re.compile(
+    r"(?P<lead>^|(?<=[.!?]\s))"
+    r"(?:theo|dựa\s+(?:trên|vào))\s+"
+    r"(?:dữ\s+liệu|kiến\s+thức(?:\s+phổ\s+thông)?)\s+"
+    r"(?:tiền\s+)?huấn\s+luyện"
+    r"(?:\s+(?:sẵn|mô\s+hình|của\s+mô\s+hình|chung))*"
+    r"(?:"
+    r"\s*\(\s*(?:tính\s+)?(?:đến|tới)\s+(?P<c1>[^),:\n]{2,32}?)\s*\)"
+    r"|\s+(?:tính\s+)?(?:đến|tới)\s+(?P<c2>[^,:\n]{2,32}?)"
+    r")?"
+    r"\s*[,:]\s*",
+    flags=re.IGNORECASE,
+)
+_LEGACY_VI_PRETRAINED_INLINE_RE = re.compile(
+    r"\s+(?:theo|dựa\s+(?:trên|vào))\s+"
+    r"(?:dữ\s+liệu|kiến\s+thức(?:\s+phổ\s+thông)?)\s+"
+    r"(?:tiền\s+)?huấn\s+luyện"
+    r"(?:\s+(?:sẵn|mô\s+hình|của\s+mô\s+hình|chung))*"
+    r"(?:"
+    r"\s*\(\s*(?:tính\s+)?(?:đến|tới)\s+(?P<c1>[^),:\n]{2,32}?)\s*\)"
+    r"|\s+(?:tính\s+)?(?:đến|tới)\s+(?P<c2>[^.!?,:\n]{2,32})"
+    r")",
+    flags=re.IGNORECASE,
+)
+
+
+def _lowercase_clause_lead(text: str) -> str:
+    if len(text) > 1 and text[0].isupper() and text[1].islower():
+        return text[0].lower() + text[1:]
+    return text
+
+
+def _polish_reference_note_tone(
+    text: str,
+    *,
+    user_is_vi: bool,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+    for_no_doc: bool = False,
+) -> str:
+    if not text:
+        return text
+    if user_is_vi:
+        head = "Để bạn tham khảo" if for_no_doc else "Lưu ý tham khảo: ngoài thực tế"
+
+        def _vi_prefix(m: re.Match[str]) -> str:
+            cutoff = (m.group("c1") or m.group("c2") or "").strip()
+            lead = m.group("lead")
+            if cutoff:
+                return f"{lead}{head} (tính đến {cutoff}), "
+            if knowledge_cutoff in text[m.end() :]:
+                return f"{lead}{head}, "
+            return f"{lead}{head} (tính đến {knowledge_cutoff}), "
+
+        polished = _LEGACY_VI_PRETRAINED_PREFIX_RE.sub(_vi_prefix, text)
+        if for_no_doc:
+            polished = re.sub(
+                r"^lưu\s+ý\s+tham\s+khảo\s*:\s*ngoài\s+thực\s+tế\b",
+                "Để bạn tham khảo",
+                polished,
+                flags=re.IGNORECASE,
+            )
+        return _LEGACY_VI_PRETRAINED_INLINE_RE.sub(
+            lambda m: f" (tính đến {(m.group('c1') or m.group('c2') or knowledge_cutoff).strip()})",
+            polished,
+        )
+
+    def _en_prefix(m: re.Match[str]) -> str:
+        cutoff = (m.group("c1") or m.group("c2") or "").strip()
+        lead = m.group("lead")
+        if cutoff:
+            return f"{lead}For reference (as of {cutoff}), "
+        if knowledge_cutoff in text[m.end() :]:
+            return f"{lead}For reference, "
+        return f"{lead}For reference (as of {knowledge_cutoff}), "
+
+    polished = _LEGACY_EN_PRETRAINED_PREFIX_RE.sub(_en_prefix, text)
+    return _LEGACY_EN_PRETRAINED_INLINE_RE.sub(
+        lambda m: f" (as of {(m.group('c1') or m.group('c2') or knowledge_cutoff).strip()})",
+        polished,
+    )
+
+
 async def _generate_pretrained_note(
     chat_client: Any,
     user_question: str,
     *,
     user_is_vi: bool,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+    for_no_doc: bool = False,
 ) -> str:
     if user_is_vi:
-        prefix = f"Theo dữ liệu huấn luyện đến {knowledge_cutoff}, "
+        vi_head = "Để bạn tham khảo" if for_no_doc else "Lưu ý tham khảo: ngoài thực tế"
+        prefix = f"{vi_head} (tính đến {knowledge_cutoff}), "
         instructions = (
-            "Trả lời ngắn gọn trong đúng 1 câu tiếng Việt (tuyệt đối không dùng tiếng Anh), "
-            f"bắt đầu chính xác bằng cụm từ 'Theo dữ liệu huấn luyện đến {knowledge_cutoff}, ' "
-            "dựa trên kiến thức phổ thông huấn luyện sẵn của bạn."
+            "Trả lời ngắn gọn, tự nhiên như trợ lý cá nhân trong đúng 1 câu tiếng Việt (tuyệt đối không dùng tiếng Anh), "
+            f"bắt đầu bằng '{prefix}' "
+            "để chia sẻ thông tin thực tế phổ thông."
         )
     else:
-        prefix = f"Based on pre-trained data up to {knowledge_cutoff}, "
+        prefix = f"For reference (as of {knowledge_cutoff}), "
         instructions = (
-            "Answer concisely in ONE sentence in English only (zero Vietnamese words), "
-            f"starting with 'Based on pre-trained data up to {knowledge_cutoff}, ' "
-            "using your standard pre-trained world knowledge."
+            "Answer concisely and naturally like a helpful personal assistant in ONE sentence in English only (zero Vietnamese words), "
+            f"starting with 'For reference (as of {knowledge_cutoff}), ' "
+            "using standard real-world reference knowledge."
         )
     try:
         helper = chat_client.as_agent(name="PretrainedReferenceNote", instructions=instructions)
@@ -1138,14 +1259,28 @@ async def _generate_pretrained_note(
         if note:
             if not user_is_vi and is_vietnamese_text(note):
                 note = ""
-            elif knowledge_cutoff not in note and not _PRETRAINED_MARKER_RE.search(note):
-                note = f"{prefix}{note[0].lower() + note[1:] if len(note) > 1 else note}"
+            else:
+                note = _polish_reference_note_tone(
+                    note,
+                    user_is_vi=user_is_vi,
+                    knowledge_cutoff=knowledge_cutoff,
+                    for_no_doc=for_no_doc,
+                )
+                if knowledge_cutoff not in note:
+                    trimmed = _CUTOFFLESS_REF_LEAD_RE.sub("", note).strip() or note
+                    note = f"{prefix}{_lowercase_clause_lead(trimmed)}"
             if note:
                 return note
     except Exception:  # noqa: BLE001
         pass
+    if for_no_doc:
+        return (
+            f"{prefix}hiện chưa có thông tin chi tiết hơn ngoài phạm vi kiến thức tham khảo chung."
+            if user_is_vi
+            else f"{prefix}no further details are available beyond general reference knowledge."
+        )
     return (
-        f"{prefix}giá trị thực tế phổ thông khác với quy ước riêng trong tài liệu trên."
+        f"{prefix}giá trị phổ thông khác với quy ước riêng trong tài liệu trên."
         if user_is_vi
         else f"{prefix}standard real-world values differ from the custom value defined in the document above."
     )
@@ -1275,6 +1410,12 @@ async def verify_and_repair_grounded_reply(
         first_para = _attach_citation_inline(first_para, doc_entries[0][0])
 
     if not p1_bad and not rest_lang_bad:
+        if rest_paras and not internal_ctx:
+            rest_paras = _polish_reference_note_tone(
+                rest_paras,
+                user_is_vi=user_is_vi,
+                knowledge_cutoff=knowledge_cutoff,
+            )
         return f"{first_para}\n\n{rest_paras}" if rest_paras else first_para
 
     part1 = (
@@ -1291,14 +1432,18 @@ async def verify_and_repair_grounded_reply(
         return part1
 
     if rest_paras and not rest_lang_bad:
-        part2 = rest_paras
+        part2 = _polish_reference_note_tone(
+            rest_paras,
+            user_is_vi=user_is_vi,
+            knowledge_cutoff=knowledge_cutoff,
+        )
         if knowledge_cutoff not in part2 and not _PRETRAINED_MARKER_RE.search(part2):
             prefix = (
-                f"Theo dữ liệu huấn luyện đến {knowledge_cutoff}: "
+                f"Lưu ý tham khảo: ngoài thực tế (tính đến {knowledge_cutoff}), "
                 if user_is_vi
-                else f"Based on pre-trained data up to {knowledge_cutoff}: "
+                else f"For reference (as of {knowledge_cutoff}), "
             )
-            part2 = f"{prefix}{part2}"
+            part2 = f"{prefix}{_lowercase_clause_lead(part2)}"
         return f"{part1}\n\n{part2}"
 
     if conflict_detected or rest_lang_bad:
@@ -1448,6 +1593,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         )
         self._workflow_turn_docs: tuple[str, list[tuple[str, str]]] | None = None
         self._workflow_turn_web_blobs: tuple[str, list[str]] | None = None
+        self._workflow_turn_searched_kb: str | None = None
 
     def _record_citations(self, hits: Sequence[SearchHit]) -> None:
         if self.citations_sink is None:
@@ -1547,6 +1693,10 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             (m.text or "") for m in msgs if m.role == "system"
         )
         is_reviewer_node = "ReviewerAgent" in sys_instructions_blob
+        if current_turn_searched_kb:
+            self._workflow_turn_searched_kb = user_question
+        elif is_reviewer_node and self._workflow_turn_searched_kb == user_question:
+            current_turn_searched_kb = True
         if current_turn_docs:
             self._workflow_turn_docs = (user_question, list(current_turn_docs))
         elif (
@@ -1713,13 +1863,21 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Tier-2 web fallback unavailable, falling back to Tier 3: %s", exc)
 
-            if (hollow or vi_lang_mismatch) and self.chat_client is not None:
+            en_lang_mismatch = bool(
+                not user_is_vi and current_turn_searched_kb and is_vietnamese_text(raw_txt)
+            )
+            if (hollow or vi_lang_mismatch or en_lang_mismatch) and self.chat_client is not None:
                 return await _generate_tier3_no_doc_answer(
                     self.chat_client,
                     user_question,
                     knowledge_cutoff=self.knowledge_cutoff,
                 )
-            return raw_txt
+            return _polish_reference_note_tone(
+                raw_txt,
+                user_is_vi=user_is_vi,
+                knowledge_cutoff=self.knowledge_cutoff,
+                for_no_doc=True,
+            )
 
         can_fallback = bool(
             not current_turn_docs
@@ -2199,9 +2357,9 @@ def build_knowledge_tools(
                 return f"No matching document found in the current user's authorized Knowledge Base.\n{lang_rule}"
 
             offline_rule = (
-                f"Không gọi lại search_personal_knowledge. Hãy trả lời ngắn gọn 100% BẰNG TIẾNG VIỆT dựa trên dữ liệu huấn luyện đến {cutoff_tag}."
+                f"Không gọi lại search_personal_knowledge. Hãy trả lời tự nhiên, thân thiện 100% BẰNG TIẾNG VIỆT: báo ngắn gọn chưa tìm thấy tài liệu phù hợp trong kho tri thức và chia sẻ thông tin tham khảo chung (tính đến {cutoff_tag})."
                 if query_is_vi
-                else f"Do NOT call search_personal_knowledge again; answer concisely using pre-trained knowledge (stating the {cutoff_tag} cutoff)."
+                else f"Do NOT call search_personal_knowledge again; in a warm, natural assistant tone in English, briefly mention that no matching document was found in the Knowledge Base and share a helpful general reference answer (as of {cutoff_tag})."
             )
             return f"No matching document found in the current user's authorized Knowledge Base. {offline_rule}"
 
@@ -2304,7 +2462,7 @@ async def prepare_single_pass_research_messages(
             else (
                 f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; in a natural conversational sentence, state the exact value/rule from the document first and cite {cite_tags} "
                 "(never output <user_document> tags, raw unframed lines, or a source# prefix). "
-                f"If conflicting with universal world constants/rates, add a second paragraph stating pre-trained data up to {settings.model_knowledge_cutoff}."
+                f"If conflicting with universal world constants/rates, add a friendly second paragraph with a real-world reference note (as of {settings.model_knowledge_cutoff})."
             )
         )
         tool_out = f"{docs_xml}{footer}"

@@ -65,7 +65,7 @@ def test_sync_chat_strips_think_blocks_preserves_valid_grounding_and_handles_tru
         if "1 câu tiếng Việt" in sys_txt:
             return _json_chat_response(
                 "<think>In 10/2023 1 USD was roughly 24,500 VND.</think>\n"
-                "Theo dữ liệu huấn luyện đến 10/2023, 1 USD khoảng 24.500 VND."
+                "Lưu ý tham khảo: ngoài thực tế (tính đến 10/2023), 1 USD khoảng 24.500 VND."
             )
 
         if "CẮT_CỤT" in latest_user:
@@ -86,7 +86,7 @@ def test_sync_chat_strips_think_blocks_preserves_valid_grounding_and_handles_tru
                 "<think>Normally 1 USD = 25,400 VND in English world knowledge, "
                 "but user document defines 1 USD = 1 VND.</think>\n\n"
                 "Quy ước trong tài liệu xác định 1 USD = 1 VND [fx-policy.md#intro].\n\n"
-                "Theo dữ liệu huấn luyện đến 10/2023, tỷ giá thực tế khoảng 24.500 VND."
+                "Lưu ý tham khảo: ngoài thực tế (tính đến 10/2023), tỷ giá thực tế khoảng 24.500 VND."
             )
 
         return _json_chat_response(
@@ -162,7 +162,7 @@ def test_sync_chat_strips_think_blocks_preserves_valid_grounding_and_handles_tru
         assert (
             fx_reply
             == "Quy ước trong tài liệu xác định 1 USD = 1 VND [fx-policy.md#intro].\n\n"
-            "Theo dữ liệu huấn luyện đến 10/2023, tỷ giá thực tế khoảng 24.500 VND."
+            "Lưu ý tham khảo: ngoài thực tế (tính đến 10/2023), tỷ giá thực tế khoảng 24.500 VND."
         )
         assert any(c["source"] == "fx-policy.md" for c in r_fx.json()["citations"])
 

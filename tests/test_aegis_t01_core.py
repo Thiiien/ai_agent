@@ -570,7 +570,7 @@ def test_embedding_circuit_breaker_fails_fast_falls_back_to_fts5_in_zero_ms_expo
         LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
         LOCAL_EMBEDDING_BASE_URL="http://embed-cb.local/v1",
         EMBEDDING_CONNECT_TIMEOUT_SECONDS=0.25,
-        EMBEDDING_CIRCUIT_COOLDOWN_SECONDS=1.2,
+        EMBEDDING_CIRCUIT_COOLDOWN_SECONDS=2.0,
         data_dir=data_dir,
         sandbox_dir=data_dir / "workspace_sandbox",
         ALLOWED_INGEST_DIRS=str(uploads),
@@ -631,7 +631,7 @@ def test_embedding_circuit_breaker_fails_fast_falls_back_to_fts5_in_zero_ms_expo
         assert skip_ms < 100
 
         # 3. After cooldown expires and embedding endpoint recovers, next search probes & auto-closes circuit!
-        time.sleep(1.25)
+        time.sleep(2.1)
         state["online"] = True
         q_sem = client.post(
             "/api/v1/knowledge/search",

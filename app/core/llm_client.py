@@ -223,8 +223,9 @@ async def check_local_llm_health(
     url = f"{settings.local_llm_base_url.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
     started = time.perf_counter()
+    probe_timeout = httpx.Timeout(2.5, connect=settings.embedding_connect_timeout_seconds)
     try:
-        async with httpx.AsyncClient(timeout=5.0, transport=transport) as client:
+        async with httpx.AsyncClient(timeout=probe_timeout, transport=transport) as client:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             payload = resp.json()
@@ -246,7 +247,7 @@ async def check_local_llm_health(
     if emb_base != settings.local_llm_base_url.rstrip("/"):
         try:
             emb_headers = {"Authorization": f"Bearer {settings.effective_embedding_api_key}"}
-            async with httpx.AsyncClient(timeout=5.0, transport=transport) as client:
+            async with httpx.AsyncClient(timeout=probe_timeout, transport=transport) as client:
                 emb_resp = await client.get(f"{emb_base}/models", headers=emb_headers)
                 emb_resp.raise_for_status()
                 embed_models = [

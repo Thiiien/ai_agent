@@ -105,13 +105,18 @@ def test_owner_console_ui_bootstrap_impersonation_governance_and_db_inspector(tm
     )
 
     with TestClient(app) as client:
-        # 1. Static Owner Console assets served at / and /ui/
+        # 1. Static Owner Console assets served at / and /ui/ (including unified model + cutoff form)
         r_root = client.get("/", follow_redirects=False)
         assert r_root.status_code in (302, 307)
         assert r_root.headers["location"] == "/ui/"
-        assert "Owner Console" in client.get("/ui/").text
+        ui_html = client.get("/ui/").text
+        assert "Owner Console" in ui_html
+        assert 'id="switch-model-form"' in ui_html
+        assert 'id="model-cutoff-input"' in ui_html
         assert client.get("/ui/styles.css").status_code == 200
-        assert client.get("/ui/app.js").status_code == 200
+        ui_js = client.get("/ui/app.js").text
+        assert "model-cutoff-input" in ui_js
+        assert "knowledge_cutoff" in ui_js
 
         # 2. First-time Owner setup & automatic Bearer token enforcement
         st0 = client.get("/api/v1/owner/auth/status").json()
@@ -240,10 +245,14 @@ def test_owner_console_ui_bootstrap_impersonation_governance_and_db_inspector(tm
         sw = client.post(
             "/api/v1/owner/models/select",
             headers=owner_headers,
-            json={"model_id": "qwen2.5:3b"},
+            json={"model_id": "qwen2.5:3b", "knowledge_cutoff": "06/2025"},
         )
         assert sw.status_code == 200
         assert sw.json()["active_chat_model"] == "qwen2.5:3b"
+        assert sw.json()["model_knowledge_cutoff"] == "06/2025"
+        models_after = client.get("/api/v1/owner/models", headers=owner_headers).json()
+        assert models_after["active_chat_model"] == "qwen2.5:3b"
+        assert models_after["model_knowledge_cutoff"] == "06/2025"
 
         # 7. Audit receipt chain valid & impersonated_by recorded
         rec_res = client.get("/api/v1/owner/receipts", headers=owner_headers).json()

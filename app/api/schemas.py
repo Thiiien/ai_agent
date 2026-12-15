@@ -208,6 +208,7 @@ class OwnerSelectModelRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     model_id: str = Field(min_length=1, max_length=128)
+    knowledge_cutoff: str | None = Field(default=None, max_length=32)
 
 
 class OwnerWebPolicyUpdateRequest(BaseModel):

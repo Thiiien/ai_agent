@@ -185,6 +185,9 @@ async function refreshGlobalHeaderAndUsers() {
 
   populateUserDropdowns(users);
   renderOverviewKpis(overview);
+  if ($("ui-knowledge-cutoff") && overview.model_knowledge_cutoff) {
+    $("ui-knowledge-cutoff").textContent = overview.model_knowledge_cutoff;
+  }
   $("soul-prompt-view").textContent = overview.soul_prompt || "";
 }
 
@@ -568,13 +571,21 @@ async function streamChatTurn(body, bubble, contentEl) {
 
 function renderOverviewKpis(overview) {
   const c = overview.counts || {};
+  const vecCol = overview.vector_collection || "knowledge_base";
+  const sqlChunks = overview.sqlite_chunks ?? c.knowledge_chunks ?? 0;
+  const vecCount = overview.chroma_vectors ?? c.chroma_vectors ?? 0;
+  const syncNote = overview.vector_sync_in_progress
+    ? "Đang đồng bộ…"
+    : vecCount === sqlChunks
+      ? "Đã đồng bộ"
+      : "Chờ đồng bộ";
   const items = [
     ["Users", c.users ?? 0],
     ["Sessions", c.sessions ?? 0],
     ["Memories", c.memories ?? 0],
     ["Tasks", c.tasks ?? 0],
     ["Knowledge Docs", c.knowledge_documents ?? 0],
-    ["Chroma Vectors", c.chroma_vectors ?? 0],
+    [`Vectors (${vecCol})`, `${vecCount} / ${sqlChunks} (${syncNote})`],
     ["Pending Approvals", c.pending_approvals ?? 0],
     ["SQLite Size", formatBytes(c.db_size_bytes)],
   ];
@@ -618,13 +629,18 @@ async function loadModelsTab() {
       .join("");
   }
 
+  if ($("model-cutoff-input")) {
+    $("model-cutoff-input").value = info.model_knowledge_cutoff || "10/2023";
+  }
+
   const details = info.active_model_details || {};
+  const cutoffLine = `Knowledge Cutoff: ${info.model_knowledge_cutoff || "10/2023"}`;
   $("active-model-params").textContent =
     details.parameters || details.modelfile
-      ? `Active Chat Model: ${info.active_chat_model}\nParameters:\n${
+      ? `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\nParameters:\n${
           details.parameters || "(mặc định)"
         }`
-      : `Active Chat Model: ${info.active_chat_model}\nLocked Embedding Model: ${info.locked_embedding_model}`;
+      : `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\nLocked Embedding Model: ${info.locked_embedding_model}`;
 
   const running = info.running_models || [];
   $("running-models-box").innerHTML = running.length
@@ -1177,12 +1193,17 @@ function bindEvents() {
   $("switch-model-form").addEventListener("submit", async (e) => {
     e.preventDefault();
     const modelId = $("model-switcher-select").value;
+    const cutoffEl = $("model-cutoff-input");
+    const cutoff = cutoffEl ? cutoffEl.value.trim() : "";
+    const payload = cutoff ? { model_id: modelId, knowledge_cutoff: cutoff } : { model_id: modelId };
     try {
       const res = await apiFetch("/api/v1/owner/models/select", {
         method: "POST",
-        body: { model_id: modelId },
+        body: payload,
       });
-      showToast(`Đã chuyển Model Chat sang '${res.active_chat_model}'.`);
+      showToast(
+        `Đã chuyển Model Chat sang '${res.active_chat_model}' (mốc kiến thức: ${res.model_knowledge_cutoff}).`
+      );
       await refreshGlobalHeaderAndUsers();
       await loadModelsTab();
     } catch (err) {

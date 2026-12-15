@@ -38,6 +38,7 @@ from app.core.llm_client import (
     check_local_llm_health,
     inspect_ollama_runtime,
     save_persisted_chat_model,
+    validate_knowledge_cutoff,
     warmup_ollama_models,
 )
 from app.memory.db import connect_db, init_db, run_db
@@ -189,7 +190,10 @@ async def owner_overview(
                     "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending'"
                 ).fetchone()[0]
             )
-        chroma_vectors = int(ingestor.get_collection().count())
+        try:
+            chroma_vectors = int(ingestor.get_collection().count())
+        except Exception:  # noqa: BLE001
+            chroma_vectors = 0
         expected_pub = pub_path.read_text(encoding="utf-8").strip() if pub_path.is_file() else None
         audit = verify_receipt_chain(jsonl_path, expected_public_key=expected_pub)
         db_bytes = db_path.stat().st_size if db_path.is_file() else 0
@@ -199,6 +203,7 @@ async def owner_overview(
             "tasks": tasks,
             "knowledge_documents": docs,
             "knowledge_chunks": chunks,
+            "sqlite_chunks": chunks,
             "chroma_vectors": chroma_vectors,
             "pending_approvals": pending,
             "db_size_bytes": db_bytes,
@@ -217,6 +222,10 @@ async def owner_overview(
         "active_chat_model": settings.local_llm_model_id,
         "locked_embedding_model": settings.local_embedding_model_id,
         "embedding_base_url": settings.effective_embedding_base_url,
+        "vector_collection": ingestor.collection_name,
+        "sqlite_chunks": stats["sqlite_chunks"],
+        "chroma_vectors": stats["chroma_vectors"],
+        "vector_sync_in_progress": bool(ingestor.vector_sync_in_progress),
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
@@ -298,6 +307,22 @@ async def owner_select_chat_model(
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> dict[str, Any]:
     clean_model = req.model_id.strip()
+    if not clean_model:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="model_id cannot be empty.",
+        )
+    if req.knowledge_cutoff is None:
+        clean_cutoff = settings.model_knowledge_cutoff
+    else:
+        try:
+            clean_cutoff = validate_knowledge_cutoff(req.knowledge_cutoff)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=str(exc),
+            ) from exc
+
     embed_base = settings.local_embedding_model_id.split(":", 1)[0].lower()
     if clean_model.split(":", 1)[0].lower() == embed_base:
         raise HTTPException(
@@ -317,11 +342,18 @@ async def owner_select_chat_model(
         )
 
     previous_model = settings.local_llm_model_id
+    previous_cutoff = settings.model_knowledge_cutoff
     settings.local_llm_model_id = clean_model
-    await save_persisted_chat_model(settings.data_dir / "ai_agent.db", clean_model)
+    settings.model_knowledge_cutoff = clean_cutoff
+    await save_persisted_chat_model(
+        settings.data_dir / "ai_agent.db",
+        clean_model,
+        knowledge_cutoff=clean_cutoff,
+    )
+    clear_grounded_answer_cache()
 
     old_client = getattr(request.app.state, "chat_client", None)
-    if old_client is None or isinstance(old_client, OpenAIChatCompletionClient):
+    if old_client is None or getattr(old_client, "_owns_client", False):
         request.app.state.chat_client = build_local_chat_client(settings)
         asyncio.create_task(warmup_ollama_models(settings))
         if old_client is not None:
@@ -330,6 +362,14 @@ async def owner_select_chat_model(
                 maybe_coro = close_fn()
                 if inspect.isawaitable(maybe_coro):
                     await maybe_coro
+    elif (
+        isinstance(old_client, OpenAIChatCompletionClient)
+        and getattr(old_client, "client", None) is not None
+    ):
+        request.app.state.chat_client = OpenAIChatCompletionClient(
+            model=clean_model,
+            async_client=old_client.client,
+        )
 
     await ledger.append_receipt(
         receipt_type="owner.admin.v1",
@@ -338,12 +378,22 @@ async def owner_select_chat_model(
         tool_name="switch_chat_model",
         risk_tier="medium",
         outcome="executed",
-        args_obj={"previous_model": previous_model, "new_model": clean_model},
-        result_obj={"active_chat_model": clean_model},
+        args_obj={
+            "previous_model": previous_model,
+            "new_model": clean_model,
+            "previous_knowledge_cutoff": previous_cutoff,
+            "knowledge_cutoff": clean_cutoff,
+        },
+        result_obj={
+            "active_chat_model": clean_model,
+            "model_knowledge_cutoff": clean_cutoff,
+        },
     )
     return {
         "previous_model": previous_model,
         "active_chat_model": clean_model,
+        "previous_knowledge_cutoff": previous_cutoff,
+        "model_knowledge_cutoff": clean_cutoff,
         "locked_embedding_model": settings.local_embedding_model_id,
     }
 
@@ -829,7 +879,10 @@ async def owner_list_db_tables(
                 ]
                 tables_info.append({"table": tname, "row_count": count, "columns": cols})
         db_size = db_path.stat().st_size if db_path.is_file() else 0
-        chroma_count = int(ingestor.get_collection().count())
+        try:
+            chroma_count = int(ingestor.get_collection().count())
+        except Exception:  # noqa: BLE001
+            chroma_count = 0
         return {
             "db_path": str(db_path),
             "db_size_bytes": db_size,

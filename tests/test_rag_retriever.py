@@ -668,9 +668,7 @@ def test_english_query_with_vietnamese_name_excludes_unrelated_doc_and_skips_bge
         assert r1.status_code == 200
         b1 = r1.json()
         assert embed_search_calls == 0  # FTS5 Fast-Path skipped bge-m3 HTTP call completely!
-        assert len(llm_calls) == 1 and "tools" not in llm_calls[0]  # 1 single tool-less LLM call (no 2nd 10/2023 call!)
-        sys_msg_0 = str(llm_calls[0]["messages"][0]["content"])
-        assert len(sys_msg_0) < 700  # Q3: Slim synthesis prompt instead of full SOUL.md
+        assert len(llm_calls) == 0  # Structured internal Key:Value resolves directly in <100ms with 0 LLM calls!
         assert b1["citations"] == [{"source": "Bang_luong.md", "chunk_id": "Bang_luong.md#intro"}]
         assert "test.md" not in b1["reply"]
         assert "Theo tài liệu" not in b1["reply"]
@@ -725,7 +723,7 @@ def test_english_query_with_vietnamese_name_excludes_unrelated_doc_and_skips_bge
         assert r3.status_code == 200
         b3 = r3.json()
         assert b3["tool_calls"] == []  # Reused active session <user_document> without re-searching KB!
-        assert len(llm_calls) == 1
+        assert len(llm_calls) == 0
         assert "20" in b3["reply"]
 
         # Query 4: Updating Bang_luong.md mutates kb_fingerprint -> invalidates cache immediately!
@@ -745,8 +743,17 @@ def test_english_query_with_vietnamese_name_excludes_unrelated_doc_and_skips_bge
         assert r4.status_code == 200
         b4 = r4.json()
         assert len(b4["tool_calls"]) == 1  # Re-searched updated KB!
-        assert len(llm_calls) == 1
+        assert len(llm_calls) == 0
         assert "25" in b4["reply"]
+
+        # Q3 check on internal prose query: 1 slim tool-less LLM synthesis call (<700 chars vs full SOUL.md)
+        r_fx = client.post(
+            "/api/v1/chat",
+            json={"message": "In private data what is the bonus policy?", "session_id": "s_fx_slim"},
+        )
+        assert r_fx.status_code == 200
+        assert len(llm_calls) >= 1 and "tools" not in llm_calls[0]
+        assert len(str(llm_calls[0]["messages"][0]["content"])) < 700
 
 
 async def test_parent_child_breadcrumb_and_table_header_preservation_md_and_csv(

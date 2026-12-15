@@ -144,10 +144,10 @@ def test_toolless_model_graceful_fallback_sync_sse_and_plan_mode(tmp_path: Path)
         assert client.get("/api/v1/owner/overview").json()["tool_calling_supported"] is True
         assert client.get("/api/v1/owner/models").json()["tool_calling_supported"] is True
 
-        # 1. Sync greeting hits HTTP 400 on tool-attached request, falls back cleanly to HTTP 200
+        # 1. Sync tool-candidate prompt hits HTTP 400 on tool-attached request, falls back cleanly to HTTP 200
         r_sync = client.post(
             "/api/v1/chat",
-            json={"message": "Xin chào!", "session_id": "notools_sess"},
+            json={"message": "Xin chào, hôm nay là thứ mấy?", "session_id": "notools_sess"},
         )
         assert r_sync.status_code == 200
         body_sync = r_sync.json()
@@ -540,7 +540,10 @@ def test_owner_console_tool_capability_warning_and_reset_on_model_switch(tmp_pat
         assert "top-tool-status" in ui_js
 
         # 2. Trigger tool rejection on custom-notools:7b -> tool_calling_supported flips to False
-        r1 = client.post("/api/v1/chat", json={"message": "Xin chào!", "session_id": "sw_sess"})
+        r1 = client.post(
+            "/api/v1/chat",
+            json={"message": "Xin chào, hôm nay là thứ mấy?", "session_id": "sw_sess"},
+        )
         assert r1.status_code == 200
         assert client.get("/api/v1/owner/overview").json()["tool_calling_supported"] is False
         assert client.get("/api/v1/owner/models").json()["tool_calling_supported"] is False

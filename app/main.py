@@ -18,7 +18,7 @@ from app.api.routes_memory import router as memory_router
 from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
-from app.core.config import Settings
+from app.core.config import Settings, is_loopback_host
 from app.core.llm_client import (
     build_local_chat_client,
     close_chat_client,
@@ -37,6 +37,20 @@ from app.security.user_store import UserStore
 
 logger = logging.getLogger(__name__)
 _UI_DIR = Path(__file__).resolve().parent.parent / "ui"
+
+
+def ensure_lan_bind_allowed(
+    settings: Settings,
+    user_store: UserStore | None = None,
+) -> None:
+    if is_loopback_host(settings.backend_host):
+        return
+    store = user_store or UserStore(settings.data_dir / "ai_agent.db")
+    if not store.has_owner_credential_sync(settings.api_tokens):
+        raise PermissionError(
+            f"Refusing non-loopback BACKEND_HOST='{settings.backend_host}' without a configured Owner access key. "
+            "Initialize an Owner key on 127.0.0.1 (/ui/) or run 'python -m app.security.reset_owner_key' first."
+        )
 
 
 def create_app(
@@ -78,6 +92,7 @@ def create_app(
                 resolved_settings.model_knowledge_cutoff = persisted_cutoff
         await run_db(init_db, db_path)
         app.state.user_store = UserStore(db_path)
+        await run_db(ensure_lan_bind_allowed, resolved_settings, app.state.user_store)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
@@ -192,6 +207,7 @@ def build_uvicorn_run_kwargs(
     reload: bool = False,
 ) -> dict[str, Any]:
     cfg = settings or Settings()
+    ensure_lan_bind_allowed(cfg)
     kwargs: dict[str, Any] = {
         "app": "app.main:app",
         "host": cfg.backend_host,

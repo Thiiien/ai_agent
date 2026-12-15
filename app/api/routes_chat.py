@@ -10,11 +10,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.agents.assistant import (
     assistant_session_tools,
+    create_conversational_assistant,
     create_fast_synthesis_assistant,
     create_personal_assistant,
     format_profile_context,
 )
-from app.agents.router import select_execution_mode
+from app.agents.router import select_execution_mode, try_solve_pure_arithmetic
 from app.agents.workflows import (
     build_plan_execute_review_workflow,
     run_plan_workflow_sync,
@@ -54,12 +55,14 @@ from app.rag.retriever import (
     KnowledgeRetriever,
     build_grounded_answer_cache_key,
     compute_user_kb_fingerprint,
+    is_conversational_fast_path_query,
     is_single_pass_lookup_query,
     is_toolless_lookup_query,
     lookup_cached_grounded_answer,
     prepare_single_pass_research_messages,
     store_cached_grounded_answer,
     sync_session_kb_fingerprint,
+    try_build_direct_internal_structured_reply,
 )
 from app.tools.web_learning import get_runtime_web_policy
 from app.security.access_policy import Principal
@@ -137,6 +140,27 @@ def _build_plain_messages_from_session(
     return [*prefix_msgs, *history, Message(role="user", contents=[final_user])]
 
 
+def _record_pre_kb_direct_turn(
+    loaded: LoadedSession,
+    safe_message: str,
+    pre_msgs: list[Message],
+    reply_text: str,
+    *,
+    tool_messages_supported: bool,
+) -> None:
+    if not tool_messages_supported:
+        append_turn_to_session(loaded.session, safe_message, reply_text)
+        return
+    in_mem = loaded.session.state.setdefault("in_memory", {})
+    if isinstance(in_mem, dict):
+        messages = in_mem.setdefault("messages", [])
+        if isinstance(messages, list):
+            messages.extend(pre_msgs)
+            messages.append(
+                Message(role="assistant", contents=[reply_text], author_name="FastSynthesisAssistant")
+            )
+
+
 def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
     blocks: list[str] = []
     if profile_ctx.strip():
@@ -185,17 +209,51 @@ async def chat_sync(
         knowledge_cutoff=settings.model_knowledge_cutoff,
     )
     loaded = await _prepare_session(req, user, store, probe_agent)
+    await approval_store.cancel_pending_for_session(loaded.session_id)
+    secret_in_msg = contains_secret_or_connection_string(req.message)
+    safe_message = redact_inline_secrets(req.message)
+    exec_mode = select_execution_mode(safe_message, req.mode)
+    arithmetic_reply = (
+        try_solve_pure_arithmetic(safe_message)
+        if exec_mode == "fast" and not secret_in_msg
+        else None
+    )
+    if arithmetic_reply is not None:
+        with trace_chat_turn(
+            session_id=loaded.session_id,
+            user_id=user.user_id,
+            execution_mode=exec_mode,
+            model=settings.local_llm_model_id,
+        ) as telemetry:
+            append_turn_to_session(loaded.session, safe_message, arithmetic_reply)
+            await store.save(
+                session_id=loaded.session_id,
+                user_id=user.user_id,
+                session=loaded.session,
+                title=_derive_title(loaded.title, safe_message),
+                summary=loaded.summary,
+                turn_count=loaded.turn_count + 1,
+            )
+            return ChatResponse(
+                session_id=loaded.session_id,
+                status="completed",
+                reply=arithmetic_reply,
+                execution_mode=exec_mode,
+                tool_calls=[],
+                citations=[],
+                metrics=ChatMetricsDTO(
+                    latency_ms=telemetry.latency_ms,
+                    model=settings.local_llm_model_id,
+                ),
+            )
+
     kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
     kb_changed = sync_session_kb_fingerprint(
         loaded.session,
         turn_count=loaded.turn_count,
         current_fp=kb_fp,
     )
-    await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
-    secret_in_msg = contains_secret_or_connection_string(req.message)
-    safe_message = redact_inline_secrets(req.message)
-    exec_mode = select_execution_mode(safe_message, req.mode)
 
     with trace_chat_turn(
         session_id=loaded.session_id,
@@ -215,12 +273,25 @@ async def chat_sync(
             telemetry=telemetry,
         )
         citations: list[CitationDTO] = []
+        use_conversational_fast = bool(
+            exec_mode == "fast"
+            and not secret_in_msg
+            and is_conversational_fast_path_query(safe_message)
+        )
+        use_single_pass = bool(
+            not use_conversational_fast
+            and exec_mode == "fast"
+            and not secret_in_msg
+            and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
+            and is_single_pass_lookup_query(safe_message)
+        )
         rolling_mw = RollingContextMiddleware(
             chat_client,
             initial_summary=loaded.summary,
             max_history_tokens=settings.max_history_approx_tokens,
             target_post_compact_tokens=settings.target_post_compact_tokens,
             max_history_messages=settings.max_history_messages,
+            allow_llm_summary=not (use_single_pass or use_conversational_fast),
         )
         grounded_mw = GroundedKnowledgeMiddleware(
             chat_client,
@@ -230,13 +301,6 @@ async def chat_sync(
             citations_sink=citations,
             settings=settings,
             risk_gate=gate,
-        )
-
-        use_single_pass = bool(
-            exec_mode == "fast"
-            and not secret_in_msg
-            and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
-            and is_single_pass_lookup_query(safe_message)
         )
 
         async def _execute_fast_synthesis_sync(
@@ -285,7 +349,7 @@ async def chat_sync(
                 )
                 return await _execute_fast_synthesis_sync(fast_agent, pre_msgs)
 
-            conv_agent = create_fast_synthesis_assistant(
+            conv_agent = create_conversational_assistant(
                 chat_client,
                 instructions_extra=_build_toolless_conversational_extra(profile_ctx),
                 knowledge_cutoff=settings.model_knowledge_cutoff,
@@ -293,7 +357,20 @@ async def chat_sync(
             )
             return await _execute_fast_synthesis_sync(conv_agent)
 
-        if use_single_pass:
+        if use_conversational_fast:
+            conv_extra = (
+                _build_toolless_conversational_extra(profile_ctx)
+                if not getattr(request.app.state, "tool_calling_supported", True)
+                else profile_ctx
+            )
+            conv_agent = create_conversational_assistant(
+                chat_client,
+                instructions_extra=conv_extra,
+                knowledge_cutoff=settings.model_knowledge_cutoff,
+                middleware=[rolling_mw, grounded_mw],
+            )
+            reply_text = await _execute_fast_synthesis_sync(conv_agent)
+        elif use_single_pass:
             web_policy = await get_runtime_web_policy(retriever.db_path, settings)
             cache_key = build_grounded_answer_cache_key(
                 db_path=retriever.db_path,
@@ -321,14 +398,31 @@ async def chat_sync(
                     session=loaded.session,
                     kb_changed=kb_changed,
                 )
-                fast_agent = create_fast_synthesis_assistant(
-                    chat_client,
-                    instructions_extra=profile_ctx,
-                    internal_only=internal_doc,
-                    knowledge_cutoff=settings.model_knowledge_cutoff,
-                    middleware=[rolling_mw, grounded_mw],
+                direct_reply = try_build_direct_internal_structured_reply(
+                    safe_message,
+                    pre_msgs,
+                    internal_doc=internal_doc,
                 )
-                reply_text = await _execute_fast_synthesis_sync(fast_agent, pre_msgs)
+                if direct_reply is not None:
+                    reply_text = direct_reply
+                    _record_pre_kb_direct_turn(
+                        loaded,
+                        safe_message,
+                        pre_msgs,
+                        reply_text,
+                        tool_messages_supported=bool(
+                            getattr(request.app.state, "tool_messages_supported", True)
+                        ),
+                    )
+                else:
+                    fast_agent = create_fast_synthesis_assistant(
+                        chat_client,
+                        instructions_extra=profile_ctx,
+                        internal_only=internal_doc,
+                        knowledge_cutoff=settings.model_knowledge_cutoff,
+                        middleware=[rolling_mw, grounded_mw],
+                    )
+                    reply_text = await _execute_fast_synthesis_sync(fast_agent, pre_msgs)
                 store_cached_grounded_answer(
                     cache_key,
                     reply_text=reply_text,
@@ -458,17 +552,57 @@ async def chat_stream(
         knowledge_cutoff=settings.model_knowledge_cutoff,
     )
     loaded = await _prepare_session(req, user, store, probe_agent)
+    await approval_store.cancel_pending_for_session(loaded.session_id)
+    secret_in_msg = contains_secret_or_connection_string(req.message)
+    safe_message = redact_inline_secrets(req.message)
+    exec_mode = select_execution_mode(safe_message, req.mode)
+    arithmetic_reply = (
+        try_solve_pure_arithmetic(safe_message)
+        if exec_mode == "fast" and not secret_in_msg
+        else None
+    )
+    if arithmetic_reply is not None:
+        async def _arithmetic_stream() -> AsyncIterator[str]:
+            with trace_chat_turn(
+                session_id=loaded.session_id,
+                user_id=user.user_id,
+                execution_mode=exec_mode,
+                model=settings.local_llm_model_id,
+            ) as telemetry:
+                append_turn_to_session(loaded.session, safe_message, arithmetic_reply)
+                yield _format_sse("token", {"text": arithmetic_reply})
+                await store.save(
+                    session_id=loaded.session_id,
+                    user_id=user.user_id,
+                    session=loaded.session,
+                    title=_derive_title(loaded.title, safe_message),
+                    summary=loaded.summary,
+                    turn_count=loaded.turn_count + 1,
+                )
+                yield _format_sse(
+                    "done",
+                    {
+                        "session_id": loaded.session_id,
+                        "status": "completed",
+                        "execution_mode": exec_mode,
+                        "tool_calls": [],
+                        "citations": [],
+                        "metrics": {
+                            "latency_ms": telemetry.latency_ms,
+                            "model": settings.local_llm_model_id,
+                        },
+                    },
+                )
+
+        return StreamingResponse(_arithmetic_stream(), media_type="text/event-stream")
+
     kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
     kb_changed = sync_session_kb_fingerprint(
         loaded.session,
         turn_count=loaded.turn_count,
         current_fp=kb_fp,
     )
-    await approval_store.cancel_pending_for_session(loaded.session_id)
     profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
-    secret_in_msg = contains_secret_or_connection_string(req.message)
-    safe_message = redact_inline_secrets(req.message)
-    exec_mode = select_execution_mode(safe_message, req.mode)
 
     async def _event_stream() -> AsyncIterator[str]:
         with trace_chat_turn(
@@ -489,12 +623,25 @@ async def chat_stream(
                 telemetry=telemetry,
             )
             citations: list[CitationDTO] = []
+            use_conversational_fast = bool(
+                exec_mode == "fast"
+                and not secret_in_msg
+                and is_conversational_fast_path_query(safe_message)
+            )
+            use_single_pass = bool(
+                not use_conversational_fast
+                and exec_mode == "fast"
+                and not secret_in_msg
+                and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
+                and is_single_pass_lookup_query(safe_message)
+            )
             rolling_mw = RollingContextMiddleware(
                 chat_client,
                 initial_summary=loaded.summary,
                 max_history_tokens=settings.max_history_approx_tokens,
                 target_post_compact_tokens=settings.target_post_compact_tokens,
                 max_history_messages=settings.max_history_messages,
+                allow_llm_summary=not (use_single_pass or use_conversational_fast),
             )
             grounded_mw = GroundedKnowledgeMiddleware(
                 chat_client,
@@ -506,13 +653,6 @@ async def chat_stream(
                 risk_gate=gate,
             )
             collected_reply: list[str] = []
-
-            use_single_pass = bool(
-                exec_mode == "fast"
-                and not secret_in_msg
-                and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
-                and is_single_pass_lookup_query(safe_message)
-            )
 
             async def _stream_fast_synthesis(
                 fast_agent: Any,
@@ -593,7 +733,7 @@ async def chat_stream(
                         yield _format_sse("token", {"text": chunk})
                     return
 
-                conv_agent = create_fast_synthesis_assistant(
+                conv_agent = create_conversational_assistant(
                     chat_client,
                     instructions_extra=_build_toolless_conversational_extra(profile_ctx),
                     knowledge_cutoff=settings.model_knowledge_cutoff,
@@ -602,7 +742,21 @@ async def chat_stream(
                 async for chunk in _stream_fast_synthesis(conv_agent):
                     yield _format_sse("token", {"text": chunk})
 
-            if use_single_pass:
+            if use_conversational_fast:
+                conv_extra = (
+                    _build_toolless_conversational_extra(profile_ctx)
+                    if not getattr(request.app.state, "tool_calling_supported", True)
+                    else profile_ctx
+                )
+                conv_agent = create_conversational_assistant(
+                    chat_client,
+                    instructions_extra=conv_extra,
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
+                    middleware=[rolling_mw, grounded_mw],
+                )
+                async for chunk in _stream_fast_synthesis(conv_agent):
+                    yield _format_sse("token", {"text": chunk})
+            elif use_single_pass:
                 web_policy = await get_runtime_web_policy(retriever.db_path, settings)
                 cache_key = build_grounded_answer_cache_key(
                     db_path=retriever.db_path,
@@ -634,20 +788,39 @@ async def chat_stream(
                     while gate.sse_events:
                         ev_name, ev_data = gate.sse_events.pop(0)
                         yield _format_sse(ev_name, ev_data)
-                    fast_agent = create_fast_synthesis_assistant(
-                        chat_client,
-                        instructions_extra=profile_ctx,
-                        internal_only=internal_doc,
-                        knowledge_cutoff=settings.model_knowledge_cutoff,
-                        middleware=[rolling_mw, grounded_mw],
+                    direct_reply = try_build_direct_internal_structured_reply(
+                        safe_message,
+                        pre_msgs,
+                        internal_doc=internal_doc,
                     )
-                    streamed_parts: list[str] = []
-                    async for chunk in _stream_fast_synthesis(fast_agent, pre_msgs):
-                        streamed_parts.append(chunk)
-                        yield _format_sse("token", {"text": chunk})
+                    if direct_reply is not None:
+                        _record_pre_kb_direct_turn(
+                            loaded,
+                            safe_message,
+                            pre_msgs,
+                            direct_reply,
+                            tool_messages_supported=bool(
+                                getattr(request.app.state, "tool_messages_supported", True)
+                            ),
+                        )
+                        yield _format_sse("token", {"text": direct_reply})
+                        final_streamed = direct_reply
+                    else:
+                        fast_agent = create_fast_synthesis_assistant(
+                            chat_client,
+                            instructions_extra=profile_ctx,
+                            internal_only=internal_doc,
+                            knowledge_cutoff=settings.model_knowledge_cutoff,
+                            middleware=[rolling_mw, grounded_mw],
+                        )
+                        streamed_parts: list[str] = []
+                        async for chunk in _stream_fast_synthesis(fast_agent, pre_msgs):
+                            streamed_parts.append(chunk)
+                            yield _format_sse("token", {"text": chunk})
+                        final_streamed = "".join(streamed_parts)
                     store_cached_grounded_answer(
                         cache_key,
-                        reply_text="".join(streamed_parts),
+                        reply_text=final_streamed,
                         citations=citations,
                     )
             elif not getattr(request.app.state, "tool_calling_supported", True):

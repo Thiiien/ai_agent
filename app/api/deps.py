@@ -5,7 +5,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
 
-from app.core.config import Settings, validate_user_id
+from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.core.llm_client import build_local_chat_client
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
@@ -110,9 +110,30 @@ async def get_current_user(
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> Principal:
     token_map = settings.api_tokens
-    has_tokens = await user_store.has_any_configured_tokens(token_map)
+    has_owner = await user_store.has_owner_credential(token_map)
+    loopback_req = is_loopback_request(request)
 
-    if not has_tokens and is_loopback_request(request):
+    if not has_owner:
+        if not is_loopback_host(settings.backend_host):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Non-loopback LAN binding requires a configured Owner access key.",
+            )
+        if not loopback_req:
+            if _extract_bearer_token(authorization) is not None:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="Non-loopback access is blocked until an Owner access key is configured.",
+                )
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid or missing Bearer token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+
+    has_tokens = has_owner or await user_store.has_any_configured_tokens(token_map)
+
+    if not has_tokens and loopback_req:
         actor = Principal.from_user_id(OWNER_USER_ID)
     else:
         provided = _extract_bearer_token(authorization)

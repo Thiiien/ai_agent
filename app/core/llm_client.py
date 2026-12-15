@@ -304,9 +304,16 @@ async def embed_texts(
             "model": model_id,
             "input": missing_texts,
         }
+        req_timeout = httpx.Timeout(
+            settings.local_llm_timeout_seconds,
+            connect=min(
+                settings.embedding_connect_timeout_seconds,
+                settings.local_llm_timeout_seconds,
+            ),
+        )
         if transport is not None:
             async with httpx.AsyncClient(
-                timeout=settings.local_llm_timeout_seconds,
+                timeout=req_timeout,
                 transport=transport,
             ) as client:
                 resp = await client.post(url, headers=headers, json=body)
@@ -318,7 +325,7 @@ async def embed_texts(
                 url,
                 headers=headers,
                 json=body,
-                timeout=settings.local_llm_timeout_seconds,
+                timeout=req_timeout,
             )
             resp.raise_for_status()
             payload = resp.json()

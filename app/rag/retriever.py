@@ -167,7 +167,7 @@ _EN_GRAMMAR_WORDS: frozenset[str] = frozenset(
     }
 )
 _ARITHMETIC_INTENT_RE = re.compile(
-    r"\b(tính|tổng|cộng|trừ|nhân|chia|gấp đôi|sum|total|multiply|divide|calculate|add|subtract)\b",
+    r"\b(tính|tổng|cộng|trừ|nhân(?!\s+(?:viên|sự|lực|công|khẩu|vật|tố|bản)\b)|chia|gấp đôi|sum|total|multiply|divide|calculate|add|subtract)\b",
     flags=re.IGNORECASE,
 )
 _HOLLOW_PROMISE_RE = re.compile(
@@ -584,6 +584,22 @@ _TOPIC_STOPWORDS: frozenset[str] = frozenset(
         "co",
         "được",
         "duoc",
+        "xin",
+        "chào",
+        "chao",
+        "alo",
+        "ơi",
+        "oi",
+        "nhé",
+        "nhe",
+        "nha",
+        "hello",
+        "hey",
+        "hi",
+        "thanks",
+        "thank",
+        "bye",
+        "goodbye",
     }
 )
 _GREETING_ONLY_SET: frozenset[str] = frozenset(
@@ -596,6 +612,7 @@ _GREETING_ONLY_SET: frozenset[str] = frozenset(
         "thanks",
         "thank you",
         "bye",
+        "goodbye",
         "xin chào",
         "chào",
         "chào bạn",
@@ -603,6 +620,20 @@ _GREETING_ONLY_SET: frozenset[str] = frozenset(
         "cam on",
         "tạm biệt",
     }
+)
+_CONV_CLAUSE_PAT = (
+    r"(?:"
+    r"(?:hi|hello|hey|yo|good\s+(?:morning|afternoon|evening|night))(?:\s+(?:there|aegis|assistant|friend|everyone))?"
+    r"|how\s+are\s+you(?:\s+(?:doing|today))?|how'?s\s+it\s+going|what'?s\s+up|who\s+are\s+you|what\s+is\s+your\s+name|are\s+you\s+(?:there|ready)"
+    r"|thanks(?:\s+(?:a\s+lot|so\s+much|very\s+much))?|thank\s+you(?:\s+(?:so\s+much|very\s+much))?|many\s+thanks|ok|okay|got\s+it|great|awesome|bye|goodbye|see\s+you(?:\s+(?:later|soon))?"
+    r"|(?:xin\s+chào|chào(?:\s+buổi\s+(?:sáng|chiều|tối))?|alo|chúc\s+ngủ\s+ngon)(?:\s+(?:bạn|cậu|em|anh|chị|aegis|trợ\s+lý))?(?:\s+(?:nhé|nha|ạ|ơi))*"
+    r"|(?:hôm\s+nay\s+)?(?:bạn|em|cậu)\s+(?:có\s+)?khỏe\s+không|dạo\s+này\s+thế\s+nào|(?:bạn|em)\s+là\s+ai|(?:bạn|em)\s+đã\s+sẵn\s+sàng\s+chưa|trả\s+lời\s+ngắn\s+gọn(?:\s+bằng\s+tiếng\s+việt)?"
+    r"|(?:cảm|cám|cam)\s+(?:ơn|on)(?:\s+(?:bạn|em|cậu|aegis))?(?:\s+(?:rất\s+)?nhiều)?(?:\s+(?:nhé|nha|ạ))*|oke|được\s+rồi|hiểu\s+rồi|tạm\s+biệt(?:\s+(?:bạn|nhé|nha))*|hẹn\s+gặp\s+lại"
+    r")"
+)
+_CONVERSATIONAL_FAST_RE = re.compile(
+    rf"^{_CONV_CLAUSE_PAT}(?:(?:\s*[,;.!?]+\s*|\s+){_CONV_CLAUSE_PAT})*$",
+    flags=re.IGNORECASE,
 )
 
 
@@ -615,9 +646,27 @@ def extract_topic_tokens(text: str) -> set[str]:
     return tokens
 
 
+# shortcut: anchored EN/VI greeting and small-talk clause regex, upgrade to a lightweight classifier if casual phrasing outgrows regex
+def is_conversational_fast_path_query(text: str) -> bool:
+    raw = (text or "").strip()
+    if not raw or len(raw) > 160 or any(ch.isdigit() for ch in raw):
+        return False
+    if (
+        _NON_SINGLE_PASS_RE.search(raw)
+        or _TOOLLESS_ACTION_ONLY_RE.search(raw)
+        or _TOOLLESS_DOC_LOOKUP_RE.search(raw)
+        or is_internal_only_query(raw)
+    ):
+        return False
+    norm = " ".join(raw.lower().split()).strip("?!.,;:!¡¿~ ")
+    if not norm:
+        return False
+    return norm in _GREETING_ONLY_SET or bool(_CONVERSATIONAL_FAST_RE.fullmatch(norm))
+
+
 def _is_lookup_candidate(text: str) -> bool:
     clean = " ".join(text.lower().split()).strip("?!., ")
-    if not clean or clean in _GREETING_ONLY_SET:
+    if not clean or clean in _GREETING_ONLY_SET or is_conversational_fast_path_query(text):
         return False
     return bool(extract_topic_tokens(clean))
 
@@ -2356,10 +2405,11 @@ class KnowledgeRetriever:
         if not any(fts_lists) and skip_vector_on_empty_fts:
             return []
 
-        # Slot 3b: ChromaDB cosine vector search (batched across planned_queries)
+        # Slot 3b: ChromaDB cosine vector search (batched across planned_queries, skipped in 0ms when circuit open)
         vector_lists: list[list[tuple[str, str, str, str]]] = []
+        embed_query_fn = getattr(self.ingestor, "embed_query_vectors", self.ingestor._embed_fn)
         try:
-            q_vecs = await self.ingestor._embed_fn(planned_queries)
+            q_vecs = await embed_query_fn(planned_queries)
         except (httpx.HTTPError, OSError, RuntimeError, ValueError) as exc:
             logger.warning("Embedding endpoint unavailable during search, using FTS5 only: %s", exc)
             q_vecs = []
@@ -2514,8 +2564,10 @@ def build_knowledge_tools(
             query_is_vi = is_vietnamese_text(combined_q)
             internal_only = is_internal_only_query(combined_q)
 
-            # Direct 0ms Python chaining to Web Source when KB has 0 hits and query is external
-            if not internal_only and settings is not None and web_policy is not None:
+            # Direct 0ms Python chaining to Web Source when KB has 0 hits and query has real external topics
+            target_q = (user_question_hint or query).strip()
+            has_lookup_topics = bool(extract_topic_tokens(query)) and _is_lookup_candidate(target_q)
+            if not internal_only and has_lookup_topics and settings is not None and web_policy is not None:
                 taint_ok = risk_gate is None or risk_gate.can_auto_fallback_web()
                 if web_policy.enable_web_search and taint_ok:
                     web_tool = build_web_and_learning_tools(
@@ -2525,7 +2577,6 @@ def build_knowledge_tools(
                         dns_resolver=settings._dns_resolver,
                     )[0]
                     try:
-                        target_q = (user_question_hint or query).strip()
                         web_blob = (
                             await risk_gate.execute_fallback_web_search(web_tool, target_q)
                             if risk_gate is not None
@@ -2607,6 +2658,72 @@ def find_reusable_session_documents(
     return matched
 
 
+_DIRECT_SYNTH_SKIP_RE = re.compile(
+    r"\b(?:so\s+sánh|compare|phân\s+tích|analyze|giải\s+thích|explain|tại\s+sao|why|tóm\s+tắt|summarize|đối\s+chiếu)\b",
+    flags=re.IGNORECASE,
+)
+STATIC_PRE_KB_CALL_ID = "pre_kb_lookup"
+
+
+def try_build_direct_internal_structured_reply(
+    user_message: str,
+    pre_msgs: Sequence[Message],
+    *,
+    internal_doc: bool,
+) -> str | None:
+    """Return immediate natural grounded reply for short unambiguously matched internal structured chunks."""
+    if not internal_doc:
+        return None
+    clean_q = (user_message or "").strip()
+    if (
+        not clean_q
+        or _ARITHMETIC_INTENT_RE.search(clean_q)
+        or _ANAPHORIC_FOLLOWUP_RE.search(clean_q)
+        or _DIRECT_SYNTH_SKIP_RE.search(clean_q)
+    ):
+        return None
+
+    doc_entries = extract_user_documents_from_messages(pre_msgs)
+    if len(doc_entries) != 1:
+        return None
+
+    citation, content = doc_entries[0]
+    if len(content) > 800:
+        return None
+    body_lines = _clean_doc_body_lines(content)
+    if not body_lines:
+        return None
+
+    q_tokens = extract_topic_tokens(clean_q) | extract_numeric_tokens(clean_q)
+    doc_tokens = extract_topic_tokens(f"{citation} {content}") | extract_numeric_tokens(content)
+    if not (q_tokens & doc_tokens):
+        return None
+
+    is_table = _extract_pipe_table(body_lines) is not None
+    is_kv = bool(_extract_roster_kv_pairs(body_lines))
+    eq_lines = [m for ln in body_lines if (m := _EQUATION_LINE_RE.match(ln))]
+    non_eq_lines = [ln for ln in body_lines if not _EQUATION_LINE_RE.match(ln)]
+    is_eq = bool(
+        eq_lines
+        and (
+            not non_eq_lines
+            or all(
+                ln.endswith(":") or (len(ln.split()) <= 10 and ln[-1] not in ".!?")
+                for ln in non_eq_lines
+            )
+        )
+    )
+    if not (is_table or is_kv or is_eq):
+        return None
+
+    reply = _build_natural_part1(
+        doc_entries,
+        user_question=clean_q,
+        user_is_vi=is_vietnamese_text(clean_q),
+    ).strip()
+    return reply or None
+
+
 async def prepare_single_pass_research_messages(
     *,
     user_message: str,
@@ -2665,7 +2782,7 @@ async def prepare_single_pass_research_messages(
             else is_internal_only_query(user_message)
         )
 
-    call_id = f"pre_kb_{uuid4().hex[:8]}"
+    call_id = STATIC_PRE_KB_CALL_ID
     return (
         [
             Message(role="user", contents=[user_message]),

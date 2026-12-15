@@ -30,7 +30,7 @@ from app.api.schemas import (
     OwnerUpdateUserRequest,
     OwnerWebPolicyUpdateRequest,
 )
-from app.core.config import Settings, validate_user_id
+from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.core.llm_client import (
     _is_model_listed,
     build_local_chat_client,
@@ -47,6 +47,7 @@ from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
 from app.rag.retriever import clear_grounded_answer_cache
 from app.security.access_policy import Principal
+from app.security.qr_svg import build_pairing_qr_bundle, resolve_pairing_base_url
 from app.security.receipts import ReceiptLedger, list_recent_receipts, verify_receipt_chain
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
@@ -126,7 +127,17 @@ async def owner_auth_setup(
         args_obj={"custom_token": bool(req.token)},
         result_obj={"user_id": "owner"},
     )
-    return {"user_id": "owner", "token": token}
+    qr_payload, qr_svg = build_pairing_qr_bundle(
+        base_url=resolve_pairing_base_url(request, settings),
+        user_id="owner",
+        token=token,
+    )
+    return {
+        "user_id": "owner",
+        "token": token,
+        "pairing_qr_payload": qr_payload,
+        "pairing_qr_svg": qr_svg,
+    }
 
 
 @router.post("/auth/login")
@@ -217,6 +228,20 @@ async def owner_overview(
         ingestor.vector_sync_in_progress
         or (sync_task is not None and not sync_task.done())
     )
+    vec_status = (
+        ingestor.get_vector_sync_status()
+        if hasattr(ingestor, "get_vector_sync_status")
+        else {
+            "vector_collection": ingestor.collection_name,
+            "vector_sync_in_progress": sync_running,
+            "embedding_circuit_open": False,
+            "embedding_circuit_state": "closed",
+            "embedding_circuit_remaining_seconds": 0.0,
+            "embedding_circuit_last_error": None,
+            "retrieval_mode": "hybrid_vector_fts5",
+        }
+    )
+    vec_status["vector_sync_in_progress"] = sync_running
     return {
         "counts": {
             "users": len(users),
@@ -234,6 +259,14 @@ async def owner_overview(
         "sqlite_chunks": stats["knowledge_chunks"],
         "chroma_vectors": stats["chroma_vectors"],
         "vector_sync_in_progress": sync_running,
+        "embedding_circuit_open": vec_status["embedding_circuit_open"],
+        "embedding_circuit_state": vec_status["embedding_circuit_state"],
+        "embedding_circuit_remaining_seconds": vec_status["embedding_circuit_remaining_seconds"],
+        "embedding_circuit_last_error": vec_status["embedding_circuit_last_error"],
+        "vector_sync_status": vec_status,
+        "backend_host": settings.backend_host,
+        "lan_listening": not is_loopback_host(settings.backend_host),
+        "pairing_base_url": resolve_pairing_base_url(request, settings),
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
@@ -259,6 +292,9 @@ async def owner_models_status(
             getattr(request.app.state, "tool_calling_supported", True)
         ),
         "embedding_base_url": settings.effective_embedding_base_url,
+        "backend_host": settings.backend_host,
+        "lan_listening": not is_loopback_host(settings.backend_host),
+        "pairing_base_url": resolve_pairing_base_url(request, settings),
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
@@ -427,6 +463,7 @@ async def owner_list_users(
 @router.post("/users", status_code=status.HTTP_201_CREATED)
 async def owner_create_user(
     req: OwnerCreateUserRequest,
+    request: Request,
     owner: Principal = Depends(require_owner),
     settings: Settings = Depends(get_settings),
     user_store: UserStore = Depends(get_user_store),
@@ -452,7 +489,17 @@ async def owner_create_user(
         args_obj={"target_user_id": created["user_id"]},
         result_obj={"created": True},
     )
-    return {"user": created, "token": plaintext_token}
+    qr_payload, qr_svg = build_pairing_qr_bundle(
+        base_url=resolve_pairing_base_url(request, settings),
+        user_id=created["user_id"],
+        token=plaintext_token,
+    )
+    return {
+        "user": created,
+        "token": plaintext_token,
+        "pairing_qr_payload": qr_payload,
+        "pairing_qr_svg": qr_svg,
+    }
 
 
 @router.patch("/users/{target_user_id}")
@@ -491,7 +538,9 @@ async def owner_update_user(
 async def owner_rotate_user_token(
     target_user_id: str,
     req: OwnerRotateTokenRequest,
+    request: Request,
     owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
     user_store: UserStore = Depends(get_user_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> dict[str, Any]:
@@ -511,7 +560,17 @@ async def owner_rotate_user_token(
         args_obj={"target_user_id": clean_uid},
         result_obj={"rotated": True},
     )
-    return {"user_id": clean_uid, "token": new_token}
+    qr_payload, qr_svg = build_pairing_qr_bundle(
+        base_url=resolve_pairing_base_url(request, settings),
+        user_id=clean_uid,
+        token=new_token,
+    )
+    return {
+        "user_id": clean_uid,
+        "token": new_token,
+        "pairing_qr_payload": qr_payload,
+        "pairing_qr_svg": qr_svg,
+    }
 
 
 @router.delete("/users/{target_user_id}")

@@ -514,10 +514,30 @@
         <section id="tab-bridges" class="tab-panel hidden">
           <div class="panel-header">
             <div>
-              <h2>Device Bridges &amp; Connected Devices (Open Device Bridge Protocol)</h2>
+              <h2>Companion Devices, Device Bridges &amp; Connected Devices</h2>
               <p class="muted">
-                Đăng ký <strong>Device Bridge</strong> bên ngoài (khóa cầu nối &amp; mã Webhook luôn được che kín), đồng bộ danh mục <strong>Connected Device</strong>, nâng bậc <strong>Risk Tier</strong> và cấu hình <strong>Access Policy</strong> cho từng <strong>User</strong>.
+                Theo dõi trạng thái kết nối và thu hồi <strong>Companion Device</strong> bị thất lạc (hoàn toàn không lưu hay lộ dữ liệu riêng tư trên điện thoại), đồng thời quản lý các <strong>Device Bridge</strong>, danh mục <strong>Connected Device</strong> và <strong>Access Policy</strong> cho từng <strong>User</strong>.
               </p>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Danh sách Companion Devices đã ghép nối</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Device ID</th>
+                    <th>User</th>
+                    <th>Tên thiết bị &amp; Nền tảng</th>
+                    <th>Năng lực đang bật</th>
+                    <th>Trạng thái</th>
+                    <th>Trực tuyến gần nhất</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="companion-devices-tbody"></tbody>
+              </table>
             </div>
           </div>
 

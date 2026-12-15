@@ -8,6 +8,8 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from app.bridges.store import BridgeStore
 from app.core.config import Settings, validate_user_id
 from app.core.llm_client import build_local_chat_client
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.store import CompanionDeviceStore
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
@@ -242,6 +244,27 @@ def get_bridge_store(
     store = BridgeStore(settings.data_dir / "ai_agent.db")
     request.app.state.bridge_store = store
     return store
+
+
+def get_companion_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> CompanionDeviceStore:
+    store = getattr(request.app.state, "companion_store", None)
+    if isinstance(store, CompanionDeviceStore):
+        return store
+    store = CompanionDeviceStore(settings.data_dir / "ai_agent.db")
+    request.app.state.companion_store = store
+    return store
+
+
+def get_companion_hub(request: Request) -> CompanionRealtimeHub:
+    hub = getattr(request.app.state, "companion_hub", None)
+    if isinstance(hub, CompanionRealtimeHub):
+        return hub
+    hub = CompanionRealtimeHub()
+    request.app.state.companion_hub = hub
+    return hub
 
 
 def get_chat_client(

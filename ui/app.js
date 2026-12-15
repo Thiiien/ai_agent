@@ -1049,11 +1049,14 @@ async function loadGovernanceTab() {
           const imp = r.impersonated_by
             ? ` <span class="badge badge-warn">by ${escapeHtml(r.impersonated_by)}</span>`
             : "";
+          const devBadge = r.device_id
+            ? `<div class="small muted">device: <code>${escapeHtml(r.device_id)}</code></div>`
+            : "";
           return `<tr>
             <td><strong>#${r.sequence}</strong></td>
             <td class="small">${escapeHtml(formatTime(r.timestamp))}</td>
             <td class="small"><code>${escapeHtml(r.type)}</code></td>
-            <td><code>${escapeHtml(r.user_id)}</code>${imp}</td>
+            <td><code>${escapeHtml(r.user_id)}</code>${imp}${devBadge}</td>
             <td><code>${escapeHtml(r.tool_name)}</code></td>
             <td><span class="badge badge-neutral">${escapeHtml(r.risk_tier)}</span></td>
             <td><span class="badge ${outCls}">${escapeHtml(r.outcome)}</span></td>
@@ -1614,12 +1617,51 @@ async function loadSelectedUserBridgePolicy() {
 }
 
 async function loadBridgesTab() {
-  const [bridgesData, alertsData] = await Promise.all([
+  const [bridgesData, alertsData, companionData] = await Promise.all([
     apiFetch("/api/v1/owner/bridges"),
     apiFetch("/api/v1/owner/bridges/alerts"),
+    apiFetch("/api/v1/owner/companion/devices"),
   ]);
   const bridges = bridgesData.bridges || [];
   const alerts = alertsData.alerts || [];
+  const companionDevices = companionData.devices || [];
+
+  const companionTbody = $("companion-devices-tbody");
+  if (companionTbody) {
+    companionTbody.innerHTML = companionDevices.length
+      ? companionDevices
+          .map((d) => {
+            const caps = (d.capabilities || []).length
+              ? d.capabilities
+                  .map((c) => `<span class="badge badge-neutral">${escapeHtml(c)}</span>`)
+                  .join(" ")
+              : `<span class="small muted">Chưa bật quyền</span>`;
+            const statusBadge = d.revoked
+              ? `<span class="badge badge-danger">Đã thu hồi</span>`
+              : d.online
+                ? `<span class="badge badge-ok">Trực tuyến</span>`
+                : `<span class="badge badge-neutral">Ngoại tuyến</span>`;
+            const actionBtn = d.revoked
+              ? `<span class="small muted">—</span>`
+              : `<button type="button" class="btn btn-danger btn-sm act-revoke-companion" data-did="${escapeHtml(
+                  d.device_id
+                )}">Thu hồi thiết bị</button>`;
+            return `
+            <tr>
+              <td><code>${escapeHtml(d.device_id)}</code></td>
+              <td><code>${escapeHtml(d.user_id)}</code></td>
+              <td>${escapeHtml(d.device_name)} <span class="badge badge-neutral">${escapeHtml(
+                d.platform
+              )}</span></td>
+              <td class="row wrap gap-sm">${caps}</td>
+              <td>${statusBadge}</td>
+              <td class="small">${escapeHtml(formatTime(d.last_seen_at))}</td>
+              <td>${actionBtn}</td>
+            </tr>`;
+          })
+          .join("")
+      : `<tr><td colspan="7" class="muted">Chưa có Companion Device nào được ghép nối.</td></tr>`;
+  }
 
   const bridgesTbody = $("bridges-tbody");
   bridgesTbody.innerHTML = bridges.length
@@ -1794,6 +1836,31 @@ function bindBridgeEvents() {
       showToast(`Lỗi thao tác cầu nối: ${err.message}`);
     }
   });
+
+  const companionTbody = $("companion-devices-tbody");
+  if (companionTbody) {
+    companionTbody.addEventListener("click", async (e) => {
+      const btn = e.target.closest(".act-revoke-companion");
+      if (!btn) return;
+      const did = btn.dataset.did;
+      if (
+        !confirm(
+          `Thu hồi Companion Device '${did}'? Kết nối thời gian thực và mọi quyền Device Action của thiết bị này sẽ bị ngắt ngay lập tức.`
+        )
+      ) {
+        return;
+      }
+      try {
+        await apiFetch(`/api/v1/owner/companion/devices/${encodeURIComponent(did)}/revoke`, {
+          method: "POST",
+        });
+        showToast(`Đã thu hồi Companion Device '${did}'.`);
+        await loadBridgesTab();
+      } catch (err) {
+        showToast(`Lỗi thu hồi thiết bị: ${err.message}`);
+      }
+    });
+  }
 
   $("connected-devices-tbody").addEventListener("click", async (e) => {
     const btn = e.target.closest(".act-save-dev-risk");

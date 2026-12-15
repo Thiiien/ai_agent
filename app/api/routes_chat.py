@@ -24,6 +24,8 @@ from app.api.deps import (
     get_approval_store,
     get_bridge_store,
     get_chat_client,
+    get_companion_hub,
+    get_companion_store,
     get_current_user,
     get_knowledge_retriever,
     get_memory_store,
@@ -34,6 +36,8 @@ from app.api.deps import (
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.store import CompanionDeviceStore
 from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.reasoning import (
     ReasoningStreamFilter,
@@ -69,6 +73,7 @@ from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import (
     ApprovalStore,
     RiskGateMiddleware,
+    session_has_companion_private_history,
     session_has_private_history,
 )
 from app.security.secret_guard import (
@@ -155,6 +160,18 @@ def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
     return "\n\n".join(blocks)
 
 
+def _persist_turn_taint_state(session: Any, gate: RiskGateMiddleware) -> None:
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return
+    if gate.companion_private_tainted:
+        state["companion_private_tainted"] = True
+    if gate.untrusted_web_tainted or gate.untrusted_external_tainted:
+        state["untrusted_external_tainted"] = True
+    else:
+        state.pop("untrusted_external_tainted", None)
+
+
 async def _prepare_session(
     req: ChatRequest,
     user: Principal,
@@ -169,6 +186,76 @@ async def _prepare_session(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
 
+async def _resolve_chat_companion_target(
+    *,
+    request: Request,
+    req: ChatRequest,
+    user: Principal,
+    companion_store: CompanionDeviceStore,
+    companion_hub: CompanionRealtimeHub,
+    ledger: ReceiptLedger,
+) -> tuple[str | None, bool]:
+    raw_did = (request.headers.get("x-companion-device-id") or "").strip()
+    sess_ref = (req.session_id or "").strip() or "chat"
+    if raw_did:
+        if user.impersonated_by is not None:
+            await ledger.append_receipt(
+                receipt_type="agent.tool_call.v1",
+                user_id=user.user_id,
+                session_id=sess_ref,
+                tool_name="companion_device_chat",
+                risk_tier="high",
+                outcome="denied",
+                args_obj={"device_id": raw_did},
+                result_obj="X-Act-As-User impersonation cannot target a Companion Device",
+                impersonated_by=user.impersonated_by,
+                device_id=raw_did,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="X-Act-As-User impersonation cannot access Companion Device actions",
+            )
+        try:
+            dev = await companion_store.get_device(
+                raw_did,
+                online_device_ids=companion_hub.online_device_ids(),
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        if dev is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Companion Device '{raw_did}' not found",
+            )
+        if dev.user_id != user.user_id or dev.revoked:
+            reason = (
+                f"Companion Device '{raw_did}' has been revoked"
+                if dev.revoked
+                else f"Companion Device '{raw_did}' belongs to another User"
+            )
+            await ledger.append_receipt(
+                receipt_type="agent.tool_call.v1",
+                user_id=user.user_id,
+                session_id=sess_ref,
+                tool_name="companion_device_chat",
+                risk_tier="high",
+                outcome="denied",
+                args_obj={"device_id": raw_did},
+                result_obj=reason,
+                device_id=raw_did,
+            )
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+        conn = companion_hub.get_user_connection(user.user_id, dev.device_id)
+        return dev.device_id, bool(conn is not None and conn.capabilities)
+
+    if user.impersonated_by is not None:
+        return None, False
+    conn = companion_hub.get_user_connection(user.user_id)
+    if conn is None:
+        return None, False
+    return conn.device_id, bool(conn.capabilities)
+
+
 @router.post("", response_model=ChatResponse)
 async def chat_sync(
     req: ChatRequest,
@@ -181,8 +268,18 @@ async def chat_sync(
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
     bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse | JSONResponse:
+    target_comp_did, has_companion_tools = await _resolve_chat_companion_target(
+        request=request,
+        req=req,
+        user=user,
+        companion_store=companion_store,
+        companion_hub=companion_hub,
+        ledger=ledger,
+    )
     probe_agent = create_personal_assistant(
         chat_client,
         knowledge_cutoff=settings.model_knowledge_cutoff,
@@ -212,6 +309,8 @@ async def chat_sync(
             sandbox_dir=settings.sandbox_dir,
             settings=settings,
             session_has_private_data=session_has_private_history(loaded.session),
+            session_has_companion_private_data=session_has_companion_private_history(loaded.session),
+            companion_device_id=target_comp_did,
             secret_input_detected=secret_in_msg,
             ledger=ledger,
             approval_store=approval_store,
@@ -240,6 +339,7 @@ async def chat_sync(
             exec_mode == "fast"
             and not secret_in_msg
             and not has_connected_devices
+            and not has_companion_tools
             and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
             and is_single_pass_lookup_query(safe_message)
         )
@@ -351,6 +451,8 @@ async def chat_sync(
                     citations_sink=citations,
                     risk_gate=gate,
                     user_question_hint=safe_message,
+                    companion_hub=companion_hub,
+                    companion_device_id=target_comp_did,
                 ) as tools:
                     if exec_mode == "workflow_plan":
                         wf_ctx = _build_workflow_context(loaded, profile_ctx)
@@ -398,6 +500,7 @@ async def chat_sync(
                 max_tail_tokens=settings.target_post_compact_tokens,
             )
 
+        _persist_turn_taint_state(loaded.session, gate)
         await store.save(
             session_id=loaded.session_id,
             user_id=user.user_id,
@@ -457,8 +560,18 @@ async def chat_stream(
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
     bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
+    target_comp_did, has_companion_tools = await _resolve_chat_companion_target(
+        request=request,
+        req=req,
+        user=user,
+        companion_store=companion_store,
+        companion_hub=companion_hub,
+        ledger=ledger,
+    )
     probe_agent = create_personal_assistant(
         chat_client,
         knowledge_cutoff=settings.model_knowledge_cutoff,
@@ -489,6 +602,10 @@ async def chat_stream(
                 sandbox_dir=settings.sandbox_dir,
                 settings=settings,
                 session_has_private_data=session_has_private_history(loaded.session),
+                session_has_companion_private_data=session_has_companion_private_history(
+                    loaded.session
+                ),
+                companion_device_id=target_comp_did,
                 secret_input_detected=secret_in_msg,
                 ledger=ledger,
                 approval_store=approval_store,
@@ -513,9 +630,12 @@ async def chat_stream(
             )
             collected_reply: list[str] = []
 
+            has_connected_devices = await bridge_store.has_authorized_devices(user)
             use_single_pass = bool(
                 exec_mode == "fast"
                 and not secret_in_msg
+                and not has_connected_devices
+                and not has_companion_tools
                 and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
                 and is_single_pass_lookup_query(safe_message)
             )
@@ -669,6 +789,8 @@ async def chat_stream(
                         citations_sink=citations,
                         risk_gate=gate,
                         user_question_hint=safe_message,
+                        companion_hub=companion_hub,
+                        companion_device_id=target_comp_did,
                     ) as tools:
                         if exec_mode == "workflow_plan":
                             wf_ctx = _build_workflow_context(loaded, profile_ctx)
@@ -741,6 +863,7 @@ async def chat_stream(
                     max_tail_tokens=settings.target_post_compact_tokens,
                 )
 
+            _persist_turn_taint_state(loaded.session, gate)
             await store.save(
                 session_id=loaded.session_id,
                 user_id=user.user_id,

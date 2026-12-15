@@ -302,6 +302,32 @@ class BridgeWebhookAlertRequest(BaseModel):
     attributes: dict[str, Any] | None = None
 
 
+CompanionPlatform = Literal["android", "ios"]
+
+
+class CompanionDeviceRegisterRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str = Field(min_length=1, max_length=128)
+    device_name: str = Field(default="", max_length=160)
+    platform: CompanionPlatform
+    capabilities: list[str | dict[str, Any]] = Field(default_factory=list)
+
+
+class CompanionDeviceDTO(BaseModel):
+    device_id: str
+    user_id: str
+    device_name: str
+    platform: CompanionPlatform
+    capabilities: list[str] = Field(default_factory=list)
+    online: bool = False
+    revoked: bool = False
+    last_seen_at: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+
+
 
 
 

@@ -495,6 +495,10 @@ class UserStore:
                 ).rowcount
                 conn.execute("DELETE FROM user_profiles WHERE user_id = ?", (clean_uid,))
                 conn.execute("DELETE FROM bridge_access_policies WHERE user_id = ?", (clean_uid,))
+                stats["companion_devices"] = conn.execute(
+                    "DELETE FROM companion_devices WHERE user_id = ?",
+                    (clean_uid,),
+                ).rowcount
                 stats["sessions"] = conn.execute(
                     "DELETE FROM sessions WHERE user_id = ?",
                     (clean_uid,),

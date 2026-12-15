@@ -296,6 +296,8 @@ _NON_SINGLE_PASS_RE = re.compile(
     r"|\b(?:tôi tên|my name|ghi nhớ|nhớ sở thích|sở thích|ký ức|bộ nhớ|quên|remember|recall|memory|"
     r"task|công việc|todo|thứ mấy|ngày giờ|mấy giờ|sandbox|liệt kê|list file|đọc tệp|đọc file|"
     r"ghi tệp|ghi chú|tạo file|xóa|delete|remove|lưu kiến thức|học kiến thức|learn_knowledge|"
+    r"thông báo|notifications?|lịch|calendar|sự kiện|danh bạ|contacts?|báo thức|alarms?|hẹn giờ|timers?|"
+    r"bản đồ|chỉ đường|maps?|navigation|mở ứng dụng|open app|launch app|"
     r"connect to database|connection string|drop table|truncate)\b"
     r")",
     flags=re.IGNORECASE,
@@ -308,6 +310,8 @@ _TOOLLESS_ACTION_ONLY_RE = re.compile(
     r"ghi tệp|ghi file|ghi chú|tạo file|tạo tệp|xóa tệp|xóa file|xóa|delete|remove|"
     r"liệt kê|list file|sandbox|"
     r"lưu kiến thức|học kiến thức|learn_knowledge|"
+    r"thông báo|notifications?|lịch|calendar|sự kiện|danh bạ|contacts?|báo thức|alarms?|hẹn giờ|timers?|"
+    r"bản đồ|chỉ đường|maps?|navigation|mở ứng dụng|open app|launch app|"
     r"connect to database|connection string|drop table|truncate)\b"
     r")",
     flags=re.IGNORECASE,

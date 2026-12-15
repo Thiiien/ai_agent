@@ -146,6 +146,7 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     risk_tier TEXT NOT NULL,
     requires_owner INTEGER NOT NULL DEFAULT 0,
     taint_source TEXT NOT NULL DEFAULT '',
+    companion_device_id TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     decision_reason TEXT NOT NULL DEFAULT '',
     approval_receipt_hash TEXT NOT NULL DEFAULT '',
@@ -212,6 +213,20 @@ CREATE TABLE IF NOT EXISTS bridge_alert_events (
 );
 CREATE INDEX IF NOT EXISTS idx_bridge_alerts_created
     ON bridge_alert_events(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS companion_devices (
+    device_id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    device_name TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL,
+    capabilities_json TEXT NOT NULL DEFAULT '[]',
+    is_revoked INTEGER NOT NULL DEFAULT 0,
+    last_seen_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_companion_devices_user
+    ON companion_devices(user_id, updated_at DESC);
 """
 
 
@@ -253,6 +268,10 @@ def init_db(db_path: Path) -> None:
         if "taint_source" not in appr_cols:
             conn.execute(
                 "ALTER TABLE pending_approvals ADD COLUMN taint_source TEXT NOT NULL DEFAULT ''"
+            )
+        if "companion_device_id" not in appr_cols:
+            conn.execute(
+                "ALTER TABLE pending_approvals ADD COLUMN companion_device_id TEXT NOT NULL DEFAULT ''"
             )
         conn.commit()
 

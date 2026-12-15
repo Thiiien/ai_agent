@@ -69,6 +69,7 @@ INSPECTABLE_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "connected_devices": ("updated_at DESC", ("device_id", "bridge_id", "name", "area", "control_type", "state")),
     "bridge_access_policies": ("updated_at DESC", ("user_id", "bridge_ids_json", "areas_json", "device_ids_json")),
     "bridge_alert_events": ("created_at DESC", ("alert_id", "bridge_id", "device_id", "severity", "title")),
+    "companion_devices": ("updated_at DESC", ("device_id", "user_id", "device_name", "platform")),
 }
 
 
@@ -468,6 +469,7 @@ async def owner_create_user(
 async def owner_update_user(
     target_user_id: str,
     req: OwnerUpdateUserRequest,
+    request: Request,
     owner: Principal = Depends(require_owner),
     user_store: UserStore = Depends(get_user_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
@@ -482,6 +484,11 @@ async def owner_update_user(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
+
+    if not updated["is_active"]:
+        hub = getattr(request.app.state, "companion_hub", None)
+        if hub is not None and hasattr(hub, "disconnect_user_devices"):
+            await hub.disconnect_user_devices(updated["user_id"])
 
     await ledger.append_receipt(
         receipt_type="owner.admin.v1",
@@ -526,6 +533,7 @@ async def owner_rotate_user_token(
 @router.delete("/users/{target_user_id}")
 async def owner_delete_user(
     target_user_id: str,
+    request: Request,
     owner: Principal = Depends(require_owner),
     settings: Settings = Depends(get_settings),
     user_store: UserStore = Depends(get_user_store),
@@ -540,6 +548,10 @@ async def owner_delete_user(
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    hub = getattr(request.app.state, "companion_hub", None)
+    if hub is not None and hasattr(hub, "disconnect_user_devices"):
+        await hub.disconnect_user_devices(target_user_id.strip(), revoked=True)
 
     await ledger.append_receipt(
         receipt_type="owner.admin.v1",

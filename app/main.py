@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api.routes_bridges import router as bridges_router
 from app.api.routes_chat import router as chat_router
+from app.api.routes_devices import router as devices_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
@@ -21,6 +22,8 @@ from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.store import CompanionDeviceStore
 from app.core.llm_client import (
     build_local_chat_client,
     close_chat_client,
@@ -86,7 +89,14 @@ def create_app(
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
+        app.state.companion_store = CompanionDeviceStore(db_path)
+        companion_hub = getattr(app.state, "companion_hub", None)
+        if not isinstance(companion_hub, CompanionRealtimeHub):
+            companion_hub = CompanionRealtimeHub()
+            app.state.companion_hub = companion_hub
         existing_listeners = list(getattr(app.state, "bridge_alert_listeners", []))
+        if companion_hub.push_bridge_alert not in existing_listeners:
+            existing_listeners.append(companion_hub.push_bridge_alert)
         bridge_store = BridgeStore(db_path)
         bridge_store.alert_listeners = existing_listeners
         app.state.bridge_store = bridge_store
@@ -159,7 +169,10 @@ def create_app(
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
     application.state.approval_store = ApprovalStore(db_file)
-    alert_listeners: list[Any] = []
+    application.state.companion_store = CompanionDeviceStore(db_file)
+    initial_companion_hub = CompanionRealtimeHub()
+    application.state.companion_hub = initial_companion_hub
+    alert_listeners: list[Any] = [initial_companion_hub.push_bridge_alert]
     initial_bridge_store = BridgeStore(db_file)
     initial_bridge_store.alert_listeners = alert_listeners
     application.state.bridge_store = initial_bridge_store
@@ -186,6 +199,7 @@ def create_app(
     application.include_router(security_router)
     application.include_router(owner_router)
     application.include_router(bridges_router)
+    application.include_router(devices_router)
 
     if _UI_DIR.is_dir():
         @application.get("/", include_in_schema=False)

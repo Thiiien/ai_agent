@@ -96,6 +96,7 @@ class ReceiptLedger:
         result_obj: Any,
         parent_approval_ref: str | None = None,
         impersonated_by: str | None = None,
+        device_id: str | None = None,
     ) -> dict[str, Any]:
         async with self._lock:
             return await asyncio.to_thread(
@@ -110,6 +111,7 @@ class ReceiptLedger:
                 result_obj=result_obj,
                 parent_approval_ref=parent_approval_ref,
                 impersonated_by=impersonated_by,
+                device_id=device_id,
             )
 
     def _append_sync(
@@ -125,6 +127,7 @@ class ReceiptLedger:
         result_obj: Any,
         parent_approval_ref: str | None,
         impersonated_by: str | None,
+        device_id: str | None,
     ) -> dict[str, Any]:
         signing_key, pub_b64 = self._ensure_keys()
         self.jsonl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -161,6 +164,8 @@ class ReceiptLedger:
         }
         if impersonated_by is not None:
             payload["impersonated_by"] = impersonated_by
+        if device_id is not None and str(device_id).strip():
+            payload["device_id"] = str(device_id).strip()
         sig_bytes = signing_key.sign(canonicalize(payload)).signature
         full_receipt = {
             **payload,

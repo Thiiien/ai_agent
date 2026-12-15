@@ -10,6 +10,8 @@ from app.api.schemas import CitationDTO
 from app.bridges.store import BridgeStore
 from app.bridges.tools import build_connected_device_tools
 from app.core.config import Settings
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.tools import build_companion_device_tools
 from app.memory.memory_store import MemoryStore, build_memory_tools
 from app.rag.retriever import (
     DEFAULT_KNOWLEDGE_CUTOFF,
@@ -81,6 +83,8 @@ async def assistant_session_tools(
     include_disabled_web_tools: bool = False,
     risk_gate: Any | None = None,
     user_question_hint: str = "",
+    companion_hub: CompanionRealtimeHub | None = None,
+    companion_device_id: str | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
@@ -128,6 +132,15 @@ async def assistant_session_tools(
     bridge_store = BridgeStore(db_path)
     if include_disabled_web_tools or await bridge_store.has_authorized_devices(user):
         core_tools.extend(build_connected_device_tools(user, settings, bridge_store))
+    if user.impersonated_by is None and companion_hub is not None:
+        core_tools.extend(
+            build_companion_device_tools(
+                user,
+                settings,
+                companion_hub,
+                target_device_id=companion_device_id,
+            )
+        )
     async with owner_mcp_tools_context(user, settings) as mcp_tools:
         yield [*core_tools, *mcp_tools]
 

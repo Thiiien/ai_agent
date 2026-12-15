@@ -51,7 +51,31 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "delete_sandbox_file": "high",
     "list_connected_devices": "low",
     "control_connected_device": "low",
+    "read_device_notifications": "low",
+    "read_device_calendar": "low",
+    "create_device_calendar_event": "medium",
+    "search_device_contacts": "low",
+    "set_device_alarm_or_timer": "low",
+    "launch_device_app_or_map": "low",
 }
+
+_COMPANION_DEVICE_TOOLS = frozenset(
+    {
+        "read_device_notifications",
+        "read_device_calendar",
+        "create_device_calendar_event",
+        "search_device_contacts",
+        "set_device_alarm_or_timer",
+        "launch_device_app_or_map",
+    }
+)
+_COMPANION_PRIVATE_READ_TOOLS = frozenset(
+    {
+        "read_device_notifications",
+        "read_device_calendar",
+        "search_device_contacts",
+    }
+)
 
 _WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
 _LOCAL_MUTATION_TOOLS = frozenset(
@@ -63,12 +87,50 @@ _LOCAL_MUTATION_TOOLS = frozenset(
         "learn_knowledge_note",
         "delete_sandbox_file",
         "control_connected_device",
+        "create_device_calendar_event",
     }
 )
-_ALWAYS_PRIVATE_READ_TOOLS = frozenset({"read_sandbox_file", "list_sandbox_files", "recall_user_facts"})
+_ALWAYS_PRIVATE_READ_TOOLS = frozenset(
+    {
+        "read_sandbox_file",
+        "list_sandbox_files",
+        "recall_user_facts",
+        *_COMPANION_PRIVATE_READ_TOOLS,
+    }
+)
 _SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
     {"remember_user_fact", "learn_knowledge_note", "write_personal_note"}
 )
+
+
+def session_has_companion_private_history(session: Any) -> bool:
+    """Return True if the session read private Companion Device contacts, calendar, or notifications."""
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return False
+    if state.get("companion_private_tainted"):
+        return True
+    in_mem = state.get("in_memory")
+    messages = (
+        in_mem.get("messages", [])
+        if isinstance(in_mem, dict)
+        else state.get("messages", [])
+    )
+    if not isinstance(messages, list):
+        return False
+    for msg in messages:
+        contents = (
+            getattr(msg, "contents", None)
+            if not isinstance(msg, dict)
+            else msg.get("contents", [])
+        ) or []
+        for item in contents:
+            c_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", "")
+            if c_type == "function_call":
+                name = item.get("name") if isinstance(item, dict) else getattr(item, "name", "")
+                if name in _COMPANION_PRIVATE_READ_TOOLS:
+                    return True
+    return False
 
 
 def session_has_private_history(session: Any) -> bool:
@@ -233,6 +295,7 @@ class ApprovalStore:
         risk_tier: RiskTier,
         requires_owner: bool,
         taint_source: str | None = None,
+        companion_device_id: str | None = None,
         expires_at_override: str | None = None,
     ) -> ApprovalRequestDTO:
         now = _utc_now()
@@ -242,6 +305,7 @@ class ApprovalStore:
         args_dict = dict(arguments)
         args_json = json.dumps(args_dict, ensure_ascii=False)
         clean_taint = (taint_source or "").strip()
+        clean_comp_did = (companion_device_id or "").strip()
 
         def _insert() -> None:
             with connect_db(self.db_path) as conn:
@@ -249,8 +313,9 @@ class ApprovalStore:
                     """
                     INSERT INTO pending_approvals (
                         approval_id, session_id, user_id, tool_name, arguments_json,
-                        risk_tier, requires_owner, taint_source, status, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                        risk_tier, requires_owner, taint_source, companion_device_id,
+                        status, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                     """,
                     (
                         approval_id,
@@ -261,6 +326,7 @@ class ApprovalStore:
                         risk_tier,
                         1 if requires_owner else 0,
                         clean_taint,
+                        clean_comp_did,
                         created_iso,
                         expires_iso,
                     ),
@@ -292,6 +358,7 @@ class ApprovalStore:
                 item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                 item["requires_owner"] = bool(item["requires_owner"])
                 item["taint_source"] = str(item.get("taint_source") or "") or None
+                item["companion_device_id"] = str(item.get("companion_device_id") or "") or None
                 return item
 
         return await run_db(_get)
@@ -319,6 +386,12 @@ class ApprovalStore:
                     item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                     item["requires_owner"] = bool(item["requires_owner"])
                     item["taint_source"] = str(item.get("taint_source") or "") or None
+                    comp_did = str(item.get("companion_device_id") or "") or None
+                    item["companion_device_id"] = comp_did
+                    if user.impersonated_by is not None and (
+                        comp_did or str(item["tool_name"]) in _COMPANION_DEVICE_TOOLS
+                    ):
+                        continue
                     results.append(item)
                 return results
 
@@ -352,6 +425,7 @@ class ApprovalStore:
                     item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                     item["requires_owner"] = bool(item["requires_owner"])
                     item["taint_source"] = str(item.get("taint_source") or "") or None
+                    item["companion_device_id"] = str(item.get("companion_device_id") or "") or None
                     results.append(item)
                 return results
 
@@ -394,6 +468,8 @@ class RiskGateMiddleware(FunctionMiddleware):
         sandbox_dir: Path | None = None,
         settings: Settings | None = None,
         session_has_private_data: bool = False,
+        session_has_companion_private_data: bool = False,
+        companion_device_id: str | None = None,
         secret_input_detected: bool = False,
         ledger: ReceiptLedger | None = None,
         approval_store: ApprovalStore | None = None,
@@ -404,6 +480,8 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.sandbox_dir = sandbox_dir or (settings.sandbox_dir if settings is not None else None)
         self.settings = settings
         self.session_has_private_data = session_has_private_data
+        self.session_has_companion_private_data = session_has_companion_private_data
+        self.companion_device_id = (companion_device_id or "").strip() or None
         self.secret_input_detected = secret_input_detected
         self.ledger = ledger
         self.approval_store = approval_store
@@ -413,6 +491,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.pending_approval: ApprovalRequestDTO | None = None
         self._failure_counts: dict[str, int] = {}
         self.private_data_tainted = False
+        self.companion_private_tainted = False
         self.untrusted_web_tainted = False
         self.untrusted_external_tainted = False
 
@@ -420,7 +499,12 @@ class RiskGateMiddleware(FunctionMiddleware):
         # Per-turn Taint Lock (GLOSSARY.md): Python direct fallback sends ONLY the raw user_message
         # (never an LLM-generated query), so prior-turn session history cannot leak into the request.
         # LLM-initiated web_search/fetch_webpage calls remain strictly gated in process().
-        return bool(not self.private_data_tainted and not self.secret_input_detected)
+        return bool(
+            not self.private_data_tainted
+            and not self.companion_private_tainted
+            and not self.session_has_companion_private_data
+            and not self.secret_input_detected
+        )
 
     async def execute_recorded_tool(
         self,
@@ -506,6 +590,7 @@ class RiskGateMiddleware(FunctionMiddleware):
             args_dict=args_dict,
             result_obj=denied_msg,
             record=record,
+            tool_obj=context.function,
         )
         self.sse_events.append(
             (
@@ -520,6 +605,21 @@ class RiskGateMiddleware(FunctionMiddleware):
             )
         )
 
+    def _resolve_receipt_device_id(self, fn_name: str, tool_obj: Any = None) -> str | None:
+        extra = getattr(tool_obj, "additional_properties", None)
+        if isinstance(extra, dict):
+            bound = str(extra.get("companion_device_id") or "").strip()
+            if bound:
+                return bound
+        if self.companion_device_id and (
+            fn_name in _COMPANION_DEVICE_TOOLS
+            or self.companion_private_tainted
+            or self.untrusted_external_tainted
+            or self.session_has_companion_private_data
+        ):
+            return self.companion_device_id
+        return None
+
     async def _record_receipt(
         self,
         *,
@@ -529,10 +629,12 @@ class RiskGateMiddleware(FunctionMiddleware):
         args_dict: dict[str, Any],
         result_obj: Any,
         record: ToolCallDTO,
+        tool_obj: Any = None,
     ) -> None:
         if self.telemetry is not None:
             self.telemetry.record_tool(outcome)
         if self.ledger is not None:
+            dev_id = self._resolve_receipt_device_id(fn_name, tool_obj)
             rec = await self.ledger.append_receipt(
                 receipt_type="agent.tool_call.v1",
                 user_id=self.user.user_id,
@@ -543,6 +645,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 args_obj=args_dict,
                 result_obj=result_obj,
                 impersonated_by=self.user.impersonated_by,
+                device_id=dev_id,
             )
             record.receipt_seq = int(rec["sequence"])
 
@@ -587,9 +690,13 @@ class RiskGateMiddleware(FunctionMiddleware):
 
         if fn_name in _WEB_EGRESS_TOOLS and (
             self.private_data_tainted
+            or self.companion_private_tainted
+            or self.session_has_companion_private_data
             or (untrusted_tainted and self.session_has_private_data)
         ):
             tier = "high"
+            if self.companion_private_tainted or self.session_has_companion_private_data:
+                taint_source = taint_source or "private_companion_data"
 
         if fn_name in _LOCAL_MUTATION_TOOLS and untrusted_tainted and connected_device_denial is None:
             tier = "high"
@@ -728,6 +835,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 return
 
             if self.approval_store is not None:
+                appr_comp_did = self._resolve_receipt_device_id(fn_name, context.function)
                 appr = await self.approval_store.create_pending(
                     session_id=self.session_id,
                     user_id=self.user.user_id,
@@ -736,6 +844,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                     risk_tier=tier,
                     requires_owner=owner_only,
                     taint_source=taint_source,
+                    companion_device_id=appr_comp_did,
                 )
                 self.pending_approval = appr
                 placeholder = (
@@ -750,6 +859,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                     args_dict=args_dict,
                     result_obj={"approval_id": appr.approval_id},
                     record=record,
+                    tool_obj=context.function,
                 )
                 self.sse_events.append(
                     (
@@ -803,6 +913,11 @@ class RiskGateMiddleware(FunctionMiddleware):
         if outcome == "executed":
             if fn_name in _WEB_EGRESS_TOOLS:
                 self.untrusted_web_tainted = True
+            elif fn_name in _COMPANION_PRIVATE_READ_TOOLS:
+                self.private_data_tainted = True
+                self.companion_private_tainted = True
+                if fn_name == "read_device_notifications" or "<untrusted_notification" in res_str:
+                    self.untrusted_external_tainted = True
             elif fn_name == "read_sandbox_file":
                 self.private_data_tainted = True
             elif fn_name == "list_sandbox_files" and "Thư mục trống" not in res_str:
@@ -823,6 +938,7 @@ class RiskGateMiddleware(FunctionMiddleware):
             args_dict=args_dict,
             result_obj=res_str,
             record=record,
+            tool_obj=context.function,
         )
         self.sse_events.append(
             (

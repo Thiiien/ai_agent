@@ -8,6 +8,7 @@ from app.agents.assistant import assistant_session_tools, create_personal_assist
 from app.api.deps import (
     get_approval_store,
     get_chat_client,
+    get_companion_hub,
     get_current_user,
     get_knowledge_retriever,
     get_memory_store,
@@ -24,6 +25,8 @@ from app.api.schemas import (
 )
 from app.core.config import Settings
 from app.core.reasoning import sanitize_reply_text
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.tools import COMPANION_DEVICE_TOOL_NAMES
 from app.memory.db import run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore, extract_readable_messages
@@ -61,6 +64,7 @@ async def decide_approval(
     session_store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     chat_client: Any = Depends(get_chat_client),
 ) -> ApprovalDecisionResponse:
     item = await approval_store.get_by_id(approval_id)
@@ -72,21 +76,40 @@ async def decide_approval(
 
     requires_owner = bool(item["requires_owner"])
     target_uid = str(item["user_id"])
-    if (requires_owner and not user.is_owner) or (not user.is_owner and user.user_id != target_uid):
+    tool_name = str(item["tool_name"])
+    companion_did = str(item.get("companion_device_id") or "").strip() or None
+    is_companion_bound = bool(companion_did or tool_name in COMPANION_DEVICE_TOOL_NAMES)
+
+    if (
+        user.impersonated_by is not None
+        or (is_companion_bound and user.user_id != target_uid)
+        or (requires_owner and not user.is_owner)
+        or (not user.is_owner and user.user_id != target_uid)
+    ):
+        denial_reason = (
+            "X-Act-As-User impersonation cannot decide Approval Requests"
+            if user.impersonated_by is not None
+            else (
+                "Only the owning User may decide Companion Device Approval Requests"
+                if is_companion_bound and user.user_id != target_uid
+                else "Unauthorized approval attempt"
+            )
+        )
         await ledger.append_receipt(
             receipt_type="human.approval.v1",
             user_id=user.user_id,
             session_id=str(item["session_id"]),
-            tool_name=str(item["tool_name"]),
+            tool_name=tool_name,
             risk_tier=str(item["risk_tier"]),
             outcome="denied",
             args_obj={"approval_id": approval_id, "decision": req.decision},
-            result_obj="Unauthorized approval attempt",
+            result_obj=denial_reason,
             impersonated_by=user.impersonated_by,
+            device_id=companion_did,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
-            detail="Not authorized to decide this approval request",
+            detail=denial_reason,
         )
 
     if item["status"] != "pending":
@@ -100,12 +123,13 @@ async def decide_approval(
         receipt_type="human.approval.v1",
         user_id=user.user_id,
         session_id=str(item["session_id"]),
-        tool_name=str(item["tool_name"]),
+        tool_name=tool_name,
         risk_tier=str(item["risk_tier"]),
         outcome=decision_status,
         args_obj={"approval_id": approval_id, "arguments": item["arguments"]},
         result_obj={"decision": req.decision, "reason": req.reason},
         impersonated_by=user.impersonated_by,
+        device_id=companion_did,
     )
     parent_ref = receipt_hash(human_rec)
 
@@ -137,13 +161,15 @@ async def decide_approval(
             memory_store=memory_store,
             knowledge_retriever=retriever,
             include_disabled_web_tools=True,
+            companion_hub=companion_hub,
+            companion_device_id=companion_did,
         ) as tools:
             by_name = {t.name: t for t in tools}
-            target_tool = by_name.get(str(item["tool_name"]))
+            target_tool = by_name.get(tool_name)
             if target_tool is None:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
-                    detail=f"Tool '{item['tool_name']}' is no longer available",
+                    detail=f"Tool '{tool_name}' is no longer available",
                 )
             try:
                 raw_res = await target_tool.invoke(arguments=item["arguments"])
@@ -152,13 +178,14 @@ async def decide_approval(
                     receipt_type="agent.tool_call.v1",
                     user_id=target_uid,
                     session_id=loaded.session_id,
-                    tool_name=str(item["tool_name"]),
+                    tool_name=tool_name,
                     risk_tier=str(item["risk_tier"]),
                     outcome="denied",
                     args_obj=item["arguments"],
                     result_obj=str(exc),
                     parent_approval_ref=parent_ref,
                     impersonated_by=user.impersonated_by,
+                    device_id=companion_did,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -169,13 +196,14 @@ async def decide_approval(
                     receipt_type="agent.tool_call.v1",
                     user_id=target_uid,
                     session_id=loaded.session_id,
-                    tool_name=str(item["tool_name"]),
+                    tool_name=tool_name,
                     risk_tier=str(item["risk_tier"]),
                     outcome="error",
                     args_obj=item["arguments"],
                     result_obj=str(exc),
                     parent_approval_ref=parent_ref,
                     impersonated_by=user.impersonated_by,
+                    device_id=companion_did,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -187,13 +215,14 @@ async def decide_approval(
             receipt_type="agent.tool_call.v1",
             user_id=target_uid,
             session_id=loaded.session_id,
-            tool_name=str(item["tool_name"]),
+            tool_name=tool_name,
             risk_tier=str(item["risk_tier"]),
             outcome="executed",
             args_obj=item["arguments"],
             result_obj=tool_output,
             parent_approval_ref=parent_ref,
             impersonated_by=user.impersonated_by,
+            device_id=companion_did,
         )
         exec_seq = int(exec_rec["sequence"])
         followup_prompt = (

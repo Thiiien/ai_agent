@@ -2,8 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import logging
 from collections.abc import AsyncIterator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -29,11 +30,12 @@ from app.memory.db import init_db, run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import EmbedFn, KnowledgeIngestor
-from app.rag.retriever import KnowledgeRetriever
+from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
 
+logger = logging.getLogger(__name__)
 _UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 
@@ -83,6 +85,22 @@ def create_app(
             )
             app.state.knowledge_ingestor = ingestor
             app.state.knowledge_retriever = KnowledgeRetriever(ingestor)
+
+        active_ingestor: KnowledgeIngestor = app.state.knowledge_ingestor
+
+        async def _background_vector_sync() -> None:
+            try:
+                summary = await active_ingestor.sync_missing_vectors()
+                if summary.get("synced_chunks", 0) or summary.get("deleted_orphans", 0):
+                    clear_grounded_answer_cache()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Background vector sync deferred on startup: %s", exc)
+
+        vector_sync_task: asyncio.Task[None] = asyncio.create_task(_background_vector_sync())
+        app.state.vector_sync_task = vector_sync_task
+
         owns_client = getattr(app.state, "chat_client", None) is None
         warmup_task: asyncio.Task[None] | None = None
         if owns_client:
@@ -91,6 +109,10 @@ def create_app(
         try:
             yield
         finally:
+            if not vector_sync_task.done():
+                vector_sync_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await vector_sync_task
             if warmup_task is not None and not warmup_task.done():
                 warmup_task.cancel()
             if owns_client:

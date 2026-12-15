@@ -190,7 +190,10 @@ async def owner_overview(
                     "SELECT COUNT(*) FROM pending_approvals WHERE status = 'pending'"
                 ).fetchone()[0]
             )
-        chroma_vectors = int(ingestor.get_collection().count())
+        try:
+            chroma_vectors = int(ingestor.get_collection().count())
+        except Exception:  # noqa: BLE001
+            chroma_vectors = 0
         expected_pub = pub_path.read_text(encoding="utf-8").strip() if pub_path.is_file() else None
         audit = verify_receipt_chain(jsonl_path, expected_public_key=expected_pub)
         db_bytes = db_path.stat().st_size if db_path.is_file() else 0
@@ -200,6 +203,7 @@ async def owner_overview(
             "tasks": tasks,
             "knowledge_documents": docs,
             "knowledge_chunks": chunks,
+            "sqlite_chunks": chunks,
             "chroma_vectors": chroma_vectors,
             "pending_approvals": pending,
             "db_size_bytes": db_bytes,
@@ -218,6 +222,10 @@ async def owner_overview(
         "active_chat_model": settings.local_llm_model_id,
         "locked_embedding_model": settings.local_embedding_model_id,
         "embedding_base_url": settings.effective_embedding_base_url,
+        "vector_collection": ingestor.collection_name,
+        "sqlite_chunks": stats["sqlite_chunks"],
+        "chroma_vectors": stats["chroma_vectors"],
+        "vector_sync_in_progress": bool(ingestor.vector_sync_in_progress),
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
@@ -871,7 +879,10 @@ async def owner_list_db_tables(
                 ]
                 tables_info.append({"table": tname, "row_count": count, "columns": cols})
         db_size = db_path.stat().st_size if db_path.is_file() else 0
-        chroma_count = int(ingestor.get_collection().count())
+        try:
+            chroma_count = int(ingestor.get_collection().count())
+        except Exception:  # noqa: BLE001
+            chroma_count = 0
         return {
             "db_path": str(db_path),
             "db_size_bytes": db_size,

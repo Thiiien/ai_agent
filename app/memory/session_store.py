@@ -402,6 +402,27 @@ class SessionStore:
 
         return await run_db(_query)
 
+    async def get_agent_session_if_exists(
+        self,
+        session_id: str,
+        user_id: str,
+    ) -> AgentSession | None:
+        clean_id = validate_session_id(session_id)
+
+        def _load() -> AgentSession | None:
+            if not self.db_path.is_file():
+                return None
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT state_json FROM sessions WHERE session_id = ? AND user_id = ?",
+                    (clean_id, user_id),
+                ).fetchone()
+                if row is None:
+                    return None
+                return deserialize_session(str(row["state_json"]))
+
+        return await run_db(_load)
+
     async def get_for_user(self, session_id: str, user_id: str) -> dict[str, Any] | None:
         clean_id = validate_session_id(session_id)
 

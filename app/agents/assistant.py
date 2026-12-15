@@ -7,6 +7,8 @@ from pathlib import Path
 from typing import Any
 
 from app.api.schemas import CitationDTO
+from app.bridges.store import BridgeStore
+from app.bridges.tools import build_connected_device_tools
 from app.core.config import Settings
 from app.memory.memory_store import MemoryStore, build_memory_tools
 from app.rag.retriever import (
@@ -123,6 +125,9 @@ async def assistant_session_tools(
         core_tools.extend(web_and_learn)
     else:
         core_tools.extend(t for t in web_and_learn if t.name == "learn_knowledge_note")
+    bridge_store = BridgeStore(db_path)
+    if include_disabled_web_tools or await bridge_store.has_authorized_devices(user):
+        core_tools.extend(build_connected_device_tools(user, settings, bridge_store))
     async with owner_mcp_tools_context(user, settings) as mcp_tools:
         yield [*core_tools, *mcp_tools]
 

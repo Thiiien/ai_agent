@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS pending_approvals (
     arguments_json TEXT NOT NULL,
     risk_tier TEXT NOT NULL,
     requires_owner INTEGER NOT NULL DEFAULT 0,
+    taint_source TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'pending',
     decision_reason TEXT NOT NULL DEFAULT '',
     approval_receipt_hash TEXT NOT NULL DEFAULT '',
@@ -159,6 +160,58 @@ CREATE TABLE IF NOT EXISTS system_settings (
     value_json TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS device_bridges (
+    bridge_id TEXT PRIMARY KEY,
+    display_name TEXT NOT NULL,
+    base_url TEXT NOT NULL,
+    bridge_token TEXT NOT NULL DEFAULT '',
+    webhook_secret_hash TEXT NOT NULL DEFAULT '',
+    is_enabled INTEGER NOT NULL DEFAULT 1,
+    last_sync_at TEXT NOT NULL DEFAULT '',
+    last_health_status TEXT NOT NULL DEFAULT 'unknown',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS connected_devices (
+    device_id TEXT PRIMARY KEY,
+    bridge_id TEXT NOT NULL REFERENCES device_bridges(bridge_id) ON DELETE CASCADE,
+    external_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    area TEXT NOT NULL DEFAULT '',
+    control_type TEXT NOT NULL DEFAULT 'sensor',
+    state TEXT NOT NULL DEFAULT 'unknown',
+    attributes_json TEXT NOT NULL DEFAULT '{}',
+    default_risk_tier TEXT NOT NULL DEFAULT 'low',
+    risk_tier_override TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(bridge_id, external_id)
+);
+CREATE INDEX IF NOT EXISTS idx_connected_devices_bridge
+    ON connected_devices(bridge_id);
+
+CREATE TABLE IF NOT EXISTS bridge_access_policies (
+    user_id TEXT PRIMARY KEY,
+    bridge_ids_json TEXT NOT NULL DEFAULT '[]',
+    areas_json TEXT NOT NULL DEFAULT '[]',
+    device_ids_json TEXT NOT NULL DEFAULT '[]',
+    risk_tier_overrides_json TEXT NOT NULL DEFAULT '{}',
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS bridge_alert_events (
+    alert_id TEXT PRIMARY KEY,
+    bridge_id TEXT NOT NULL,
+    device_id TEXT NOT NULL,
+    severity TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    recipient_users_json TEXT NOT NULL DEFAULT '["owner"]',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_bridge_alerts_created
+    ON bridge_alert_events(created_at DESC);
 """
 
 
@@ -193,6 +246,14 @@ def init_db(db_path: Path) -> None:
             migrated = True
         if migrated:
             conn.execute("INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('rebuild')")
+        appr_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(pending_approvals)").fetchall()
+        }
+        if "taint_source" not in appr_cols:
+            conn.execute(
+                "ALTER TABLE pending_approvals ADD COLUMN taint_source TEXT NOT NULL DEFAULT ''"
+            )
         conn.commit()
 
 

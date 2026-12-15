@@ -143,6 +143,26 @@ async function enterConsole() {
 
 /* ---------------- GLOBAL HEADER & USER SELECTORS ---------------- */
 
+function renderToolCallingStatus(toolCallingSupported, modelName) {
+  const unsupported = toolCallingSupported === false;
+  const topPill = $("top-tool-status");
+  if (topPill) {
+    topPill.classList.toggle("hidden", !unsupported);
+    if (unsupported) {
+      topPill.textContent = "Tools: Không hỗ trợ gọi công cụ (Fallback đơn bước)";
+    }
+  }
+  const warnBox = $("model-tool-warning");
+  if (warnBox) {
+    warnBox.classList.toggle("hidden", !unsupported);
+    warnBox.innerHTML = unsupported
+      ? `<strong>Cảnh báo giới hạn công cụ:</strong> Model <code>${escapeHtml(
+          modelName || ""
+        )}</code> vừa từ chối lược đồ gọi hàm (<code>does not support tools</code>). Assistant đang tự động chạy ở chế độ hội thoại &amp; tra cứu Knowledge Base đơn bước không đính kèm công cụ cho tới khi bạn bổ sung khuôn mẫu gọi hàm hoặc chuyển sang Model Chat khác.`
+      : "";
+  }
+}
+
 async function refreshGlobalHeaderAndUsers() {
   const [overview, users] = await Promise.all([
     apiFetch("/api/v1/owner/overview"),
@@ -156,6 +176,7 @@ async function refreshGlobalHeaderAndUsers() {
   llmPill.textContent = `Chat LLM: ${overview.active_chat_model} (${
     overview.llm?.reachable ? `${overview.llm.latency_ms ?? 0} ms` : "Offline"
   })`;
+  renderToolCallingStatus(overview.tool_calling_supported, overview.active_chat_model);
 
   const embPill = $("top-embed-status");
   embPill.className = `pill ${overview.llm?.embedding_model_ready ? "pill-ok" : "pill-neutral"}`;
@@ -632,15 +653,19 @@ async function loadModelsTab() {
   if ($("model-cutoff-input")) {
     $("model-cutoff-input").value = info.model_knowledge_cutoff || "10/2023";
   }
+  renderToolCallingStatus(info.tool_calling_supported, info.active_chat_model);
 
   const details = info.active_model_details || {};
   const cutoffLine = `Knowledge Cutoff: ${info.model_knowledge_cutoff || "10/2023"}`;
+  const toolLine = `Tool Calling: ${
+    info.tool_calling_supported === false ? "Unsupported (Fallback đơn bước)" : "Supported"
+  }`;
   $("active-model-params").textContent =
     details.parameters || details.modelfile
-      ? `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\nParameters:\n${
+      ? `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\n${toolLine}\nParameters:\n${
           details.parameters || "(mặc định)"
         }`
-      : `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\nLocked Embedding Model: ${info.locked_embedding_model}`;
+      : `Active Chat Model: ${info.active_chat_model}\n${cutoffLine}\n${toolLine}\nLocked Embedding Model: ${info.locked_embedding_model}`;
 
   const running = info.running_models || [];
   $("running-models-box").innerHTML = running.length

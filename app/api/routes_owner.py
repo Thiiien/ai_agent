@@ -163,6 +163,7 @@ def _rag_pipeline_summary(settings: Settings) -> dict[str, Any]:
 
 @router.get("/overview")
 async def owner_overview(
+    request: Request,
     _owner: Principal = Depends(require_owner),
     settings: Settings = Depends(get_settings),
     user_store: UserStore = Depends(get_user_store),
@@ -220,6 +221,9 @@ async def owner_overview(
         "audit": stats["audit"],
         "llm": llm_health,
         "active_chat_model": settings.local_llm_model_id,
+        "tool_calling_supported": bool(
+            getattr(request.app.state, "tool_calling_supported", True)
+        ),
         "locked_embedding_model": settings.local_embedding_model_id,
         "embedding_base_url": settings.effective_embedding_base_url,
         "vector_collection": ingestor.collection_name,
@@ -239,6 +243,7 @@ async def owner_overview(
 
 @router.get("/models")
 async def owner_models_status(
+    request: Request,
     _owner: Principal = Depends(require_owner),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, Any]:
@@ -246,6 +251,9 @@ async def owner_models_status(
     web_policy = await get_runtime_web_policy(settings.data_dir / "ai_agent.db", settings)
     return {
         **runtime,
+        "tool_calling_supported": bool(
+            getattr(request.app.state, "tool_calling_supported", True)
+        ),
         "embedding_base_url": settings.effective_embedding_base_url,
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
@@ -345,6 +353,9 @@ async def owner_select_chat_model(
     previous_cutoff = settings.model_knowledge_cutoff
     settings.local_llm_model_id = clean_model
     settings.model_knowledge_cutoff = clean_cutoff
+    if clean_model != previous_model:
+        request.app.state.tool_calling_supported = True
+        request.app.state.tool_messages_supported = True
     await save_persisted_chat_model(
         settings.data_dir / "ai_agent.db",
         clean_model,
@@ -394,6 +405,9 @@ async def owner_select_chat_model(
         "active_chat_model": clean_model,
         "previous_knowledge_cutoff": previous_cutoff,
         "model_knowledge_cutoff": clean_cutoff,
+        "tool_calling_supported": bool(
+            getattr(request.app.state, "tool_calling_supported", True)
+        ),
         "locked_embedding_model": settings.local_embedding_model_id,
     }
 

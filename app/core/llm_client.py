@@ -19,8 +19,71 @@ from app.memory.db import connect_db, init_db, run_db
 ACTIVE_CHAT_MODEL_SETTING_KEY = "active_chat_model"
 EMBED_CACHE_MAX = 256
 OLLAMA_KEEP_ALIVE = "30m"
+_TOOL_UNSUPPORTED_MARKERS: tuple[str, ...] = (
+    "does not support tools",
+    "does not support tool",
+    "tools is not supported",
+    "tools are not supported",
+    "tool use is not supported",
+    "tool calling is not supported",
+    "function calling is not supported",
+    "does not support function",
+    "functions is not supported",
+    "functions are not supported",
+    "tool_calls",
+    "unsupported parameter: 'tools'",
+    "unsupported parameter: tools",
+    "--enable-auto-tool-choice",
+    "--tool-call-parser",
+)
 _EMBED_LRU_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
 _SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+
+
+def is_tool_calling_unsupported_error(exc: BaseException) -> bool:
+    """Detect HTTP 400 inference errors indicating the active model rejects tool/function schemas."""
+    queue: list[BaseException] = [exc]
+    seen: set[int] = set()
+    has_http_400 = False
+    text_parts: list[str] = []
+
+    while queue:
+        cur = queue.pop(0)
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+
+        code = getattr(cur, "status_code", None)
+        if not isinstance(code, int):
+            resp = getattr(cur, "response", None)
+            code = getattr(resp, "status_code", None)
+        if isinstance(code, int):
+            if code != 400:
+                return False
+            has_http_400 = True
+
+        text_parts.append(str(cur))
+        body = getattr(cur, "body", None)
+        if body is not None:
+            text_parts.append(str(body))
+        resp_obj = getattr(cur, "response", None)
+        if resp_obj is not None:
+            try:
+                text_parts.append(str(resp_obj.text))
+            except Exception:  # noqa: BLE001
+                pass
+
+        for nxt in (cur.__cause__, cur.__context__):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                queue.append(nxt)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                queue.append(arg)
+
+    combined = " ".join(text_parts).lower()
+    if not has_http_400 and "error code: 400" not in combined and "400 bad request" not in combined:
+        return False
+    return any(marker in combined for marker in _TOOL_UNSUPPORTED_MARKERS)
 
 
 def _get_shared_http_client(timeout_seconds: float = 180.0) -> httpx.AsyncClient:

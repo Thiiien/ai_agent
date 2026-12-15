@@ -4,7 +4,8 @@ import json
 from collections.abc import AsyncIterator
 from typing import Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from agent_framework import Message
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from app.agents.assistant import (
@@ -31,6 +32,7 @@ from app.api.deps import (
 )
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.core.config import Settings
+from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.telemetry import trace_chat_turn
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import (
@@ -47,6 +49,7 @@ from app.rag.retriever import (
     build_grounded_answer_cache_key,
     compute_user_kb_fingerprint,
     is_single_pass_lookup_query,
+    is_toolless_lookup_query,
     lookup_cached_grounded_answer,
     prepare_single_pass_research_messages,
     store_cached_grounded_answer,
@@ -77,6 +80,45 @@ def _derive_title(existing_title: str, message: str) -> str:
 
 def _format_sse(event: str, payload: dict[str, Any]) -> str:
     return f"event: {event}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+def _build_toolless_conversational_extra(profile_ctx: str) -> str:
+    note = (
+        "## Tool-less Runtime Notice\n"
+        "- The active chat model does not support tool/function schemas; reply naturally 100% in the user's language.\n"
+        "- For greetings or general conversation, reply directly without mentioning Knowledge Base search.\n"
+        "- If asked to create/modify Sandbox files, Tasks, or Memory, politely explain in the user's language "
+        "that the active model does not support tool calling yet rather than claiming the action was executed."
+    )
+    return f"{profile_ctx.strip()}\n\n{note}" if profile_ctx.strip() else note
+
+
+def _build_plain_messages_from_session(
+    loaded: LoadedSession,
+    safe_message: str,
+    pre_msgs: list[Message] | None = None,
+) -> list[Message]:
+    prior = extract_readable_messages(
+        loaded.session.to_dict(),
+        skip_stale_assistant=True,
+    )[-8:]
+    history = [Message(role=m["role"], contents=[m["text"]]) for m in prior]
+    if pre_msgs:
+        tool_out = ""
+        for msg in pre_msgs:
+            if msg.role == "tool":
+                for item in msg.contents or []:
+                    res = getattr(item, "result", None)
+                    if res:
+                        tool_out = str(res)
+        if tool_out:
+            return [
+                *history,
+                Message(role="user", contents=[tool_out]),
+                Message(role="assistant", contents=["OK."]),
+                Message(role="user", contents=[safe_message]),
+            ]
+    return [*history, Message(role="user", contents=[safe_message])]
 
 
 def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
@@ -112,6 +154,7 @@ async def _prepare_session(
 @router.post("", response_model=ChatResponse)
 async def chat_sync(
     req: ChatRequest,
+    request: Request,
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
@@ -180,6 +223,54 @@ async def chat_sync(
             and is_single_pass_lookup_query(safe_message)
         )
 
+        async def _execute_fast_synthesis_sync(
+            fast_agent: Any,
+            pre_msgs: list[Message] | None = None,
+        ) -> str:
+            if getattr(request.app.state, "tool_messages_supported", True):
+                try:
+                    target_input: Any = pre_msgs if pre_msgs is not None else safe_message
+                    resp = await fast_agent.run(target_input, session=loaded.session)
+                    return resp.text
+                except Exception as exc:
+                    if not is_tool_calling_unsupported_error(exc):
+                        raise
+                    request.app.state.tool_calling_supported = False
+                    request.app.state.tool_messages_supported = False
+            plain_msgs = _build_plain_messages_from_session(loaded, safe_message, pre_msgs)
+            resp = await fast_agent.run(plain_msgs)
+            append_turn_to_session(loaded.session, safe_message, resp.text)
+            return resp.text
+
+        async def _run_toolless_fallback_sync() -> str:
+            if is_toolless_lookup_query(safe_message):
+                pre_msgs, internal_doc = await prepare_single_pass_research_messages(
+                    user_message=safe_message,
+                    user=user,
+                    settings=settings,
+                    retriever=retriever,
+                    citations_sink=citations,
+                    risk_gate=gate,
+                    session=loaded.session,
+                    kb_changed=kb_changed,
+                )
+                fast_agent = create_fast_synthesis_assistant(
+                    chat_client,
+                    instructions_extra=profile_ctx,
+                    internal_only=internal_doc,
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
+                    middleware=[rolling_mw, grounded_mw],
+                )
+                return await _execute_fast_synthesis_sync(fast_agent, pre_msgs)
+
+            conv_agent = create_fast_synthesis_assistant(
+                chat_client,
+                instructions_extra=_build_toolless_conversational_extra(profile_ctx),
+                knowledge_cutoff=settings.model_knowledge_cutoff,
+                middleware=[rolling_mw, grounded_mw],
+            )
+            return await _execute_fast_synthesis_sync(conv_agent)
+
         if use_single_pass:
             web_policy = await get_runtime_web_policy(retriever.db_path, settings)
             cache_key = build_grounded_answer_cache_key(
@@ -215,47 +306,54 @@ async def chat_sync(
                     knowledge_cutoff=settings.model_knowledge_cutoff,
                     middleware=[rolling_mw, grounded_mw],
                 )
-                resp = await fast_agent.run(pre_msgs, session=loaded.session)
-                reply_text = resp.text
+                reply_text = await _execute_fast_synthesis_sync(fast_agent, pre_msgs)
                 store_cached_grounded_answer(
                     cache_key,
                     reply_text=reply_text,
                     citations=citations,
                 )
+        elif not getattr(request.app.state, "tool_calling_supported", True):
+            reply_text = await _run_toolless_fallback_sync()
         else:
-            async with assistant_session_tools(
-                user,
-                settings,
-                memory_store=memory_store,
-                knowledge_retriever=retriever,
-                citations_sink=citations,
-                risk_gate=gate,
-                user_question_hint=safe_message,
-            ) as tools:
-                if exec_mode == "workflow_plan":
-                    wf_ctx = _build_workflow_context(loaded, profile_ctx)
-                    workflow, _ = build_plan_execute_review_workflow(
-                        chat_client,
-                        instructions_extra=wf_ctx,
-                        tools=tools,
-                        executor_middleware=[gate],
-                        grounded_middleware=grounded_mw,
-                        max_plan_steps=settings.max_plan_steps,
-                        knowledge_cutoff=settings.model_knowledge_cutoff,
-                    )
-                    reply_text = await run_plan_workflow_sync(workflow, safe_message)
-                    if gate.pending_approval is None:
-                        append_turn_to_session(loaded.session, safe_message, reply_text)
-                else:
-                    agent = create_personal_assistant(
-                        chat_client,
-                        instructions_extra=profile_ctx,
-                        tools=tools,
-                        middleware=[rolling_mw, gate, grounded_mw],
-                        knowledge_cutoff=settings.model_knowledge_cutoff,
-                    )
-                    resp = await agent.run(safe_message, session=loaded.session)
-                    reply_text = resp.text
+            try:
+                async with assistant_session_tools(
+                    user,
+                    settings,
+                    memory_store=memory_store,
+                    knowledge_retriever=retriever,
+                    citations_sink=citations,
+                    risk_gate=gate,
+                    user_question_hint=safe_message,
+                ) as tools:
+                    if exec_mode == "workflow_plan":
+                        wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                        workflow, _ = build_plan_execute_review_workflow(
+                            chat_client,
+                            instructions_extra=wf_ctx,
+                            tools=tools,
+                            executor_middleware=[gate],
+                            grounded_middleware=grounded_mw,
+                            max_plan_steps=settings.max_plan_steps,
+                            knowledge_cutoff=settings.model_knowledge_cutoff,
+                        )
+                        reply_text = await run_plan_workflow_sync(workflow, safe_message)
+                        if gate.pending_approval is None:
+                            append_turn_to_session(loaded.session, safe_message, reply_text)
+                    else:
+                        agent = create_personal_assistant(
+                            chat_client,
+                            instructions_extra=profile_ctx,
+                            tools=tools,
+                            middleware=[rolling_mw, gate, grounded_mw],
+                            knowledge_cutoff=settings.model_knowledge_cutoff,
+                        )
+                        resp = await agent.run(safe_message, session=loaded.session)
+                        reply_text = resp.text
+            except Exception as exc:
+                if not is_tool_calling_unsupported_error(exc):
+                    raise
+                request.app.state.tool_calling_supported = False
+                reply_text = await _run_toolless_fallback_sync()
 
         if rolling_mw.compacted:
             compact_agent_session_history(
@@ -313,6 +411,7 @@ async def chat_sync(
 @router.post("/stream")
 async def chat_stream(
     req: ChatRequest,
+    request: Request,
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     store: SessionStore = Depends(get_session_store),
@@ -383,6 +482,71 @@ async def chat_stream(
                 and is_single_pass_lookup_query(safe_message)
             )
 
+            async def _stream_fast_synthesis(
+                fast_agent: Any,
+                pre_msgs: list[Message] | None = None,
+            ) -> AsyncIterator[str]:
+                if getattr(request.app.state, "tool_messages_supported", True):
+                    try:
+                        target_input: Any = pre_msgs if pre_msgs is not None else safe_message
+                        async for update in fast_agent.run(
+                            target_input,
+                            session=loaded.session,
+                            stream=True,
+                        ):
+                            chunk = update.text
+                            if chunk:
+                                yield chunk
+                        return
+                    except Exception as exc:
+                        if not is_tool_calling_unsupported_error(exc):
+                            raise
+                        request.app.state.tool_calling_supported = False
+                        request.app.state.tool_messages_supported = False
+                plain_msgs = _build_plain_messages_from_session(loaded, safe_message, pre_msgs)
+                plain_parts: list[str] = []
+                async for update in fast_agent.run(plain_msgs, stream=True):
+                    chunk = update.text
+                    if chunk:
+                        plain_parts.append(chunk)
+                        yield chunk
+                append_turn_to_session(loaded.session, safe_message, "".join(plain_parts))
+
+            async def _stream_toolless_fallback() -> AsyncIterator[str]:
+                if is_toolless_lookup_query(safe_message):
+                    pre_msgs, internal_doc = await prepare_single_pass_research_messages(
+                        user_message=safe_message,
+                        user=user,
+                        settings=settings,
+                        retriever=retriever,
+                        citations_sink=citations,
+                        risk_gate=gate,
+                        session=loaded.session,
+                        kb_changed=kb_changed,
+                    )
+                    while gate.sse_events:
+                        ev_name, ev_data = gate.sse_events.pop(0)
+                        yield _format_sse(ev_name, ev_data)
+                    fast_agent = create_fast_synthesis_assistant(
+                        chat_client,
+                        instructions_extra=profile_ctx,
+                        internal_only=internal_doc,
+                        knowledge_cutoff=settings.model_knowledge_cutoff,
+                        middleware=[rolling_mw, grounded_mw],
+                    )
+                    async for chunk in _stream_fast_synthesis(fast_agent, pre_msgs):
+                        yield _format_sse("token", {"text": chunk})
+                    return
+
+                conv_agent = create_fast_synthesis_assistant(
+                    chat_client,
+                    instructions_extra=_build_toolless_conversational_extra(profile_ctx),
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
+                    middleware=[rolling_mw, grounded_mw],
+                )
+                async for chunk in _stream_fast_synthesis(conv_agent):
+                    yield _format_sse("token", {"text": chunk})
+
             if use_single_pass:
                 web_policy = await get_runtime_web_policy(retriever.db_path, settings)
                 cache_key = build_grounded_answer_cache_key(
@@ -423,67 +587,75 @@ async def chat_stream(
                         middleware=[rolling_mw, grounded_mw],
                     )
                     streamed_parts: list[str] = []
-                    async for update in fast_agent.run(pre_msgs, session=loaded.session, stream=True):
-                        chunk = update.text
-                        if chunk:
-                            streamed_parts.append(chunk)
-                            yield _format_sse("token", {"text": chunk})
+                    async for chunk in _stream_fast_synthesis(fast_agent, pre_msgs):
+                        streamed_parts.append(chunk)
+                        yield _format_sse("token", {"text": chunk})
                     store_cached_grounded_answer(
                         cache_key,
                         reply_text="".join(streamed_parts),
                         citations=citations,
                     )
+            elif not getattr(request.app.state, "tool_calling_supported", True):
+                async for sse_chunk in _stream_toolless_fallback():
+                    yield sse_chunk
             else:
-                async with assistant_session_tools(
-                    user,
-                    settings,
-                    memory_store=memory_store,
-                    knowledge_retriever=retriever,
-                    citations_sink=citations,
-                    risk_gate=gate,
-                    user_question_hint=safe_message,
-                ) as tools:
-                    if exec_mode == "workflow_plan":
-                        wf_ctx = _build_workflow_context(loaded, profile_ctx)
-                        workflow, _ = build_plan_execute_review_workflow(
-                            chat_client,
-                            instructions_extra=wf_ctx,
-                            tools=tools,
-                            executor_middleware=[gate],
-                            grounded_middleware=grounded_mw,
-                            max_plan_steps=settings.max_plan_steps,
-                            knowledge_cutoff=settings.model_knowledge_cutoff,
-                        )
-                        async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
-                            while gate.sse_events:
-                                ev_name, ev_data = gate.sse_events.pop(0)
-                                yield _format_sse(ev_name, ev_data)
-                            if gate.pending_approval is not None:
-                                break
-                            if ev_type == "token":
-                                collected_reply.append(str(payload.get("text", "")))
-                            yield _format_sse(ev_type, payload)
-                        if gate.pending_approval is None:
-                            append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
-                    else:
-                        agent = create_personal_assistant(
-                            chat_client,
-                            instructions_extra=profile_ctx,
-                            tools=tools,
-                            middleware=[rolling_mw, gate, grounded_mw],
-                            knowledge_cutoff=settings.model_knowledge_cutoff,
-                        )
-                        async for update in agent.run(safe_message, session=loaded.session, stream=True):
-                            while gate.sse_events:
-                                ev_name, ev_data = gate.sse_events.pop(0)
-                                yield _format_sse(ev_name, ev_data)
-                            chunk = update.text
-                            if chunk:
-                                yield _format_sse("token", {"text": chunk})
+                try:
+                    async with assistant_session_tools(
+                        user,
+                        settings,
+                        memory_store=memory_store,
+                        knowledge_retriever=retriever,
+                        citations_sink=citations,
+                        risk_gate=gate,
+                        user_question_hint=safe_message,
+                    ) as tools:
+                        if exec_mode == "workflow_plan":
+                            wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                            workflow, _ = build_plan_execute_review_workflow(
+                                chat_client,
+                                instructions_extra=wf_ctx,
+                                tools=tools,
+                                executor_middleware=[gate],
+                                grounded_middleware=grounded_mw,
+                                max_plan_steps=settings.max_plan_steps,
+                                knowledge_cutoff=settings.model_knowledge_cutoff,
+                            )
+                            async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
+                                while gate.sse_events:
+                                    ev_name, ev_data = gate.sse_events.pop(0)
+                                    yield _format_sse(ev_name, ev_data)
+                                if gate.pending_approval is not None:
+                                    break
+                                if ev_type == "token":
+                                    collected_reply.append(str(payload.get("text", "")))
+                                yield _format_sse(ev_type, payload)
+                            if gate.pending_approval is None:
+                                append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
+                        else:
+                            agent = create_personal_assistant(
+                                chat_client,
+                                instructions_extra=profile_ctx,
+                                tools=tools,
+                                middleware=[rolling_mw, gate, grounded_mw],
+                                knowledge_cutoff=settings.model_knowledge_cutoff,
+                            )
+                            async for update in agent.run(safe_message, session=loaded.session, stream=True):
+                                while gate.sse_events:
+                                    ev_name, ev_data = gate.sse_events.pop(0)
+                                    yield _format_sse(ev_name, ev_data)
+                                chunk = update.text
+                                if chunk:
+                                    yield _format_sse("token", {"text": chunk})
 
-                    while gate.sse_events:
-                        ev_name, ev_data = gate.sse_events.pop(0)
-                        yield _format_sse(ev_name, ev_data)
+                        while gate.sse_events:
+                            ev_name, ev_data = gate.sse_events.pop(0)
+                            yield _format_sse(ev_name, ev_data)
+                except Exception as exc:
+                    if not is_tool_calling_unsupported_error(exc):
+                        raise
+                    request.app.state.tool_calling_supported = False
+                    async for sse_chunk in _stream_toolless_fallback():
+                        yield sse_chunk
 
             if rolling_mw.compacted:
                 compact_agent_session_history(

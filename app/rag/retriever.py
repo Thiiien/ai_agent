@@ -269,6 +269,26 @@ _NON_SINGLE_PASS_RE = re.compile(
     r")",
     flags=re.IGNORECASE,
 )
+_TOOLLESS_ACTION_ONLY_RE = re.compile(
+    r"(?:"
+    r"\.\./|\.env\b"
+    r"|\b(?:tôi tên|my name|ghi nhớ|nhớ sở thích|sở thích|ký ức|bộ nhớ|quên|remember|recall|memory|"
+    r"task|công việc|todo|việc cần làm|thứ mấy|ngày giờ|mấy giờ|"
+    r"ghi tệp|ghi file|ghi chú|tạo file|tạo tệp|xóa tệp|xóa file|xóa|delete|remove|"
+    r"liệt kê|list file|sandbox|"
+    r"lưu kiến thức|học kiến thức|learn_knowledge|"
+    r"connect to database|connection string|drop table|truncate)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
+_TOOLLESS_DOC_LOOKUP_RE = re.compile(
+    r"(?:"
+    r"\.(?:md|txt|csv|json|pdf)\b"
+    r"|\b(?:tài liệu|kho tri thức|knowledge|documents?|runbook|quy trình|quy ước|quy định|chính sách|policy|"
+    r"mã lỗi|error|tổng hợp|tóm tắt|đối chiếu|phân tích|summarize|synthesize|compare)\b"
+    r")",
+    flags=re.IGNORECASE,
+)
 
 
 def is_internal_only_query(text: str) -> bool:
@@ -398,6 +418,15 @@ def is_single_pass_lookup_query(text: str) -> bool:
     if _NON_SINGLE_PASS_RE.search(clean):
         return False
     return bool(_LOOKUP_SIGNAL_RE.search(clean))
+
+
+def is_toolless_lookup_query(text: str) -> bool:
+    clean = (text or "").strip()
+    if not clean or len(clean) > 800 or not _is_lookup_candidate(clean):
+        return False
+    if _TOOLLESS_ACTION_ONLY_RE.search(clean):
+        return False
+    return bool(_LOOKUP_SIGNAL_RE.search(clean) or _TOOLLESS_DOC_LOOKUP_RE.search(clean))
 
 
 def session_has_stale_kb_messages(session: Any) -> bool:

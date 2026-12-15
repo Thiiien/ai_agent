@@ -137,6 +137,8 @@ def create_app(
         resolved_settings.model_knowledge_cutoff = persisted_boot_cutoff
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
+    application.state.tool_calling_supported = True
+    application.state.tool_messages_supported = True
     application.state.user_store = UserStore(db_file)
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)

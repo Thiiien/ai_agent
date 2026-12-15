@@ -106,6 +106,7 @@
       <header class="topbar">
         <div class="row wrap gap-sm">
           <span id="top-llm-status" class="pill pill-neutral">LLM: Đang kiểm tra...</span>
+          <span id="top-tool-status" class="pill pill-warn hidden">Tools: Không hỗ trợ gọi công cụ</span>
           <span id="top-embed-status" class="pill pill-neutral">Embedding: bge-m3 (Locked)</span>
           <span id="top-web-status" class="pill pill-neutral">Web: Offline (Air-Gapped)</span>
           <span id="top-audit-status" class="pill pill-neutral">Ed25519 Audit: --</span>
@@ -204,6 +205,7 @@
                 />
                 <button type="submit" class="btn btn-primary">Áp dụng Model Chat</button>
               </form>
+              <div id="model-tool-warning" class="alert alert-warn hidden" role="alert"></div>
               <div id="active-model-params" class="code-block small">Đang tải thông số model...</div>
             </div>
 

@@ -9,13 +9,30 @@ from typing import Any, Literal
 
 import httpx
 
+from app.core.reasoning import strip_reasoning_thoughts
+
 logger = logging.getLogger(__name__)
 
 QueryPlannerMode = Literal["direct", "llm_multi_query"]
 RerankerMode = Literal["heuristic", "cross_encoder"]
 
-_JSON_LIST_RE = re.compile(r"\[.*?\]", flags=re.DOTALL)
 _WORD_SEQ_RE = re.compile(r"[\wÀ-ỹ]{2,}", flags=re.UNICODE)
+
+
+def _extract_first_json_list(text: str) -> list[Any] | None:
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("[", pos)
+        if idx == -1:
+            return None
+        try:
+            parsed, _ = decoder.raw_decode(text, idx)
+            if isinstance(parsed, list):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
 
 
 @dataclass(slots=True)
@@ -55,13 +72,11 @@ async def plan_search_queries(
     try:
         planner = chat_client.as_agent(name="RAGQueryPlanner", instructions=instructions)
         resp = await planner.run(clean)
-        raw = (resp.text or "").strip()
+        raw = strip_reasoning_thoughts(resp.text or "").strip()
         sub_queries: list[str] = []
-        match = _JSON_LIST_RE.search(raw)
-        if match:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, list):
-                sub_queries = [str(x).strip() for x in parsed if str(x).strip()]
+        parsed_list = _extract_first_json_list(raw)
+        if parsed_list is not None:
+            sub_queries = [str(x).strip() for x in parsed_list if str(x).strip()]
         else:
             sub_queries = [
                 ln.lstrip("-*0123456789.) ").strip()

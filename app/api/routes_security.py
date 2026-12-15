@@ -23,6 +23,7 @@ from app.api.schemas import (
     PendingApprovalItemDTO,
 )
 from app.core.config import Settings
+from app.core.reasoning import strip_reasoning_thoughts, truncated_reasoning_fallback
 from app.memory.db import run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
@@ -209,6 +210,9 @@ async def decide_approval(
         )
 
     resp = await agent.run(followup_prompt, session=loaded.session)
+    clean_reply = strip_reasoning_thoughts(resp.text or "")
+    if not clean_reply.strip():
+        clean_reply = truncated_reasoning_fallback(is_vietnamese=True)
     await session_store.save(
         session_id=loaded.session_id,
         user_id=target_uid,
@@ -222,7 +226,7 @@ async def decide_approval(
         session_id=loaded.session_id,
         status=decision_status,
         tool_output=tool_output,
-        reply=resp.text,
+        reply=clean_reply,
         approval_receipt_seq=int(human_rec["sequence"]),
         execution_receipt_seq=exec_seq,
     )

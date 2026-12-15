@@ -31,6 +31,11 @@ from app.api.deps import (
 )
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.core.config import Settings
+from app.core.reasoning import (
+    ReasoningStreamFilter,
+    strip_reasoning_thoughts,
+    truncated_reasoning_fallback,
+)
 from app.core.telemetry import trace_chat_turn
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import (
@@ -47,6 +52,7 @@ from app.rag.retriever import (
     build_grounded_answer_cache_key,
     compute_user_kb_fingerprint,
     is_single_pass_lookup_query,
+    is_vietnamese_text,
     lookup_cached_grounded_answer,
     prepare_single_pass_research_messages,
     store_cached_grounded_answer,
@@ -215,7 +221,11 @@ async def chat_sync(
                     middleware=[rolling_mw, grounded_mw],
                 )
                 resp = await fast_agent.run(pre_msgs, session=loaded.session)
-                reply_text = resp.text
+                reply_text = strip_reasoning_thoughts(resp.text or "")
+                if not reply_text.strip():
+                    reply_text = truncated_reasoning_fallback(
+                        is_vietnamese=is_vietnamese_text(safe_message)
+                    )
                 store_cached_grounded_answer(
                     cache_key,
                     reply_text=reply_text,
@@ -242,8 +252,14 @@ async def chat_sync(
                         max_plan_steps=settings.max_plan_steps,
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                     )
-                    reply_text = await run_plan_workflow_sync(workflow, safe_message)
+                    reply_text = strip_reasoning_thoughts(
+                        await run_plan_workflow_sync(workflow, safe_message)
+                    )
                     if gate.pending_approval is None:
+                        if not reply_text.strip():
+                            reply_text = truncated_reasoning_fallback(
+                                is_vietnamese=is_vietnamese_text(safe_message)
+                            )
                         append_turn_to_session(loaded.session, safe_message, reply_text)
                 else:
                     agent = create_personal_assistant(
@@ -254,7 +270,11 @@ async def chat_sync(
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                     )
                     resp = await agent.run(safe_message, session=loaded.session)
-                    reply_text = resp.text
+                    reply_text = strip_reasoning_thoughts(resp.text or "")
+                    if not reply_text.strip() and gate.pending_approval is None:
+                        reply_text = truncated_reasoning_fallback(
+                            is_vietnamese=is_vietnamese_text(safe_message)
+                        )
 
         if rolling_mw.compacted:
             compact_agent_session_history(
@@ -420,12 +440,23 @@ async def chat_stream(
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
                     )
+                    sse_filter = ReasoningStreamFilter()
                     streamed_parts: list[str] = []
                     async for update in fast_agent.run(pre_msgs, session=loaded.session, stream=True):
-                        chunk = update.text
+                        chunk = sse_filter.feed(update.text or "")
                         if chunk:
                             streamed_parts.append(chunk)
                             yield _format_sse("token", {"text": chunk})
+                    tail_chunk = sse_filter.flush()
+                    if tail_chunk:
+                        streamed_parts.append(tail_chunk)
+                        yield _format_sse("token", {"text": tail_chunk})
+                    if not streamed_parts:
+                        fallback_chunk = truncated_reasoning_fallback(
+                            is_vietnamese=is_vietnamese_text(safe_message)
+                        )
+                        streamed_parts.append(fallback_chunk)
+                        yield _format_sse("token", {"text": fallback_chunk})
                     store_cached_grounded_answer(
                         cache_key,
                         reply_text="".join(streamed_parts),
@@ -462,6 +493,12 @@ async def chat_stream(
                                 collected_reply.append(str(payload.get("text", "")))
                             yield _format_sse(ev_type, payload)
                         if gate.pending_approval is None:
+                            if not collected_reply:
+                                fallback_chunk = truncated_reasoning_fallback(
+                                    is_vietnamese=is_vietnamese_text(safe_message)
+                                )
+                                collected_reply.append(fallback_chunk)
+                                yield _format_sse("token", {"text": fallback_chunk})
                             append_turn_to_session(loaded.session, safe_message, "".join(collected_reply))
                     else:
                         agent = create_personal_assistant(
@@ -471,13 +508,25 @@ async def chat_stream(
                             middleware=[rolling_mw, gate, grounded_mw],
                             knowledge_cutoff=settings.model_knowledge_cutoff,
                         )
+                        sse_filter = ReasoningStreamFilter()
+                        emitted_tokens: list[str] = []
                         async for update in agent.run(safe_message, session=loaded.session, stream=True):
                             while gate.sse_events:
                                 ev_name, ev_data = gate.sse_events.pop(0)
                                 yield _format_sse(ev_name, ev_data)
-                            chunk = update.text
+                            chunk = sse_filter.feed(update.text or "")
                             if chunk:
+                                emitted_tokens.append(chunk)
                                 yield _format_sse("token", {"text": chunk})
+                        tail_chunk = sse_filter.flush()
+                        if tail_chunk:
+                            emitted_tokens.append(tail_chunk)
+                            yield _format_sse("token", {"text": tail_chunk})
+                        if not emitted_tokens and gate.pending_approval is None:
+                            fallback_chunk = truncated_reasoning_fallback(
+                                is_vietnamese=is_vietnamese_text(safe_message)
+                            )
+                            yield _format_sse("token", {"text": fallback_chunk})
 
                     while gate.sse_events:
                         ev_name, ev_data = gate.sse_events.pop(0)

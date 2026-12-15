@@ -15,11 +15,36 @@ from agent_framework import (
 from pydantic import BaseModel, Field, field_validator
 
 from app.agents.assistant import create_personal_assistant, load_prompt_file
+from app.core.reasoning import (
+    ReasoningSanitizerMiddleware,
+    ReasoningStreamFilter,
+    strip_reasoning_thoughts,
+)
 from app.rag.retriever import DEFAULT_KNOWLEDGE_CUTOFF, GroundedKnowledgeMiddleware
 
 MAX_PLAN_STEPS = 4
 HARD_MAX_PLAN_STEPS = 12
-_JSON_BLOCK_RE = re.compile(r"\{.*\}", flags=re.DOTALL)
+
+
+def _extract_plan_json_object(text: str) -> dict[str, Any] | None:
+    """Scan '{' positions with JSONDecoder so non-JSON braces in prose never corrupt plan parsing."""
+    decoder = json.JSONDecoder()
+    fallback_dict: dict[str, Any] | None = None
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            return fallback_dict
+        try:
+            parsed, _ = decoder.raw_decode(text, idx)
+            if isinstance(parsed, dict):
+                if isinstance(parsed.get("steps"), list):
+                    return parsed
+                if fallback_dict is None:
+                    fallback_dict = parsed
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
 
 STAGE_BY_EXECUTOR_ID: dict[str, str] = {
     "planner": "planning",
@@ -56,26 +81,21 @@ def parse_and_cap_plan(
 ) -> AssistantPlan:
     """Parse structured or fenced JSON plan output and enforce <= max_steps steps."""
     cap = max(1, min(max_steps, HARD_MAX_PLAN_STEPS))
-    clean = raw_text.strip()
-    match = _JSON_BLOCK_RE.search(clean)
-    if match:
-        try:
-            parsed = json.loads(match.group(0))
-            if isinstance(parsed, dict):
-                raw_steps = parsed.get("steps") or []
-                norm_steps: list[PlanStep] = []
-                for idx, item in enumerate(raw_steps[:cap], start=1):
-                    if isinstance(item, dict):
-                        act = str(item.get("action") or item.get("instruction") or "").strip()
-                    else:
-                        act = str(item).strip()
-                    if act:
-                        norm_steps.append(PlanStep(step_id=idx, action=act))
-                goal = str(parsed.get("goal") or fallback_goal or clean[:120]).strip()
-                if norm_steps:
-                    return AssistantPlan(goal=goal, steps=norm_steps)
-        except (json.JSONDecodeError, ValueError):
-            pass
+    clean = strip_reasoning_thoughts(raw_text).strip()
+    parsed = _extract_plan_json_object(clean)
+    if parsed is not None:
+        raw_steps = parsed.get("steps") or []
+        norm_steps: list[PlanStep] = []
+        for idx, item in enumerate(raw_steps[:cap], start=1):
+            if isinstance(item, dict):
+                act = str(item.get("action") or item.get("instruction") or "").strip()
+            else:
+                act = str(item).strip()
+            if act:
+                norm_steps.append(PlanStep(step_id=idx, action=act))
+        goal = str(parsed.get("goal") or fallback_goal or clean[:120]).strip()
+        if norm_steps:
+            return AssistantPlan(goal=goal, steps=norm_steps)
 
     lines = [
         re.sub(r"^[\d\.\-\*\)\s]+", "", ln).strip()
@@ -165,7 +185,11 @@ def build_plan_execute_review_workflow(
     combined_exec_mw = [plan_cap_mw, *(executor_middleware or []), resolved_grounded_mw]
 
     planner = AgentExecutor(
-        chat_client.as_agent(name="PlannerAgent", instructions=planner_prompt),
+        chat_client.as_agent(
+            name="PlannerAgent",
+            instructions=planner_prompt,
+            middleware=[ReasoningSanitizerMiddleware()],
+        ),
         id="planner",
     )
     executor_node = AgentExecutor(
@@ -212,6 +236,7 @@ async def stream_plan_workflow(
     prompt: str,
 ) -> AsyncIterator[tuple[str, dict[str, Any]]]:
     emitted_stages: set[str] = set()
+    thought_filter = ReasoningStreamFilter()
     async for event in workflow.run(prompt, stream=True):
         if event.type == "executor_invoked":
             stage = STAGE_BY_EXECUTOR_ID.get(str(getattr(event, "executor_id", "")))
@@ -224,4 +249,9 @@ async def stream_plan_workflow(
             if text is None and isinstance(data, str):
                 text = data
             if text:
-                yield ("token", {"text": str(text)})
+                cleaned = thought_filter.feed(str(text))
+                if cleaned:
+                    yield ("token", {"text": cleaned})
+    flushed = thought_filter.flush()
+    if flushed:
+        yield ("token", {"text": flushed})

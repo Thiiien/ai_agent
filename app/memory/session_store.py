@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from agent_framework import AgentSession, ChatContext, ChatMiddleware, Message
 
+from app.core.reasoning import strip_reasoning_thoughts
 from app.memory.db import connect_db, run_db
 from app.security.secret_guard import redact_inline_secrets
 
@@ -33,8 +34,29 @@ def validate_session_id(session_id: str) -> str:
     return clean
 
 
+def _sanitize_assistant_messages_in_state(state_dict: dict[str, Any]) -> dict[str, Any]:
+    state = state_dict.get("state")
+    if not isinstance(state, dict):
+        return state_dict
+    containers: list[list[Any]] = []
+    in_mem = state.get("in_memory")
+    if isinstance(in_mem, dict) and isinstance(in_mem.get("messages"), list):
+        containers.append(in_mem["messages"])
+    if isinstance(state.get("messages"), list):
+        containers.append(state["messages"])
+    for raw_messages in containers:
+        for msg in raw_messages:
+            if not isinstance(msg, dict) or str(msg.get("role", "")) != "assistant":
+                continue
+            for item in msg.get("contents") or []:
+                if isinstance(item, dict) and item.get("type") == "text" and item.get("text"):
+                    item["text"] = strip_reasoning_thoughts(str(item["text"]))
+    return state_dict
+
+
 def serialize_session(session: AgentSession) -> str:
-    return redact_inline_secrets(json.dumps(session.to_dict(), ensure_ascii=False))
+    clean_dict = _sanitize_assistant_messages_in_state(session.to_dict())
+    return redact_inline_secrets(json.dumps(clean_dict, ensure_ascii=False))
 
 
 def deserialize_session(raw_json: str) -> AgentSession:
@@ -70,6 +92,8 @@ def extract_readable_messages(
             if isinstance(item, dict) and item.get("type") == "text" and item.get("text")
         ]
         text = "".join(parts)
+        if role == "assistant":
+            text = strip_reasoning_thoughts(text)
         if role and text:
             readable.append({"role": role, "text": text})
     return readable
@@ -123,7 +147,10 @@ def _format_messages_for_summary(messages: Sequence[Message]) -> str:
     for msg in messages:
         if msg.additional_properties.get("kb_stale") and msg.role != "user":
             continue
-        text = (msg.text or "").strip()
+        raw_txt = msg.text or ""
+        if msg.role == "assistant":
+            raw_txt = strip_reasoning_thoughts(raw_txt)
+        text = raw_txt.strip()
         if text:
             lines.append(f"{msg.role}: {text[:400]}")
     return "\n".join(lines)
@@ -134,13 +161,14 @@ async def summarize_history_slice(
     existing_summary: str,
     older_messages: Sequence[Message],
 ) -> str:
+    clean_existing = strip_reasoning_thoughts(existing_summary or "")
     transcript = _format_messages_for_summary(older_messages)
     if not transcript:
-        return existing_summary[:MAX_SUMMARY_CHARS]
+        return clean_existing[:MAX_SUMMARY_CHARS]
 
     prompt_parts = []
-    if existing_summary.strip():
-        prompt_parts.append(f"Tóm tắt cũ:\n{existing_summary.strip()}")
+    if clean_existing.strip():
+        prompt_parts.append(f"Tóm tắt cũ:\n{clean_existing.strip()}")
     prompt_parts.append(f"Các lượt hội thoại cần gộp thêm:\n{transcript}")
     prompt = "\n\n".join(prompt_parts)
 
@@ -154,15 +182,15 @@ async def summarize_history_slice(
             ),
         )
         resp = await summarizer.run(prompt)
-        summary_text = (resp.text or "").strip()
+        summary_text = strip_reasoning_thoughts(resp.text or "").strip()
         if summary_text:
             return summary_text[:MAX_SUMMARY_CHARS]
     except Exception:  # noqa: BLE001
         pass
 
     fallback = (
-        f"{existing_summary.strip()}\n{transcript}".strip()
-        if existing_summary.strip()
+        f"{clean_existing.strip()}\n{transcript}".strip()
+        if clean_existing.strip()
         else transcript
     )
     return fallback[-MAX_SUMMARY_CHARS:]
@@ -199,9 +227,10 @@ def append_turn_to_session(
         return
     messages = in_mem.setdefault("messages", [])
     if isinstance(messages, list):
+        clean_reply = strip_reasoning_thoughts(assistant_reply or "")
         messages.append(Message(role="user", contents=[user_message]))
         messages.append(
-            Message(role="assistant", contents=[assistant_reply], author_name="PersonalAssistant")
+            Message(role="assistant", contents=[clean_reply], author_name="PersonalAssistant")
         )
 
 
@@ -330,6 +359,7 @@ class SessionStore:
     ) -> None:
         clean_id = validate_session_id(session_id)
         raw_state = serialize_session(session)
+        clean_summary = strip_reasoning_thoughts(summary or "")
         now = _utc_now_iso()
 
         def _upsert() -> None:
@@ -347,7 +377,7 @@ class SessionStore:
                         updated_at = excluded.updated_at
                     WHERE sessions.user_id = excluded.user_id
                     """,
-                    (clean_id, user_id, title, raw_state, summary, turn_count, now, now),
+                    (clean_id, user_id, title, raw_state, clean_summary, turn_count, now, now),
                 )
                 if cur.rowcount == 0:
                     raise PermissionError(f"Access denied to session '{clean_id}'")

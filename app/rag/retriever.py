@@ -28,6 +28,11 @@ from pydantic import Field
 
 from app.api.schemas import CitationDTO
 from app.core.config import Settings
+from app.core.reasoning import (
+    attach_reasoning_stream_filter,
+    strip_reasoning_thoughts,
+    truncated_reasoning_fallback,
+)
 from app.memory.db import connect_db, run_db
 from app.memory.memory_store import build_safe_fts_query
 from app.rag.ingestor import SUPPORTED_INGEST_SUFFIXES, KnowledgeIngestor
@@ -794,7 +799,7 @@ async def _synthesize_from_web_blob(
         try:
             helper = chat_client.as_agent(name="WebGroundedSynthesizer", instructions=instructions)
             resp = await helper.run(f"Question: {user_question}\n\n{web_blob}")
-            ans = (resp.text or "").strip()
+            ans = strip_reasoning_thoughts(resp.text or "").strip()
             if ans and not is_hollow_tool_promise(ans):
                 if "[Web:" not in ans:
                     ans = f"{ans.rstrip()} [Web: {domain} — {retrieved_at}]"
@@ -926,7 +931,7 @@ async def _generate_pretrained_note(
     try:
         helper = chat_client.as_agent(name="PretrainedReferenceNote", instructions=instructions)
         resp = await helper.run(user_question)
-        note = " ".join((resp.text or "").split()).strip()
+        note = " ".join(strip_reasoning_thoughts(resp.text or "").split()).strip()
         if note:
             if not user_is_vi and is_vietnamese_text(note):
                 note = ""
@@ -952,12 +957,13 @@ async def verify_and_repair_grounded_reply(
     force_part1_repair: bool = False,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
 ) -> str:
+    clean_reply = strip_reasoning_thoughts(raw_reply or "")
     if not doc_entries:
-        return raw_reply
+        return clean_reply
 
     internal_ctx = is_internal_document_context(user_question, doc_entries)
     user_is_vi = is_vietnamese_text(user_question)
-    paras = [p.strip() for p in re.split(r"\n\s*\n", (raw_reply or "").strip()) if p.strip()]
+    paras = [p.strip() for p in re.split(r"\n\s*\n", clean_reply.strip()) if p.strip()]
     first_para = paras[0] if paras else ""
     rest_paras = "\n\n".join(paras[1:]) if len(paras) > 1 else ""
 
@@ -997,7 +1003,7 @@ async def verify_and_repair_grounded_reply(
     if not p1_bad and not rest_lang_bad:
         if len(paras) > 1 and not rest_paras:
             return first_para
-        return raw_reply
+        return clean_reply
 
     part1 = (
         _build_verbatim_part1(doc_entries, user_is_vi=user_is_vi)
@@ -1410,14 +1416,15 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 if _has_function_call(resp):
                     return _strip_text_from_function_call_response(resp)
                 raw_txt = resp.text or ""
-                active_docs = _resolve_active_docs(raw_txt)
+                clean_txt = strip_reasoning_thoughts(raw_txt)
+                active_docs = _resolve_active_docs(clean_txt)
                 used_fallback = False
                 if not active_docs and can_fallback:
                     active_docs = await self._fallback_retrieve_after_kb_update(user_question)
                     used_fallback = bool(active_docs)
                 if active_docs:
                     fixed = await verify_and_repair_grounded_reply(
-                        raw_txt,
+                        clean_txt,
                         user_question=user_question,
                         doc_entries=active_docs,
                         chat_client=self.chat_client,
@@ -1425,7 +1432,11 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                         knowledge_cutoff=self.knowledge_cutoff,
                     )
                 else:
-                    fixed = await _resolve_no_doc_fallback(raw_txt)
+                    fixed = await _resolve_no_doc_fallback(clean_txt)
+                if not fixed.strip():
+                    fixed = truncated_reasoning_fallback(
+                        is_vietnamese=is_vietnamese_text(user_question)
+                    )
                 if fixed == raw_txt:
                     return resp
                 return ChatResponse(
@@ -1436,20 +1447,26 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             await call_next()
             return
 
+        if context.stream:
+            attach_reasoning_stream_filter(context)
+            await call_next()
+            return
+
         await call_next()
         if isinstance(context.result, ChatResponse):
             if _has_function_call(context.result):
                 context.result = _strip_text_from_function_call_response(context.result)
                 return
             raw_txt = context.result.text or ""
-            active_docs = _resolve_active_docs(raw_txt)
+            clean_txt = strip_reasoning_thoughts(raw_txt)
+            active_docs = _resolve_active_docs(clean_txt)
             used_fallback = False
             if not active_docs and can_fallback:
                 active_docs = await self._fallback_retrieve_after_kb_update(user_question)
                 used_fallback = bool(active_docs)
             if active_docs:
                 fixed = await verify_and_repair_grounded_reply(
-                    raw_txt,
+                    clean_txt,
                     user_question=user_question,
                     doc_entries=active_docs,
                     chat_client=self.chat_client,
@@ -1457,7 +1474,11 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     knowledge_cutoff=self.knowledge_cutoff,
                 )
             else:
-                fixed = await _resolve_no_doc_fallback(raw_txt)
+                fixed = await _resolve_no_doc_fallback(clean_txt)
+            if not fixed.strip():
+                fixed = truncated_reasoning_fallback(
+                    is_vietnamese=is_vietnamese_text(user_question)
+                )
             if fixed != raw_txt:
                 context.result = ChatResponse(
                     messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]

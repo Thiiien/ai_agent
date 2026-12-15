@@ -88,6 +88,7 @@
         <button type="button" class="nav-btn active" data-tab="chat">Test Chat (Playground)</button>
         <button type="button" class="nav-btn" data-tab="models">System &amp; Models</button>
         <button type="button" class="nav-btn" data-tab="users">Users &amp; Access Keys</button>
+        <button type="button" class="nav-btn" data-tab="bridges">Device Bridges &amp; Devices</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -506,6 +507,154 @@
             </div>
 
             <div id="db-rows-container" class="table-wrap"></div>
+          </div>
+        </section>
+
+        <!-- 8. DEVICE BRIDGES & CONNECTED DEVICES -->
+        <section id="tab-bridges" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Device Bridges &amp; Connected Devices (Open Device Bridge Protocol)</h2>
+              <p class="muted">
+                Đăng ký <strong>Device Bridge</strong> bên ngoài (khóa cầu nối &amp; mã Webhook luôn được che kín), đồng bộ danh mục <strong>Connected Device</strong>, nâng bậc <strong>Risk Tier</strong> và cấu hình <strong>Access Policy</strong> cho từng <strong>User</strong>.
+              </p>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card stack">
+              <h3>Đăng ký / Cập nhật Device Bridge</h3>
+              <form id="bridge-register-form" class="stack">
+                <div class="row wrap gap-sm">
+                  <input
+                    id="bridge-id-input"
+                    type="text"
+                    placeholder="bridge_id (vd: office_bridge)"
+                    pattern="[a-zA-Z0-9_-]{1,64}"
+                    required
+                  />
+                  <input
+                    id="bridge-name-input"
+                    type="text"
+                    placeholder="Tên hiển thị (vd: Cầu nối Văn phòng)"
+                    class="grow"
+                  />
+                </div>
+                <input
+                  id="bridge-url-input"
+                  type="url"
+                  placeholder="Địa chỉ HTTP chuẩn của cầu nối (vd: http://192.168.1.50:9100)"
+                  required
+                />
+                <div class="row wrap gap-sm">
+                  <input
+                    id="bridge-token-input"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Khóa Bearer cầu nối (để trống khi cập nhật để giữ nguyên)"
+                    class="grow"
+                  />
+                  <input
+                    id="bridge-webhook-secret-input"
+                    type="password"
+                    autocomplete="new-password"
+                    placeholder="Mã bí mật Webhook (để trống khi cập nhật để giữ nguyên)"
+                    class="grow"
+                  />
+                </div>
+                <button type="submit" class="btn btn-primary">Lưu Device Bridge</button>
+              </form>
+            </div>
+
+            <div class="card stack">
+              <h3>Access Policy cho Connected Devices theo User</h3>
+              <form id="bridge-policy-form" class="stack">
+                <div class="row wrap gap-sm">
+                  <label for="bridge-policy-user" class="small muted">Chọn User:</label>
+                  <select id="bridge-policy-user" class="grow"></select>
+                </div>
+                <input
+                  id="bridge-policy-bridges"
+                  type="text"
+                  placeholder="Cấp trọn cầu nối bridge_ids (phân tách dấu phẩy, vd: office_bridge)"
+                />
+                <input
+                  id="bridge-policy-areas"
+                  type="text"
+                  placeholder="Cấp theo khu vực areas (phân tách dấu phẩy, vd: Phòng làm việc, Phòng khách)"
+                />
+                <input
+                  id="bridge-policy-devices"
+                  type="text"
+                  placeholder="Cấp thiết bị lẻ device_ids (vd: office_bridge:desk_lamp)"
+                />
+                <input
+                  id="bridge-policy-overrides"
+                  type="text"
+                  placeholder="Nâng Risk Tier riêng (vd: office_bridge:heater=high)"
+                />
+                <button type="submit" class="btn btn-primary">Lưu Access Policy</button>
+              </form>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Danh sách Device Bridges đã đăng ký</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Bridge ID</th>
+                    <th>Tên hiển thị</th>
+                    <th>Endpoint</th>
+                    <th>Khóa &amp; Webhook</th>
+                    <th>Trạng thái</th>
+                    <th>Thiết bị</th>
+                    <th>Đồng bộ gần nhất</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="bridges-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Danh mục Connected Devices &amp; Risk Tier</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Device ID</th>
+                    <th>Tên thiết bị</th>
+                    <th>Khu vực</th>
+                    <th>Loại điều khiển</th>
+                    <th>Trạng thái hiện tại</th>
+                    <th>Risk Tier</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="connected-devices-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card stack">
+            <h3>Sự kiện Cảnh báo Webhook Gần nhất</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Bridge / Thiết bị</th>
+                    <th>Mức độ</th>
+                    <th>Tiêu đề &amp; Nội dung</th>
+                    <th>Người nhận hợp lệ</th>
+                  </tr>
+                </thead>
+                <tbody id="bridge-alerts-tbody"></tbody>
+              </table>
+            </div>
           </div>
         </section>
       </main>

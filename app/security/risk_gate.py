@@ -15,6 +15,7 @@ from agent_framework import (
 from pydantic import ValidationError
 
 from app.api.schemas import ApprovalRequestDTO, ToolCallDTO
+from app.bridges.store import BridgeStore
 from app.core.config import Settings
 from app.core.telemetry import TurnTelemetry
 from app.memory.db import connect_db, run_db
@@ -48,6 +49,8 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "forget_user_fact": "medium",
     "learn_knowledge_note": "medium",
     "delete_sandbox_file": "high",
+    "list_connected_devices": "low",
+    "control_connected_device": "low",
 }
 
 _WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
@@ -59,6 +62,7 @@ _LOCAL_MUTATION_TOOLS = frozenset(
         "forget_user_fact",
         "learn_knowledge_note",
         "delete_sandbox_file",
+        "control_connected_device",
     }
 )
 _ALWAYS_PRIVATE_READ_TOOLS = frozenset({"read_sandbox_file", "list_sandbox_files", "recall_user_facts"})
@@ -101,6 +105,43 @@ def session_has_private_history(session: Any) -> bool:
             elif c_type == "function_result" and not is_stale:
                 res = item.get("result") if isinstance(item, dict) else getattr(item, "result", "")
                 if "<user_document" in str(res or ""):
+                    return True
+    return False
+
+
+def session_has_untrusted_external_history(session: Any) -> bool:
+    """Return True if the session state recorded untrusted external web or notification content."""
+    state = getattr(session, "state", None)
+    if not isinstance(state, dict):
+        return False
+    if state.get("untrusted_external_tainted"):
+        return True
+    in_mem = state.get("in_memory")
+    messages = (
+        in_mem.get("messages", [])
+        if isinstance(in_mem, dict)
+        else state.get("messages", [])
+    )
+    if not isinstance(messages, list) or not messages:
+        return False
+    # Inspect tail after the latest user turn
+    last_user_idx = -1
+    for idx, msg in enumerate(messages):
+        role = msg.get("role") if isinstance(msg, dict) else getattr(msg, "role", "")
+        if role == "user":
+            last_user_idx = idx
+    tail = messages[last_user_idx:] if last_user_idx >= 0 else messages
+    for msg in tail:
+        contents = (
+            getattr(msg, "contents", None)
+            if not isinstance(msg, dict)
+            else msg.get("contents", [])
+        ) or []
+        for item in contents:
+            c_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", "")
+            if c_type == "function_result":
+                res = str((item.get("result") if isinstance(item, dict) else getattr(item, "result", "")) or "")
+                if "<untrusted_web_source" in res or "<untrusted_notification" in res:
                     return True
     return False
 
@@ -191,6 +232,7 @@ class ApprovalStore:
         arguments: Mapping[str, Any],
         risk_tier: RiskTier,
         requires_owner: bool,
+        taint_source: str | None = None,
         expires_at_override: str | None = None,
     ) -> ApprovalRequestDTO:
         now = _utc_now()
@@ -199,6 +241,7 @@ class ApprovalStore:
         approval_id = f"appr_{uuid4().hex[:8]}"
         args_dict = dict(arguments)
         args_json = json.dumps(args_dict, ensure_ascii=False)
+        clean_taint = (taint_source or "").strip()
 
         def _insert() -> None:
             with connect_db(self.db_path) as conn:
@@ -206,8 +249,8 @@ class ApprovalStore:
                     """
                     INSERT INTO pending_approvals (
                         approval_id, session_id, user_id, tool_name, arguments_json,
-                        risk_tier, requires_owner, status, created_at, expires_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
+                        risk_tier, requires_owner, taint_source, status, created_at, expires_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)
                     """,
                     (
                         approval_id,
@@ -217,6 +260,7 @@ class ApprovalStore:
                         args_json,
                         risk_tier,
                         1 if requires_owner else 0,
+                        clean_taint,
                         created_iso,
                         expires_iso,
                     ),
@@ -230,6 +274,7 @@ class ApprovalStore:
             arguments=args_dict,
             risk_tier=risk_tier,
             expires_at=expires_iso,
+            taint_source=clean_taint or None,
         )
 
     async def get_by_id(self, approval_id: str) -> dict[str, Any] | None:
@@ -246,6 +291,7 @@ class ApprovalStore:
                 item = dict(row)
                 item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                 item["requires_owner"] = bool(item["requires_owner"])
+                item["taint_source"] = str(item.get("taint_source") or "") or None
                 return item
 
         return await run_db(_get)
@@ -272,6 +318,7 @@ class ApprovalStore:
                     item = dict(r)
                     item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                     item["requires_owner"] = bool(item["requires_owner"])
+                    item["taint_source"] = str(item.get("taint_source") or "") or None
                     results.append(item)
                 return results
 
@@ -304,6 +351,7 @@ class ApprovalStore:
                     item = dict(r)
                     item["arguments"] = json.loads(item.pop("arguments_json") or "{}")
                     item["requires_owner"] = bool(item["requires_owner"])
+                    item["taint_source"] = str(item.get("taint_source") or "") or None
                     results.append(item)
                 return results
 
@@ -366,6 +414,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self._failure_counts: dict[str, int] = {}
         self.private_data_tainted = False
         self.untrusted_web_tainted = False
+        self.untrusted_external_tainted = False
 
     def can_auto_fallback_web(self) -> bool:
         # Per-turn Taint Lock (GLOSSARY.md): Python direct fallback sends ONLY the raw user_message
@@ -506,6 +555,28 @@ class RiskGateMiddleware(FunctionMiddleware):
         tier = get_tool_risk_tier(fn_name, context.function)
         args_dict = _normalize_args(context.arguments)
         force_requires_owner = False
+        taint_source: str | None = None
+        untrusted_tainted = bool(self.untrusted_web_tainted or self.untrusted_external_tainted)
+        connected_device_denial: str | None = None
+
+        # Pre-resolve Connected Device Access Policy and dynamic per-device Risk Tier
+        if fn_name in ("list_connected_devices", "control_connected_device") and self.settings is not None:
+            raw_did = str(args_dict.get("device_id", "") or "").strip()
+            if fn_name == "control_connected_device" or raw_did:
+                bridge_store = BridgeStore(self.settings.data_dir / "ai_agent.db")
+                try:
+                    target_dev = await bridge_store.get_authorized_device_for_user(
+                        self.user,
+                        raw_did,
+                    )
+                    if fn_name == "control_connected_device":
+                        tier = target_dev.risk_tier
+                except PermissionError as exc:
+                    if fn_name == "control_connected_device":
+                        tier = "high"
+                    connected_device_denial = f"AccessDenied: {exc}"
+                except LookupError:
+                    pass
 
         # Dynamic Taint Lock & Shared Learned Knowledge escalation
         if fn_name == "learn_knowledge_note":
@@ -516,18 +587,30 @@ class RiskGateMiddleware(FunctionMiddleware):
 
         if fn_name in _WEB_EGRESS_TOOLS and (
             self.private_data_tainted
-            or (self.untrusted_web_tainted and self.session_has_private_data)
+            or (untrusted_tainted and self.session_has_private_data)
         ):
             tier = "high"
 
-        if fn_name in _LOCAL_MUTATION_TOOLS and self.untrusted_web_tainted:
+        if fn_name in _LOCAL_MUTATION_TOOLS and untrusted_tainted and connected_device_denial is None:
             tier = "high"
+            taint_source = "untrusted_external_content"
 
         record = ToolCallDTO(tool_name=fn_name, risk_tier=tier)
         self.calls.append(record)
         self.sse_events.append(
             ("tool_call", {"tool_name": fn_name, "risk_tier": tier, "phase": "start"})
         )
+
+        if connected_device_denial is not None:
+            await self._deny_tool_call(
+                context=context,
+                fn_name=fn_name,
+                tier=tier,
+                args_dict=args_dict,
+                denied_msg=connected_device_denial,
+                record=record,
+            )
+            return
 
         # Pre-validate sandbox boundary BEFORE entering FunctionTool.invoke() or creating HITL approvals
         if self.sandbox_dir is not None and fn_name in _SANDBOX_PATH_ARG_BY_TOOL:
@@ -652,6 +735,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                     arguments=args_dict,
                     risk_tier=tier,
                     requires_owner=owner_only,
+                    taint_source=taint_source,
                 )
                 self.pending_approval = appr
                 placeholder = (

@@ -22,6 +22,7 @@ from app.agents.workflows import (
 )
 from app.api.deps import (
     get_approval_store,
+    get_bridge_store,
     get_chat_client,
     get_current_user,
     get_knowledge_retriever,
@@ -31,6 +32,7 @@ from app.api.deps import (
     get_settings,
 )
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
+from app.bridges.store import BridgeStore
 from app.core.config import Settings
 from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.reasoning import (
@@ -178,6 +180,7 @@ async def chat_sync(
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> ChatResponse | JSONResponse:
     probe_agent = create_personal_assistant(
@@ -232,9 +235,11 @@ async def chat_sync(
             risk_gate=gate,
         )
 
+        has_connected_devices = await bridge_store.has_authorized_devices(user)
         use_single_pass = bool(
             exec_mode == "fast"
             and not secret_in_msg
+            and not has_connected_devices
             and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
             and is_single_pass_lookup_query(safe_message)
         )
@@ -451,6 +456,7 @@ async def chat_stream(
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
     probe_agent = create_personal_assistant(

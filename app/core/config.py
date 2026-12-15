@@ -180,6 +180,7 @@ class Settings(BaseSettings):
     _web_transport: Any = PrivateAttr(default=None)
     _dns_resolver: Any = PrivateAttr(default=None)
     _rerank_transport: Any = PrivateAttr(default=None)
+    _bridge_transport: Any = PrivateAttr(default=None)
 
     @property
     def effective_embedding_base_url(self) -> str:

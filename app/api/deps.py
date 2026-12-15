@@ -5,6 +5,7 @@ from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
 
+from app.bridges.store import BridgeStore
 from app.core.config import Settings, validate_user_id
 from app.core.llm_client import build_local_chat_client
 from app.memory.memory_store import MemoryStore
@@ -228,6 +229,18 @@ def get_approval_store(
         return store
     store = ApprovalStore(settings.data_dir / "ai_agent.db")
     request.app.state.approval_store = store
+    return store
+
+
+def get_bridge_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> BridgeStore:
+    store = getattr(request.app.state, "bridge_store", None)
+    if isinstance(store, BridgeStore):
+        return store
+    store = BridgeStore(settings.data_dir / "ai_agent.db")
+    request.app.state.bridge_store = store
     return store
 
 

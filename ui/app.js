@@ -263,6 +263,22 @@ function populateUserDropdowns(users) {
     )
     .join("");
 
+  const bridgePolUser = $("bridge-policy-user");
+  if (bridgePolUser) {
+    const nonOwnerUsers = users.filter((u) => !u.is_owner);
+    const prevPolUser = bridgePolUser.value || (nonOwnerUsers[0]?.user_id ?? "");
+    bridgePolUser.innerHTML = nonOwnerUsers.length
+      ? nonOwnerUsers
+          .map(
+            (u) =>
+              `<option value="${escapeHtml(u.user_id)}" ${
+                u.user_id === prevPolUser ? "selected" : ""
+              }>${escapeHtml(u.user_id)} (${escapeHtml(u.display_name || u.user_id)})</option>`
+          )
+          .join("")
+      : `<option value="">-- Tạo User phụ trước để phân quyền --</option>`;
+  }
+
   updateImpersonationBanner();
 }
 
@@ -294,6 +310,7 @@ async function switchTab(tabName) {
   if (tabName === "chat") await loadChatSessionsForActiveUser();
   if (tabName === "models") await loadModelsTab();
   if (tabName === "users") await loadUsersTab();
+  if (tabName === "bridges") await loadBridgesTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1550,6 +1567,252 @@ function bindEvents() {
   $("db-next-btn").addEventListener("click", async () => {
     state.dbOffset += state.dbLimit;
     await browseCurrentDbTable();
+  });
+
+  bindBridgeEvents();
+}
+
+function splitCsvInput(raw) {
+  return String(raw || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function parseRiskOverridesInput(raw) {
+  const out = {};
+  for (const part of splitCsvInput(raw)) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const tier = part.slice(eqIdx + 1).trim().toLowerCase();
+    if (key && tier) out[key] = tier;
+  }
+  return out;
+}
+
+function formatRiskOverridesInput(obj) {
+  return Object.entries(obj || {})
+    .map(([k, v]) => `${k}=${v}`)
+    .join(", ");
+}
+
+async function loadSelectedUserBridgePolicy() {
+  const sel = $("bridge-policy-user");
+  if (!sel || !sel.value) {
+    if ($("bridge-policy-bridges")) $("bridge-policy-bridges").value = "";
+    if ($("bridge-policy-areas")) $("bridge-policy-areas").value = "";
+    if ($("bridge-policy-devices")) $("bridge-policy-devices").value = "";
+    if ($("bridge-policy-overrides")) $("bridge-policy-overrides").value = "";
+    return;
+  }
+  const pol = await apiFetch(`/api/v1/owner/bridges/access-policy/${encodeURIComponent(sel.value)}`);
+  $("bridge-policy-bridges").value = (pol.bridge_ids || []).join(", ");
+  $("bridge-policy-areas").value = (pol.areas || []).join(", ");
+  $("bridge-policy-devices").value = (pol.device_ids || []).join(", ");
+  $("bridge-policy-overrides").value = formatRiskOverridesInput(pol.risk_tier_overrides);
+}
+
+async function loadBridgesTab() {
+  const [bridgesData, alertsData] = await Promise.all([
+    apiFetch("/api/v1/owner/bridges"),
+    apiFetch("/api/v1/owner/bridges/alerts"),
+  ]);
+  const bridges = bridgesData.bridges || [];
+  const alerts = alertsData.alerts || [];
+
+  const bridgesTbody = $("bridges-tbody");
+  bridgesTbody.innerHTML = bridges.length
+    ? bridges
+        .map(
+          (b) => `
+          <tr>
+            <td><code>${escapeHtml(b.bridge_id)}</code></td>
+            <td>${escapeHtml(b.display_name)}</td>
+            <td><code>${escapeHtml(b.base_url)}</code></td>
+            <td class="small">
+              Token: <span class="badge ${b.has_bridge_token ? "badge-ok" : "badge-neutral"}">${
+                b.has_bridge_token ? escapeHtml(b.bridge_token_masked) : "trống"
+              }</span><br/>
+              Webhook: <span class="badge ${b.has_webhook_secret ? "badge-ok" : "badge-neutral"}">${
+                b.has_webhook_secret ? escapeHtml(b.webhook_secret_masked) : "trống"
+              }</span>
+            </td>
+            <td><span class="badge ${
+              b.last_health_status === "ok" ? "badge-ok" : "badge-warn"
+            }">${escapeHtml(b.last_health_status)}</span></td>
+            <td>${escapeHtml(b.device_count)}</td>
+            <td class="small">${escapeHtml(formatTime(b.last_sync_at))}</td>
+            <td class="row wrap gap-sm">
+              <button type="button" class="btn btn-secondary btn-sm act-bridge-health" data-bid="${escapeHtml(
+                b.bridge_id
+              )}">Kiểm tra kết nối</button>
+              <button type="button" class="btn btn-secondary btn-sm act-bridge-sync" data-bid="${escapeHtml(
+                b.bridge_id
+              )}">Đồng bộ thiết bị</button>
+              <button type="button" class="btn btn-danger btn-sm act-bridge-del" data-bid="${escapeHtml(
+                b.bridge_id
+              )}">Xóa</button>
+            </td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="8" class="muted">Chưa đăng ký Device Bridge nào.</td></tr>`;
+
+  const allDevices = bridges.flatMap((b) => b.devices || []);
+  $("connected-devices-tbody").innerHTML = allDevices.length
+    ? allDevices
+        .map(
+          (d) => `
+          <tr>
+            <td><code>${escapeHtml(d.device_id)}</code></td>
+            <td>${escapeHtml(d.name)}</td>
+            <td>${escapeHtml(d.area || "—")}</td>
+            <td><span class="badge badge-neutral">${escapeHtml(d.control_type)}</span></td>
+            <td><code>${escapeHtml(d.state)}</code></td>
+            <td>
+              <select class="dev-risk-sel" data-did="${escapeHtml(d.device_id)}">
+                <option value="low" ${d.risk_tier === "low" ? "selected" : ""}>low</option>
+                <option value="medium" ${d.risk_tier === "medium" ? "selected" : ""}>medium</option>
+                <option value="high" ${d.risk_tier === "high" ? "selected" : ""}>high</option>
+              </select>
+            </td>
+            <td>
+              <button type="button" class="btn btn-secondary btn-sm act-save-dev-risk" data-did="${escapeHtml(
+                d.device_id
+              )}">Cập nhật Risk Tier</button>
+            </td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="7" class="muted">Chưa có Connected Device nào được đồng bộ.</td></tr>`;
+
+  $("bridge-alerts-tbody").innerHTML = alerts.length
+    ? alerts
+        .map(
+          (a) => `
+          <tr>
+            <td class="small">${escapeHtml(formatTime(a.timestamp))}</td>
+            <td><code>${escapeHtml(a.device_id)}</code></td>
+            <td><span class="badge ${
+              a.severity === "critical"
+                ? "badge-danger"
+                : a.severity === "warning"
+                  ? "badge-warn"
+                  : "badge-neutral"
+            }">${escapeHtml(a.severity)}</span></td>
+            <td><strong>${escapeHtml(a.title)}</strong><div class="small muted">${escapeHtml(
+              a.message
+            )}</div></td>
+            <td><code>${escapeHtml((a.recipient_user_ids || []).join(", "))}</code></td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="5" class="muted">Chưa có sự kiện cảnh báo Webhook nào.</td></tr>`;
+
+  await loadSelectedUserBridgePolicy();
+}
+
+function bindBridgeEvents() {
+  const regForm = $("bridge-register-form");
+  if (!regForm) return;
+
+  regForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      const payload = {
+        bridge_id: $("bridge-id-input").value.trim(),
+        display_name: $("bridge-name-input").value.trim(),
+        base_url: $("bridge-url-input").value.trim(),
+        bridge_token: $("bridge-token-input").value.trim() || null,
+        webhook_secret: $("bridge-webhook-secret-input").value.trim() || null,
+      };
+      await apiFetch("/api/v1/owner/bridges", { method: "POST", body: payload });
+      $("bridge-token-input").value = "";
+      $("bridge-webhook-secret-input").value = "";
+      showToast(`Đã lưu Device Bridge '${payload.bridge_id}'.`);
+      await loadBridgesTab();
+    } catch (err) {
+      showToast(`Lỗi lưu Device Bridge: ${err.message}`);
+    }
+  });
+
+  $("bridge-policy-user").addEventListener("change", () => loadSelectedUserBridgePolicy());
+
+  $("bridge-policy-form").addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const uid = $("bridge-policy-user").value;
+    if (!uid) {
+      showToast("Hãy tạo ít nhất một tài khoản User trước khi lưu Access Policy.");
+      return;
+    }
+    try {
+      await apiFetch(`/api/v1/owner/bridges/access-policy/${encodeURIComponent(uid)}`, {
+        method: "PUT",
+        body: {
+          bridge_ids: splitCsvInput($("bridge-policy-bridges").value),
+          areas: splitCsvInput($("bridge-policy-areas").value),
+          device_ids: splitCsvInput($("bridge-policy-devices").value),
+          risk_tier_overrides: parseRiskOverridesInput($("bridge-policy-overrides").value),
+        },
+      });
+      showToast(`Đã cập nhật Access Policy thiết bị cho User '${uid}'.`);
+      await loadSelectedUserBridgePolicy();
+    } catch (err) {
+      showToast(`Lỗi cập nhật Access Policy: ${err.message}`);
+    }
+  });
+
+  $("bridges-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const bid = btn.dataset.bid;
+    try {
+      if (btn.classList.contains("act-bridge-health")) {
+        const res = await apiFetch(`/api/v1/owner/bridges/${encodeURIComponent(bid)}/health`, {
+          method: "POST",
+        });
+        showToast(
+          res.reachable
+            ? `Cầu nối '${bid}' kết nối thành công.`
+            : `Không kết nối được cầu nối '${bid}': ${res.detail}`
+        );
+        await loadBridgesTab();
+      } else if (btn.classList.contains("act-bridge-sync")) {
+        const res = await apiFetch(`/api/v1/owner/bridges/${encodeURIComponent(bid)}/sync`, {
+          method: "POST",
+        });
+        showToast(`Đã đồng bộ ${res.synced_count} Connected Devices từ '${bid}'.`);
+        await loadBridgesTab();
+      } else if (btn.classList.contains("act-bridge-del")) {
+        if (!confirm(`Xóa Device Bridge '${bid}' cùng danh mục thiết bị của cầu nối này?`)) return;
+        await apiFetch(`/api/v1/owner/bridges/${encodeURIComponent(bid)}`, { method: "DELETE" });
+        showToast(`Đã xóa Device Bridge '${bid}'.`);
+        await loadBridgesTab();
+      }
+    } catch (err) {
+      showToast(`Lỗi thao tác cầu nối: ${err.message}`);
+    }
+  });
+
+  $("connected-devices-tbody").addEventListener("click", async (e) => {
+    const btn = e.target.closest(".act-save-dev-risk");
+    if (!btn) return;
+    const did = btn.dataset.did;
+    const sel = Array.from(document.querySelectorAll(".dev-risk-sel")).find(
+      (el) => el.dataset.did === did
+    );
+    if (!sel) return;
+    try {
+      await apiFetch(`/api/v1/owner/bridges/devices/${encodeURIComponent(did)}`, {
+        method: "PATCH",
+        body: { risk_tier: sel.value },
+      });
+      showToast(`Đã cập nhật Risk Tier của '${did}' lên '${sel.value}'.`);
+      await loadBridgesTab();
+    } catch (err) {
+      showToast(`Không thể cập nhật Risk Tier: ${err.message}`);
+    }
   });
 }
 

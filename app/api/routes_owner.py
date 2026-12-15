@@ -65,6 +65,10 @@ INSPECTABLE_TABLES: dict[str, tuple[str, tuple[str, ...]]] = {
     "knowledge_chunks": ("id DESC", ("chunk_id", "doc_id", "section", "content")),
     "pending_approvals": ("created_at DESC", ("approval_id", "session_id", "user_id", "tool_name", "status")),
     "system_settings": ("updated_at DESC", ("key", "value_json")),
+    "device_bridges": ("updated_at DESC", ("bridge_id", "display_name", "base_url", "last_health_status")),
+    "connected_devices": ("updated_at DESC", ("device_id", "bridge_id", "name", "area", "control_type", "state")),
+    "bridge_access_policies": ("updated_at DESC", ("user_id", "bridge_ids_json", "areas_json", "device_ids_json")),
+    "bridge_alert_events": ("created_at DESC", ("alert_id", "bridge_id", "device_id", "severity", "title")),
 }
 
 
@@ -72,6 +76,11 @@ def _sanitize_db_row(table_name: str, raw_row: dict[str, Any]) -> dict[str, Any]
     row = dict(raw_row)
     if table_name == "users" and "token_hash" in row:
         row["token_hash"] = "[SHA-256 MASKED]" if row["token_hash"] else ""
+    if table_name == "device_bridges":
+        if "bridge_token" in row:
+            row["bridge_token"] = "[MASKED]" if row["bridge_token"] else ""
+        if "webhook_secret_hash" in row:
+            row["webhook_secret_hash"] = "[SHA-256 MASKED]" if row["webhook_secret_hash"] else ""
     if table_name == "sessions" and isinstance(row.get("state_json"), str):
         val = row["state_json"]
         if len(val) > 240:

@@ -30,6 +30,7 @@ class ApprovalRequestDTO(BaseModel):
     arguments: dict[str, Any]
     risk_tier: Literal["low", "medium", "high"] = "high"
     expires_at: str
+    taint_source: str | None = None
 
 
 class ChatMetricsDTO(BaseModel):
@@ -139,6 +140,7 @@ class PendingApprovalItemDTO(BaseModel):
     status: str
     created_at: str
     expires_at: str
+    taint_source: str | None = None
 
 
 class ApprovalDecisionRequest(BaseModel):
@@ -216,6 +218,89 @@ class OwnerWebPolicyUpdateRequest(BaseModel):
 
     enable_web_search: bool
     allowed_web_domains: list[str] = Field(default_factory=list)
+
+
+ConnectedControlType = Literal["toggle", "slider", "sensor", "button"]
+BridgeRiskTier = Literal["low", "medium", "high"]
+ConnectedDeviceActionName = Literal["turn_on", "turn_off", "set_value", "trigger"]
+
+
+class ConnectedDeviceCatalogInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    device_id: str | None = Field(default=None, max_length=160)
+    external_id: str | None = Field(default=None, max_length=120)
+    name: str = Field(default="", max_length=160)
+    area: str = Field(default="", max_length=120)
+    control_type: ConnectedControlType = "sensor"
+    state: str = Field(default="unknown", max_length=256)
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    risk_tier: BridgeRiskTier = "low"
+
+
+class ConnectedDeviceDTO(BaseModel):
+    bridge_id: str
+    device_id: str
+    external_id: str
+    name: str
+    area: str = ""
+    control_type: ConnectedControlType
+    state: str
+    attributes: dict[str, Any] = Field(default_factory=dict)
+    risk_tier: BridgeRiskTier = "low"
+
+
+class OwnerRegisterBridgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bridge_id: str = Field(min_length=1, max_length=64)
+    display_name: str = Field(default="", max_length=120)
+    base_url: str = Field(min_length=1, max_length=512)
+    bridge_token: str | None = Field(default=None, max_length=512)
+    webhook_secret: str | None = Field(default=None, max_length=512)
+    is_enabled: bool = True
+    devices: list[ConnectedDeviceCatalogInput] | None = None
+
+
+class OwnerSyncBridgeRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    devices: list[ConnectedDeviceCatalogInput] | None = None
+
+
+class OwnerDeviceRiskTierRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    risk_tier: BridgeRiskTier
+
+
+class OwnerBridgeAccessPolicyRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    bridge_ids: list[str] = Field(default_factory=list)
+    areas: list[str] = Field(default_factory=list)
+    device_ids: list[str] = Field(default_factory=list)
+    risk_tier_overrides: dict[str, BridgeRiskTier] = Field(default_factory=dict)
+
+
+class ConnectedDeviceActionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    action: ConnectedDeviceActionName
+    value: Any = None
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+class BridgeWebhookAlertRequest(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    device_id: str = Field(min_length=1, max_length=160)
+    severity: Literal["info", "warning", "critical"] = "info"
+    title: str = Field(min_length=1, max_length=240)
+    message: str = Field(default="", max_length=2000)
+    state: str | None = Field(default=None, max_length=256)
+    attributes: dict[str, Any] | None = None
+
 
 
 

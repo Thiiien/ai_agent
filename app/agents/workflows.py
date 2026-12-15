@@ -158,7 +158,10 @@ def build_plan_execute_review_workflow(
         reviewer_prompt = f"{reviewer_prompt}\n\n{instructions_extra.strip()}"
 
     plan_cap_mw = PlanCapMiddleware(max_steps=safe_steps)
-    resolved_grounded_mw = grounded_middleware or GroundedKnowledgeMiddleware(chat_client)
+    resolved_grounded_mw = grounded_middleware or GroundedKnowledgeMiddleware(
+        chat_client,
+        knowledge_cutoff=knowledge_cutoff,
+    )
     combined_exec_mw = [plan_cap_mw, *(executor_middleware or []), resolved_grounded_mw]
 
     planner = AgentExecutor(

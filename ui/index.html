@@ -189,12 +189,19 @@
 
           <div class="grid-2">
             <div class="card stack">
-              <h3>Chọn Model Chat (Lưu bền vững SQLite)</h3>
+              <h3>Chọn Model Chat &amp; Mốc Kiến thức (Lưu bền vững SQLite)</h3>
               <p class="muted small">
-                Chuyển đổi tức thì giữa các model đã cài trên Ollama và lưu bền vững vào bảng <code>system_settings</code> (giữ nguyên khi khởi động lại Backend). Model Embedding được khóa cố định để bảo vệ số chiều vector ChromaDB.
+                Chuyển đổi tức thì giữa các model đã cài trên Ollama kèm mốc thời gian kiến thức huấn luyện và lưu bền vững vào bảng <code>system_settings</code> (giữ nguyên khi khởi động lại Backend). Model Embedding được khóa cố định để bảo vệ số chiều vector ChromaDB.
               </p>
-              <form id="switch-model-form" class="row">
-                <select id="model-switcher-select" class="grow"></select>
+              <form id="switch-model-form" class="row wrap gap-sm">
+                <select id="model-switcher-select" class="grow" aria-label="Chọn Model Chat"></select>
+                <input
+                  id="model-cutoff-input"
+                  type="text"
+                  maxlength="32"
+                  placeholder="Mốc kiến thức (vd: 06/2025)"
+                  aria-label="Mốc thời gian kiến thức huấn luyện"
+                />
                 <button type="submit" class="btn btn-primary">Áp dụng Model Chat</button>
               </form>
               <div id="active-model-params" class="code-block small">Đang tải thông số model...</div>

@@ -174,7 +174,6 @@ _INTERNAL_ONLY_QUERY_RE = re.compile(
     r"|\b(?:private|pravite)\s+data\b"
     r"|\b(?:tài liệu|ghi chú|file|tệp|hồ sơ|danh sách)\s+(?:của tôi|nội bộ|công ty|nhóm|phòng ban|riêng)\b"
     r"|\b(?:my|our|internal|private|pravite|company)\s+(?:database|documents?|notes?|files?|records?|salary|payroll|data)\b"
-    r"|\b[A-Z]{2,}_[A-Z0-9_]*\d[A-Z0-9_]*\b"
     r")",
     flags=re.IGNORECASE,
 )
@@ -273,7 +272,8 @@ _NON_SINGLE_PASS_RE = re.compile(
 
 
 def is_internal_only_query(text: str) -> bool:
-    return bool(_INTERNAL_ONLY_QUERY_RE.search(text or ""))
+    raw = text or ""
+    return bool(_INTERNAL_ONLY_QUERY_RE.search(raw) or _UPPER_TECH_CODE_RE.search(raw))
 
 
 def is_external_realtime_query(text: str) -> bool:
@@ -319,7 +319,8 @@ def is_internal_document_context(
 def build_grounded_answer_cache_key(
     *,
     db_path: Path,
-    chat_client: Any,
+    model_id: str,
+    knowledge_cutoff: str,
     user_id: str,
     kb_fingerprint: str,
     enable_web_search: bool,
@@ -339,7 +340,7 @@ def build_grounded_answer_cache_key(
     lang = "vi" if is_vietnamese_text(clean) else "en"
     return (
         str(db_path.resolve()),
-        id(chat_client),
+        (model_id.strip(), knowledge_cutoff.strip()),
         user_id,
         kb_fingerprint,
         bool(enable_web_search),
@@ -1109,6 +1110,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         citations_sink: list[CitationDTO] | None = None,
         settings: Settings | None = None,
         risk_gate: Any | None = None,
+        knowledge_cutoff: str | None = None,
     ) -> None:
         self.chat_client = chat_client
         self.kb_changed = kb_changed
@@ -1118,9 +1120,13 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         self.settings = settings
         self.risk_gate = risk_gate
         self.knowledge_cutoff = (
-            settings.model_knowledge_cutoff
-            if settings is not None
-            else DEFAULT_KNOWLEDGE_CUTOFF
+            knowledge_cutoff
+            if knowledge_cutoff is not None
+            else (
+                settings.model_knowledge_cutoff
+                if settings is not None
+                else DEFAULT_KNOWLEDGE_CUTOFF
+            )
         )
 
     def _record_citations(self, hits: Sequence[SearchHit]) -> None:
@@ -1923,7 +1929,10 @@ async def prepare_single_pass_research_messages(
         footer = (
             f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language in ONE short paragraph from <user_document> and cite {cite_tags}."
             if internal_doc
-            else f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; state <user_document> first and cite {cite_tags}."
+            else (
+                f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; state <user_document> first and cite {cite_tags}. "
+                f"If conflicting with universal world constants/rates, add a second paragraph stating pre-trained data up to {settings.model_knowledge_cutoff}."
+            )
         )
         tool_out = f"{docs_xml}{footer}"
     else:

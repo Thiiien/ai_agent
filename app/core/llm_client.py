@@ -33,34 +33,66 @@ def _get_shared_http_client(timeout_seconds: float = 180.0) -> httpx.AsyncClient
     return _SHARED_HTTP_CLIENT
 
 
-def get_persisted_chat_model_sync(db_path: Path) -> str | None:
+def validate_knowledge_cutoff(raw: str) -> str:
+    clean = raw.strip()
+    if len(clean) < 2 or len(clean) > 32:
+        raise ValueError("knowledge_cutoff must be between 2 and 32 characters.")
+    if any(ch in clean for ch in ("\r", "\n", "\t", "<", ">")) or any(ord(ch) < 32 for ch in clean):
+        raise ValueError("knowledge_cutoff contains invalid control characters.")
+    return clean
+
+
+def get_persisted_chat_model_config_sync(db_path: Path) -> tuple[str | None, str | None]:
     if not db_path.is_file():
-        return None
+        return None, None
     with connect_db(db_path) as conn:
         table_exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='system_settings'"
         ).fetchone()
         if table_exists is None:
-            return None
+            return None, None
         row = conn.execute(
             "SELECT value_json FROM system_settings WHERE key = ?",
             (ACTIVE_CHAT_MODEL_SETTING_KEY,),
         ).fetchone()
         if row is None:
-            return None
+            return None, None
         data = json.loads(str(row["value_json"]) or "{}")
-        model_id = str(data.get("model_id", "")).strip()
-        return model_id or None
+        model_id = str(data.get("model_id", "")).strip() or None
+        raw_cutoff = data.get("knowledge_cutoff")
+        cutoff: str | None = None
+        if isinstance(raw_cutoff, str) and raw_cutoff.strip():
+            try:
+                cutoff = validate_knowledge_cutoff(raw_cutoff)
+            except ValueError:
+                cutoff = None
+        return model_id, cutoff
 
 
-async def save_persisted_chat_model(db_path: Path, model_id: str) -> str:
+def get_persisted_chat_model_sync(db_path: Path) -> str | None:
+    model_id, _ = get_persisted_chat_model_config_sync(db_path)
+    return model_id
+
+
+async def save_persisted_chat_model(
+    db_path: Path,
+    model_id: str,
+    knowledge_cutoff: str | None = None,
+) -> str:
     clean = model_id.strip()
     if not clean:
         raise ValueError("model_id cannot be empty")
+    clean_cutoff = (
+        validate_knowledge_cutoff(knowledge_cutoff)
+        if knowledge_cutoff is not None
+        else None
+    )
     now_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
 
     def _write() -> None:
         init_db(db_path)
+        _, existing_cutoff = get_persisted_chat_model_config_sync(db_path)
+        resolved_cutoff = clean_cutoff or existing_cutoff or "10/2023"
         with connect_db(db_path) as conn:
             conn.execute(
                 """
@@ -72,7 +104,10 @@ async def save_persisted_chat_model(db_path: Path, model_id: str) -> str:
                 """,
                 (
                     ACTIVE_CHAT_MODEL_SETTING_KEY,
-                    json.dumps({"model_id": clean}, ensure_ascii=False),
+                    json.dumps(
+                        {"model_id": clean, "knowledge_cutoff": resolved_cutoff},
+                        ensure_ascii=False,
+                    ),
                     now_iso,
                 ),
             )

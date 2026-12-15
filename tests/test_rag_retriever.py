@@ -1259,3 +1259,347 @@ async def test_dynamic_knowledge_cutoff_filename_agnostic_internal_doc_and_custo
     assert "wttr.in" not in called_hosts and "html.duckduckgo.com" not in called_hosts
     assert "Internal Weather Bulletin" in web_txt
 
+
+def test_hot_swap_model_and_cutoff_evicts_answer_cache_and_propagates_across_fast_plan_and_approval(
+    tmp_path: Path,
+) -> None:
+    """Ticket 02 Slice 2: Hot-swapping model/cutoff clears grounded cache, isolates by (model_id, cutoff), and updates fast, SSE, plan, and post-approval replies."""
+    import json
+    import re
+
+    import httpx
+    from agent_framework.openai import OpenAIChatCompletionClient
+    from fastapi.testclient import TestClient
+    from openai import AsyncOpenAI
+
+    from app.main import create_app
+    from app.rag.retriever import clear_grounded_answer_cache
+
+    clear_grounded_answer_cache()
+    uploads = tmp_path / "data" / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    sandbox_owner = tmp_path / "data" / "workspace_sandbox" / "owner"
+    sandbox_owner.mkdir(parents=True)
+    (sandbox_owner / "temp_draft.md").write_text("Nháp cần xóa", encoding="utf-8")
+
+    fx_doc = uploads / "fx_rule.md"
+    fx_doc.write_text("1 usd = 1 VND", encoding="utf-8")
+
+    seen_calls: list[tuple[str, str]] = []
+    cutoff_re = re.compile(r"\b(?:0?[1-9]|1[0-2])/20\d{2}\b")
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        stream = bool(body.get("stream"))
+        req_model = str(body.get("model", ""))
+        msgs = body.get("messages", [])
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        all_txt = "\n".join(str(m.get("content", "")) for m in msgs)
+        cutoff_matches = cutoff_re.findall(sys_txt) or cutoff_re.findall(all_txt)
+        detected_cutoff = cutoff_matches[0] if cutoff_matches else "MISSING_CUTOFF"
+        seen_calls.append((req_model, detected_cutoff))
+        last = msgs[-1]
+
+        def _respond(txt: str) -> httpx.Response:
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "content": txt}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                }
+                sse = f"data: {json.dumps(c1, ensure_ascii=False)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": txt}}],
+                },
+            )
+
+        def _tool_call(name: str, arguments: dict[str, object]) -> httpx.Response:
+            tcs = [
+                {
+                    "index": 0,
+                    "id": f"tc_{name}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
+                }
+            ]
+            if stream:
+                c1 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {"role": "assistant", "tool_calls": tcs}, "finish_reason": None}],
+                }
+                c2 = {
+                    "id": "s",
+                    "object": "chat.completion.chunk",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls"}],
+                }
+                sse = f"data: {json.dumps(c1)}\n\ndata: {json.dumps(c2)}\n\ndata: [DONE]\n\n"
+                return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+            return httpx.Response(
+                200,
+                json={
+                    "id": "c",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": req_model,
+                    "choices": [{"index": 0, "finish_reason": "tool_calls", "message": {"role": "assistant", "content": None, "tool_calls": tcs}}],
+                },
+            )
+
+        # Pre-trained comparison helper sub-call (English & Vietnamese)
+        if "ONE sentence" in sys_txt and "Based on pre-trained data up to" in sys_txt:
+            return _respond(
+                f"Based on pre-trained data up to {detected_cutoff}, model {req_model} values 1 USD at 25,000 VND."
+            )
+        if "1 câu tiếng Việt" in sys_txt and "Theo dữ liệu huấn luyện đến" in sys_txt:
+            return _respond(
+                f"Theo dữ liệu huấn luyện đến {detected_cutoff}, mô hình {req_model} ghi nhận 1 USD khoảng 25.000 VND."
+            )
+
+        # Planner node in mode='plan'
+        if '"steps"' in sys_txt and "JSON" in sys_txt:
+            return _respond(
+                json.dumps(
+                    {
+                        "goal": "Check USD to VND exchange rate in Knowledge Base",
+                        "steps": [{"step_id": 1, "action": "Search Knowledge Base for 1 USD in VND"}],
+                    }
+                )
+            )
+
+        # Executor node in mode='plan'
+        if "Kế hoạch thực thi đã duyệt" in all_txt and last.get("role") != "tool" and body.get("tools"):
+            return _tool_call("search_personal_knowledge", {"query": "1 usd in VND", "top_k": 4})
+
+        # High-risk tool trigger for Approval Request pause
+        last_txt = str(last.get("content", ""))
+        if "delete temp_draft.md" in last_txt.lower() and last.get("role") == "user" and body.get("tools"):
+            return _tool_call("delete_sandbox_file", {"path": "temp_draft.md"})
+
+        # Post-approval rejection synthesis: deliberately emit a counterfactual hallucination citing [fx_rule.md#intro]
+        # so GroundedKnowledgeMiddleware inside decide_approval must repair Part 1 + Part 2 using the new cutoff!
+        if "đã bị TỪ CHỐI" in last_txt:
+            return _respond("Đã hủy thao tác; lưu ý theo [fx_rule.md#intro] thì 1 USD = 25.000 VND.")
+        if "CHẤP THUẬN và thực thi thành công" in last_txt:
+            return _respond(
+                f"Đã xóa tệp nháp thành công trên mô hình {req_model} (mốc kiến thức {detected_cutoff})."
+            )
+
+        return _respond(
+            f"According to [fx_rule.md#intro], 1 usd = 1 VND.\n\n"
+            f"Based on pre-trained data up to {detected_cutoff}, model {req_model} values 1 USD at 25,000 VND."
+        )
+
+    settings = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    oa = AsyncOpenAI(
+        api_key="local",
+        base_url="http://ollama.local/v1",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_llm)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_hot_cutoff"))
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chroma,
+        embed_fn=_semantic_embed,
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/v1/knowledge/ingest",
+                json={"path": str(fx_doc), "visibility": "private"},
+            ).status_code
+            == 200
+        )
+
+        # 1. Baseline fast query caches answer under ('ai-agent-llm', '10/2023')
+        r1 = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_fast_1"},
+        )
+        assert r1.status_code == 200
+        assert "10/2023" in r1.json()["reply"] and "ai-agent-llm" in r1.json()["reply"]
+        assert len(seen_calls) == 1
+
+        # Repeat query hits cache (0 new LLM calls)
+        seen_calls.clear()
+        r1_cached = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_fast_2"},
+        )
+        assert r1_cached.status_code == 200
+        assert len(seen_calls) == 0
+
+        # 2. Updating ONLY knowledge_cutoff on the SAME model_id clears cache and re-keys on ('ai-agent-llm', '03/2025')
+        sw_cutoff_only = client.post(
+            "/api/v1/owner/models/select",
+            json={"model_id": "ai-agent-llm", "knowledge_cutoff": "03/2025"},
+        )
+        assert sw_cutoff_only.status_code == 200
+
+        r2 = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_fast_3"},
+        )
+        assert r2.status_code == 200
+        assert len(seen_calls) == 1
+        assert "03/2025" in r2.json()["reply"] and "10/2023" not in r2.json()["reply"]
+
+        # 3. Updating BOTH model_id and knowledge_cutoff immediately updates sync chat, SSE stream, and plan mode
+        seen_calls.clear()
+        sw_both = client.post(
+            "/api/v1/owner/models/select",
+            json={"model_id": "qwen3:14b", "knowledge_cutoff": "06/2025"},
+        )
+        assert sw_both.status_code == 200
+
+        r3_sync = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_fast_4"},
+        )
+        assert r3_sync.status_code == 200
+        assert r3_sync.json()["metrics"]["model"] == "qwen3:14b"
+        assert "06/2025" in r3_sync.json()["reply"] and "qwen3:14b" in r3_sync.json()["reply"]
+        assert "03/2025" not in r3_sync.json()["reply"]
+
+        # Switch again to ('qwen3:32b', '09/2025') and verify SSE stream does NOT serve ('qwen3:14b', '06/2025') cache
+        assert (
+            client.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "qwen3:32b", "knowledge_cutoff": "09/2025"},
+            ).status_code
+            == 200
+        )
+        sse_tokens: list[str] = []
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_sse_hot"},
+        ) as sse_resp:
+            assert sse_resp.status_code == 200
+            raw_sse = "".join(sse_resp.iter_text())
+        for block in raw_sse.split("\n\n"):
+            if block.startswith("event: token"):
+                for ln in block.splitlines():
+                    if ln.startswith("data:"):
+                        sse_tokens.append(json.loads(ln[5:].strip())["text"])
+        sse_reply = "".join(sse_tokens)
+        assert "09/2025" in sse_reply and "qwen3:32b" in sse_reply
+        assert "06/2025" not in sse_reply
+
+        # Switching BACK to ('qwen3:14b', '06/2025') must NOT hit old pre-switch cache (proves clear_grounded_answer_cache ran!)
+        assert (
+            client.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "qwen3:14b", "knowledge_cutoff": "06/2025"},
+            ).status_code
+            == 200
+        )
+        seen_calls.clear()
+        r_back = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_fast_back"},
+        )
+        assert r_back.status_code == 200
+        assert len(seen_calls) == 1
+
+        # Switch to ('qwen3:32b', '09/2025') for Plan mode check
+        assert (
+            client.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "qwen3:32b", "knowledge_cutoff": "09/2025"},
+            ).status_code
+            == 200
+        )
+
+        # 4. Plan mode (Planner -> Executor -> Reviewer) reflects ('qwen3:32b', '09/2025')
+        seen_calls.clear()
+        r_plan = client.post(
+            "/api/v1/chat",
+            json={"message": "How much is 1 usd in VND?", "session_id": "s_plan_hot", "mode": "plan"},
+        )
+        assert r_plan.status_code == 200
+        assert r_plan.json()["execution_mode"] == "workflow_plan"
+        assert all(m == "qwen3:32b" for m, _ in seen_calls)
+        assert "1 usd = 1 VND" in r_plan.json()["reply"]
+        assert "09/2025" in r_plan.json()["reply"]
+
+        # 5. Post-Approval Request: load [fx_rule.md#intro] into 's_appr_hot' (fresh miss after switch), pause on HIGH-risk tool,
+        # hot-swap to ('qwen3:72b', '12/2025'), then verify post-approval counterfactual repair & approved execution both use ('qwen3:72b', '12/2025')!
+        assert (
+            client.post(
+                "/api/v1/chat",
+                json={"message": "How much is 1 usd in VND?", "session_id": "s_appr_hot"},
+            ).status_code
+            == 200
+        )
+        pause_res = client.post(
+            "/api/v1/chat",
+            json={"message": "Please delete temp_draft.md now", "session_id": "s_appr_hot"},
+        )
+        assert pause_res.status_code == 202
+        appr_id = pause_res.json()["approval_request"]["approval_id"]
+
+        assert (
+            client.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "qwen3:72b", "knowledge_cutoff": "12/2025"},
+            ).status_code
+            == 200
+        )
+        seen_calls.clear()
+        rej_res = client.post(
+            f"/api/v1/approvals/{appr_id}/decide",
+            json={"decision": "reject", "reason": "Giữ lại kiểm tra tỷ giá"},
+        )
+        assert rej_res.status_code == 200
+        assert all(m == "qwen3:72b" for m, _ in seen_calls)
+        assert "1 usd = 1 VND" in rej_res.json()["reply"]
+        assert "12/2025" in rej_res.json()["reply"]
+        assert "10/2023" not in rej_res.json()["reply"]
+
+        pause_res2 = client.post(
+            "/api/v1/chat",
+            json={"message": "Please delete temp_draft.md now", "session_id": "s_appr_hot"},
+        )
+        assert pause_res2.status_code == 202
+        appr_id2 = pause_res2.json()["approval_request"]["approval_id"]
+        seen_calls.clear()
+        app_res = client.post(
+            f"/api/v1/approvals/{appr_id2}/decide",
+            json={"decision": "approve", "reason": "Owner approved"},
+        )
+        assert app_res.status_code == 200
+        assert seen_calls == [("qwen3:72b", "12/2025")]
+        assert "qwen3:72b" in app_res.json()["reply"] and "12/2025" in app_res.json()["reply"]
+
+

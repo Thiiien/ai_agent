@@ -22,7 +22,7 @@ from app.core.config import Settings
 from app.core.llm_client import (
     build_local_chat_client,
     close_shared_http_client,
-    get_persisted_chat_model_sync,
+    get_persisted_chat_model_config_sync,
     warmup_ollama_models,
 )
 from app.memory.db import init_db, run_db
@@ -58,9 +58,13 @@ def create_app(
         resolved_settings.ensure_data_dirs()
         db_path = resolved_settings.data_dir / "ai_agent.db"
         await run_db(init_db, db_path)
-        persisted_model = await run_db(get_persisted_chat_model_sync, db_path)
+        persisted_model, persisted_cutoff = await run_db(
+            get_persisted_chat_model_config_sync, db_path
+        )
         if persisted_model:
             resolved_settings.local_llm_model_id = persisted_model
+        if persisted_cutoff:
+            resolved_settings.model_knowledge_cutoff = persisted_cutoff
         app.state.user_store = UserStore(db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
@@ -104,9 +108,11 @@ def create_app(
         lifespan=lifespan,
     )
     db_file = resolved_settings.data_dir / "ai_agent.db"
-    persisted_boot_model = get_persisted_chat_model_sync(db_file)
+    persisted_boot_model, persisted_boot_cutoff = get_persisted_chat_model_config_sync(db_file)
     if persisted_boot_model:
         resolved_settings.local_llm_model_id = persisted_boot_model
+    if persisted_boot_cutoff:
+        resolved_settings.model_knowledge_cutoff = persisted_boot_cutoff
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
     application.state.user_store = UserStore(db_file)

@@ -184,7 +184,8 @@ async def chat_sync(
             web_policy = await get_runtime_web_policy(retriever.db_path, settings)
             cache_key = build_grounded_answer_cache_key(
                 db_path=retriever.db_path,
-                chat_client=chat_client,
+                model_id=settings.local_llm_model_id,
+                knowledge_cutoff=settings.model_knowledge_cutoff,
                 user_id=user.user_id,
                 kb_fingerprint=kb_fp,
                 enable_web_search=web_policy.enable_web_search,
@@ -386,7 +387,8 @@ async def chat_stream(
                 web_policy = await get_runtime_web_policy(retriever.db_path, settings)
                 cache_key = build_grounded_answer_cache_key(
                     db_path=retriever.db_path,
-                    chat_client=chat_client,
+                    model_id=settings.local_llm_model_id,
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
                     user_id=user.user_id,
                     kb_fingerprint=kb_fp,
                     enable_web_search=web_policy.enable_web_search,

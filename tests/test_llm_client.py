@@ -244,4 +244,125 @@ async def test_dual_port_ollama_inspect_runtime_and_warmup() -> None:
     ]
 
 
+def test_owner_select_model_persists_knowledge_cutoff_signs_receipt_and_restores_legacy_rows(
+    tmp_path,
+) -> None:
+    """Ticket 02 Slice 1: Unified model + knowledge_cutoff selection, validation, Receipt signing, startup restore, and legacy DB compatibility."""
+    from pathlib import Path
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+    from app.memory.db import connect_db, init_db
+
+    # .env.example must no longer duplicate MODEL_KNOWLEDGE_CUTOFF
+    env_example = (Path(__file__).resolve().parent.parent / ".env.example").read_text(
+        encoding="utf-8"
+    )
+    assert "MODEL_KNOWLEDGE_CUTOFF" not in env_example
+
+    data_dir = tmp_path / "data"
+    s1 = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    with TestClient(create_app(settings=s1)) as c1:
+        # Safe initial defaults on fresh database
+        m0 = c1.get("/api/v1/owner/models").json()
+        assert m0["active_chat_model"] == "ai-agent-llm"
+        assert m0["model_knowledge_cutoff"] == "10/2023"
+
+        # Validation rejects blank, 1-char, >32-char, or control-char knowledge_cutoff
+        for bad_cutoff in ("", "   ", "x", "a" * 33, "06/2025\ninjected"):
+            bad_res = c1.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "qwen3:14b", "knowledge_cutoff": bad_cutoff},
+            )
+            assert bad_res.status_code in (400, 422), bad_cutoff
+
+        # Unified model + knowledge_cutoff selection in a single call
+        sel = c1.post(
+            "/api/v1/owner/models/select",
+            json={"model_id": "qwen3:14b", "knowledge_cutoff": "06/2025"},
+        )
+        assert sel.status_code == 200
+        sel_body = sel.json()
+        assert sel_body["active_chat_model"] == "qwen3:14b"
+        assert sel_body["model_knowledge_cutoff"] == "06/2025"
+
+        # Runtime overview & models endpoints immediately reflect both values and rendered SOUL.md
+        ov1 = c1.get("/api/v1/owner/overview").json()
+        assert ov1["active_chat_model"] == "qwen3:14b"
+        assert ov1["model_knowledge_cutoff"] == "06/2025"
+        assert "06/2025" in ov1["soul_prompt"] and "10/2023" not in ov1["soul_prompt"]
+
+        # Signed Receipt records both model and knowledge_cutoff and verifies cleanly
+        from app.security.receipts import sha256_canonical
+
+        audit = c1.get("/api/v1/audit/verify").json()
+        assert audit["valid"] is True
+        assert audit["verified_receipts"] >= 1
+        receipts = c1.get("/api/v1/owner/receipts").json()["receipts"]
+        sw_rec = next(r for r in receipts if r["tool_name"] == "switch_chat_model")
+        assert sw_rec["args_hash"] == sha256_canonical(
+            {
+                "previous_model": "ai-agent-llm",
+                "new_model": "qwen3:14b",
+                "previous_knowledge_cutoff": "10/2023",
+                "knowledge_cutoff": "06/2025",
+            }
+        )
+        assert sw_rec["result_hash"] == sha256_canonical(
+            {
+                "active_chat_model": "qwen3:14b",
+                "model_knowledge_cutoff": "06/2025",
+            }
+        )
+
+        # Omitting knowledge_cutoff preserves the currently active cutoff ("06/2025")
+        sel2 = c1.post(
+            "/api/v1/owner/models/select",
+            json={"model_id": "qwen3:32b"},
+        )
+        assert sel2.status_code == 200
+        assert sel2.json()["active_chat_model"] == "qwen3:32b"
+        assert sel2.json()["model_knowledge_cutoff"] == "06/2025"
+
+    # Restarting a fresh app instance on the same database restores both model and knowledge_cutoff
+    s2 = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    with TestClient(create_app(settings=s2)) as c2:
+        ov2 = c2.get("/api/v1/owner/overview").json()
+        assert ov2["active_chat_model"] == "qwen3:32b"
+        assert ov2["model_knowledge_cutoff"] == "06/2025"
+
+    # Legacy system_settings row containing only {"model_id": "..."} restores model and keeps "10/2023" cutoff
+    legacy_dir = tmp_path / "legacy_data"
+    legacy_dir.mkdir(parents=True)
+    legacy_db = legacy_dir / "ai_agent.db"
+    init_db(legacy_db)
+    with connect_db(legacy_db) as conn:
+        conn.execute(
+            "INSERT INTO system_settings (key, value_json, updated_at) VALUES (?, ?, ?)",
+            ("active_chat_model", json.dumps({"model_id": "legacy-qwen:7b"}), "2026-01-01T00:00:00Z"),
+        )
+    s_legacy = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=legacy_dir,
+        sandbox_dir=legacy_dir / "workspace_sandbox",
+    )
+    with TestClient(create_app(settings=s_legacy)) as c_leg:
+        ov_leg = c_leg.get("/api/v1/owner/overview").json()
+        assert ov_leg["active_chat_model"] == "legacy-qwen:7b"
+        assert ov_leg["model_knowledge_cutoff"] == "10/2023"
+
+
+
 

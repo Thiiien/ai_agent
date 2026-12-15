@@ -175,7 +175,7 @@ def create_fast_synthesis_assistant(
     instructions = f"{base}\n\n{instructions_extra.strip()}" if instructions_extra.strip() else base
     mw_list = list(middleware or [])
     if not any(isinstance(m, GroundedKnowledgeMiddleware) for m in mw_list):
-        mw_list.append(GroundedKnowledgeMiddleware(chat_client))
+        mw_list.append(GroundedKnowledgeMiddleware(chat_client, knowledge_cutoff=knowledge_cutoff))
     return chat_client.as_agent(
         name="FastSynthesisAssistant",
         instructions=instructions,
@@ -196,7 +196,7 @@ def create_personal_assistant(
     instructions = f"{soul}\n\n{instructions_extra.strip()}" if instructions_extra.strip() else soul
     mw_list = list(middleware or [])
     if not any(isinstance(m, GroundedKnowledgeMiddleware) for m in mw_list):
-        mw_list.append(GroundedKnowledgeMiddleware(chat_client))
+        mw_list.append(GroundedKnowledgeMiddleware(chat_client, knowledge_cutoff=knowledge_cutoff))
     return chat_client.as_agent(
         name="PersonalAssistant",
         instructions=instructions,

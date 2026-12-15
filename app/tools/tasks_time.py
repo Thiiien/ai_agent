@@ -7,7 +7,7 @@ from typing import Annotated, Any, Literal
 from agent_framework import tool
 from pydantic import Field
 
-from app.memory.db import connect_db, run_db
+from app.memory.db import connect_db, init_db, run_db
 from app.security.access_policy import Principal
 from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
 
@@ -24,6 +24,105 @@ _VI_WEEKDAYS = (
 
 def _utc_now_iso() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+async def list_tasks_for_user(db_path: Path, user_id: str) -> list[dict[str, Any]]:
+    def _query() -> list[dict[str, Any]]:
+        init_db(db_path)
+        with connect_db(db_path) as conn:
+            rows = conn.execute(
+                "SELECT id, title, status, due_date, created_at, updated_at FROM tasks "
+                "WHERE user_id = ? "
+                "ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, "
+                "CASE WHEN due_date = '' THEN '9999-99-99' ELSE due_date END ASC, id DESC",
+                (user_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    return await run_db(_query)
+
+
+async def create_task_for_user(
+    db_path: Path,
+    user_id: str,
+    *,
+    title: str,
+    due_date: str = "",
+) -> dict[str, Any]:
+    clean_title = title.strip()
+    if not clean_title:
+        raise ValueError("Tham số 'title' không được để trống khi thêm Task mới.")
+    clean_due = due_date.strip()
+    now = _utc_now_iso()
+
+    def _insert() -> dict[str, Any]:
+        init_db(db_path)
+        with connect_db(db_path) as conn:
+            cur = conn.execute(
+                "INSERT INTO tasks (user_id, title, status, due_date, created_at, updated_at) "
+                "VALUES (?, ?, 'pending', ?, ?, ?)",
+                (user_id, clean_title, clean_due, now, now),
+            )
+            conn.commit()
+            new_id = int(cur.lastrowid or 0)
+        return {
+            "id": new_id,
+            "title": clean_title,
+            "status": "pending",
+            "due_date": clean_due,
+            "created_at": now,
+            "updated_at": now,
+        }
+
+    return await run_db(_insert)
+
+
+async def update_task_status_for_user(
+    db_path: Path,
+    user_id: str,
+    *,
+    task_id: int,
+    task_status: Literal["pending", "done"],
+) -> dict[str, Any] | None:
+    now = _utc_now_iso()
+
+    def _update() -> dict[str, Any] | None:
+        init_db(db_path)
+        with connect_db(db_path) as conn:
+            cur = conn.execute(
+                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                (task_status, now, task_id, user_id),
+            )
+            conn.commit()
+            if cur.rowcount == 0:
+                return None
+            row = conn.execute(
+                "SELECT id, title, status, due_date, created_at, updated_at FROM tasks "
+                "WHERE id = ? AND user_id = ?",
+                (task_id, user_id),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    return await run_db(_update)
+
+
+async def delete_task_for_user(
+    db_path: Path,
+    user_id: str,
+    *,
+    task_id: int,
+) -> bool:
+    def _delete() -> bool:
+        init_db(db_path)
+        with connect_db(db_path) as conn:
+            cur = conn.execute(
+                "DELETE FROM tasks WHERE id = ? AND user_id = ?",
+                (task_id, user_id),
+            )
+            conn.commit()
+            return cur.rowcount > 0
+
+    return await run_db(_delete)
 
 
 def build_tasks_time_tools(
@@ -65,39 +164,17 @@ def build_tasks_time_tools(
         ] = "",
     ) -> str:
         if action == "add":
-            clean_title = title.strip()
-            if not clean_title:
-                raise ValueError("Tham số 'title' không được để trống khi thêm Task mới.")
-            clean_due = due_date.strip()
-            now = _utc_now_iso()
-
-            def _insert() -> int:
-                with connect_db(db_path) as conn:
-                    cur = conn.execute(
-                        "INSERT INTO tasks (user_id, title, status, due_date, created_at, updated_at) "
-                        "VALUES (?, ?, 'pending', ?, ?, ?)",
-                        (bound_uid, clean_title, clean_due, now, now),
-                    )
-                    conn.commit()
-                    return int(cur.lastrowid or 0)
-
-            new_id = await run_db(_insert)
-            due_note = f" (hạn: {clean_due})" if clean_due else ""
-            return f"Đã tạo Task #{new_id}: '{clean_title}'{due_note}."
+            created = await create_task_for_user(
+                db_path,
+                bound_uid,
+                title=title,
+                due_date=due_date,
+            )
+            due_note = f" (hạn: {created['due_date']})" if created["due_date"] else ""
+            return f"Đã tạo Task #{created['id']}: '{created['title']}'{due_note}."
 
         if action == "list":
-            def _list() -> list[dict[str, Any]]:
-                with connect_db(db_path) as conn:
-                    rows = conn.execute(
-                        "SELECT id, title, status, due_date FROM tasks "
-                        "WHERE user_id = ? "
-                        "ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, "
-                        "CASE WHEN due_date = '' THEN '9999-99-99' ELSE due_date END ASC, id DESC",
-                        (bound_uid,),
-                    ).fetchall()
-                    return [dict(r) for r in rows]
-
-            items = await run_db(_list)
+            items = await list_tasks_for_user(db_path, bound_uid)
             if not items:
                 return "Hiện chưa có Task nào."
             lines = [
@@ -111,32 +188,17 @@ def build_tasks_time_tools(
             raise ValueError("Tham số 'task_id' phải là số nguyên dương.")
 
         if action == "complete":
-            now = _utc_now_iso()
-
-            def _complete() -> bool:
-                with connect_db(db_path) as conn:
-                    cur = conn.execute(
-                        "UPDATE tasks SET status = 'done', updated_at = ? "
-                        "WHERE id = ? AND user_id = ?",
-                        (now, task_id, bound_uid),
-                    )
-                    conn.commit()
-                    return cur.rowcount > 0
-
-            if not await run_db(_complete):
+            updated = await update_task_status_for_user(
+                db_path,
+                bound_uid,
+                task_id=task_id,
+                task_status="done",
+            )
+            if updated is None:
                 return f"Không tìm thấy Task #{task_id}."
             return f"Đã đánh dấu hoàn thành Task #{task_id}."
 
-        def _delete() -> bool:
-            with connect_db(db_path) as conn:
-                cur = conn.execute(
-                    "DELETE FROM tasks WHERE id = ? AND user_id = ?",
-                    (task_id, bound_uid),
-                )
-                conn.commit()
-                return cur.rowcount > 0
-
-        if not await run_db(_delete):
+        if not await delete_task_for_user(db_path, bound_uid, task_id=task_id):
             return f"Không tìm thấy Task #{task_id}."
         return f"Đã xóa Task #{task_id}."
 

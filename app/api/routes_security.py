@@ -1,14 +1,15 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, status
 
 from app.agents.assistant import assistant_session_tools, create_personal_assistant
 from app.api.deps import (
     get_approval_store,
     get_chat_client,
     get_companion_hub,
+    get_companion_store,
     get_current_user,
     get_knowledge_retriever,
     get_memory_store,
@@ -16,6 +17,7 @@ from app.api.deps import (
     get_session_store,
     get_settings,
     require_owner,
+    resolve_verified_companion_device_id,
 )
 from app.api.schemas import (
     ApprovalDecisionRequest,
@@ -26,6 +28,7 @@ from app.api.schemas import (
 from app.core.config import Settings
 from app.core.reasoning import sanitize_reply_text
 from app.devices.hub import CompanionRealtimeHub
+from app.devices.store import CompanionDeviceStore
 from app.devices.tools import COMPANION_DEVICE_TOOL_NAMES
 from app.memory.db import run_db
 from app.memory.memory_store import MemoryStore
@@ -57,6 +60,9 @@ async def list_pending_approvals(
 async def decide_approval(
     approval_id: str,
     req: ApprovalDecisionRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     approval_store: ApprovalStore = Depends(get_approval_store),
@@ -64,6 +70,7 @@ async def decide_approval(
     session_store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
     companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     chat_client: Any = Depends(get_chat_client),
 ) -> ApprovalDecisionResponse:
@@ -78,6 +85,7 @@ async def decide_approval(
     target_uid = str(item["user_id"])
     tool_name = str(item["tool_name"])
     companion_did = str(item.get("companion_device_id") or "").strip() or None
+    raw_caller_did = (x_companion_device_id or "").strip() or None
     is_companion_bound = bool(companion_did or tool_name in COMPANION_DEVICE_TOOL_NAMES)
 
     if (
@@ -105,12 +113,25 @@ async def decide_approval(
             args_obj={"approval_id": approval_id, "decision": req.decision},
             result_obj=denial_reason,
             impersonated_by=user.impersonated_by,
-            device_id=companion_did,
+            device_id=companion_did or raw_caller_did,
         )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=denial_reason,
         )
+
+    caller_comp_did = await resolve_verified_companion_device_id(
+        raw_caller_did,
+        user=user,
+        session_id=str(item["session_id"]),
+        tool_name=tool_name,
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="human.approval.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj={"approval_id": approval_id, "decision": req.decision},
+    )
+    effective_device_id = companion_did or caller_comp_did
 
     if item["status"] != "pending":
         raise HTTPException(
@@ -129,7 +150,7 @@ async def decide_approval(
         args_obj={"approval_id": approval_id, "arguments": item["arguments"]},
         result_obj={"decision": req.decision, "reason": req.reason},
         impersonated_by=user.impersonated_by,
-        device_id=companion_did,
+        device_id=effective_device_id,
     )
     parent_ref = receipt_hash(human_rec)
 
@@ -185,7 +206,7 @@ async def decide_approval(
                     result_obj=str(exc),
                     parent_approval_ref=parent_ref,
                     impersonated_by=user.impersonated_by,
-                    device_id=companion_did,
+                    device_id=effective_device_id,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
@@ -203,7 +224,7 @@ async def decide_approval(
                     result_obj=str(exc),
                     parent_approval_ref=parent_ref,
                     impersonated_by=user.impersonated_by,
-                    device_id=companion_did,
+                    device_id=effective_device_id,
                 )
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -222,7 +243,7 @@ async def decide_approval(
             result_obj=tool_output,
             parent_approval_ref=parent_ref,
             impersonated_by=user.impersonated_by,
-            device_id=companion_did,
+            device_id=effective_device_id,
         )
         exec_seq = int(exec_rec["sequence"])
         followup_prompt = (

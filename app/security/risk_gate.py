@@ -388,8 +388,12 @@ class ApprovalStore:
                     item["taint_source"] = str(item.get("taint_source") or "") or None
                     comp_did = str(item.get("companion_device_id") or "") or None
                     item["companion_device_id"] = comp_did
-                    if user.impersonated_by is not None and (
+                    is_comp_bound = bool(
                         comp_did or str(item["tool_name"]) in _COMPANION_DEVICE_TOOLS
+                    )
+                    if is_comp_bound and (
+                        user.impersonated_by is not None
+                        or str(item["user_id"]) != user.user_id
                     ):
                         continue
                     results.append(item)
@@ -494,6 +498,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.companion_private_tainted = False
         self.untrusted_web_tainted = False
         self.untrusted_external_tainted = False
+        self._tool_companion_device_id: str | None = None
 
     def can_auto_fallback_web(self) -> bool:
         # Per-turn Taint Lock (GLOSSARY.md): Python direct fallback sends ONLY the raw user_message
@@ -548,6 +553,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 args_dict=args_dict,
                 result_obj=res_str,
                 record=record,
+                tool_obj=tool_obj,
             )
             self.sse_events.append(
                 (
@@ -610,14 +616,16 @@ class RiskGateMiddleware(FunctionMiddleware):
         if isinstance(extra, dict):
             bound = str(extra.get("companion_device_id") or "").strip()
             if bound:
+                self._tool_companion_device_id = bound
                 return bound
-        if self.companion_device_id and (
+        if self.companion_device_id:
+            return self.companion_device_id
+        if self._tool_companion_device_id and (
             fn_name in _COMPANION_DEVICE_TOOLS
             or self.companion_private_tainted
             or self.untrusted_external_tainted
-            or self.session_has_companion_private_data
         ):
-            return self.companion_device_id
+            return self._tool_companion_device_id
         return None
 
     async def _record_receipt(

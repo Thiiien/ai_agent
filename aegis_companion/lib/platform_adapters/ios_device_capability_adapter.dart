@@ -97,26 +97,6 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
 
   final MethodChannel _channel;
 
-  static Map<String, Object?> _normalizeMap(Map<Object?, Object?> raw) {
-    final Map<String, Object?> out = <String, Object?>{};
-    for (final MapEntry<Object?, Object?> e in raw.entries) {
-      if (e.key is String) {
-        out[e.key as String] = _normalizeVal(e.value);
-      }
-    }
-    return out;
-  }
-
-  static Object? _normalizeVal(Object? val) {
-    if (val is Map<Object?, Object?>) {
-      return _normalizeMap(val);
-    }
-    if (val is List<Object?>) {
-      return val.map(_normalizeVal).toList();
-    }
-    return val;
-  }
-
   static DeviceCapabilityDescriptor _enforceIosCapabilityInvariants(
     DeviceCapabilityDescriptor item,
   ) {
@@ -179,7 +159,7 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
           .invokeMethod<Map<Object?, Object?>>('getDeviceProfile');
       if (raw != null) {
         final Map<String, dynamic> map = Map<String, dynamic>.from(
-          _normalizeMap(raw),
+          normalizePlatformMap(raw),
         );
         return CompanionDeviceProfile(
           deviceId: ((map['deviceId'] as String?) ?? 'ios-companion-default')
@@ -219,7 +199,7 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
             final DeviceCapabilityDescriptor parsed =
                 _enforceIosCapabilityInvariants(
                   DeviceCapabilityDescriptor.fromJson(
-                    Map<String, dynamic>.from(_normalizeMap(item)),
+                    Map<String, dynamic>.from(normalizePlatformMap(item)),
                   ),
                 );
             if (byId.containsKey(parsed.id)) {
@@ -253,7 +233,7 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
     }
     return _enforceIosCapabilityInvariants(
       DeviceCapabilityDescriptor.fromJson(
-        Map<String, dynamic>.from(_normalizeMap(raw)),
+        Map<String, dynamic>.from(normalizePlatformMap(raw)),
       ),
     );
   }
@@ -275,7 +255,7 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
     }
     return _enforceIosCapabilityInvariants(
       DeviceCapabilityDescriptor.fromJson(
-        Map<String, dynamic>.from(_normalizeMap(raw)),
+        Map<String, dynamic>.from(normalizePlatformMap(raw)),
       ),
     );
   }
@@ -325,6 +305,6 @@ class IosDeviceCapabilityAdapter implements DeviceCapabilityPort {
     if (raw == null) {
       return const <String, Object?>{};
     }
-    return _normalizeMap(raw);
+    return normalizePlatformMap(raw);
   }
 }

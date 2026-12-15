@@ -30,6 +30,8 @@ COMPANION_PRIVATE_READ_TOOLS: frozenset[str] = frozenset(
     }
 )
 
+REDACTED_OTP_TOKEN = "[REDACTED-OTP]"
+
 _OTP_NEAR_KEYWORD_RE = re.compile(
     r"(?i)(\b(?:otp|verification\s*code|security\s*code|passcode|pin|mã\s*(?:xác\s*(?:thực|nhận|minh)|otp|bảo\s*mật))[^\d\n]{0,24})\b\d{4,8}\b"
 )
@@ -39,8 +41,8 @@ _OTP_BEFORE_KEYWORD_RE = re.compile(
 
 
 def redact_notification_otp(text: str) -> str:
-    masked = _OTP_NEAR_KEYWORD_RE.sub(r"\1[OTP_REDACTED]", text or "")
-    return _OTP_BEFORE_KEYWORD_RE.sub(r"[OTP_REDACTED]\1", masked)
+    masked = _OTP_NEAR_KEYWORD_RE.sub(rf"\1{REDACTED_OTP_TOKEN}", text or "")
+    return _OTP_BEFORE_KEYWORD_RE.sub(rf"{REDACTED_OTP_TOKEN}\1", masked)
 
 
 def _format_json_payload(payload: Any, *, max_chars: int) -> str:

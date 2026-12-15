@@ -1115,7 +1115,7 @@ def test_companion_two_way_taint_lock_otp_redaction_and_approval_impersonation_l
             assert inj_body["approval_request"]["taint_source"] == "untrusted_external_content"
             assert bridge_executions == []
             assert all("482910" not in prompt for prompt in llm_seen_messages)
-            assert any("[OTP_REDACTED]" in prompt for prompt in llm_seen_messages)
+            assert any("[REDACTED-OTP]" in prompt for prompt in llm_seen_messages)
 
             # Direct REST Connected Device action in the SAME tainted session is ALSO escalated to 202!
             r_rest_taint = client.post(
@@ -1237,6 +1237,300 @@ def test_owner_console_serves_companion_devices_panel_and_db_inspector_table(
         assert len(rows) == 1
         assert rows[0]["device_id"] == "pixel8_ui_test"
         assert rows[0]["user_id"] == "alice"
+
+
+def test_companion_device_id_propagates_to_connected_device_rest_and_untainted_chat_approvals(
+    tmp_path: Path,
+) -> None:
+    bridge_executions: list[dict[str, Any]] = []
+
+    def _mock_bridge(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/devices":
+            return httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {
+                            "external_id": "desk_lamp",
+                            "name": "Đèn bàn",
+                            "area": "Phòng Alice",
+                            "control_type": "toggle",
+                            "state": "off",
+                            "risk_tier": "low",
+                        },
+                        {
+                            "external_id": "front_lock",
+                            "name": "Khóa cửa chính",
+                            "area": "Phòng Alice",
+                            "control_type": "toggle",
+                            "state": "locked",
+                            "risk_tier": "high",
+                        },
+                    ]
+                },
+            )
+        if request.method == "POST" and request.url.path == "/execute":
+            body = json.loads(request.content.decode("utf-8"))
+            bridge_executions.append(body)
+            return httpx.Response(
+                200,
+                json={"status": "ok", "state": "on", "attributes": {"value": True}},
+            )
+        return httpx.Response(404)
+
+    def _mock_ollama(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        messages = payload.get("messages") or []
+        last = messages[-1] if messages else {}
+        last_text = str(last.get("content") or "")
+        if "CHẤP THUẬN" in last_text or "TỪ CHỐI" in last_text:
+            return _openai_chat_or_stream_response(payload, content="Đã xử lý phê duyệt.")
+        if "UNLOCK_FROM_PHONE_CHAT" in last_text:
+            return _openai_chat_or_stream_response(
+                payload,
+                tool_calls=[
+                    {
+                        "id": "tc_phone_lock",
+                        "type": "function",
+                        "function": {
+                            "name": "control_connected_device",
+                            "arguments": json.dumps(
+                                {"device_id": "office_bridge:front_lock", "action": "turn_on"}
+                            ),
+                        },
+                    }
+                ],
+            )
+        return _openai_chat_or_stream_response(payload, content="OK")
+
+    maf_client = OpenAIChatCompletionClient(
+        model="ai-agent-llm",
+        async_client=AsyncOpenAI(
+            api_key="local",
+            base_url="http://ollama.local/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_ollama)),
+            max_retries=0,
+        ),
+    )
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice,tok_bob:bob",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=maf_client,
+        embed_fn=_const_embed,
+        bridge_transport=httpx.MockTransport(_mock_bridge),
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+    bob_hdr = {"Authorization": "Bearer tok_bob"}
+    alice_phone_hdr = {**alice_hdr, "X-Companion-Device-Id": "phone_alice"}
+
+    with TestClient(app) as client:
+        client.post(
+            "/api/v1/companion/devices/register",
+            headers=alice_hdr,
+            json={
+                "device_id": "phone_alice",
+                "device_name": "Alice Phone",
+                "platform": "android",
+                "capabilities": ["alarms.set"],
+            },
+        )
+        client.post(
+            "/api/v1/companion/devices/register",
+            headers=bob_hdr,
+            json={
+                "device_id": "phone_bob",
+                "device_name": "Bob Phone",
+                "platform": "ios",
+                "capabilities": ["calendar.read"],
+            },
+        )
+        client.post(
+            "/api/v1/owner/bridges",
+            headers=owner_hdr,
+            json={
+                "bridge_id": "office_bridge",
+                "display_name": "Office Bridge",
+                "base_url": "http://office-bridge.local",
+                "bridge_token": "tok_br",
+                "webhook_secret": "wh_br",
+            },
+        )
+        client.post("/api/v1/owner/bridges/office_bridge/sync", headers=owner_hdr)
+        client.put(
+            "/api/v1/owner/bridges/access-policy/alice",
+            headers=owner_hdr,
+            json={"bridge_ids": ["office_bridge"]},
+        )
+
+        # 1. X-Act-As-User impersonation + X-Companion-Device-Id on Connected Device REST action -> 403 + denied Receipt
+        imp_act = client.post(
+            "/api/v1/devices/connected/office_bridge:desk_lamp/action",
+            headers={
+                **owner_hdr,
+                "X-Act-As-User": "alice",
+                "X-Companion-Device-Id": "phone_alice",
+            },
+            json={"action": "turn_on", "session_id": "s_imp_rest"},
+        )
+        assert imp_act.status_code == 403
+        assert bridge_executions == []
+
+        # Cross-user X-Companion-Device-Id on Connected Device REST action -> 403 + denied Receipt
+        cross_act = client.post(
+            "/api/v1/devices/connected/office_bridge:desk_lamp/action",
+            headers={**alice_hdr, "X-Companion-Device-Id": "phone_bob"},
+            json={"action": "turn_on", "session_id": "s_cross_rest"},
+        )
+        assert cross_act.status_code == 403
+        assert bridge_executions == []
+
+        # 2. LOW-risk REST action from Alice's phone records device_id="phone_alice" on Receipt
+        low_act = client.post(
+            "/api/v1/devices/connected/office_bridge:desk_lamp/action",
+            headers=alice_phone_hdr,
+            json={"action": "turn_on", "session_id": "s_low_phone_rest"},
+        )
+        assert low_act.status_code == 200
+        assert len(bridge_executions) == 1
+
+        # 3. HIGH-risk REST action from Alice's phone stores companion_device_id and blocks Owner remote approval
+        high_act = client.post(
+            "/api/v1/devices/connected/office_bridge:front_lock/action",
+            headers=alice_phone_hdr,
+            json={"action": "turn_on", "session_id": "s_high_phone_rest"},
+        )
+        assert high_act.status_code == 202
+        rest_appr_id = high_act.json()["approval_request"]["approval_id"]
+        assert len(bridge_executions) == 1
+
+        # Neither Owner X-Act-As-User nor Owner's own Console token may approve Alice's phone-bound request!
+        assert (
+            client.post(
+                f"/api/v1/approvals/{rest_appr_id}/decide",
+                headers={**owner_hdr, "X-Act-As-User": "alice"},
+                json={"decision": "approve"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                f"/api/v1/approvals/{rest_appr_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "approve"},
+            ).status_code
+            == 403
+        )
+        assert len(bridge_executions) == 1
+
+        # Alice approves from her phone -> 200 OK & executes
+        alice_ok = client.post(
+            f"/api/v1/approvals/{rest_appr_id}/decide",
+            headers=alice_phone_hdr,
+            json={"decision": "approve", "reason": "Biometric verified on phone"},
+        )
+        assert alice_ok.status_code == 200
+        assert len(bridge_executions) == 2
+
+        # 4. Untainted phone-initiated chat turn (X-Companion-Device-Id) creating HIGH approval ALSO locks out Owner
+        chat_high = client.post(
+            "/api/v1/chat",
+            headers=alice_phone_hdr,
+            json={"message": "UNLOCK_FROM_PHONE_CHAT", "session_id": "s_chat_phone_high"},
+        )
+        assert chat_high.status_code == 202
+        chat_appr_id = chat_high.json()["approval_request"]["approval_id"]
+        assert (
+            client.post(
+                f"/api/v1/approvals/{chat_appr_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "approve"},
+            ).status_code
+            == 403
+        )
+        assert len(bridge_executions) == 2
+
+        # 5. Verify Receipt chain & device_id propagation across REST + Chat + Approval receipts
+        rec_data = client.get("/api/v1/owner/receipts?limit=100", headers=owner_hdr).json()
+        assert rec_data["verification"]["valid"] is True
+        receipts = rec_data["receipts"]
+        assert any(
+            r.get("session_id") == "s_imp_rest"
+            and r.get("outcome") == "denied"
+            and r.get("impersonated_by") == "owner"
+            and r.get("device_id") == "phone_alice"
+            for r in receipts
+        )
+        assert any(
+            r.get("session_id") == "s_low_phone_rest"
+            and r.get("tool_name") == "control_connected_device"
+            and r.get("outcome") == "executed"
+            and r.get("device_id") == "phone_alice"
+            for r in receipts
+        )
+        assert any(
+            r.get("session_id") == "s_high_phone_rest"
+            and r.get("tool_name") == "control_connected_device"
+            and r.get("outcome") == "pending_approval"
+            and r.get("device_id") == "phone_alice"
+            for r in receipts
+        )
+        assert any(
+            r.get("session_id") == "s_chat_phone_high"
+            and r.get("tool_name") == "control_connected_device"
+            and r.get("outcome") == "pending_approval"
+            and r.get("device_id") == "phone_alice"
+            for r in receipts
+        )
+
+
+def test_companion_websocket_fails_closed_on_non_loopback_when_no_owner_credential_exists(
+    tmp_path: Path,
+) -> None:
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_alice:alice",
+    )
+    app = create_app(settings=settings, embed_fn=_const_embed)
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(app) as client:
+        # Loopback registration works while bound to 127.0.0.1
+        reg = client.post(
+            "/api/v1/companion/devices/register",
+            headers=alice_hdr,
+            json={
+                "device_id": "phone_alice_lan",
+                "device_name": "Alice LAN Phone",
+                "platform": "android",
+                "capabilities": ["alarms.set"],
+            },
+        )
+        assert reg.status_code == 200
+
+        # Non-loopback WebSocket connection MUST fail closed (403) when no Owner credential exists!
+        with pytest.raises(WebSocketDisconnect) as exc_lan_tok:
+            with client.websocket_connect(
+                "/api/v1/companion/ws?device_id=phone_alice_lan&token=tok_alice",
+                headers={"X-Forwarded-For": "192.168.1.50"},
+            ):
+                pass
+        assert getattr(exc_lan_tok.value, "status_code", None) == 403
+
+        with pytest.raises(WebSocketDisconnect) as exc_lan_anon:
+            with client.websocket_connect(
+                "/api/v1/companion/ws?device_id=phone_alice_lan",
+                headers={"X-Forwarded-For": "192.168.1.50"},
+            ):
+                pass
+        assert getattr(exc_lan_anon.value, "status_code", None) == 401
 
 
 

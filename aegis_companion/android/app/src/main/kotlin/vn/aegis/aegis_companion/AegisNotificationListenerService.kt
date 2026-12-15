@@ -136,6 +136,11 @@ class AegisNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
+        if (!MainActivity.isForegroundActive &&
+            !AegisNotificationCollectorService.isCollectorEnabled(this)
+        ) {
+            return
+        }
         val entry = extractRedactedEntry(applicationContext, sbn)
         if (entry != null) {
             pushEntry(entry)

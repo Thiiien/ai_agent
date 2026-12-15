@@ -4,7 +4,7 @@ import hashlib
 import hmac
 import json
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -155,14 +155,9 @@ class BridgeStore:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.alert_listeners: list[Callable[..., Any]] = []
 
     def _ensure_schema(self) -> None:
         init_db(self.db_path)
-
-    def add_alert_listener(self, listener: Callable[..., Any]) -> None:
-        if listener not in self.alert_listeners:
-            self.alert_listeners.append(listener)
 
     async def upsert_bridge(
         self,

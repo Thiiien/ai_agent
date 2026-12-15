@@ -47,6 +47,10 @@ class MainActivity : FlutterActivity() {
         private const val PREF_IV = "creds_iv"
         private const val REQ_RECORD_AUDIO = 4101
         private const val REQ_CONFIRM_CREDENTIAL = 4102
+        private const val REQ_SCAN_QR = 4103
+
+        @Volatile
+        var isForegroundActive: Boolean = false
     }
 
     private var initialDeepLink: String? = null
@@ -54,6 +58,7 @@ class MainActivity : FlutterActivity() {
     private var voiceChannel: MethodChannel? = null
     private var pendingMicPermissionResult: MethodChannel.Result? = null
     private var pendingBiometricResult: MethodChannel.Result? = null
+    private var pendingQrScanResult: MethodChannel.Result? = null
     private var biometricCancelSignal: CancellationSignal? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
@@ -63,6 +68,16 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         initialDeepLink = extractAegisLink(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        isForegroundActive = true
+    }
+
+    override fun onPause() {
+        isForegroundActive = false
+        super.onPause()
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -195,14 +210,9 @@ class MainActivity : FlutterActivity() {
         }
 
         // 4. Camera QR Scanner Channel (vn.aegis.companion/qr)
-        // shortcut: returns CAMERA_UNAVAILABLE until native barcode intent/analyzer is attached, manual paste/fields fallback works offline
         MethodChannel(messenger, QR_CHANNEL).setMethodCallHandler { call, result ->
             if (call.method == "scanQrCode") {
-                result.error(
-                    "CAMERA_SCANNER_UNAVAILABLE",
-                    "Vui lòng dán gói Mã QR hoặc nhập thông tin ghép nối dự phòng.",
-                    null
-                )
+                launchQrCodeScanner(result)
             } else {
                 result.notImplemented()
             }
@@ -328,9 +338,38 @@ class MainActivity : FlutterActivity() {
         startActivityForResult(confirmIntent, REQ_CONFIRM_CREDENTIAL)
     }
 
+    private fun launchQrCodeScanner(result: MethodChannel.Result) {
+        val scanIntent = Intent("com.google.zxing.client.android.SCAN").apply {
+            putExtra("SCAN_MODE", "QR_CODE_MODE")
+        }
+        if (scanIntent.resolveActivity(packageManager) != null) {
+            pendingQrScanResult?.success(null)
+            pendingQrScanResult = result
+            @Suppress("DEPRECATION")
+            startActivityForResult(scanIntent, REQ_SCAN_QR)
+            return
+        }
+        // shortcut: delegates QR camera capture to an installed ZXing-compatible scanner Intent without external SDKs, upgrade to bundled CameraX/MLKit analyzer when offline Maven cache is provisioned
+        result.error(
+            "CAMERA_SCANNER_UNAVAILABLE",
+            "Vui lòng dán gói Mã QR hoặc nhập thông tin ghép nối dự phòng.",
+            null
+        )
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_SCAN_QR) {
+            val pending = pendingQrScanResult
+            pendingQrScanResult = null
+            if (resultCode == Activity.RESULT_OK) {
+                pending?.success(data?.getStringExtra("SCAN_RESULT"))
+            } else {
+                pending?.success(null)
+            }
+            return
+        }
         if (requestCode == REQ_CONFIRM_CREDENTIAL) {
             val pending = pendingBiometricResult
             pendingBiometricResult = null
@@ -453,10 +492,13 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        isForegroundActive = false
         biometricCancelSignal?.cancel()
         biometricCancelSignal = null
         pendingBiometricResult?.success(false)
         pendingBiometricResult = null
+        pendingQrScanResult?.success(null)
+        pendingQrScanResult = null
         speechRecognizer?.destroy()
         tts?.stop()
         tts?.shutdown()

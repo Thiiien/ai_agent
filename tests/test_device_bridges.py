@@ -1058,17 +1058,16 @@ def test_inbound_bridge_webhook_verifies_secret_signs_receipt_and_filters_recipi
         bridge_transport=httpx.MockTransport(_mock_bridge),
     )
 
-    dispatched_1arg: list[dict[str, Any]] = []
-    dispatched_2arg: list[tuple[dict[str, Any], list[str]]] = []
+    dispatched_sync: list[tuple[dict[str, Any], set[str]]] = []
+    dispatched_async: list[tuple[dict[str, Any], set[str]]] = []
 
-    async def _async_listener_2arg(event: dict[str, Any], recipients: list[str]) -> None:
-        dispatched_2arg.append((event, list(recipients)))
+    async def _async_listener(event: dict[str, Any], recipients: set[str]) -> None:
+        dispatched_async.append((event, set(recipients)))
 
-    def _sync_listener_1arg(event: dict[str, Any]) -> None:
-        dispatched_1arg.append(event)
+    def _sync_listener(event: dict[str, Any], recipients: set[str]) -> None:
+        dispatched_sync.append((event, set(recipients)))
 
-    app.state.bridge_alert_listeners.append(_async_listener_2arg)
-    app.state.bridge_alert_callbacks.append(_sync_listener_1arg)
+    app.state.bridge_alert_listeners.extend([_async_listener, _sync_listener])
 
     owner_hdr = {"Authorization": "Bearer tok_owner"}
     alice_hdr = {"Authorization": "Bearer tok_alice"}
@@ -1122,8 +1121,8 @@ def test_inbound_bridge_webhook_verifies_secret_signs_receipt_and_filters_recipi
             },
         )
         assert bad_wh.status_code in (401, 403)
-        assert dispatched_1arg == []
-        assert dispatched_2arg == []
+        assert dispatched_sync == []
+        assert dispatched_async == []
 
         # 2. Valid webhook secret for smoke_office -> distributes ONLY to ['owner', 'alice'] (excludes bob & disabled dave!)
         ok_wh = client.post(
@@ -1142,12 +1141,13 @@ def test_inbound_bridge_webhook_verifies_secret_signs_receipt_and_filters_recipi
         assert wh_body["device_id"] == "office_bridge:smoke_office"
         assert set(wh_body["recipient_user_ids"]) == {"owner", "alice"}
 
-        assert len(dispatched_1arg) == 1
-        assert dispatched_1arg[0]["type"] == "bridge.alert.v1"
-        assert dispatched_1arg[0]["device_id"] == "office_bridge:smoke_office"
-        assert dispatched_1arg[0]["severity"] == "critical"
-        assert len(dispatched_2arg) == 1
-        assert set(dispatched_2arg[0][1]) == {"owner", "alice"}
+        assert len(dispatched_sync) == 1
+        assert dispatched_sync[0][0]["type"] == "bridge.alert.v1"
+        assert dispatched_sync[0][0]["device_id"] == "office_bridge:smoke_office"
+        assert dispatched_sync[0][0]["severity"] == "critical"
+        assert dispatched_sync[0][1] == {"owner", "alice"}
+        assert len(dispatched_async) == 1
+        assert dispatched_async[0][1] == {"owner", "alice"}
 
         # Device state updated if webhook included new state
         alice_smoke = client.get(

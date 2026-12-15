@@ -19,6 +19,26 @@ class PlatformChannelNames {
   );
 }
 
+Map<String, Object?> normalizePlatformMap(Map<Object?, Object?> raw) {
+  final Map<String, Object?> result = <String, Object?>{};
+  for (final MapEntry<Object?, Object?> entry in raw.entries) {
+    if (entry.key is String) {
+      result[entry.key as String] = _normalizePlatformValue(entry.value);
+    }
+  }
+  return result;
+}
+
+Object? _normalizePlatformValue(Object? value) {
+  if (value is Map<Object?, Object?>) {
+    return normalizePlatformMap(value);
+  }
+  if (value is List<Object?>) {
+    return value.map(_normalizePlatformValue).toList();
+  }
+  return value;
+}
+
 class MethodChannelSecureVault implements SecureVaultPort {
   MethodChannelSecureVault({MethodChannel? channel})
     : _channel = channel ?? PlatformChannelNames.vault;
@@ -41,11 +61,9 @@ class MethodChannelSecureVault implements SecureVaultPort {
         }
       }
       if (raw is Map<Object?, Object?>) {
-        final Map<String, dynamic> normalized = <String, dynamic>{
-          for (final MapEntry<Object?, Object?> entry in raw.entries)
-            if (entry.key is String) entry.key as String: entry.value,
-        };
-        return PairedCredentials.fromJson(normalized);
+        return PairedCredentials.fromJson(
+          Map<String, dynamic>.from(normalizePlatformMap(raw)),
+        );
       }
       return null;
     } on MissingPluginException {
@@ -235,26 +253,6 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
 
   final MethodChannel _channel;
 
-  static Map<String, Object?> _normalizeObjectMap(Map<Object?, Object?> raw) {
-    final Map<String, Object?> result = <String, Object?>{};
-    for (final MapEntry<Object?, Object?> entry in raw.entries) {
-      if (entry.key is String) {
-        result[entry.key as String] = _normalizeValue(entry.value);
-      }
-    }
-    return result;
-  }
-
-  static Object? _normalizeValue(Object? value) {
-    if (value is Map<Object?, Object?>) {
-      return _normalizeObjectMap(value);
-    }
-    if (value is List<Object?>) {
-      return value.map(_normalizeValue).toList();
-    }
-    return value;
-  }
-
   @override
   Future<CompanionDeviceProfile> getDeviceProfile() async {
     try {
@@ -262,7 +260,7 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
           .invokeMethod<Map<Object?, Object?>>('getDeviceProfile');
       if (raw != null) {
         return CompanionDeviceProfile.fromJson(
-          Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+          Map<String, dynamic>.from(normalizePlatformMap(raw)),
         );
       }
     } on MissingPluginException {
@@ -292,7 +290,7 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
         if (item is Map<Object?, Object?>) {
           parsed.add(
             DeviceCapabilityDescriptor.fromJson(
-              Map<String, dynamic>.from(_normalizeObjectMap(item)),
+              Map<String, dynamic>.from(normalizePlatformMap(item)),
             ),
           );
         }
@@ -317,7 +315,7 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
       throw StateError('Không nhận được trạng thái năng lực từ hệ điều hành.');
     }
     return DeviceCapabilityDescriptor.fromJson(
-      Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+      Map<String, dynamic>.from(normalizePlatformMap(raw)),
     );
   }
 
@@ -334,7 +332,7 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
       throw StateError('Không thể yêu cầu quyền hệ thống cho $capabilityId.');
     }
     return DeviceCapabilityDescriptor.fromJson(
-      Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+      Map<String, dynamic>.from(normalizePlatformMap(raw)),
     );
   }
 
@@ -372,7 +370,7 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
     if (raw == null) {
       return const <String, Object?>{};
     }
-    return _normalizeObjectMap(raw);
+    return normalizePlatformMap(raw);
   }
 }
 

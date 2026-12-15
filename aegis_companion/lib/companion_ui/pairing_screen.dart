@@ -19,6 +19,37 @@ class _PairingScreenState extends State<PairingScreen> {
   final TextEditingController _userIdController = TextEditingController();
   final TextEditingController _tokenController = TextEditingController();
   bool _useSeparateFields = false;
+  QrPairingPayload? _syncedDraft;
+
+  void _syncDraftFieldsIfNeeded() {
+    final QrPairingPayload? draft = widget.controller.pendingPairingDraft;
+    if (identical(draft, _syncedDraft)) {
+      return;
+    }
+    _syncedDraft = draft;
+    if (draft == null) {
+      return;
+    }
+    _qrOrUriController.text =
+        widget.controller.pendingPairingRawPayload ??
+        'aegis://pair?base_url=${Uri.encodeQueryComponent(draft.baseUrl)}'
+            '&user_id=${Uri.encodeQueryComponent(draft.userId)}'
+            '&token=${Uri.encodeQueryComponent(draft.token)}';
+    _baseUrlController.text = draft.baseUrl;
+    _userIdController.text = draft.userId;
+    _tokenController.text = draft.token;
+  }
+
+  void _dismissDraft() {
+    widget.controller.dismissPendingPairingDraft();
+    setState(() {
+      _syncedDraft = null;
+      _qrOrUriController.clear();
+      _baseUrlController.clear();
+      _userIdController.clear();
+      _tokenController.clear();
+    });
+  }
 
   @override
   void dispose() {
@@ -43,6 +74,8 @@ class _PairingScreenState extends State<PairingScreen> {
 
   @override
   Widget build(BuildContext context) {
+    _syncDraftFieldsIfNeeded();
+    final QrPairingPayload? draft = widget.controller.pendingPairingDraft;
     final String? error = widget.controller.pairingError;
     final bool busy = widget.controller.isBusy;
 
@@ -60,6 +93,59 @@ class _PairingScreenState extends State<PairingScreen> {
               style: Theme.of(context).textTheme.bodyLarge,
             ),
             const SizedBox(height: 16),
+            if (draft != null) ...<Widget>[
+              Container(
+                key: const Key('pending_pairing_draft_banner'),
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.secondaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      'Xác nhận yêu cầu ghép nối từ liên kết',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.onSecondaryContainer,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    Text(
+                      'Máy chủ: ${draft.baseUrl} • User: ${draft.userId}\n'
+                      'Vui lòng kiểm tra kỹ địa chỉ máy chủ rồi bấm "Xác thực & Ghép nối" bên dưới để xác nhận.',
+                      style: TextStyle(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.onSecondaryContainer,
+                      ),
+                    ),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.end,
+                      children: <Widget>[
+                        TextButton(
+                          key: const Key('dismiss_pairing_draft_button'),
+                          onPressed: busy ? null : _dismissDraft,
+                          child: const Text('Bỏ qua liên kết'),
+                        ),
+                        const SizedBox(width: 8),
+                        FilledButton(
+                          key: const Key('confirm_pairing_draft_button'),
+                          onPressed: busy
+                              ? null
+                              : () => widget.controller
+                                    .confirmPendingPairingDraft(),
+                          child: const Text('Xác nhận & Ghép nối'),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(height: 16),
+            ],
             if (error != null) ...<Widget>[
               Container(
                 key: const Key('pairing_error_banner'),

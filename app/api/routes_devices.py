@@ -7,8 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket, WebSo
 
 from app.api.deps import (
     _extract_bearer_token,
-    _LOOPBACK_HOSTS,
-    _normalize_host_token,
+    authenticate_connection_token,
     get_companion_hub,
     get_companion_store,
     get_current_user,
@@ -20,7 +19,7 @@ from app.api.deps import (
 from app.api.schemas import CompanionDeviceRegisterRequest
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore, validate_companion_device_id
-from app.security.access_policy import OWNER_USER_ID, Principal
+from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
 from app.security.user_store import UserStore
 
@@ -187,15 +186,8 @@ async def owner_revoke_companion_device(
     return {"revoked": True, "device_id": dto.device_id, "device": dumped}
 
 
-def _is_loopback_ws(websocket: WebSocket) -> bool:
-    client = websocket.client
-    host = _normalize_host_token(client.host if client else "")
-    return host in _LOOPBACK_HOSTS
-
-
 @router.websocket("/companion/ws")
 async def companion_device_websocket(websocket: WebSocket) -> None:
-    app = websocket.app
     settings = get_settings(websocket)  # type: ignore[arg-type]
     user_store: UserStore = get_user_store(websocket, settings)  # type: ignore[arg-type]
     companion_store: CompanionDeviceStore = get_companion_store(websocket, settings)  # type: ignore[arg-type]
@@ -213,20 +205,12 @@ async def companion_device_websocket(websocket: WebSocket) -> None:
         or ""
     ).strip()
 
-    token_map = settings.api_tokens
-    has_tokens = await user_store.has_any_configured_tokens(token_map)
-    if not has_tokens and _is_loopback_ws(websocket):
-        actor: Principal | None = Principal.from_user_id(OWNER_USER_ID)
-    elif provided_token is not None:
-        actor = await user_store.authenticate_token(provided_token, token_map)
-    else:
-        actor = None
-
-    if actor is None:
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="Invalid or missing Bearer token",
-        )
+    actor = await authenticate_connection_token(
+        websocket,
+        provided_token,
+        settings=settings,
+        user_store=user_store,
+    )
 
     if act_as:
         await ledger.append_receipt(
@@ -304,7 +288,6 @@ async def companion_device_websocket(websocket: WebSocket) -> None:
         websocket=websocket,
     )
     await companion_store.touch_last_seen(clean_did)
-    _ = app
 
     try:
         while True:

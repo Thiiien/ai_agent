@@ -42,6 +42,8 @@ class CompanionController {
   bool _isBusy = false;
   bool _isAppInForeground = true;
   PairedCredentials? _credentials;
+  QrPairingPayload? _pendingPairingDraft;
+  String? _pendingPairingRawPayload;
   String? _pairingError;
   int _selectedTabIndex = 0;
   bool _isCoreOnline = true;
@@ -84,6 +86,8 @@ class CompanionController {
   bool get isPaired => _credentials != null;
   bool get isAppInForeground => _isAppInForeground;
   PairedCredentials? get credentials => _credentials;
+  QrPairingPayload? get pendingPairingDraft => _pendingPairingDraft;
+  String? get pendingPairingRawPayload => _pendingPairingRawPayload;
   String? get pairingError => _pairingError;
   int get selectedTabIndex => _selectedTabIndex;
   bool get isCoreOnline => _isCoreOnline;
@@ -531,6 +535,8 @@ class CompanionController {
     notifyListeners();
   }
 
+  Future<void> handleDeepLink(String? rawLink) => handleIncomingLink(rawLink);
+
   Future<void> handleIncomingLink(String? rawLink) async {
     if (rawLink == null || rawLink.trim().isEmpty) {
       return;
@@ -560,8 +566,34 @@ class CompanionController {
     }
 
     if (trimmed.startsWith('aegis://pair') && !isPaired) {
-      await pairWithRawPayload(trimmed);
+      try {
+        _pendingPairingDraft = QrPairingPayload.parse(trimmed);
+        _pendingPairingRawPayload = trimmed;
+        _pairingError = null;
+      } on FormatException catch (e) {
+        _pendingPairingDraft = null;
+        _pendingPairingRawPayload = null;
+        _pairingError = e.message;
+      }
+      notifyListeners();
     }
+  }
+
+  void dismissPendingPairingDraft() {
+    if (_pendingPairingDraft == null && _pendingPairingRawPayload == null) {
+      return;
+    }
+    _pendingPairingDraft = null;
+    _pendingPairingRawPayload = null;
+    notifyListeners();
+  }
+
+  Future<bool> confirmPendingPairingDraft() async {
+    final QrPairingPayload? draft = _pendingPairingDraft;
+    if (draft == null) {
+      return false;
+    }
+    return _verifyAndStoreCredentials(draft.toCredentials());
   }
 
   void toggleVoiceLocale() {
@@ -736,68 +768,28 @@ class CompanionController {
   Future<bool> approveRequest(
     ApprovalRequestInfo approval, {
     String reason = '',
-  }) async {
-    final PairedCredentials? creds = _credentials;
-    if (creds == null || _decidingApprovalIds.contains(approval.approvalId)) {
-      return false;
-    }
-    _decidingApprovalIds.add(approval.approvalId);
-    _approvalNotices.remove(approval.approvalId);
-    notifyListeners();
-
-    bool completed = false;
-    try {
-      final bool available = await biometric.isAvailable();
-      if (!available) {
-        _approvalNotices[approval.approvalId] =
-            'Thiết bị chưa thiết lập xác thực sinh trắc học / mã khóa chủ máy — không thể phê duyệt lệnh mức HIGH.';
-        return false;
-      }
-      final bool authenticated = await biometric.authenticate(
-        reason: 'Xác thực chủ máy để phê duyệt ${approval.toolName}',
-      );
-      if (!authenticated) {
-        _approvalNotices[approval.approvalId] =
-            'Xác thực sinh trắc học thất bại hoặc đã bị hủy — lệnh chưa được phê duyệt.';
-        return false;
-      }
-
-      final ApprovalDecisionResult result = await transport.decideApproval(
-        creds,
-        approvalId: approval.approvalId,
-        decision: 'approve',
-        reason: reason,
-        companionDeviceId: _registeredDeviceId,
-      );
-      _isCoreOnline = true;
-      _applyApprovalDecision(approval, result);
-      completed = true;
-    } on AssistantOfflineException {
-      _isCoreOnline = false;
-      _approvalNotices[approval.approvalId] =
-          'Assistant Core tạm thời ngoại tuyến — vui lòng thử lại.';
-    } on AssistantAuthException catch (e) {
-      if (e.isDeviceRevoked) {
-        await _handleDeviceRevoked(e.message);
-        return false;
-      }
-      _approvalNotices[approval.approvalId] = e.message;
-    } on AssistantApiException catch (e) {
-      _approvalNotices[approval.approvalId] = e.message;
-    } finally {
-      _decidingApprovalIds.remove(approval.approvalId);
-      notifyListeners();
-    }
-
-    if (completed && _isCoreOnline) {
-      await refreshWorkspace();
-    }
-    return completed;
-  }
+  }) => _submitApprovalDecision(
+    approval,
+    decision: 'approve',
+    reason: reason,
+    requireBiometric: true,
+  );
 
   Future<bool> rejectRequest(
     ApprovalRequestInfo approval, {
     String reason = '',
+  }) => _submitApprovalDecision(
+    approval,
+    decision: 'reject',
+    reason: reason,
+    requireBiometric: false,
+  );
+
+  Future<bool> _submitApprovalDecision(
+    ApprovalRequestInfo approval, {
+    required String decision,
+    required String reason,
+    required bool requireBiometric,
   }) async {
     final PairedCredentials? creds = _credentials;
     if (creds == null || _decidingApprovalIds.contains(approval.approvalId)) {
@@ -809,10 +801,27 @@ class CompanionController {
 
     bool completed = false;
     try {
+      if (requireBiometric) {
+        final bool available = await biometric.isAvailable();
+        if (!available) {
+          _approvalNotices[approval.approvalId] =
+              'Thiết bị chưa thiết lập xác thực sinh trắc học / mã khóa chủ máy — không thể phê duyệt lệnh mức HIGH.';
+          return false;
+        }
+        final bool authenticated = await biometric.authenticate(
+          reason: 'Xác thực chủ máy để phê duyệt ${approval.toolName}',
+        );
+        if (!authenticated) {
+          _approvalNotices[approval.approvalId] =
+              'Xác thực sinh trắc học thất bại hoặc đã bị hủy — lệnh chưa được phê duyệt.';
+          return false;
+        }
+      }
+
       final ApprovalDecisionResult result = await transport.decideApproval(
         creds,
         approvalId: approval.approvalId,
-        decision: 'reject',
+        decision: decision,
         reason: reason,
         companionDeviceId: _registeredDeviceId,
       );
@@ -996,6 +1005,8 @@ class CompanionController {
       await transport.verifyPairing(candidate);
       await vault.writeCredentials(candidate);
       _credentials = candidate;
+      _pendingPairingDraft = null;
+      _pendingPairingRawPayload = null;
       _isCoreOnline = true;
       _selectedTabIndex = 0;
       _deviceProfile = await capabilities.getDeviceProfile();
@@ -1312,6 +1323,8 @@ class CompanionController {
 
   Future<void> unpair() async {
     _credentials = null;
+    _pendingPairingDraft = null;
+    _pendingPairingRawPayload = null;
     _registeredDeviceId = null;
     _pairingError = null;
     _selectedTabIndex = 0;

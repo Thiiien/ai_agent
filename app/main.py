@@ -112,11 +112,8 @@ def create_app(
         existing_listeners = list(getattr(app.state, "bridge_alert_listeners", []))
         if companion_hub.push_bridge_alert not in existing_listeners:
             existing_listeners.append(companion_hub.push_bridge_alert)
-        bridge_store = BridgeStore(db_path)
-        bridge_store.alert_listeners = existing_listeners
-        app.state.bridge_store = bridge_store
+        app.state.bridge_store = BridgeStore(db_path)
         app.state.bridge_alert_listeners = existing_listeners
-        app.state.bridge_alert_callbacks = existing_listeners
         app.state.receipt_ledger = ReceiptLedger(
             resolved_settings.data_dir / "audit_receipts.jsonl",
             resolved_settings.data_dir / "keys",
@@ -187,12 +184,8 @@ def create_app(
     application.state.companion_store = CompanionDeviceStore(db_file)
     initial_companion_hub = CompanionRealtimeHub()
     application.state.companion_hub = initial_companion_hub
-    alert_listeners: list[Any] = [initial_companion_hub.push_bridge_alert]
-    initial_bridge_store = BridgeStore(db_file)
-    initial_bridge_store.alert_listeners = alert_listeners
-    application.state.bridge_store = initial_bridge_store
-    application.state.bridge_alert_listeners = alert_listeners
-    application.state.bridge_alert_callbacks = alert_listeners
+    application.state.bridge_store = BridgeStore(db_file)
+    application.state.bridge_alert_listeners = [initial_companion_hub.push_bridge_alert]
     application.state.receipt_ledger = ReceiptLedger(
         resolved_settings.data_dir / "audit_receipts.jsonl",
         resolved_settings.data_dir / "keys",

@@ -8,7 +8,7 @@ class SceneDelegate: FlutterSceneDelegate {
     options connectionOptions: UIScene.ConnectionOptions
   ) {
     if let url = connectionOptions.urlContexts.first?.url {
-      AegisDeepLinkCoordinator.shared.initialLink = url.absoluteString
+      AppDelegate.sharedDeepLinkHandler?.dispatch(url: url)
     }
     super.scene(scene, willConnectTo: session, options: connectionOptions)
   }
@@ -18,7 +18,7 @@ class SceneDelegate: FlutterSceneDelegate {
     openURLContexts URLContexts: Set<UIOpenURLContext>
   ) {
     if let url = URLContexts.first?.url {
-      AegisDeepLinkCoordinator.shared.dispatch(url)
+      AppDelegate.sharedDeepLinkHandler?.dispatch(url: url)
     }
     super.scene(scene, openURLContexts: URLContexts)
   }

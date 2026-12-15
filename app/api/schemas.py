@@ -67,6 +67,28 @@ class SessionDetailDTO(SessionItemDTO):
     messages: list[SessionMessageDTO] = Field(default_factory=list)
 
 
+class TaskItemDTO(BaseModel):
+    id: int
+    title: str
+    status: Literal["pending", "done"] = "pending"
+    due_date: str = ""
+    created_at: str
+    updated_at: str
+
+
+class CreateTaskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1, max_length=500)
+    due_date: str = Field(default="", max_length=32)
+
+
+class UpdateTaskRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["pending", "done"]
+
+
 class HealthResponse(BaseModel):
     status: Literal["ok", "degraded"]
     sqlite_ready: bool
@@ -141,6 +163,7 @@ class PendingApprovalItemDTO(BaseModel):
     created_at: str
     expires_at: str
     taint_source: str | None = None
+    companion_device_id: str | None = None
 
 
 class ApprovalDecisionRequest(BaseModel):

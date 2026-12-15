@@ -268,12 +268,18 @@ void main() {
       expect(pubspec.contains('http:'), isFalse);
       expect(pubspec.contains('shared_preferences'), isFalse);
 
-      // 2. AndroidManifest.xml registers ACTION_ASSIST, Quick Settings Tile, NotificationListenerService, CollectorService, and 5 action permissions (zero Call/SMS)
+      // 2. AndroidManifest.xml registers ACTION_ASSIST, Quick Settings Tile, Home Screen AppWidget, NotificationListenerService, CollectorService, scoped BROWSABLE aegis://assist, and 5 action permissions (zero Call/SMS)
       final String manifest = File(
         'android/app/src/main/AndroidManifest.xml',
       ).readAsStringSync();
       expect(manifest, contains('android.intent.action.ASSIST'));
       expect(manifest, contains('android.service.quicksettings.action.QS_TILE'));
+      expect(manifest, contains('android.appwidget.action.APPWIDGET_UPDATE'));
+      expect(manifest, contains('.AegisQuickAssistWidgetProvider'));
+      expect(manifest, contains('@xml/aegis_quick_assist_widget_info'));
+      expect(manifest, contains('android:host="assist"'));
+      expect(manifest, isNot(contains('android:host="pair"')));
+      expect(manifest, contains('com.google.zxing.client.android.SCAN'));
       expect(
         manifest,
         contains('android.service.notification.NotificationListenerService'),
@@ -290,12 +296,44 @@ void main() {
       expect(manifest, isNot(contains('SEND_SMS')));
       expect(manifest, isNot(contains('READ_SMS')));
 
+      // Home Screen Quick-Assist Widget provider, layout, and metadata XML exist and target aegis://assist?mode=voice
+      final String widgetKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisQuickAssistWidgetProvider.kt',
+      ).readAsStringSync();
+      expect(widgetKt, contains('AppWidgetProvider'));
+      expect(widgetKt, contains('aegis://assist?mode=voice'));
+      expect(
+        File(
+          'android/app/src/main/res/layout/aegis_quick_assist_widget.xml',
+        ).existsSync(),
+        isTrue,
+      );
+      expect(
+        File(
+          'android/app/src/main/res/xml/aegis_quick_assist_widget_info.xml',
+        ).existsSync(),
+        isTrue,
+      );
+
       final String mainActivityKt = File(
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/MainActivity.kt',
       ).readAsStringSync();
       expect(mainActivityKt, contains('vn.aegis.companion/biometric'));
       expect(mainActivityKt, contains('BiometricPrompt'));
       expect(mainActivityKt, contains('KeyguardManager'));
+      expect(mainActivityKt, contains('com.google.zxing.client.android.SCAN'));
+      expect(mainActivityKt, contains('QR_CODE_MODE'));
+      expect(mainActivityKt, contains('isForegroundActive'));
+
+      // Background notification buffering is gated by foreground state OR explicit collector toggle
+      final String notifListenerKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisNotificationListenerService.kt',
+      ).readAsStringSync();
+      expect(notifListenerKt, contains('MainActivity.isForegroundActive'));
+      expect(
+        notifListenerKt,
+        contains('AegisNotificationCollectorService.isCollectorEnabled'),
+      );
 
       // 3. Android Kotlin capability handler & OTP redactor implement all 5 Device Action groups and aegis://assist?mode=voice
       final String otpKt = File(
@@ -324,6 +362,7 @@ void main() {
 
       // 4. iOS Info.plist, AppDelegate.swift, and AegisAppIntents.swift wire EventKit, Contacts, UNUserNotificationCenter, and OpenAegisVoiceAssistIntent -> aegis://assist?mode=voice
       final String plist = File('ios/Runner/Info.plist').readAsStringSync();
+      expect(plist, contains('NSCameraUsageDescription'));
       expect(plist, contains('NSCalendarsUsageDescription'));
       expect(plist, contains('NSContactsUsageDescription'));
       expect(plist, contains('NSRemindersUsageDescription'));
@@ -337,9 +376,20 @@ void main() {
       expect(appDelegateSwift, contains('LocalAuthentication'));
       expect(appDelegateSwift, contains('LAContext'));
       expect(appDelegateSwift, contains('deviceOwnerAuthentication'));
+      expect(appDelegateSwift, contains('AVCaptureSession'));
+      expect(appDelegateSwift, contains('AVCaptureMetadataOutput'));
+      expect(appDelegateSwift, contains('ALARM_NOTIFICATION_FAILED'));
       expect(appDelegateSwift, contains('EventKit'));
       expect(appDelegateSwift, contains('Contacts'));
       expect(appDelegateSwift, contains('UserNotifications'));
+
+      final String sceneDelegateSwift = File(
+        'ios/Runner/SceneDelegate.swift',
+      ).readAsStringSync();
+      expect(
+        sceneDelegateSwift,
+        contains('AppDelegate.sharedDeepLinkHandler?.dispatch(url: url)'),
+      );
 
       final String intentsSwift = File(
         'ios/Runner/AegisAppIntents.swift',

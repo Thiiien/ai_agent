@@ -115,7 +115,6 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                     @Suppress("UNCHECKED_CAST")
                     val args = call.arguments as? Map<String, Any?>
                     val enabled = (args?.get("enabled") as? Boolean) ?: false
-                    prefs().edit().putBoolean(KEY_BG_COLLECTOR, enabled).apply()
                     AegisNotificationCollectorService.setCollectorRunning(activity, enabled)
                     result.success(enabled)
                 }
@@ -174,7 +173,8 @@ class AndroidCapabilityHandler(private val activity: Activity) {
             "deviceName" to deviceName,
             "platform" to "android",
             "supportsBackgroundNotificationCollector" to true,
-            "backgroundNotificationCollectorEnabled" to prefs().getBoolean(KEY_BG_COLLECTOR, false)
+            "backgroundNotificationCollectorEnabled" to
+                AegisNotificationCollectorService.isCollectorEnabled(activity)
         )
     }
 

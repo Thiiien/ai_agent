@@ -13,12 +13,154 @@ final class AegisDeepLinkCoordinator {
   var initialLink: String?
   var channel: FlutterMethodChannel?
 
+  func dispatch(url: URL) {
+    dispatch(url)
+  }
+
   func dispatch(_ url: URL) {
     let raw = url.absoluteString
     if let activeChannel = channel {
       activeChannel.invokeMethod("onDeepLink", arguments: raw)
     } else {
       initialLink = raw
+    }
+  }
+}
+
+final class AegisQrScannerViewController: UIViewController, AVCaptureMetadataOutputObjectsDelegate {
+  private let captureSession = AVCaptureSession()
+  private var previewLayer: AVCaptureVideoPreviewLayer?
+  private var completed = false
+  private let onFinish: (String?, FlutterError?) -> Void
+
+  init(onFinish: @escaping (String?, FlutterError?) -> Void) {
+    self.onFinish = onFinish
+    super.init(nibName: nil, bundle: nil)
+    modalPresentationStyle = .fullScreen
+  }
+
+  @available(*, unavailable)
+  required init?(coder: NSCoder) {
+    fatalError("init(coder:) has not been implemented")
+  }
+
+  override func viewDidLoad() {
+    super.viewDidLoad()
+    view.backgroundColor = .black
+
+    guard let videoDevice = AVCaptureDevice.default(for: .video),
+          let videoInput = try? AVCaptureDeviceInput(device: videoDevice),
+          captureSession.canAddInput(videoInput) else {
+      // shortcut: iOS Simulator lacks physical AVCaptureDevice video input, test live QR frames on physical iPhone hardware or attach a virtual AVCaptureDevice in UI tests
+      completeAndDismiss(
+        code: nil,
+        error: FlutterError(
+          code: "CAMERA_SCANNER_UNAVAILABLE",
+          message: "Không tìm thấy phần cứng camera trên thiết bị — vui lòng dán gói Mã QR hoặc nhập tay dự phòng.",
+          details: nil
+        )
+      )
+      return
+    }
+    captureSession.addInput(videoInput)
+
+    let metadataOutput = AVCaptureMetadataOutput()
+    guard captureSession.canAddOutput(metadataOutput) else {
+      completeAndDismiss(
+        code: nil,
+        error: FlutterError(
+          code: "CAMERA_SCANNER_UNAVAILABLE",
+          message: "Không thể khởi tạo bộ đọc Mã QR trên camera.",
+          details: nil
+        )
+      )
+      return
+    }
+    captureSession.addOutput(metadataOutput)
+    metadataOutput.setMetadataObjectsDelegate(self, queue: .main)
+    guard metadataOutput.availableMetadataObjectTypes.contains(.qr) else {
+      completeAndDismiss(
+        code: nil,
+        error: FlutterError(
+          code: "CAMERA_SCANNER_UNAVAILABLE",
+          message: "Camera hiện tại không hỗ trợ nhận diện Mã QR.",
+          details: nil
+        )
+      )
+      return
+    }
+    metadataOutput.metadataObjectTypes = [.qr]
+
+    let layer = AVCaptureVideoPreviewLayer(session: captureSession)
+    layer.videoGravity = .resizeAspectFill
+    layer.frame = view.layer.bounds
+    view.layer.addSublayer(layer)
+    previewLayer = layer
+
+    let cancelButton = UIButton(type: .system)
+    cancelButton.setTitle("Hủy", for: .normal)
+    cancelButton.setTitleColor(.white, for: .normal)
+    cancelButton.backgroundColor = UIColor.black.withAlphaComponent(0.65)
+    cancelButton.layer.cornerRadius = 8
+    cancelButton.contentEdgeInsets = UIEdgeInsets(top: 10, left: 18, bottom: 10, right: 18)
+    cancelButton.translatesAutoresizingMaskIntoConstraints = false
+    cancelButton.addTarget(self, action: #selector(handleCancelTapped), for: .touchUpInside)
+    view.addSubview(cancelButton)
+
+    NSLayoutConstraint.activate([
+      cancelButton.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 16),
+      cancelButton.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -16),
+    ])
+
+    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+      self?.captureSession.startRunning()
+    }
+  }
+
+  override func viewDidLayoutSubviews() {
+    super.viewDidLayoutSubviews()
+    previewLayer?.frame = view.layer.bounds
+  }
+
+  override func viewWillDisappear(_ animated: Bool) {
+    super.viewWillDisappear(animated)
+    if captureSession.isRunning {
+      captureSession.stopRunning()
+    }
+  }
+
+  @objc private func handleCancelTapped() {
+    completeAndDismiss(code: nil, error: nil)
+  }
+
+  func metadataOutput(
+    _ output: AVCaptureMetadataOutput,
+    didOutput metadataObjects: [AVMetadataObject],
+    from connection: AVCaptureConnection
+  ) {
+    guard !completed,
+          let readable = metadataObjects.first as? AVMetadataMachineReadableCodeObject,
+          readable.type == .qr,
+          let value = readable.stringValue,
+          !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+      return
+    }
+    completeAndDismiss(code: value, error: nil)
+  }
+
+  private func completeAndDismiss(code: String?, error: FlutterError?) {
+    guard !completed else { return }
+    completed = true
+    if captureSession.isRunning {
+      captureSession.stopRunning()
+    }
+    let finish = onFinish
+    if presentingViewController != nil {
+      dismiss(animated: true) {
+        finish(code, error)
+      }
+    } else {
+      finish(code, error)
     }
   }
 }
@@ -291,6 +433,39 @@ final class AegisIosCapabilityHandler {
     return ymd.date(from: clean) ?? fallback
   }
 
+  private func ensureReminderAuthorization(completion: @escaping (Bool) -> Void) {
+    let status = EKEventStore.authorizationStatus(for: .reminder)
+    if #available(iOS 17.0, *) {
+      if status == .fullAccess {
+        completion(true)
+        return
+      }
+      if status == .notDetermined {
+        eventStore.requestFullAccessToReminders { granted, _ in
+          DispatchQueue.main.async {
+            completion(granted)
+          }
+        }
+        return
+      }
+      completion(false)
+    } else {
+      if status == .authorized {
+        completion(true)
+        return
+      }
+      if status == .notDetermined {
+        eventStore.requestAccess(to: .reminder) { granted, _ in
+          DispatchQueue.main.async {
+            completion(granted)
+          }
+        }
+        return
+      }
+      completion(false)
+    }
+  }
+
   private func executeAction(
     action: String,
     arguments: [String: Any],
@@ -421,32 +596,74 @@ final class AegisIosCapabilityHandler {
         targetDate = Calendar.current.date(byAdding: .day, value: 1, to: targetDate) ?? targetDate
       }
 
-      if let reminderCalendar = eventStore.defaultCalendarForNewReminders() {
-        let reminder = EKReminder(eventStore: eventStore)
+      ensureReminderAuthorization { [weak self] reminderGranted in
+        guard let self = self else { return }
+        if !reminderGranted {
+          result(FlutterError(
+            code: "REMINDER_PERMISSION_DENIED",
+            message: "Chưa cấp quyền Nhắc nhở (EventKit) cho Aegis trên iOS.",
+            details: nil
+          ))
+          return
+        }
+        guard let reminderCalendar = self.eventStore.defaultCalendarForNewReminders() else {
+          result(FlutterError(
+            code: "NO_REMINDER_LIST",
+            message: "Không tìm thấy danh sách Nhắc nhở mặc định trên iOS.",
+            details: nil
+          ))
+          return
+        }
+        let reminder = EKReminder(eventStore: self.eventStore)
         reminder.calendar = reminderCalendar
         reminder.title = label.isEmpty ? "Báo thức Aegis" : label
-        reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: targetDate)
+        reminder.dueDateComponents = Calendar.current.dateComponents(
+          [.year, .month, .day, .hour, .minute],
+          from: targetDate
+        )
         reminder.addAlarm(EKAlarm(absoluteDate: targetDate))
-        try? eventStore.save(reminder, commit: true)
-      }
-      var triggerComps = DateComponents()
-      triggerComps.hour = comps.hour
-      triggerComps.minute = comps.minute
-      let content = UNMutableNotificationContent()
-      content.title = "Báo thức Aegis"
-      content.body = label.isEmpty ? "Đến giờ đã đặt." : label
-      content.sound = .default
-      let trigger = UNCalendarNotificationTrigger(dateMatching: triggerComps, repeats: false)
-      let req = UNNotificationRequest(identifier: "aegis_alarm_\(UUID().uuidString.prefix(8))", content: content, trigger: trigger)
-      UNUserNotificationCenter.current().add(req) { _ in
-        DispatchQueue.main.async {
-          result([
-            "scheduled": true,
-            "kind": "alarm",
-            "hour": comps.hour ?? hour,
-            "minute": comps.minute ?? minute,
-            "label": label,
-          ])
+        do {
+          try self.eventStore.save(reminder, commit: true)
+        } catch {
+          result(FlutterError(
+            code: "ALARM_SAVE_FAILED",
+            message: error.localizedDescription,
+            details: nil
+          ))
+          return
+        }
+
+        var triggerComps = DateComponents()
+        triggerComps.hour = comps.hour
+        triggerComps.minute = comps.minute
+        let content = UNMutableNotificationContent()
+        content.title = "Báo thức Aegis"
+        content.body = label.isEmpty ? "Đến giờ đã đặt." : label
+        content.sound = .default
+        let trigger = UNCalendarNotificationTrigger(dateMatching: triggerComps, repeats: false)
+        let req = UNNotificationRequest(
+          identifier: "aegis_alarm_\(UUID().uuidString.prefix(8))",
+          content: content,
+          trigger: trigger
+        )
+        UNUserNotificationCenter.current().add(req) { err in
+          DispatchQueue.main.async {
+            if let err = err {
+              result(FlutterError(
+                code: "ALARM_NOTIFICATION_FAILED",
+                message: err.localizedDescription,
+                details: nil
+              ))
+            } else {
+              result([
+                "scheduled": true,
+                "kind": "alarm",
+                "hour": comps.hour ?? hour,
+                "minute": comps.minute ?? minute,
+                "label": label,
+              ])
+            }
+          }
         }
       }
 
@@ -487,6 +704,7 @@ final class AegisIosCapabilityHandler {
 
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
+  static var sharedDeepLinkHandler: AegisDeepLinkCoordinator? = AegisDeepLinkCoordinator.shared
   private let vaultService = "vn.aegis.companion.vault"
   private let vaultAccount = "paired_credentials"
   private let synthesizer = AVSpeechSynthesizer()
@@ -604,13 +822,9 @@ final class AegisIosCapabilityHandler {
 
     // 4. Camera QR & Biometric channels (vn.aegis.companion/qr & vn.aegis.companion/biometric)
     let qrChannel = FlutterMethodChannel(name: "vn.aegis.companion/qr", binaryMessenger: messenger)
-    qrChannel.setMethodCallHandler { call, result in
+    qrChannel.setMethodCallHandler { [weak self] call, result in
       if call.method == "scanQrCode" {
-        result(FlutterError(
-          code: "CAMERA_SCANNER_UNAVAILABLE",
-          message: "Vui lòng dán gói Mã QR hoặc nhập tay dự phòng.",
-          details: nil
-        ))
+        self?.presentNativeQrScanner(result: result)
       } else {
         result(FlutterMethodNotImplemented)
       }
@@ -655,6 +869,66 @@ final class AegisIosCapabilityHandler {
     )
     capabilitiesChannel.setMethodCallHandler { [weak self] call, result in
       self?.capabilityHandler.handle(call, result: result)
+    }
+  }
+
+  private func activePresenterViewController() -> UIViewController? {
+    let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+    let activeWindow = scenes
+      .flatMap { $0.windows }
+      .first { $0.isKeyWindow } ?? scenes.flatMap { $0.windows }.first
+    var top = activeWindow?.rootViewController
+    while let presented = top?.presentedViewController {
+      top = presented
+    }
+    return top
+  }
+
+  private func presentNativeQrScanner(result: @escaping FlutterResult) {
+    let presentBlock = { [weak self] in
+      guard let presenter = self?.activePresenterViewController() else {
+        result(FlutterError(
+          code: "CAMERA_SCANNER_UNAVAILABLE",
+          message: "Không thể mở giao diện quét Mã QR — vui lòng dán gói Mã QR hoặc nhập tay dự phòng.",
+          details: nil
+        ))
+        return
+      }
+      let scannerVC = AegisQrScannerViewController { scanned, err in
+        if let err = err {
+          result(err)
+        } else {
+          result(scanned)
+        }
+      }
+      presenter.present(scannerVC, animated: true)
+    }
+
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized:
+      DispatchQueue.main.async(execute: presentBlock)
+    case .notDetermined:
+      AVCaptureDevice.requestAccess(for: .video) { granted in
+        DispatchQueue.main.async {
+          if granted {
+            presentBlock()
+          } else {
+            // shortcut: no inline Settings redirect when camera access is declined, add UIApplication.openSettingsURLString deep-link prompt if users frequently deny camera access
+            result(FlutterError(
+              code: "CAMERA_SCANNER_UNAVAILABLE",
+              message: "Chưa cấp quyền camera — vui lòng dán gói Mã QR hoặc nhập tay dự phòng.",
+              details: nil
+            ))
+          }
+        }
+      }
+    default:
+      // shortcut: no inline Settings redirect when camera permission is denied or MDM-restricted, add UIApplication.openSettingsURLString prompt if needed
+      result(FlutterError(
+        code: "CAMERA_SCANNER_UNAVAILABLE",
+        message: "Quyền camera đang tắt — vui lòng bật quyền camera hoặc nhập tay dự phòng.",
+        details: nil
+      ))
     }
   }
 

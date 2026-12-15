@@ -4,6 +4,7 @@ from functools import lru_cache
 from typing import Annotated, Any
 
 from fastapi import Depends, Header, HTTPException, Request, status
+from starlette.requests import HTTPConnection
 
 from app.bridges.store import BridgeStore
 from app.core.config import Settings, is_loopback_host, validate_user_id
@@ -45,18 +46,18 @@ def _normalize_host_token(raw: str) -> str:
     return token
 
 
-def is_loopback_request(request: Request) -> bool:
-    client = request.client
+def is_loopback_request(conn: HTTPConnection) -> bool:
+    client = conn.client
     host = _normalize_host_token(client.host if client else "")
     if host not in _LOOPBACK_HOSTS:
         return False
     for hdr_name in ("x-forwarded-for", "x-real-ip"):
-        raw_hdr = request.headers.get(hdr_name, "").strip()
+        raw_hdr = conn.headers.get(hdr_name, "").strip()
         if raw_hdr:
             hops = [_normalize_host_token(p) for p in raw_hdr.split(",") if p.strip()]
             if any(h not in _LOOPBACK_HOSTS for h in hops):
                 return False
-    fwd = request.headers.get("forwarded", "").strip().lower()
+    fwd = conn.headers.get("forwarded", "").strip().lower()
     if fwd and "for=" in fwd:
         for seg in fwd.split(";"):
             for item in seg.split(","):
@@ -104,17 +105,16 @@ def get_receipt_ledger(
     return ledger
 
 
-async def get_current_user(
-    request: Request,
-    authorization: Annotated[str | None, Header()] = None,
-    x_act_as_user: Annotated[str | None, Header(alias="X-Act-As-User")] = None,
-    settings: Settings = Depends(get_settings),
-    user_store: UserStore = Depends(get_user_store),
-    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+async def authenticate_connection_token(
+    conn: HTTPConnection,
+    provided_token: str | None,
+    *,
+    settings: Settings,
+    user_store: UserStore,
 ) -> Principal:
     token_map = settings.api_tokens
     has_owner = await user_store.has_owner_credential(token_map)
-    loopback_req = is_loopback_request(request)
+    loopback_req = is_loopback_request(conn)
 
     if not has_owner:
         if not is_loopback_host(settings.backend_host):
@@ -123,7 +123,7 @@ async def get_current_user(
                 detail="Non-loopback LAN binding requires a configured Owner access key.",
             )
         if not loopback_req:
-            if _extract_bearer_token(authorization) is not None:
+            if provided_token is not None:
                 raise HTTPException(
                     status_code=status.HTTP_403_FORBIDDEN,
                     detail="Non-loopback access is blocked until an Owner access key is configured.",
@@ -135,23 +135,37 @@ async def get_current_user(
             )
 
     has_tokens = has_owner or await user_store.has_any_configured_tokens(token_map)
-
     if not has_tokens and loopback_req:
-        actor = Principal.from_user_id(OWNER_USER_ID)
-    else:
-        provided = _extract_bearer_token(authorization)
-        actor_candidate = (
-            await user_store.authenticate_token(provided, token_map)
-            if provided is not None
-            else None
+        return Principal.from_user_id(OWNER_USER_ID)
+
+    actor_candidate = (
+        await user_store.authenticate_token(provided_token, token_map)
+        if provided_token is not None
+        else None
+    )
+    if actor_candidate is None:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or missing Bearer token",
+            headers={"WWW-Authenticate": "Bearer"},
         )
-        if actor_candidate is None:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid or missing Bearer token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        actor = actor_candidate
+    return actor_candidate
+
+
+async def get_current_user(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    x_act_as_user: Annotated[str | None, Header(alias="X-Act-As-User")] = None,
+    settings: Settings = Depends(get_settings),
+    user_store: UserStore = Depends(get_user_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> Principal:
+    actor = await authenticate_connection_token(
+        request,
+        _extract_bearer_token(authorization),
+        settings=settings,
+        user_store=user_store,
+    )
 
     if x_act_as_user is not None and x_act_as_user.strip():
         try:
@@ -286,6 +300,73 @@ def get_companion_hub(request: Request) -> CompanionRealtimeHub:
     hub = CompanionRealtimeHub()
     request.app.state.companion_hub = hub
     return hub
+
+
+async def resolve_verified_companion_device_id(
+    raw_device_id: str | None,
+    *,
+    user: Principal,
+    session_id: str,
+    tool_name: str,
+    companion_store: CompanionDeviceStore,
+    ledger: ReceiptLedger,
+    receipt_type: str = "agent.tool_call.v1",
+    online_device_ids: set[str] | None = None,
+    args_obj: dict[str, Any] | None = None,
+) -> str | None:
+    clean_raw = (raw_device_id or "").strip()
+    if not clean_raw:
+        return None
+    audit_args = dict(args_obj) if args_obj is not None else {"device_id": clean_raw}
+    if user.impersonated_by is not None:
+        await ledger.append_receipt(
+            receipt_type=receipt_type,
+            user_id=user.user_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="denied",
+            args_obj=audit_args,
+            result_obj="X-Act-As-User impersonation cannot target a Companion Device",
+            impersonated_by=user.impersonated_by,
+            device_id=clean_raw,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="X-Act-As-User impersonation cannot access Companion Device actions",
+        )
+    try:
+        dev = await companion_store.get_device(
+            clean_raw,
+            online_device_ids=online_device_ids,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    if dev is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Companion Device '{clean_raw}' not found",
+        )
+    if dev.user_id != user.user_id or dev.revoked:
+        reason = (
+            f"Companion Device '{clean_raw}' has been revoked"
+            if dev.revoked
+            else f"Companion Device '{clean_raw}' belongs to another User"
+        )
+        await ledger.append_receipt(
+            receipt_type=receipt_type,
+            user_id=user.user_id,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="denied",
+            args_obj=audit_args,
+            result_obj=reason,
+            impersonated_by=user.impersonated_by,
+            device_id=clean_raw,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
+    return dev.device_id
 
 
 def get_chat_client(

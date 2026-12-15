@@ -10,11 +10,14 @@ from fastapi.responses import JSONResponse
 from app.api.deps import (
     get_approval_store,
     get_bridge_store,
+    get_companion_hub,
+    get_companion_store,
     get_current_user,
     get_receipt_ledger,
     get_session_store,
     get_settings,
     require_owner,
+    resolve_verified_companion_device_id,
 )
 from app.api.schemas import (
     BridgeWebhookAlertRequest,
@@ -26,6 +29,8 @@ from app.api.schemas import (
 )
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
+from app.devices.hub import CompanionRealtimeHub
+from app.devices.store import CompanionDeviceStore
 from app.memory.session_store import SessionStore
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
@@ -287,9 +292,14 @@ async def get_connected_device_state(
 async def execute_connected_device_action(
     device_id: str,
     req: ConnectedDeviceActionRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     approval_store: ApprovalStore = Depends(get_approval_store),
     session_store: SessionStore = Depends(get_session_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
@@ -299,6 +309,17 @@ async def execute_connected_device_action(
     args_dict: dict[str, Any] = {"device_id": device_id, "action": req.action}
     if req.value is not None:
         args_dict["value"] = req.value
+
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="control_connected_device",
+        companion_store=companion_store,
+        ledger=ledger,
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=args_dict,
+    )
 
     try:
         device = await bridge_store.get_authorized_device_for_user(user, device_id)
@@ -313,6 +334,7 @@ async def execute_connected_device_action(
             args_obj=args_dict,
             result_obj=str(exc),
             impersonated_by=user.impersonated_by,
+            device_id=companion_did,
         )
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
     except LookupError as exc:
@@ -352,6 +374,7 @@ async def execute_connected_device_action(
             risk_tier="high",
             requires_owner=False,
             taint_source="untrusted_external_content" if taint_warning else None,
+            companion_device_id=companion_did,
         )
         await ledger.append_receipt(
             receipt_type="agent.tool_call.v1",
@@ -363,6 +386,7 @@ async def execute_connected_device_action(
             args_obj=appr_args,
             result_obj={"approval_id": appr.approval_id, "taint_warning": taint_warning},
             impersonated_by=user.impersonated_by,
+            device_id=companion_did,
         )
         return JSONResponse(
             status_code=status.HTTP_202_ACCEPTED,
@@ -394,6 +418,7 @@ async def execute_connected_device_action(
             args_obj=args_dict,
             result_obj=str(exc),
             impersonated_by=user.impersonated_by,
+            device_id=companion_did,
         )
         raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
@@ -407,46 +432,24 @@ async def execute_connected_device_action(
         args_obj=args_dict,
         result_obj=updated.model_dump(),
         impersonated_by=user.impersonated_by,
+        device_id=companion_did,
     )
     return {"status": "ok", "device": updated.model_dump()}
 
 
-async def _dispatch_bridge_alert_callbacks(
+async def _dispatch_bridge_alert_listeners(
     request: Request,
-    bridge_store: BridgeStore,
     alert_frame: dict[str, Any],
 ) -> None:
-    recipients = list(alert_frame.get("recipient_user_ids") or [])
-    seen_ids: set[int] = set()
-    callbacks: list[Any] = []
-    for attr_name in ("bridge_alert_listeners", "bridge_alert_callbacks"):
-        raw = getattr(request.app.state, attr_name, None)
-        if isinstance(raw, list):
-            for cb in raw:
-                if callable(cb) and id(cb) not in seen_ids:
-                    seen_ids.add(id(cb))
-                    callbacks.append(cb)
-    for cb in bridge_store.alert_listeners:
-        if callable(cb) and id(cb) not in seen_ids:
-            seen_ids.add(id(cb))
-            callbacks.append(cb)
-
-    for cb in callbacks:
-        sig = inspect.signature(cb)
-        pos_params = [
-            p
-            for p in sig.parameters.values()
-            if p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-        ]
-        has_varargs = any(
-            p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig.parameters.values()
-        )
-        if has_varargs or len(pos_params) >= 2:
-            res = cb(dict(alert_frame), list(recipients))
-        else:
-            res = cb(dict(alert_frame))
-        if inspect.isawaitable(res):
-            await res
+    recipients = {str(u) for u in (alert_frame.get("recipient_user_ids") or [])}
+    listeners = getattr(request.app.state, "bridge_alert_listeners", None)
+    if not isinstance(listeners, list):
+        return
+    for listener in list(listeners):
+        if callable(listener):
+            res = listener(dict(alert_frame), set(recipients))
+            if inspect.isawaitable(res):
+                await res
 
 
 @router.post("/bridges/{bridge_id}/webhook")
@@ -503,7 +506,7 @@ async def receive_bridge_alert_webhook(
             "recipient_user_ids": alert_frame["recipient_user_ids"],
         },
     )
-    await _dispatch_bridge_alert_callbacks(request, bridge_store, alert_frame)
+    await _dispatch_bridge_alert_listeners(request, alert_frame)
     return {
         "status": "ok",
         "alert_id": alert_frame["alert_id"],

@@ -131,4 +131,57 @@ void main() {
       expect(find.text('Không gian Cá nhân'), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'aegis://pair deep link pre-fills pendingPairingDraft and requires explicit user confirmation instead of silent auto-pairing',
+    (WidgetTester tester) async {
+      final InMemorySecureVault vault = InMemorySecureVault();
+      final FakeAssistantTransport transport = FakeAssistantTransport(
+        validTokensByUser: <String, String>{'alice': 'ag_alice_draft_01'},
+      );
+      final CompanionController controller = CompanionController(
+        vault: vault,
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+
+      await tester.pumpWidget(
+        AegisCompanionApp(
+          controller: controller,
+          initialLink:
+              'aegis://pair?base_url=http%3A%2F%2F192.168.1.99%3A8001&user_id=alice&token=ag_alice_draft_01',
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Must NOT silently bind to untrusted server without user action!
+      expect(controller.isPaired, isFalse);
+      expect(await vault.readCredentials(), isNull);
+      expect(controller.pendingPairingDraft, isNotNull);
+      expect(
+        controller.pendingPairingDraft!.baseUrl,
+        'http://192.168.1.99:8001',
+      );
+      expect(controller.pendingPairingDraft!.userId, 'alice');
+      expect(
+        find.byKey(const Key('pending_pairing_draft_banner')),
+        findsOneWidget,
+      );
+      expect(find.textContaining('http://192.168.1.99:8001'), findsWidgets);
+
+      // Explicit user tap on confirmation button completes pairing
+      await tester.tap(find.byKey(const Key('confirm_pairing_draft_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.isPaired, isTrue);
+      expect(controller.pendingPairingDraft, isNull);
+      final PairedCredentials? saved = await vault.readCredentials();
+      expect(saved, isNotNull);
+      expect(saved!.baseUrl, 'http://192.168.1.99:8001');
+      expect(saved.userId, 'alice');
+    },
+  );
 }

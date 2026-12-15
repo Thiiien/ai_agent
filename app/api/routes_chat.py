@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from typing import Any
 
 from agent_framework import Message
@@ -33,6 +34,7 @@ from app.api.deps import (
     get_receipt_ledger,
     get_session_store,
     get_settings,
+    resolve_verified_companion_device_id,
 )
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.bridges.store import BridgeStore
@@ -218,85 +220,63 @@ async def _resolve_chat_companion_target(
     companion_store: CompanionDeviceStore,
     companion_hub: CompanionRealtimeHub,
     ledger: ReceiptLedger,
-) -> tuple[str | None, bool]:
+) -> tuple[str | None, str | None, bool]:
     raw_did = (request.headers.get("x-companion-device-id") or "").strip()
     sess_ref = (req.session_id or "").strip() or "chat"
     if raw_did:
-        if user.impersonated_by is not None:
-            await ledger.append_receipt(
-                receipt_type="agent.tool_call.v1",
-                user_id=user.user_id,
-                session_id=sess_ref,
-                tool_name="companion_device_chat",
-                risk_tier="high",
-                outcome="denied",
-                args_obj={"device_id": raw_did},
-                result_obj="X-Act-As-User impersonation cannot target a Companion Device",
-                impersonated_by=user.impersonated_by,
-                device_id=raw_did,
-            )
-            raise HTTPException(
-                status_code=status.HTTP_403_FORBIDDEN,
-                detail="X-Act-As-User impersonation cannot access Companion Device actions",
-            )
-        try:
-            dev = await companion_store.get_device(
-                raw_did,
-                online_device_ids=companion_hub.online_device_ids(),
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-        if dev is None:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Companion Device '{raw_did}' not found",
-            )
-        if dev.user_id != user.user_id or dev.revoked:
-            reason = (
-                f"Companion Device '{raw_did}' has been revoked"
-                if dev.revoked
-                else f"Companion Device '{raw_did}' belongs to another User"
-            )
-            await ledger.append_receipt(
-                receipt_type="agent.tool_call.v1",
-                user_id=user.user_id,
-                session_id=sess_ref,
-                tool_name="companion_device_chat",
-                risk_tier="high",
-                outcome="denied",
-                args_obj={"device_id": raw_did},
-                result_obj=reason,
-                device_id=raw_did,
-            )
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=reason)
-        conn = companion_hub.get_user_connection(user.user_id, dev.device_id)
-        return dev.device_id, bool(conn is not None and conn.capabilities)
+        verified_did = await resolve_verified_companion_device_id(
+            raw_did,
+            user=user,
+            session_id=sess_ref,
+            tool_name="companion_device_chat",
+            companion_store=companion_store,
+            ledger=ledger,
+            online_device_ids=companion_hub.online_device_ids(),
+        )
+        conn = companion_hub.get_user_connection(user.user_id, verified_did)
+        return verified_did, verified_did, bool(conn is not None and conn.capabilities)
 
     if user.impersonated_by is not None:
-        return None, False
+        return None, None, False
     conn = companion_hub.get_user_connection(user.user_id)
     if conn is None:
-        return None, False
-    return conn.device_id, bool(conn.capabilities)
+        return None, None, False
+    return None, conn.device_id, bool(conn.capabilities)
 
 
-@router.post("", response_model=ChatResponse)
-async def chat_sync(
+@dataclass(slots=True)
+class _PreparedChatTurn:
+    loaded: LoadedSession
+    safe_message: str
+    secret_in_msg: bool
+    exec_mode: str
+    arithmetic_reply: str | None
+    caller_comp_did: str | None
+    target_comp_did: str | None
+    kb_fp: str = ""
+    kb_changed: bool = False
+    profile_ctx: str = ""
+    use_conversational_fast: bool = False
+    use_single_pass: bool = False
+
+
+async def _prepare_chat_turn(
+    *,
     req: ChatRequest,
     request: Request,
-    user: Principal = Depends(get_current_user),
-    settings: Settings = Depends(get_settings),
-    store: SessionStore = Depends(get_session_store),
-    memory_store: MemoryStore = Depends(get_memory_store),
-    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
-    ledger: ReceiptLedger = Depends(get_receipt_ledger),
-    approval_store: ApprovalStore = Depends(get_approval_store),
-    bridge_store: BridgeStore = Depends(get_bridge_store),
-    companion_store: CompanionDeviceStore = Depends(get_companion_store),
-    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
-    chat_client: Any = Depends(get_chat_client),
-) -> ChatResponse | JSONResponse:
-    target_comp_did, has_companion_tools = await _resolve_chat_companion_target(
+    user: Principal,
+    settings: Settings,
+    store: SessionStore,
+    memory_store: MemoryStore,
+    retriever: KnowledgeRetriever,
+    ledger: ReceiptLedger,
+    approval_store: ApprovalStore,
+    bridge_store: BridgeStore,
+    companion_store: CompanionDeviceStore,
+    companion_hub: CompanionRealtimeHub,
+    chat_client: Any,
+) -> _PreparedChatTurn:
+    caller_comp_did, target_comp_did, has_companion_tools = await _resolve_chat_companion_target(
         request=request,
         req=req,
         user=user,
@@ -319,13 +299,148 @@ async def chat_sync(
         else None
     )
     if arithmetic_reply is not None:
+        return _PreparedChatTurn(
+            loaded=loaded,
+            safe_message=safe_message,
+            secret_in_msg=secret_in_msg,
+            exec_mode=exec_mode,
+            arithmetic_reply=arithmetic_reply,
+            caller_comp_did=caller_comp_did,
+            target_comp_did=target_comp_did,
+        )
+
+    kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
+    kb_changed = sync_session_kb_fingerprint(
+        loaded.session,
+        turn_count=loaded.turn_count,
+        current_fp=kb_fp,
+    )
+    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    has_connected_devices = await bridge_store.has_authorized_devices(user)
+    use_conversational_fast = bool(
+        exec_mode == "fast"
+        and not secret_in_msg
+        and is_conversational_fast_path_query(safe_message)
+    )
+    use_single_pass = bool(
+        not use_conversational_fast
+        and exec_mode == "fast"
+        and not secret_in_msg
+        and not has_connected_devices
+        and not has_companion_tools
+        and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
+        and is_single_pass_lookup_query(safe_message)
+    )
+    return _PreparedChatTurn(
+        loaded=loaded,
+        safe_message=safe_message,
+        secret_in_msg=secret_in_msg,
+        exec_mode=exec_mode,
+        arithmetic_reply=None,
+        caller_comp_did=caller_comp_did,
+        target_comp_did=target_comp_did,
+        kb_fp=kb_fp,
+        kb_changed=kb_changed,
+        profile_ctx=profile_ctx,
+        use_conversational_fast=use_conversational_fast,
+        use_single_pass=use_single_pass,
+    )
+
+
+def _build_turn_runtime(
+    prep: _PreparedChatTurn,
+    *,
+    user: Principal,
+    settings: Settings,
+    retriever: KnowledgeRetriever,
+    ledger: ReceiptLedger,
+    approval_store: ApprovalStore,
+    chat_client: Any,
+    telemetry: Any,
+) -> tuple[
+    RiskGateMiddleware,
+    RollingContextMiddleware,
+    GroundedKnowledgeMiddleware,
+    list[CitationDTO],
+]:
+    gate = RiskGateMiddleware(
+        user=user,
+        session_id=prep.loaded.session_id,
+        sandbox_dir=settings.sandbox_dir,
+        settings=settings,
+        session_has_private_data=session_has_private_history(prep.loaded.session),
+        session_has_companion_private_data=session_has_companion_private_history(
+            prep.loaded.session
+        ),
+        companion_device_id=prep.caller_comp_did,
+        secret_input_detected=prep.secret_in_msg,
+        ledger=ledger,
+        approval_store=approval_store,
+        telemetry=telemetry,
+    )
+    citations: list[CitationDTO] = []
+    rolling_mw = RollingContextMiddleware(
+        chat_client,
+        initial_summary=prep.loaded.summary,
+        max_history_tokens=settings.max_history_approx_tokens,
+        target_post_compact_tokens=settings.target_post_compact_tokens,
+        max_history_messages=settings.max_history_messages,
+        allow_llm_summary=not (prep.use_single_pass or prep.use_conversational_fast),
+    )
+    grounded_mw = GroundedKnowledgeMiddleware(
+        chat_client,
+        kb_changed=prep.kb_changed,
+        retriever=retriever,
+        user=user,
+        citations_sink=citations,
+        settings=settings,
+        risk_gate=gate,
+    )
+    return gate, rolling_mw, grounded_mw, citations
+
+
+@router.post("", response_model=ChatResponse)
+async def chat_sync(
+    req: ChatRequest,
+    request: Request,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    store: SessionStore = Depends(get_session_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    chat_client: Any = Depends(get_chat_client),
+) -> ChatResponse | JSONResponse:
+    prep = await _prepare_chat_turn(
+        req=req,
+        request=request,
+        user=user,
+        settings=settings,
+        store=store,
+        memory_store=memory_store,
+        retriever=retriever,
+        ledger=ledger,
+        approval_store=approval_store,
+        bridge_store=bridge_store,
+        companion_store=companion_store,
+        companion_hub=companion_hub,
+        chat_client=chat_client,
+    )
+    loaded = prep.loaded
+    safe_message = prep.safe_message
+    exec_mode = prep.exec_mode
+    if prep.arithmetic_reply is not None:
         with trace_chat_turn(
             session_id=loaded.session_id,
             user_id=user.user_id,
             execution_mode=exec_mode,
             model=settings.local_llm_model_id,
         ) as telemetry:
-            append_turn_to_session(loaded.session, safe_message, arithmetic_reply)
+            append_turn_to_session(loaded.session, safe_message, prep.arithmetic_reply)
             await store.save(
                 session_id=loaded.session_id,
                 user_id=user.user_id,
@@ -337,7 +452,7 @@ async def chat_sync(
             return ChatResponse(
                 session_id=loaded.session_id,
                 status="completed",
-                reply=arithmetic_reply,
+                reply=prep.arithmetic_reply,
                 execution_mode=exec_mode,
                 tool_calls=[],
                 citations=[],
@@ -347,13 +462,12 @@ async def chat_sync(
                 ),
             )
 
-    kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
-    kb_changed = sync_session_kb_fingerprint(
-        loaded.session,
-        turn_count=loaded.turn_count,
-        current_fp=kb_fp,
-    )
-    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    kb_fp = prep.kb_fp
+    kb_changed = prep.kb_changed
+    profile_ctx = prep.profile_ctx
+    target_comp_did = prep.target_comp_did
+    use_conversational_fast = prep.use_conversational_fast
+    use_single_pass = prep.use_single_pass
 
     with trace_chat_turn(
         session_id=loaded.session_id,
@@ -361,51 +475,15 @@ async def chat_sync(
         execution_mode=exec_mode,
         model=settings.local_llm_model_id,
     ) as telemetry:
-        gate = RiskGateMiddleware(
+        gate, rolling_mw, grounded_mw, citations = _build_turn_runtime(
+            prep,
             user=user,
-            session_id=loaded.session_id,
-            sandbox_dir=settings.sandbox_dir,
             settings=settings,
-            session_has_private_data=session_has_private_history(loaded.session),
-            session_has_companion_private_data=session_has_companion_private_history(loaded.session),
-            companion_device_id=target_comp_did,
-            secret_input_detected=secret_in_msg,
+            retriever=retriever,
             ledger=ledger,
             approval_store=approval_store,
+            chat_client=chat_client,
             telemetry=telemetry,
-        )
-        citations: list[CitationDTO] = []
-        has_connected_devices = await bridge_store.has_authorized_devices(user)
-        use_conversational_fast = bool(
-            exec_mode == "fast"
-            and not secret_in_msg
-            and is_conversational_fast_path_query(safe_message)
-        )
-        use_single_pass = bool(
-            not use_conversational_fast
-            and exec_mode == "fast"
-            and not secret_in_msg
-            and not has_connected_devices
-            and not has_companion_tools
-            and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
-            and is_single_pass_lookup_query(safe_message)
-        )
-        rolling_mw = RollingContextMiddleware(
-            chat_client,
-            initial_summary=loaded.summary,
-            max_history_tokens=settings.max_history_approx_tokens,
-            target_post_compact_tokens=settings.target_post_compact_tokens,
-            max_history_messages=settings.max_history_messages,
-            allow_llm_summary=not (use_single_pass or use_conversational_fast),
-        )
-        grounded_mw = GroundedKnowledgeMiddleware(
-            chat_client,
-            kb_changed=kb_changed,
-            retriever=retriever,
-            user=user,
-            citations_sink=citations,
-            settings=settings,
-            risk_gate=gate,
         )
 
         async def _execute_fast_synthesis_sync(
@@ -658,28 +736,25 @@ async def chat_stream(
     companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
     chat_client: Any = Depends(get_chat_client),
 ) -> StreamingResponse:
-    target_comp_did, has_companion_tools = await _resolve_chat_companion_target(
-        request=request,
+    prep = await _prepare_chat_turn(
         req=req,
+        request=request,
         user=user,
+        settings=settings,
+        store=store,
+        memory_store=memory_store,
+        retriever=retriever,
+        ledger=ledger,
+        approval_store=approval_store,
+        bridge_store=bridge_store,
         companion_store=companion_store,
         companion_hub=companion_hub,
-        ledger=ledger,
+        chat_client=chat_client,
     )
-    probe_agent = create_personal_assistant(
-        chat_client,
-        knowledge_cutoff=settings.model_knowledge_cutoff,
-    )
-    loaded = await _prepare_session(req, user, store, probe_agent)
-    await approval_store.cancel_pending_for_session(loaded.session_id)
-    secret_in_msg = contains_secret_or_connection_string(req.message)
-    safe_message = redact_inline_secrets(req.message)
-    exec_mode = select_execution_mode(safe_message, req.mode)
-    arithmetic_reply = (
-        try_solve_pure_arithmetic(safe_message)
-        if exec_mode == "fast" and not secret_in_msg
-        else None
-    )
+    loaded = prep.loaded
+    safe_message = prep.safe_message
+    exec_mode = prep.exec_mode
+    arithmetic_reply = prep.arithmetic_reply
     if arithmetic_reply is not None:
         async def _arithmetic_stream() -> AsyncIterator[str]:
             with trace_chat_turn(
@@ -715,13 +790,12 @@ async def chat_stream(
 
         return StreamingResponse(_arithmetic_stream(), media_type="text/event-stream")
 
-    kb_fp = await compute_user_kb_fingerprint(retriever.db_path, user)
-    kb_changed = sync_session_kb_fingerprint(
-        loaded.session,
-        turn_count=loaded.turn_count,
-        current_fp=kb_fp,
-    )
-    profile_ctx = format_profile_context(await memory_store.get_profile(user.user_id))
+    kb_fp = prep.kb_fp
+    kb_changed = prep.kb_changed
+    profile_ctx = prep.profile_ctx
+    target_comp_did = prep.target_comp_did
+    use_conversational_fast = prep.use_conversational_fast
+    use_single_pass = prep.use_single_pass
 
     async def _event_stream() -> AsyncIterator[str]:
         with trace_chat_turn(
@@ -730,53 +804,15 @@ async def chat_stream(
             execution_mode=exec_mode,
             model=settings.local_llm_model_id,
         ) as telemetry:
-            gate = RiskGateMiddleware(
+            gate, rolling_mw, grounded_mw, citations = _build_turn_runtime(
+                prep,
                 user=user,
-                session_id=loaded.session_id,
-                sandbox_dir=settings.sandbox_dir,
                 settings=settings,
-                session_has_private_data=session_has_private_history(loaded.session),
-                session_has_companion_private_data=session_has_companion_private_history(
-                    loaded.session
-                ),
-                companion_device_id=target_comp_did,
-                secret_input_detected=secret_in_msg,
+                retriever=retriever,
                 ledger=ledger,
                 approval_store=approval_store,
+                chat_client=chat_client,
                 telemetry=telemetry,
-            )
-            citations: list[CitationDTO] = []
-            has_connected_devices = await bridge_store.has_authorized_devices(user)
-            use_conversational_fast = bool(
-                exec_mode == "fast"
-                and not secret_in_msg
-                and is_conversational_fast_path_query(safe_message)
-            )
-            use_single_pass = bool(
-                not use_conversational_fast
-                and exec_mode == "fast"
-                and not secret_in_msg
-                and not has_connected_devices
-                and not has_companion_tools
-                and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
-                and is_single_pass_lookup_query(safe_message)
-            )
-            rolling_mw = RollingContextMiddleware(
-                chat_client,
-                initial_summary=loaded.summary,
-                max_history_tokens=settings.max_history_approx_tokens,
-                target_post_compact_tokens=settings.target_post_compact_tokens,
-                max_history_messages=settings.max_history_messages,
-                allow_llm_summary=not (use_single_pass or use_conversational_fast),
-            )
-            grounded_mw = GroundedKnowledgeMiddleware(
-                chat_client,
-                kb_changed=kb_changed,
-                retriever=retriever,
-                user=user,
-                citations_sink=citations,
-                settings=settings,
-                risk_gate=gate,
             )
             collected_reply: list[str] = []
 

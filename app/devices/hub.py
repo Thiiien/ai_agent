@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, field
 from typing import Any
@@ -206,7 +206,7 @@ class CompanionRealtimeHub:
     async def push_bridge_alert(
         self,
         alert_frame: dict[str, Any],
-        recipient_user_ids: list[str] | None = None,
+        recipient_user_ids: Collection[str] | None = None,
     ) -> None:
         allowed_users = set(
             recipient_user_ids

@@ -1,45 +1,26 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
-from typing import Literal
-
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import get_current_user, get_session_store, get_settings
-from app.api.schemas import SessionDetailDTO, SessionItemDTO
+from app.api.schemas import (
+    CreateTaskRequest,
+    SessionDetailDTO,
+    SessionItemDTO,
+    TaskItemDTO,
+    UpdateTaskRequest,
+)
 from app.core.config import Settings
-from app.memory.db import connect_db, init_db, run_db
 from app.memory.session_store import SessionStore
 from app.security.access_policy import Principal
+from app.tools.tasks_time import (
+    create_task_for_user,
+    delete_task_for_user,
+    list_tasks_for_user,
+    update_task_status_for_user,
+)
 
 router = APIRouter(prefix="/api/v1")
-
-
-class TaskItemDTO(BaseModel):
-    id: int
-    title: str
-    status: Literal["pending", "done"] = "pending"
-    due_date: str = ""
-    created_at: str
-    updated_at: str
-
-
-class CreateTaskRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    title: str = Field(min_length=1, max_length=500)
-    due_date: str = Field(default="", max_length=32)
-
-
-class UpdateTaskRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-
-    status: Literal["pending", "done"]
-
-
-def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
 
 
 @router.get("/sessions", response_model=list[SessionItemDTO], tags=["sessions"])
@@ -86,21 +67,7 @@ async def list_user_tasks(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> list[TaskItemDTO]:
-    db_path = settings.data_dir / "ai_agent.db"
-
-    def _query() -> list[dict[str, object]]:
-        init_db(db_path)
-        with connect_db(db_path) as conn:
-            rows = conn.execute(
-                "SELECT id, title, status, due_date, created_at, updated_at FROM tasks "
-                "WHERE user_id = ? "
-                "ORDER BY CASE status WHEN 'pending' THEN 0 ELSE 1 END, "
-                "CASE WHEN due_date = '' THEN '9999-99-99' ELSE due_date END ASC, id DESC",
-                (user.user_id,),
-            ).fetchall()
-            return [dict(r) for r in rows]
-
-    items = await run_db(_query)
+    items = await list_tasks_for_user(settings.data_dir / "ai_agent.db", user.user_id)
     return [TaskItemDTO(**item) for item in items]
 
 
@@ -115,36 +82,18 @@ async def create_user_task(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> TaskItemDTO:
-    clean_title = req.title.strip()
-    if not clean_title:
+    try:
+        created = await create_task_for_user(
+            settings.data_dir / "ai_agent.db",
+            user.user_id,
+            title=req.title,
+            due_date=req.due_date,
+        )
+    except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Task title cannot be empty",
-        )
-    clean_due = req.due_date.strip()
-    now = _utc_now_iso()
-    db_path = settings.data_dir / "ai_agent.db"
-
-    def _insert() -> dict[str, object]:
-        init_db(db_path)
-        with connect_db(db_path) as conn:
-            cur = conn.execute(
-                "INSERT INTO tasks (user_id, title, status, due_date, created_at, updated_at) "
-                "VALUES (?, ?, 'pending', ?, ?, ?)",
-                (user.user_id, clean_title, clean_due, now, now),
-            )
-            conn.commit()
-            new_id = int(cur.lastrowid or 0)
-        return {
-            "id": new_id,
-            "title": clean_title,
-            "status": "pending",
-            "due_date": clean_due,
-            "created_at": now,
-            "updated_at": now,
-        }
-
-    created = await run_db(_insert)
+        ) from exc
     return TaskItemDTO(**created)
 
 
@@ -155,27 +104,12 @@ async def update_user_task(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> TaskItemDTO:
-    now = _utc_now_iso()
-    db_path = settings.data_dir / "ai_agent.db"
-
-    def _update() -> dict[str, object] | None:
-        init_db(db_path)
-        with connect_db(db_path) as conn:
-            cur = conn.execute(
-                "UPDATE tasks SET status = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                (req.status, now, task_id, user.user_id),
-            )
-            conn.commit()
-            if cur.rowcount == 0:
-                return None
-            row = conn.execute(
-                "SELECT id, title, status, due_date, created_at, updated_at FROM tasks "
-                "WHERE id = ? AND user_id = ?",
-                (task_id, user.user_id),
-            ).fetchone()
-            return dict(row) if row is not None else None
-
-    updated = await run_db(_update)
+    updated = await update_task_status_for_user(
+        settings.data_dir / "ai_agent.db",
+        user.user_id,
+        task_id=task_id,
+        task_status=req.status,
+    )
     if updated is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     return TaskItemDTO(**updated)
@@ -187,18 +121,11 @@ async def delete_user_task(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
 ) -> dict[str, object]:
-    db_path = settings.data_dir / "ai_agent.db"
-
-    def _delete() -> bool:
-        init_db(db_path)
-        with connect_db(db_path) as conn:
-            cur = conn.execute(
-                "DELETE FROM tasks WHERE id = ? AND user_id = ?",
-                (task_id, user.user_id),
-            )
-            conn.commit()
-            return cur.rowcount > 0
-
-    if not await run_db(_delete):
+    deleted = await delete_task_for_user(
+        settings.data_dir / "ai_agent.db",
+        user.user_id,
+        task_id=task_id,
+    )
+    if not deleted:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Task not found")
     return {"deleted": True, "task_id": task_id}

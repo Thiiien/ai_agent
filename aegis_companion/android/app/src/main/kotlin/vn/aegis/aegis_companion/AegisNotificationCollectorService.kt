@@ -13,10 +13,23 @@ import android.os.IBinder
 
 class AegisNotificationCollectorService : Service() {
     companion object {
+        const val PREFS_CAPABILITIES = "aegis_companion_capabilities"
+        const val KEY_BG_COLLECTOR = "bg_notification_collector_enabled"
         private const val CHANNEL_ID = "aegis_bg_notification_collector"
         private const val NOTIFICATION_ID = 4501
 
+        fun isCollectorEnabled(context: Context): Boolean {
+            return context
+                .getSharedPreferences(PREFS_CAPABILITIES, Context.MODE_PRIVATE)
+                .getBoolean(KEY_BG_COLLECTOR, false)
+        }
+
         fun setCollectorRunning(context: Context, enabled: Boolean) {
+            context
+                .getSharedPreferences(PREFS_CAPABILITIES, Context.MODE_PRIVATE)
+                .edit()
+                .putBoolean(KEY_BG_COLLECTOR, enabled)
+                .apply()
             val intent = Intent(context, AegisNotificationCollectorService::class.java)
             if (enabled) {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

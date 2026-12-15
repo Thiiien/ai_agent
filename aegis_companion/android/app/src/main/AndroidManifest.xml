@@ -39,12 +39,14 @@
                 <action android:name="android.intent.action.SEARCH_LONG_PRESS" />
                 <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
-            <!-- Unified deep-link entry point: aegis://assist?mode=voice and aegis://pair -->
+            <!-- Unified Quick-Assist deep-link entry point: strictly scoped to aegis://assist (never BROWSABLE for aegis://pair) -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data android:scheme="aegis" />
+                <data
+                    android:scheme="aegis"
+                    android:host="assist" />
             </intent-filter>
         </activity>
 
@@ -59,6 +61,19 @@
                 <action android:name="android.service.quicksettings.action.QS_TILE" />
             </intent-filter>
         </service>
+
+        <!-- Home Screen Quick-Assist Widget opening aegis://assist?mode=voice in 1 tap -->
+        <receiver
+            android:name=".AegisQuickAssistWidgetProvider"
+            android:exported="true"
+            android:label="Aegis Voice">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/aegis_quick_assist_widget_info" />
+        </receiver>
 
         <!-- Notification reader with deterministic on-device OTP masking -->
         <service
@@ -102,6 +117,9 @@
         <intent>
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="geo" />
+        </intent>
+        <intent>
+            <action android:name="com.google.zxing.client.android.SCAN" />
         </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />

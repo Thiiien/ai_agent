@@ -4,11 +4,15 @@
 
 **Blocked by:** 02: Giao thức Cổng Mở Open Device Bridge Protocol & Phân quyền Connected Device trên Assistant Core
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] **User** đăng ký và cập nhật danh mục năng lực cho **Companion Device** của mình (`android` hoặc `ios`) bằng khóa xác thực cá nhân; **Owner** xem danh sách toàn bộ **Companion Device** trên **Owner Console** và khi thu hồi một thiết bị thì kết nối thời gian thực cùng mọi quyền gọi **Device Action** của thiết bị đó bị ngắt tức thì.
-- [ ] Chế độ giả lập `X-Act-As-User` của **Owner** bị khóa cứng (`403 Forbidden` kèm **Receipt** `denied`) không bao giờ nhìn thấy công cụ **Device Action**, không gọi được thao tác lên **Companion Device** của **User** khác và không được phép phê duyệt/từ chối **Approval Request** gắn với **Companion Device** của **User** khác.
-- [ ] Qua kênh kết nối hai chiều thời gian thực, các lệnh **Device Action** được phép (đọc thông báo, đọc/tạo lịch, tìm danh bạ theo từ khóa, đặt báo thức/hẹn giờ, mở ứng dụng/chỉ đường) chỉ nạp theo đúng năng lực thiết bị đã công bố, định tuyến chính xác tới **Companion Device** của **User** đang tương tác và cô lập tuyệt đối 100% giữa nhiều **User** đang trực tuyến cùng lúc; đồng thời kênh này đẩy trực tiếp cảnh báo Webhook của **Device Bridge** tới đúng các thiết bị trực tuyến có quyền theo **Access Policy**.
-- [ ] Khi **Assistant** vừa đọc dữ liệu riêng tư từ **Companion Device** (danh bạ, lịch cá nhân, thông báo riêng) trong phiên, **Taint Lock** chặn việc tự động gửi truy vấn ra **Web Source** nếu chưa qua **Approval Request**.
-- [ ] Khi **Assistant** vừa đọc nội dung không tin cậy từ bên ngoài (thông báo ứng dụng bên ngoài trên **Companion Device** hoặc dữ liệu **Web Source** có chứa câu lệnh chèn ẩn), **Taint Lock** tự động nâng mọi lệnh điều khiển **Connected Device** (kể cả thiết bị vốn ở mức `LOW`) lên mức `HIGH` bắt buộc chờ **Approval Request** kèm cảnh báo rõ nguồn dữ liệu không tin cậy.
-- [ ] Toàn bộ hành vi trên ghi nhận đầy đủ định danh **User** cùng định danh **Companion Device** vào chuỗi **Receipt** và được kiểm thử tự động qua biên ứng dụng HTTP / WebSocket nội tiến trình.
+- [x] **User** đăng ký và cập nhật danh mục năng lực cho **Companion Device** của mình (`android` hoặc `ios`) bằng khóa xác thực cá nhân; **Owner** xem danh sách toàn bộ **Companion Device** trên **Owner Console** và khi thu hồi một thiết bị thì kết nối thời gian thực cùng mọi quyền gọi **Device Action** của thiết bị đó bị ngắt tức thì.
+- [x] Chế độ giả lập `X-Act-As-User` của **Owner** bị khóa cứng (`403 Forbidden` kèm **Receipt** `denied`) không bao giờ nhìn thấy công cụ **Device Action**, không gọi được thao tác lên **Companion Device** của **User** khác và không được phép phê duyệt/từ chối **Approval Request** gắn với **Companion Device** của **User** khác.
+- [x] Qua kênh kết nối hai chiều thời gian thực, các lệnh **Device Action** được phép (đọc thông báo, đọc/tạo lịch, tìm danh bạ theo từ khóa, đặt báo thức/hẹn giờ, mở ứng dụng/chỉ đường) chỉ nạp theo đúng năng lực thiết bị đã công bố, định tuyến chính xác tới **Companion Device** của **User** đang tương tác và cô lập tuyệt đối 100% giữa nhiều **User** đang trực tuyến cùng lúc; đồng thời kênh này đẩy trực tiếp cảnh báo Webhook của **Device Bridge** tới đúng các thiết bị trực tuyến có quyền theo **Access Policy**.
+- [x] Khi **Assistant** vừa đọc dữ liệu riêng tư từ **Companion Device** (danh bạ, lịch cá nhân, thông báo riêng) trong phiên, **Taint Lock** chặn việc tự động gửi truy vấn ra **Web Source** nếu chưa qua **Approval Request**.
+- [x] Khi **Assistant** vừa đọc nội dung không tin cậy từ bên ngoài (thông báo ứng dụng bên ngoài trên **Companion Device** hoặc dữ liệu **Web Source** có chứa câu lệnh chèn ẩn), **Taint Lock** tự động nâng mọi lệnh điều khiển **Connected Device** (kể cả thiết bị vốn ở mức `LOW`) lên mức `HIGH` bắt buộc chờ **Approval Request** kèm cảnh báo rõ nguồn dữ liệu không tin cậy.
+- [x] Toàn bộ hành vi trên ghi nhận đầy đủ định danh **User** cùng định danh **Companion Device** vào chuỗi **Receipt** và được kiểm thử tự động qua biên ứng dụng HTTP / WebSocket nội tiến trình.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `app/devices/`, `app/api/routes_devices.py`, `app/security/risk_gate.py`, `app/api/routes_security.py`, `app/api/deps.py`, cùng `tests/test_companion_devices.py` trên nhánh tích hợp `feat/aegis-personal-companion` (commits `c39acb7`, `fa15ac8`, và `3d8f047`).

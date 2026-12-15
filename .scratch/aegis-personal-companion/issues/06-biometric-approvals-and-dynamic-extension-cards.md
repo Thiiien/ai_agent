@@ -4,10 +4,14 @@
 
 **Blocked by:** 02: Giao thức Cổng Mở Open Device Bridge Protocol & Phân quyền Connected Device trên Assistant Core, 03: Đăng ký Companion Device, Kênh Device Action Hai Chiều, Khóa Chống Giả Lập X-Act-As-User & Mở rộng Taint Lock, 05: Cổng Năng lực Đa nền tảng (Android Native Kotlin & Khung Đối xứng iOS), Lối tắt Hệ thống & 5 Nhóm Device Action
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Khi tài khoản **User** chưa có **Connected Device** nào được gắn qua **Device Bridge**, giao diện ứng dụng `Aegis` tinh gọn 100% là Trợ lý Cá nhân mà không hiển thị bảng điều khiển thiết bị trống rỗng hay tab nhà thông minh cứng.
-- [ ] Khi tài khoản **User** được cấp **Access Policy** trên các **Connected Device** từ bất kỳ **Device Bridge** nào, mục *Kết nối & Tiện ích Mở rộng* tự động dựng đúng các thẻ điều khiển động theo lược đồ thiết bị (công tắc bật/tắt, thanh trượt giá trị, cảm biến chỉ đọc, nút hành động) và hiển thị tức thì các cảnh báo sự kiện đẩy qua kênh thời gian thực.
-- [ ] Chạm điều khiển trực tiếp các **Connected Device** mức `LOW` cập nhật trạng thái tức thì, trong khi chạm vào thiết bị mức `HIGH` tự động mở quy trình xác nhận **Approval Request** thay vì thực thi thẳng.
-- [ ] Khi phát sinh **Approval Request** (từ hội thoại hoặc thẻ tiện ích mở rộng, bao gồm trường hợp bị nâng bậc do **Taint Lock** kèm dòng cảnh báo rõ nguồn dữ liệu không tin cậy), ứng dụng hiển thị thẻ phê duyệt đầy đủ tên hành động, đối tượng đích, tham số và thời hạn hiệu lực, và bắt buộc gọi `BiometricPort` xác thực chủ máy thành công mới gửi quyết định chấp thuận về **Assistant Core** (hủy an toàn nếu xác thực thất bại hoặc từ chối).
-- [ ] Toàn bộ luồng giao diện tiện ích mở rộng động (*schema-driven*), nhận cảnh báo đẩy thời gian thực và phê duyệt sinh trắc học trên thẻ **Approval Request** được kiểm thử tự động qua `flutter test` và đối chiếu khép kín với hợp đồng của **Assistant Core**.
+- [x] Khi tài khoản **User** chưa có **Connected Device** nào được gắn qua **Device Bridge**, giao diện ứng dụng `Aegis` tinh gọn 100% là Trợ lý Cá nhân mà không hiển thị bảng điều khiển thiết bị trống rỗng hay tab nhà thông minh cứng.
+- [x] Khi tài khoản **User** được cấp **Access Policy** trên các **Connected Device** từ bất kỳ **Device Bridge** nào, mục *Kết nối & Tiện ích Mở rộng* tự động dựng đúng các thẻ điều khiển động theo lược đồ thiết bị (công tắc bật/tắt, thanh trượt giá trị, cảm biến chỉ đọc, nút hành động) và hiển thị tức thì các cảnh báo sự kiện đẩy qua kênh thời gian thực.
+- [x] Chạm điều khiển trực tiếp các **Connected Device** mức `LOW` cập nhật trạng thái tức thì, trong khi chạm vào thiết bị mức `HIGH` tự động mở quy trình xác nhận **Approval Request** thay vì thực thi thẳng.
+- [x] Khi phát sinh **Approval Request** (từ hội thoại hoặc thẻ tiện ích mở rộng, bao gồm trường hợp bị nâng bậc do **Taint Lock** kèm dòng cảnh báo rõ nguồn dữ liệu không tin cậy), ứng dụng hiển thị thẻ phê duyệt đầy đủ tên hành động, đối tượng đích, tham số và thời hạn hiệu lực, và bắt buộc gọi `BiometricPort` xác thực chủ máy thành công mới gửi quyết định chấp thuận về **Assistant Core** (hủy an toàn nếu xác thực thất bại hoặc từ chối).
+- [x] Toàn bộ luồng giao diện tiện ích mở rộng động (*schema-driven*), nhận cảnh báo đẩy thời gian thực và phê duyệt sinh trắc học trên thẻ **Approval Request** được kiểm thử tự động qua `flutter test` và đối chiếu khép kín với hợp đồng của **Assistant Core**.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `aegis_companion/lib/companion_ui/approval_request_card.dart`, `connections_extensions_view.dart`, `companion_controller.dart`, `MainActivity.kt`, `AppDelegate.swift`, cùng `connected_devices_and_biometric_approvals_test.dart` trên nhánh tích hợp `feat/aegis-personal-companion` (commits `e2c5fe7` và `3d8f047`).

@@ -4,12 +4,16 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] **Assistant Core** hoàn toàn không chứa mã phụ thuộc cứng vào Home Assistant; **Owner** có thể đăng ký, kiểm tra kết nối, đồng bộ danh mục **Connected Device** và quản lý bất kỳ **Device Bridge** chuẩn nào từ **Owner Console** mà không bao giờ lộ nguyên văn khóa bí mật khi truy vấn lại.
-- [ ] **Owner** thiết lập và cập nhật **Access Policy** cho từng **User** đối với từng **Device Bridge** hoặc danh sách/nhóm **Connected Device** trên **Owner Console**, đồng thời có thể xem hoặc nâng mức **Risk Tier** của thiết bị nhạy cảm.
-- [ ] Khi **User** đọc trạng thái cảm biến hoặc ra lệnh điều khiển các **Connected Device** mức `LOW` nằm trong phạm vi **Access Policy** được cấp, **Assistant Core** chuyển lệnh tới **Device Bridge** tương ứng thực thi ngay lập tức, cập nhật trạng thái và phản hồi tự nhiên bằng đúng ngôn ngữ của **User**.
-- [ ] Khi một **User** cố đọc trạng thái hoặc điều khiển một **Connected Device** ngoài phạm vi **Access Policy** của mình, hệ thống chặn tất định trước khi chạm tới **Device Bridge** và ký một **Receipt** với kết quả từ chối (`denied`).
-- [ ] Khi **User** được cấp quyền yêu cầu điều khiển **Connected Device** mang **Risk Tier** mức `HIGH`, hệ thống tạm dừng phiên ở trạng thái chờ **Approval Request** và chỉ chuyển lệnh tới **Device Bridge** sau khi yêu cầu phê duyệt được chấp thuận hợp lệ.
-- [ ] Điểm cuối nhận sự kiện cảnh báo chiều ngược (`Webhook`) từ **Device Bridge** kiểm tra mã bí mật hợp lệ, ghi **Receipt** kiểm toán và phân phối sự kiện cảnh báo tới đúng tập người nhận có quyền xem **Connected Device** đó theo **Access Policy** (từ chối mọi yêu cầu sai mã bí mật).
-- [ ] Toàn bộ luồng đăng ký cầu nối, lọc quyền, thực thi, phê duyệt, từ chối và nhận Webhook cảnh báo được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình với một **Device Bridge** giả lập.
+- [x] **Assistant Core** hoàn toàn không chứa mã phụ thuộc cứng vào Home Assistant; **Owner** có thể đăng ký, kiểm tra kết nối, đồng bộ danh mục **Connected Device** và quản lý bất kỳ **Device Bridge** chuẩn nào từ **Owner Console** mà không bao giờ lộ nguyên văn khóa bí mật khi truy vấn lại.
+- [x] **Owner** thiết lập và cập nhật **Access Policy** cho từng **User** đối với từng **Device Bridge** hoặc danh sách/nhóm **Connected Device** trên **Owner Console**, đồng thời có thể xem hoặc nâng mức **Risk Tier** của thiết bị nhạy cảm.
+- [x] Khi **User** đọc trạng thái cảm biến hoặc ra lệnh điều khiển các **Connected Device** mức `LOW` nằm trong phạm vi **Access Policy** được cấp, **Assistant Core** chuyển lệnh tới **Device Bridge** tương ứng thực thi ngay lập tức, cập nhật trạng thái và phản hồi tự nhiên bằng đúng ngôn ngữ của **User**.
+- [x] Khi một **User** cố đọc trạng thái hoặc điều khiển một **Connected Device** ngoài phạm vi **Access Policy** của mình, hệ thống chặn tất định trước khi chạm tới **Device Bridge** và ký một **Receipt** với kết quả từ chối (`denied`).
+- [x] Khi **User** được cấp quyền yêu cầu điều khiển **Connected Device** mang **Risk Tier** mức `HIGH`, hệ thống tạm dừng phiên ở trạng thái chờ **Approval Request** và chỉ chuyển lệnh tới **Device Bridge** sau khi yêu cầu phê duyệt được chấp thuận hợp lệ.
+- [x] Điểm cuối nhận sự kiện cảnh báo chiều ngược (`Webhook`) từ **Device Bridge** kiểm tra mã bí mật hợp lệ, ghi **Receipt** kiểm toán và phân phối sự kiện cảnh báo tới đúng tập người nhận có quyền xem **Connected Device** đó theo **Access Policy** (từ chối mọi yêu cầu sai mã bí mật).
+- [x] Toàn bộ luồng đăng ký cầu nối, lọc quyền, thực thi, phê duyệt, từ chối và nhận Webhook cảnh báo được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình với một **Device Bridge** giả lập.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `app/bridges/`, `app/api/routes_bridges.py`, `app/security/risk_gate.py`, `ui/`, cùng `tests/test_device_bridges.py` trên nhánh tích hợp `feat/aegis-personal-companion` (commits `d520847`, `00400f3`, và `3d8f047`).

@@ -6,10 +6,14 @@
 
 **Blocked by:** 03: Đăng ký Companion Device, Kênh Device Action Hai Chiều, Khóa Chống Giả Lập X-Act-As-User & Mở rộng Taint Lock, 04: Ứng dụng Flutter Aegis Chia Cứng 3 Tầng: Ghép nối Mã QR, Đường dẫn aegis://assist & Hội thoại SSE / Giọng nói
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Ứng dụng `Aegis` tự động đăng ký định danh **Companion Device**, giữ kết nối hai chiều tiết kiệm pin khi đang hoạt động (kèm công tắc tùy chọn chạy nền gom thông báo minh bạch trên Android) và đồng bộ chính xác danh mục năng lực đang hỗ trợ & bật cấp quyền lên **Assistant Core**.
-- [ ] Màn hình quản lý quyền năng lực trong `companion_ui` tự động dựng từ `getSupportedCapabilities()`: khi chạy với hồ sơ năng lực Android thì hiển thị đủ 5 nhóm năng lực và công tắc gom thông báo nền; khi chạy với hồ sơ năng lực `IosDeviceCapabilityAdapter` thì tự động ẩn mục đọc thông báo ứng dụng thứ ba mà không cần sửa mã giao diện hay tầng lõi.
-- [ ] Bộ chuyển đổi Native Kotlin trên Android cấu hình đầy đủ điểm vào trợ lý hệ thống (`ACTION_ASSIST` + `Quick Settings Tile` trỏ về `aegis://assist?mode=voice`) và thực thi chính xác cả 5 nhóm **Device Action** (tự động che các chuỗi mã xác thực OTP trong văn bản thông báo trước khi gửi về **Assistant Core** và chỉ trả các mục danh bạ khớp từ khóa tìm kiếm).
-- [ ] Bộ chuyển đổi `IosDeviceCapabilityAdapter` tuân thủ 100% hợp đồng `DeviceCapabilityPort` và ánh xạ đường dẫn `aegis://assist?mode=voice` dùng chung cho `App Intents` / Phím tắt của iOS mà không gây lỗi biên dịch hay phụ thuộc chéo nền tảng.
-- [ ] Toàn bộ luồng nhận lệnh **Device Action**, lọc che mã OTP, tự động thích ứng giao diện trên cả hai hồ sơ Android & iOS và trả kết quả về **Assistant Core** được kiểm thử tự động qua `flutter test` với cầu nối giả lập.
+- [x] Ứng dụng `Aegis` tự động đăng ký định danh **Companion Device**, giữ kết nối hai chiều tiết kiệm pin khi đang hoạt động (kèm công tắc tùy chọn chạy nền gom thông báo minh bạch trên Android) và đồng bộ chính xác danh mục năng lực đang hỗ trợ & bật cấp quyền lên **Assistant Core**.
+- [x] Màn hình quản lý quyền năng lực trong `companion_ui` tự động dựng từ `getSupportedCapabilities()`: khi chạy với hồ sơ năng lực Android thì hiển thị đủ 5 nhóm năng lực và công tắc gom thông báo nền; khi chạy với hồ sơ năng lực `IosDeviceCapabilityAdapter` thì tự động ẩn mục đọc thông báo ứng dụng thứ ba mà không cần sửa mã giao diện hay tầng lõi.
+- [x] Bộ chuyển đổi Native Kotlin trên Android cấu hình đầy đủ điểm vào trợ lý hệ thống (`ACTION_ASSIST` + `Quick Settings Tile` trỏ về `aegis://assist?mode=voice`) và thực thi chính xác cả 5 nhóm **Device Action** (tự động che các chuỗi mã xác thực OTP trong văn bản thông báo trước khi gửi về **Assistant Core** và chỉ trả các mục danh bạ khớp từ khóa tìm kiếm).
+- [x] Bộ chuyển đổi `IosDeviceCapabilityAdapter` tuân thủ 100% hợp đồng `DeviceCapabilityPort` và ánh xạ đường dẫn `aegis://assist?mode=voice` dùng chung cho `App Intents` / Phím tắt của iOS mà không gây lỗi biên dịch hay phụ thuộc chéo nền tảng.
+- [x] Toàn bộ luồng nhận lệnh **Device Action**, lọc che mã OTP, tự động thích ứng giao diện trên cả hai hồ sơ Android & iOS và trả kết quả về **Assistant Core** được kiểm thử tự động qua `flutter test` với cầu nối giả lập.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `aegis_companion/lib/`, `aegis_companion/android/app/src/main/`, `aegis_companion/ios/Runner/`, cùng `aegis_companion/test/capability_permissions_and_ios_adapter_test.dart` và `companion_realtime_and_actions_test.dart` trên nhánh tích hợp `feat/aegis-personal-companion` (commits `35e4d66` và `3d8f047`).

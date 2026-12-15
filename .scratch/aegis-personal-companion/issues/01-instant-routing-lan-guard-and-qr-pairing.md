@@ -4,11 +4,15 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Với các câu hỏi biểu thức số học thuần túy (nhân, chia, cộng, trừ, phần trăm, lũy thừa, ngoặc đơn không gắn với tài liệu riêng), **Assistant** trả về kết quả chính xác 100% bằng câu tự nhiên theo đúng ngôn ngữ của **User** mà không phát sinh lượt gọi công cụ tra cứu **Knowledge Base** hay **Web Source**.
-- [ ] Với các câu chào hỏi hoặc hội thoại thông thường không yêu cầu thao tác công cụ hay tra cứu dữ liệu, **Assistant Core** định tuyến qua luồng hội thoại gọn không đính kèm danh mục lược đồ công cụ nặng và không tự động nhảy sang tìm kiếm **Web Source**.
-- [ ] Luồng tổng hợp tra cứu **Knowledge Base** đơn bước giữ tiền tố chỉ dẫn tĩnh ổn định giữa các lượt, không kích hoạt lượt gọi mô hình phụ tóm tắt lịch sử **Session** chặn ngang lượt trả lời hiện tại, và trả lời trực tiếp nhanh cho các mảnh dữ liệu nội bộ cấu trúc ngắn đã khớp rõ ràng.
-- [ ] Khi điểm cuối dịch vụ nhúng vector không thể kết nối, bộ ngắt mạch kết nối nhanh hủy chờ trong khoảng phần tư giây, tạm mở mạch ngắt ngắn hạn để các truy vấn kế tiếp dùng ngay chỉ mục từ khóa toàn văn với độ trễ gần bằng không, tự phục hồi khi dịch vụ nhúng hoạt động lại, và báo rõ trạng thái trên **Owner Console**.
-- [ ] **Assistant Core** chặn an toàn không cho phép mở cổng lắng nghe ra mạng LAN / ngoài địa chỉ loopback nếu chưa khởi tạo khóa xác thực **Owner** hợp lệ, và mỗi khi tạo hoặc xoay khóa định danh cho **User** trên **Owner Console** sẽ xuất kèm gói dữ liệu cùng hình ảnh **Mã QR Ghép nối** chứa địa chỉ **Assistant Core** và khóa truy cập để điện thoại quét 1 chạm.
-- [ ] Toàn bộ hành vi định tuyến nhanh, ngắt mạch dịch vụ nhúng, chốt chặn mạng LAN và sinh gói **Mã QR Ghép nối** được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình.
+- [x] Với các câu hỏi biểu thức số học thuần túy (nhân, chia, cộng, trừ, phần trăm, lũy thừa, ngoặc đơn không gắn với tài liệu riêng), **Assistant** trả về kết quả chính xác 100% bằng câu tự nhiên theo đúng ngôn ngữ của **User** mà không phát sinh lượt gọi công cụ tra cứu **Knowledge Base** hay **Web Source**.
+- [x] Với các câu chào hỏi hoặc hội thoại thông thường không yêu cầu thao tác công cụ hay tra cứu dữ liệu, **Assistant Core** định tuyến qua luồng hội thoại gọn không đính kèm danh mục lược đồ công cụ nặng và không tự động nhảy sang tìm kiếm **Web Source**.
+- [x] Luồng tổng hợp tra cứu **Knowledge Base** đơn bước giữ tiền tố chỉ dẫn tĩnh ổn định giữa các lượt, không kích hoạt lượt gọi mô hình phụ tóm tắt lịch sử **Session** chặn ngang lượt trả lời hiện tại, và trả lời trực tiếp nhanh cho các mảnh dữ liệu nội bộ cấu trúc ngắn đã khớp rõ ràng.
+- [x] Khi điểm cuối dịch vụ nhúng vector không thể kết nối, bộ ngắt mạch kết nối nhanh hủy chờ trong khoảng phần tư giây, tạm mở mạch ngắt ngắn hạn để các truy vấn kế tiếp dùng ngay chỉ mục từ khóa toàn văn với độ trễ gần bằng không, tự phục hồi khi dịch vụ nhúng hoạt động lại, và báo rõ trạng thái trên **Owner Console**.
+- [x] **Assistant Core** chặn an toàn không cho phép mở cổng lắng nghe ra mạng LAN / ngoài địa chỉ loopback nếu chưa khởi tạo khóa xác thực **Owner** hợp lệ, và mỗi khi tạo hoặc xoay khóa định danh cho **User** trên **Owner Console** sẽ xuất kèm gói dữ liệu cùng hình ảnh **Mã QR Ghép nối** chứa địa chỉ **Assistant Core** và khóa truy cập để điện thoại quét 1 chạm.
+- [x] Toàn bộ hành vi định tuyến nhanh, ngắt mạch dịch vụ nhúng, chốt chặn mạng LAN và sinh gói **Mã QR Ghép nối** được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `app/agents/router.py`, `app/rag/retriever.py`, `app/rag/ingestor.py`, `app/security/qr_svg.py`, `app/api/deps.py`, `app/main.py`, `app/api/routes_owner.py`, `ui/`, cùng `tests/test_aegis_t01_core.py` trên nhánh tích hợp `feat/aegis-personal-companion` (commits `9d523c1`, `39d9f63`, và `3d8f047`).

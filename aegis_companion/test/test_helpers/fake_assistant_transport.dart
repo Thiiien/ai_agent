@@ -67,11 +67,21 @@ class FakeAssistantTransport implements AssistantTransportPort {
 
   final List<SessionDetail> sessions = <SessionDetail>[];
   final List<TaskItem> tasks = <TaskItem>[];
+  final List<ConnectedDevice> connectedDevices = <ConnectedDevice>[];
+  final List<BridgeAlertEvent> deviceAlerts = <BridgeAlertEvent>[];
+  final List<ApprovalRequestInfo> pendingApprovals = <ApprovalRequestInfo>[];
+  final Set<String> taintedSessionIds = <String>{};
+  final List<Map<String, Object?>> executedDeviceActions =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> recordedApprovalDecisions =
+      <Map<String, Object?>>[];
   final List<Map<String, Object?>> registeredDevices = <Map<String, Object?>>[];
   final List<Map<String, Object?>> sentRealtimeFrames =
       <Map<String, Object?>>[];
   final Set<String> revokedDeviceIds = <String>{};
   String? lastChatCompanionDeviceId;
+  String? lastDeviceActionCompanionDeviceId;
+  String? lastApprovalCompanionDeviceId;
 
   _FakeCompanionRealtimeSession? _activeRealtime;
   final Map<String, Completer<Map<String, Object?>>> _pendingActions =
@@ -82,6 +92,7 @@ class FakeAssistantTransport implements AssistantTransportPort {
 
   int _nextTaskId = 1;
   int _nextSessionSeq = 1;
+  int _nextApprovalSeq = 1;
 
   void _checkOnlineAndAuth(
     PairedCredentials credentials, {
@@ -263,6 +274,14 @@ class FakeAssistantTransport implements AssistantTransportPort {
       }
       if (event is ChatTokenEvent) {
         replyBuf.write(event.text);
+      } else if (event is ChatApprovalRequiredEvent) {
+        final ApprovalRequestInfo normalized = event.approval.sessionId.isEmpty
+            ? event.approval.copyWith(sessionId: resolvedSessionId)
+            : event.approval;
+        pendingApprovals.removeWhere(
+          (ApprovalRequestInfo a) => a.approvalId == normalized.approvalId,
+        );
+        pendingApprovals.insert(0, normalized);
       }
       yield event;
     }
@@ -390,5 +409,210 @@ class FakeAssistantTransport implements AssistantTransportPort {
   Future<void> deleteTask(PairedCredentials credentials, int taskId) async {
     _checkOnlineAndAuth(credentials);
     tasks.removeWhere((TaskItem t) => t.id == taskId);
+  }
+
+  ConnectedDevice _applyDeviceAction(
+    ConnectedDevice target, {
+    required String action,
+    Object? value,
+  }) {
+    final Map<String, Object?> nextAttrs = Map<String, Object?>.from(
+      target.attributes,
+    );
+    String nextState = target.state;
+    switch (action) {
+      case 'turn_on':
+        if (nextAttrs.containsKey('locked')) {
+          nextState = 'unlocked';
+          nextAttrs['locked'] = false;
+        } else {
+          nextState = 'on';
+          nextAttrs['value'] = true;
+        }
+      case 'turn_off':
+        if (nextAttrs.containsKey('locked')) {
+          nextState = 'locked';
+          nextAttrs['locked'] = true;
+        } else {
+          nextState = 'off';
+          nextAttrs['value'] = false;
+        }
+      case 'set_value':
+        nextState = value.toString();
+        nextAttrs['value'] = value;
+      case 'trigger':
+        nextState = 'triggered';
+        nextAttrs['last_triggered_at'] = '2026-12-15T12:00:00Z';
+    }
+    return target.copyWith(state: nextState, attributes: nextAttrs);
+  }
+
+  @override
+  Future<List<ConnectedDevice>> listConnectedDevices(
+    PairedCredentials credentials,
+  ) async {
+    _checkOnlineAndAuth(credentials);
+    return List<ConnectedDevice>.unmodifiable(connectedDevices);
+  }
+
+  @override
+  Future<List<BridgeAlertEvent>> listDeviceAlerts(
+    PairedCredentials credentials, {
+    int limit = 50,
+  }) async {
+    _checkOnlineAndAuth(credentials);
+    return List<BridgeAlertEvent>.unmodifiable(
+      deviceAlerts.length > limit
+          ? deviceAlerts.sublist(0, limit)
+          : deviceAlerts,
+    );
+  }
+
+  @override
+  Future<ConnectedDeviceActionResult> executeConnectedDeviceAction(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String action,
+    Object? value,
+    String? sessionId,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastDeviceActionCompanionDeviceId = companionDeviceId;
+    final int idx = connectedDevices.indexWhere(
+      (ConnectedDevice d) => d.deviceId == deviceId,
+    );
+    if (idx < 0) {
+      throw const AssistantApiException(404, 'Connected Device not found');
+    }
+    final ConnectedDevice target = connectedDevices[idx];
+    if (target.controlType == 'sensor') {
+      throw const AssistantApiException(
+        400,
+        'Read-only sensor Connected Device does not accept control actions',
+      );
+    }
+
+    final String cleanSession = (sessionId != null && sessionId.isNotEmpty)
+        ? sessionId
+        : 'device_sess_${_nextApprovalSeq}';
+    final bool isTainted =
+        sessionId != null && taintedSessionIds.contains(sessionId);
+    final String effectiveTier = isTainted ? 'high' : target.riskTier;
+
+    if (effectiveTier == 'high') {
+      final Map<String, Object?> args = <String, Object?>{
+        'device_id': target.deviceId,
+        'action': action,
+        if (value != null) 'value': value,
+      };
+      final ApprovalRequestInfo approval = ApprovalRequestInfo(
+        approvalId: 'appr_${_nextApprovalSeq++}',
+        sessionId: cleanSession,
+        toolName: 'control_connected_device',
+        arguments: args,
+        riskTier: 'high',
+        expiresAt: '2026-12-15T12:30:00Z',
+        taintSource: isTainted ? 'untrusted_external_content' : null,
+      );
+      pendingApprovals.insert(0, approval);
+      return ConnectedDeviceActionResult(
+        status: 'pending_approval',
+        approvalRequest: approval,
+        taintWarning: isTainted,
+      );
+    }
+
+    final ConnectedDevice updated = _applyDeviceAction(
+      target,
+      action: action,
+      value: value,
+    );
+    connectedDevices[idx] = updated;
+    executedDeviceActions.add(<String, Object?>{
+      'device_id': target.deviceId,
+      'action': action,
+      'value': value,
+    });
+    return ConnectedDeviceActionResult(status: 'ok', device: updated);
+  }
+
+  @override
+  Future<List<ApprovalRequestInfo>> listPendingApprovals(
+    PairedCredentials credentials,
+  ) async {
+    _checkOnlineAndAuth(credentials);
+    return List<ApprovalRequestInfo>.unmodifiable(pendingApprovals);
+  }
+
+  @override
+  Future<ApprovalDecisionResult> decideApproval(
+    PairedCredentials credentials, {
+    required String approvalId,
+    required String decision,
+    String reason = '',
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastApprovalCompanionDeviceId = companionDeviceId;
+    final int idx = pendingApprovals.indexWhere(
+      (ApprovalRequestInfo a) => a.approvalId == approvalId,
+    );
+    if (idx < 0) {
+      throw const AssistantApiException(404, 'Approval request not found');
+    }
+    final ApprovalRequestInfo item = pendingApprovals.removeAt(idx);
+    recordedApprovalDecisions.add(<String, Object?>{
+      'approval_id': approvalId,
+      'decision': decision,
+      'reason': reason,
+      'tool_name': item.toolName,
+      'arguments': item.arguments,
+      'companion_device_id': companionDeviceId,
+    });
+
+    String toolOutput = '';
+    if (decision == 'approve' && item.toolName == 'control_connected_device') {
+      final String targetDeviceId =
+          (item.arguments['device_id'] as String?) ?? '';
+      final String action = (item.arguments['action'] as String?) ?? '';
+      final Object? value = item.arguments['value'];
+      final int devIdx = connectedDevices.indexWhere(
+        (ConnectedDevice d) => d.deviceId == targetDeviceId,
+      );
+      if (devIdx >= 0) {
+        final ConnectedDevice updated = _applyDeviceAction(
+          connectedDevices[devIdx],
+          action: action,
+          value: value,
+        );
+        connectedDevices[devIdx] = updated;
+        executedDeviceActions.add(<String, Object?>{
+          'device_id': updated.deviceId,
+          'action': action,
+          'value': value,
+          'via_approval': approvalId,
+        });
+        toolOutput =
+            "Đã thực thi '$action' trên '${updated.name}': state=${updated.state}";
+      }
+    }
+
+    final bool isApproved = decision == 'approve';
+    final String reply = isApproved
+        ? "Đã phê duyệt và thực thi '${item.toolName}' hoàn tất. $toolOutput"
+              .trim()
+        : "Đã từ chối thực hiện '${item.toolName}'.";
+    return ApprovalDecisionResult(
+      approvalId: approvalId,
+      sessionId: item.sessionId,
+      status: isApproved ? 'approved' : 'rejected',
+      toolOutput: toolOutput,
+      reply: reply,
+      approvalReceiptSeq: 100 + recordedApprovalDecisions.length,
+      executionReceiptSeq: isApproved
+          ? 200 + recordedApprovalDecisions.length
+          : null,
+    );
   }
 }

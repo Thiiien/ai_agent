@@ -262,6 +262,9 @@ class ApprovalRequestInfo {
     required this.riskTier,
     required this.expiresAt,
     this.taintSource,
+    this.requiresOwner = false,
+    this.status = 'pending',
+    this.createdAt = '',
   });
 
   final String approvalId;
@@ -271,12 +274,73 @@ class ApprovalRequestInfo {
   final String riskTier;
   final String expiresAt;
   final String? taintSource;
+  final bool requiresOwner;
+  final String status;
+  final String createdAt;
+
+  String get effectiveTaintSource {
+    final String direct = (taintSource ?? '').trim();
+    if (direct.isNotEmpty) {
+      return direct;
+    }
+    final Object? argTaint = arguments['taint_source'];
+    if (argTaint is String && argTaint.trim().isNotEmpty) {
+      return argTaint.trim();
+    }
+    return '';
+  }
+
+  bool get hasTaintWarning => effectiveTaintSource.isNotEmpty;
+
+  String get targetObject {
+    for (final String key in const <String>[
+      'device_id',
+      'path',
+      'filename',
+      'url',
+      'query',
+      'title',
+      'destination',
+    ]) {
+      final Object? val = arguments[key];
+      if (val != null) {
+        final String text = val.toString().trim();
+        if (text.isNotEmpty) {
+          return text;
+        }
+      }
+    }
+    return '';
+  }
+
+  ApprovalRequestInfo copyWith({
+    String? sessionId,
+    String? taintSource,
+    String? status,
+  }) {
+    return ApprovalRequestInfo(
+      approvalId: approvalId,
+      sessionId: sessionId ?? this.sessionId,
+      toolName: toolName,
+      arguments: arguments,
+      riskTier: riskTier,
+      expiresAt: expiresAt,
+      taintSource: taintSource ?? this.taintSource,
+      requiresOwner: requiresOwner,
+      status: status ?? this.status,
+      createdAt: createdAt,
+    );
+  }
 
   factory ApprovalRequestInfo.fromJson(Map<String, dynamic> json) {
     final Object? rawArgs = json['arguments'];
-    final Map<String, Object?> args = rawArgs is Map<String, dynamic>
-        ? Map<String, Object?>.from(rawArgs)
+    final Map<String, Object?> args = rawArgs is Map<Object?, Object?>
+        ? <String, Object?>{
+            for (final MapEntry<Object?, Object?> e in rawArgs.entries)
+              if (e.key is String) e.key as String: e.value,
+          }
         : <String, Object?>{};
+    final String? rawTaint = json['taint_source'] as String?;
     return ApprovalRequestInfo(
       approvalId: (json['approval_id'] as String?) ?? '',
       sessionId: (json['session_id'] as String?) ?? '',
@@ -284,7 +348,220 @@ class ApprovalRequestInfo {
       arguments: args,
       riskTier: (json['risk_tier'] as String?) ?? 'high',
       expiresAt: (json['expires_at'] as String?) ?? '',
-      taintSource: json['taint_source'] as String?,
+      taintSource: (rawTaint != null && rawTaint.trim().isNotEmpty)
+          ? rawTaint.trim()
+          : null,
+      requiresOwner: (json['requires_owner'] as bool?) ?? false,
+      status: (json['status'] as String?) ?? 'pending',
+      createdAt: (json['created_at'] as String?) ?? '',
+    );
+  }
+}
+
+class ApprovalDecisionResult {
+  const ApprovalDecisionResult({
+    required this.approvalId,
+    required this.sessionId,
+    required this.status,
+    required this.reply,
+    this.toolOutput = '',
+    this.approvalReceiptSeq = 0,
+    this.executionReceiptSeq,
+  });
+
+  final String approvalId;
+  final String sessionId;
+  final String status;
+  final String toolOutput;
+  final String reply;
+  final int approvalReceiptSeq;
+  final int? executionReceiptSeq;
+
+  factory ApprovalDecisionResult.fromJson(Map<String, dynamic> json) {
+    final Object? execSeq = json['execution_receipt_seq'];
+    return ApprovalDecisionResult(
+      approvalId: (json['approval_id'] as String?) ?? '',
+      sessionId: (json['session_id'] as String?) ?? '',
+      status: (json['status'] as String?) ?? 'rejected',
+      toolOutput: (json['tool_output'] as String?) ?? '',
+      reply: (json['reply'] as String?) ?? '',
+      approvalReceiptSeq: (json['approval_receipt_seq'] as int?) ?? 0,
+      executionReceiptSeq: execSeq is int ? execSeq : null,
+    );
+  }
+}
+
+class ConnectedDevice {
+  const ConnectedDevice({
+    required this.bridgeId,
+    required this.deviceId,
+    required this.externalId,
+    required this.name,
+    required this.controlType,
+    required this.state,
+    this.area = '',
+    this.attributes = const <String, Object?>{},
+    this.riskTier = 'low',
+  });
+
+  final String bridgeId;
+  final String deviceId;
+  final String externalId;
+  final String name;
+  final String area;
+  final String controlType;
+  final String state;
+  final Map<String, Object?> attributes;
+  final String riskTier;
+
+  String get groupLabel => area.trim().isNotEmpty ? area.trim() : bridgeId;
+
+  String get unit => ((attributes['unit'] as String?) ?? '').trim();
+
+  bool get isToggleOn {
+    final Object? attrVal = attributes['value'];
+    if (attrVal is bool) {
+      return attrVal;
+    }
+    final String normalized = state.trim().toLowerCase();
+    return normalized == 'on' ||
+        normalized == 'true' ||
+        normalized == '1' ||
+        normalized == 'open' ||
+        normalized == 'unlocked' ||
+        normalized == 'active';
+  }
+
+  double get sliderMin {
+    final Object? raw = attributes['min'];
+    return raw is num ? raw.toDouble() : 0.0;
+  }
+
+  double get sliderMax {
+    final Object? raw = attributes['max'];
+    final double parsed = raw is num ? raw.toDouble() : 100.0;
+    return parsed > sliderMin ? parsed : sliderMin + 100.0;
+  }
+
+  double get sliderValue {
+    final Object? raw = attributes['value'];
+    final double candidate = raw is num
+        ? raw.toDouble()
+        : (double.tryParse(state.trim()) ?? sliderMin);
+    if (candidate < sliderMin) {
+      return sliderMin;
+    }
+    if (candidate > sliderMax) {
+      return sliderMax;
+    }
+    return candidate;
+  }
+
+  bool get sliderUsesIntegerSteps {
+    final Object? rawMin = attributes['min'];
+    final Object? rawMax = attributes['max'];
+    final Object? rawVal = attributes['value'];
+    return (rawMin == null || rawMin is int) &&
+        (rawMax == null || rawMax is int) &&
+        (rawVal == null || rawVal is int);
+  }
+
+  String get displayValue {
+    final Object? rawVal = attributes['value'];
+    final String base = (rawVal != null && rawVal is! bool)
+        ? rawVal.toString()
+        : state;
+    if (unit.isNotEmpty && !base.endsWith(unit)) {
+      return '$base $unit';
+    }
+    return base;
+  }
+
+  ConnectedDevice copyWith({
+    String? state,
+    Map<String, Object?>? attributes,
+    String? riskTier,
+  }) {
+    return ConnectedDevice(
+      bridgeId: bridgeId,
+      deviceId: deviceId,
+      externalId: externalId,
+      name: name,
+      area: area,
+      controlType: controlType,
+      state: state ?? this.state,
+      attributes: attributes ?? this.attributes,
+      riskTier: riskTier ?? this.riskTier,
+    );
+  }
+
+  factory ConnectedDevice.fromJson(Map<String, dynamic> json) {
+    final Object? rawAttrs = json['attributes'];
+    final Map<String, Object?> attrs = rawAttrs is Map<Object?, Object?>
+        ? <String, Object?>{
+            for (final MapEntry<Object?, Object?> e in rawAttrs.entries)
+              if (e.key is String) e.key as String: e.value,
+          }
+        : <String, Object?>{};
+    return ConnectedDevice(
+      bridgeId: (json['bridge_id'] as String?) ?? '',
+      deviceId: (json['device_id'] as String?) ?? '',
+      externalId: (json['external_id'] as String?) ?? '',
+      name: (json['name'] as String?) ?? '',
+      area: (json['area'] as String?) ?? '',
+      controlType: (json['control_type'] as String?) ?? 'sensor',
+      state: (json['state'] as String?) ?? 'unknown',
+      attributes: attrs,
+      riskTier: ((json['risk_tier'] as String?) ?? 'low').toLowerCase(),
+    );
+  }
+}
+
+class ConnectedDeviceActionResult {
+  const ConnectedDeviceActionResult({
+    required this.status,
+    this.device,
+    this.approvalRequest,
+    this.taintWarning = false,
+  });
+
+  final String status;
+  final ConnectedDevice? device;
+  final ApprovalRequestInfo? approvalRequest;
+  final bool taintWarning;
+
+  bool get isPendingApproval =>
+      status == 'pending_approval' || approvalRequest != null;
+
+  factory ConnectedDeviceActionResult.fromJson(
+    Map<String, dynamic> json, {
+    String fallbackSessionId = '',
+  }) {
+    final String status = (json['status'] as String?) ?? 'ok';
+    final bool taintWarning = (json['taint_warning'] as bool?) ?? false;
+    final Object? rawDevice = json['device'];
+    final ConnectedDevice? device = rawDevice is Map<String, dynamic>
+        ? ConnectedDevice.fromJson(rawDevice)
+        : null;
+    final Object? rawApproval = json['approval_request'];
+    ApprovalRequestInfo? approval = rawApproval is Map<String, dynamic>
+        ? ApprovalRequestInfo.fromJson(rawApproval)
+        : null;
+    if (approval != null) {
+      if (approval.sessionId.isEmpty && fallbackSessionId.isNotEmpty) {
+        approval = approval.copyWith(sessionId: fallbackSessionId);
+      }
+      if (taintWarning && !approval.hasTaintWarning) {
+        approval = approval.copyWith(
+          taintSource: 'untrusted_external_content',
+        );
+      }
+    }
+    return ConnectedDeviceActionResult(
+      status: status,
+      device: device,
+      approvalRequest: approval,
+      taintWarning: taintWarning || (approval?.hasTaintWarning ?? false),
     );
   }
 }

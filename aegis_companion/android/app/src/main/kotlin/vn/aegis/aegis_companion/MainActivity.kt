@@ -1,10 +1,16 @@
 package vn.aegis.aegis_companion
 
 import android.Manifest
+import android.app.Activity
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.hardware.biometrics.BiometricManager
+import android.hardware.biometrics.BiometricPrompt
+import android.os.Build
 import android.os.Bundle
+import android.os.CancellationSignal
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
@@ -18,6 +24,7 @@ import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.security.KeyStore
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -39,12 +46,15 @@ class MainActivity : FlutterActivity() {
         private const val PREF_CIPHERTEXT = "creds_ct"
         private const val PREF_IV = "creds_iv"
         private const val REQ_RECORD_AUDIO = 4101
+        private const val REQ_CONFIRM_CREDENTIAL = 4102
     }
 
     private var initialDeepLink: String? = null
     private var deepLinkChannel: MethodChannel? = null
     private var voiceChannel: MethodChannel? = null
     private var pendingMicPermissionResult: MethodChannel.Result? = null
+    private var pendingBiometricResult: MethodChannel.Result? = null
+    private var biometricCancelSignal: CancellationSignal? = null
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
@@ -202,13 +212,129 @@ class MainActivity : FlutterActivity() {
         capabilityHandler = AndroidCapabilityHandler(this)
         MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
-                "isAvailable" -> result.success(false)
-                "authenticate" -> result.success(false)
+                "isAvailable" -> result.success(isBiometricOrDeviceCredentialAvailable())
+                "authenticate" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val args = call.arguments as? Map<String, Any?>
+                    val reason = (args?.get("reason") as? String)?.trim()
+                        ?.takeIf { it.isNotEmpty() }
+                        ?: "Xác thực chủ máy để phê duyệt hành động mức rủi ro cao."
+                    authenticateDeviceOwner(reason, result)
+                }
                 else -> result.notImplemented()
             }
         }
         MethodChannel(messenger, CAPABILITIES_CHANNEL).setMethodCallHandler { call, result ->
             capabilityHandler.handleMethodCall(call, result)
+        }
+    }
+
+    private fun isBiometricOrDeviceCredentialAvailable(): Boolean {
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        val isDeviceSecure = keyguard?.isDeviceSecure == true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bm = getSystemService(BiometricManager::class.java)
+            if (bm != null) {
+                val allowed = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                    BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                if (bm.canAuthenticate(allowed) == BiometricManager.BIOMETRIC_SUCCESS) {
+                    return true
+                }
+            }
+        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val bm = getSystemService(BiometricManager::class.java)
+            if (bm != null && bm.canAuthenticate() == BiometricManager.BIOMETRIC_SUCCESS) {
+                return true
+            }
+        }
+        return isDeviceSecure
+    }
+
+    private fun authenticateDeviceOwner(reason: String, result: MethodChannel.Result) {
+        if (!isBiometricOrDeviceCredentialAvailable()) {
+            result.success(false)
+            return
+        }
+        biometricCancelSignal?.cancel()
+        pendingBiometricResult?.success(false)
+        pendingBiometricResult = null
+
+        val keyguard = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            val replied = AtomicBoolean(false)
+            fun complete(ok: Boolean) {
+                if (replied.compareAndSet(false, true)) {
+                    biometricCancelSignal = null
+                    runOnUiThread { result.success(ok) }
+                }
+            }
+
+            try {
+                val builder = BiometricPrompt.Builder(this)
+                    .setTitle("Xác thực chủ máy Aegis")
+                    .setDescription(reason)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    builder.setAllowedAuthenticators(
+                        BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                            BiometricManager.Authenticators.DEVICE_CREDENTIAL
+                    )
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                    keyguard?.isDeviceSecure == true
+                ) {
+                    @Suppress("DEPRECATION")
+                    builder.setDeviceCredentialAllowed(true)
+                } else {
+                    builder.setNegativeButton("Hủy", mainExecutor) { _, _ ->
+                        complete(false)
+                    }
+                }
+                val cancelSignal = CancellationSignal()
+                biometricCancelSignal = cancelSignal
+                builder.build().authenticate(
+                    cancelSignal,
+                    mainExecutor,
+                    object : BiometricPrompt.AuthenticationCallback() {
+                        override fun onAuthenticationSucceeded(
+                            authResult: BiometricPrompt.AuthenticationResult?
+                        ) {
+                            complete(true)
+                        }
+
+                        override fun onAuthenticationError(
+                            errorCode: Int,
+                            errString: CharSequence?
+                        ) {
+                            complete(false)
+                        }
+                    }
+                )
+            } catch (_: Exception) {
+                complete(false)
+            }
+            return
+        }
+
+        @Suppress("DEPRECATION")
+        val confirmIntent = keyguard?.createConfirmDeviceCredentialIntent(
+            "Xác thực chủ máy Aegis",
+            reason
+        )
+        if (confirmIntent == null) {
+            result.success(false)
+            return
+        }
+        pendingBiometricResult = result
+        @Suppress("DEPRECATION")
+        startActivityForResult(confirmIntent, REQ_CONFIRM_CREDENTIAL)
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_CONFIRM_CREDENTIAL) {
+            val pending = pendingBiometricResult
+            pendingBiometricResult = null
+            pending?.success(resultCode == Activity.RESULT_OK)
         }
     }
 
@@ -327,6 +453,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        biometricCancelSignal?.cancel()
+        biometricCancelSignal = null
+        pendingBiometricResult?.success(false)
+        pendingBiometricResult = null
         speechRecognizer?.destroy()
         tts?.stop()
         tts?.shutdown()

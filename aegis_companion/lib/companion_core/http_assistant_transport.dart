@@ -140,6 +140,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
     required String method,
     required Uri uri,
     String? bearerToken,
+    String? companionDeviceId,
     Map<String, Object?>? body,
   }) async {
     final HttpClient client = _clientFactory();
@@ -153,6 +154,12 @@ class HttpAssistantTransport implements AssistantTransportPort {
         request.headers.set(
           HttpHeaders.authorizationHeader,
           'Bearer $bearerToken',
+        );
+      }
+      if (companionDeviceId != null && companionDeviceId.trim().isNotEmpty) {
+        request.headers.set(
+          'X-Companion-Device-Id',
+          companionDeviceId.trim(),
         );
       }
       if (body != null) {
@@ -479,5 +486,158 @@ class HttpAssistantTransport implements AssistantTransportPort {
       uri: _resolve(credentials.baseUrl, '/api/v1/tasks/$taskId'),
       bearerToken: credentials.token,
     );
+  }
+
+  @override
+  Future<List<ConnectedDevice>> listConnectedDevices(
+    PairedCredentials credentials,
+  ) async {
+    try {
+      final Object? decoded = await _requestJson(
+        method: 'GET',
+        uri: _resolve(credentials.baseUrl, '/api/v1/devices/connected'),
+        bearerToken: credentials.token,
+      );
+      final Object? rawList = decoded is Map<String, dynamic>
+          ? decoded['devices']
+          : decoded;
+      if (rawList is! List<dynamic>) {
+        return const <ConnectedDevice>[];
+      }
+      return rawList
+          .whereType<Map<String, dynamic>>()
+          .map(ConnectedDevice.fromJson)
+          .toList();
+    } on AssistantApiException catch (e) {
+      if (e.statusCode == HttpStatus.notFound) {
+        return const <ConnectedDevice>[];
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<List<BridgeAlertEvent>> listDeviceAlerts(
+    PairedCredentials credentials, {
+    int limit = 50,
+  }) async {
+    try {
+      final Object? decoded = await _requestJson(
+        method: 'GET',
+        uri: _resolve(
+          credentials.baseUrl,
+          '/api/v1/devices/alerts?limit=$limit',
+        ),
+        bearerToken: credentials.token,
+      );
+      final Object? rawList = decoded is Map<String, dynamic>
+          ? decoded['alerts']
+          : decoded;
+      if (rawList is! List<dynamic>) {
+        return const <BridgeAlertEvent>[];
+      }
+      return rawList
+          .whereType<Map<String, dynamic>>()
+          .map(BridgeAlertEvent.fromJson)
+          .toList();
+    } on AssistantApiException catch (e) {
+      if (e.statusCode == HttpStatus.notFound) {
+        return const <BridgeAlertEvent>[];
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<ConnectedDeviceActionResult> executeConnectedDeviceAction(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String action,
+    Object? value,
+    String? sessionId,
+    String? companionDeviceId,
+  }) async {
+    final String encodedId = Uri.encodeComponent(
+      deviceId.trim(),
+    ).replaceAll('%3A', ':');
+    final Map<String, Object?> payload = <String, Object?>{'action': action};
+    if (value != null) {
+      payload['value'] = value;
+    }
+    if (sessionId != null && sessionId.trim().isNotEmpty) {
+      payload['session_id'] = sessionId.trim();
+    }
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/connected/$encodedId/action',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: payload,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi điều khiển Connected Device không hợp lệ.',
+      );
+    }
+    return ConnectedDeviceActionResult.fromJson(
+      decoded,
+      fallbackSessionId: sessionId?.trim() ?? '',
+    );
+  }
+
+  @override
+  Future<List<ApprovalRequestInfo>> listPendingApprovals(
+    PairedCredentials credentials,
+  ) async {
+    try {
+      final Object? decoded = await _requestJson(
+        method: 'GET',
+        uri: _resolve(credentials.baseUrl, '/api/v1/approvals/pending'),
+        bearerToken: credentials.token,
+      );
+      if (decoded is! List<dynamic>) {
+        return const <ApprovalRequestInfo>[];
+      }
+      return decoded
+          .whereType<Map<String, dynamic>>()
+          .map(ApprovalRequestInfo.fromJson)
+          .toList();
+    } on AssistantApiException catch (e) {
+      if (e.statusCode == HttpStatus.notFound) {
+        return const <ApprovalRequestInfo>[];
+      }
+      rethrow;
+    }
+  }
+
+  @override
+  Future<ApprovalDecisionResult> decideApproval(
+    PairedCredentials credentials, {
+    required String approvalId,
+    required String decision,
+    String reason = '',
+    String? companionDeviceId,
+  }) async {
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/approvals/${Uri.encodeComponent(approvalId.trim())}/decide',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: <String, Object?>{'decision': decision, 'reason': reason},
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi quyết định Approval Request không hợp lệ.',
+      );
+    }
+    return ApprovalDecisionResult.fromJson(decoded);
   }
 }

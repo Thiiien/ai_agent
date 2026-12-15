@@ -108,6 +108,19 @@ void main() {
       expect(await bio.isAvailable(), isTrue);
       expect(await bio.authenticate(reason: 'Duyệt lệnh nhạy cảm'), isTrue);
 
+      // Fail-closed on native PlatformException (e.g. lockout / cancelled / hardware error)
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.biometric,
+        (MethodCall call) async {
+          throw PlatformException(
+            code: 'BIOMETRIC_LOCKOUT',
+            message: 'Quá số lần thử sinh trắc học.',
+          );
+        },
+      );
+      expect(await bio.isAvailable(), isFalse);
+      expect(await bio.authenticate(reason: 'Duyệt lệnh nhạy cảm'), isFalse);
+
       final MethodChannelDeviceCapabilityAdapter caps =
           MethodChannelDeviceCapabilityAdapter();
       final List<DeviceCapabilityDescriptor> list =
@@ -272,9 +285,17 @@ void main() {
       expect(manifest, contains('android.permission.WRITE_CALENDAR'));
       expect(manifest, contains('android.permission.READ_CONTACTS'));
       expect(manifest, contains('com.android.alarm.permission.SET_ALARM'));
+      expect(manifest, contains('android.permission.USE_BIOMETRIC'));
       expect(manifest, isNot(contains('CALL_PHONE')));
       expect(manifest, isNot(contains('SEND_SMS')));
       expect(manifest, isNot(contains('READ_SMS')));
+
+      final String mainActivityKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/MainActivity.kt',
+      ).readAsStringSync();
+      expect(mainActivityKt, contains('vn.aegis.companion/biometric'));
+      expect(mainActivityKt, contains('BiometricPrompt'));
+      expect(mainActivityKt, contains('KeyguardManager'));
 
       // 3. Android Kotlin capability handler & OTP redactor implement all 5 Device Action groups and aegis://assist?mode=voice
       final String otpKt = File(
@@ -306,11 +327,16 @@ void main() {
       expect(plist, contains('NSCalendarsUsageDescription'));
       expect(plist, contains('NSContactsUsageDescription'));
       expect(plist, contains('NSRemindersUsageDescription'));
+      expect(plist, contains('NSFaceIDUsageDescription'));
 
       final String appDelegateSwift = File(
         'ios/Runner/AppDelegate.swift',
       ).readAsStringSync();
       expect(appDelegateSwift, contains('vn.aegis.companion/capabilities'));
+      expect(appDelegateSwift, contains('vn.aegis.companion/biometric'));
+      expect(appDelegateSwift, contains('LocalAuthentication'));
+      expect(appDelegateSwift, contains('LAContext'));
+      expect(appDelegateSwift, contains('deviceOwnerAuthentication'));
       expect(appDelegateSwift, contains('EventKit'));
       expect(appDelegateSwift, contains('Contacts'));
       expect(appDelegateSwift, contains('UserNotifications'));

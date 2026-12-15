@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/companion_ui/approval_request_card.dart';
 import 'package:flutter/material.dart';
 
 class PersonalWorkspaceView extends StatefulWidget {
@@ -40,12 +41,27 @@ class _PersonalWorkspaceViewState extends State<PersonalWorkspaceView> {
   @override
   Widget build(BuildContext context) {
     final CompanionController controller = widget.controller;
+    final List<ApprovalRequestInfo> pendingApprovals =
+        controller.pendingApprovals;
     final List<TaskItem> tasks = controller.tasks;
     final List<SessionSummary> sessions = controller.sessions;
 
     return ListView(
       padding: const EdgeInsets.all(16),
       children: <Widget>[
+        if (pendingApprovals.isNotEmpty) ...<Widget>[
+          Text(
+            'Phê duyệt Bảo mật (Approval Request)',
+            style: Theme.of(context).textTheme.titleMedium,
+          ),
+          const SizedBox(height: 8),
+          for (final ApprovalRequestInfo approval in pendingApprovals)
+            ApprovalRequestCard(
+              approval: approval,
+              controller: controller,
+            ),
+          const SizedBox(height: 16),
+        ],
         Text(
           'Công việc (Task)',
           style: Theme.of(context).textTheme.titleMedium,

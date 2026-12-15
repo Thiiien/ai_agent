@@ -2,6 +2,7 @@ import AVFoundation
 import Contacts
 import EventKit
 import Flutter
+import LocalAuthentication
 import Security
 import Speech
 import UIKit
@@ -601,7 +602,7 @@ final class AegisIosCapabilityHandler {
       }
     }
 
-    // 4. Camera QR & Biometric channels
+    // 4. Camera QR & Biometric channels (vn.aegis.companion/qr & vn.aegis.companion/biometric)
     let qrChannel = FlutterMethodChannel(name: "vn.aegis.companion/qr", binaryMessenger: messenger)
     qrChannel.setMethodCallHandler { call, result in
       if call.method == "scanQrCode" {
@@ -611,6 +612,38 @@ final class AegisIosCapabilityHandler {
           details: nil
         ))
       } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
+    let biometricChannel = FlutterMethodChannel(
+      name: "vn.aegis.companion/biometric",
+      binaryMessenger: messenger
+    )
+    biometricChannel.setMethodCallHandler { call, result in
+      switch call.method {
+      case "isAvailable":
+        let context = LAContext()
+        var authError: NSError?
+        let available = context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError)
+        result(available)
+      case "authenticate":
+        let args = call.arguments as? [String: Any]
+        let rawReason = (args?["reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let reason = (rawReason?.isEmpty == false ? rawReason : nil)
+          ?? "Xác thực chủ máy để phê duyệt hành động mức rủi ro cao trên Aegis."
+        let context = LAContext()
+        var authError: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &authError) else {
+          result(false)
+          return
+        }
+        context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: reason) { success, _ in
+          DispatchQueue.main.async {
+            result(success)
+          }
+        }
+      default:
         result(FlutterMethodNotImplemented)
       }
     }

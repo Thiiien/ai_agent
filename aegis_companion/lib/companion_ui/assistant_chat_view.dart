@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/companion_ui/approval_request_card.dart';
 import 'package:flutter/material.dart';
 
 class AssistantChatView extends StatefulWidget {
@@ -127,6 +128,7 @@ class _AssistantChatViewState extends State<AssistantChatView> {
                     final ChatMessage msg = messages[index];
                     return _ChatMessageTile(
                       message: msg,
+                      controller: controller,
                       onSpeak: msg.role == 'assistant' && msg.text.isNotEmpty
                           ? () => controller.speakText(msg.text)
                           : null,
@@ -182,10 +184,12 @@ class _AssistantChatViewState extends State<AssistantChatView> {
 class _ChatMessageTile extends StatelessWidget {
   const _ChatMessageTile({
     required this.message,
+    required this.controller,
     this.onSpeak,
   });
 
   final ChatMessage message;
+  final CompanionController controller;
   final VoidCallback? onSpeak;
 
   @override
@@ -236,16 +240,9 @@ class _ChatMessageTile extends StatelessWidget {
               const Text('Đang phản hồi...'),
             if (message.approvalRequest != null) ...<Widget>[
               const SizedBox(height: 8),
-              Container(
-                padding: const EdgeInsets.all(8),
-                decoration: BoxDecoration(
-                  color: scheme.tertiaryContainer,
-                  borderRadius: BorderRadius.circular(8),
-                ),
-                child: Text(
-                  'Chờ phê duyệt (${message.approvalRequest!.riskTier.toUpperCase()}): '
-                  '${message.approvalRequest!.toolName}',
-                ),
+              ApprovalRequestCard(
+                approval: message.approvalRequest!,
+                controller: controller,
               ),
             ],
             if (message.citations.isNotEmpty) ...<Widget>[

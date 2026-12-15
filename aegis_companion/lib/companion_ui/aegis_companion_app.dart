@@ -139,18 +139,26 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
       bottomNavigationBar: NavigationBar(
         selectedIndex: tab,
         onDestinationSelected: widget.controller.selectTab,
-        destinations: const <NavigationDestination>[
-          NavigationDestination(
+        destinations: <NavigationDestination>[
+          const NavigationDestination(
             icon: Icon(Icons.chat_bubble_outline),
             selectedIcon: Icon(Icons.chat_bubble),
             label: 'Trợ lý',
           ),
           NavigationDestination(
-            icon: Icon(Icons.checklist_outlined),
-            selectedIcon: Icon(Icons.checklist),
+            icon: Badge(
+              isLabelVisible: widget.controller.pendingApprovals.isNotEmpty,
+              label: Text('${widget.controller.pendingApprovals.length}'),
+              child: const Icon(Icons.checklist_outlined),
+            ),
+            selectedIcon: Badge(
+              isLabelVisible: widget.controller.pendingApprovals.isNotEmpty,
+              label: Text('${widget.controller.pendingApprovals.length}'),
+              child: const Icon(Icons.checklist),
+            ),
             label: 'Không gian Cá nhân',
           ),
-          NavigationDestination(
+          const NavigationDestination(
             icon: Icon(Icons.extension_outlined),
             selectedIcon: Icon(Icons.extension),
             label: 'Kết nối & Tiện ích',

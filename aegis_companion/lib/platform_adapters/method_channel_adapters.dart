@@ -86,6 +86,8 @@ class MethodChannelBiometricAdapter implements BiometricPort {
       return available ?? false;
     } on MissingPluginException {
       return false;
+    } on PlatformException {
+      return false;
     }
   }
 
@@ -98,6 +100,8 @@ class MethodChannelBiometricAdapter implements BiometricPort {
       );
       return ok ?? false;
     } on MissingPluginException {
+      return false;
+    } on PlatformException {
       return false;
     }
   }

@@ -57,7 +57,12 @@ class CompanionController {
   );
   List<DeviceCapabilityDescriptor> _supportedCapabilities =
       const <DeviceCapabilityDescriptor>[];
+  List<ConnectedDevice> _connectedDevices = const <ConnectedDevice>[];
   List<BridgeAlertEvent> _bridgeAlerts = const <BridgeAlertEvent>[];
+  List<ApprovalRequestInfo> _pendingApprovals = const <ApprovalRequestInfo>[];
+  final Map<String, String> _decidedApprovalStatuses = <String, String>{};
+  final Map<String, String> _approvalNotices = <String, String>{};
+  final Set<String> _decidingApprovalIds = <String>{};
 
   String? _activeSessionId;
   String _activeSessionTitle = '';
@@ -92,7 +97,32 @@ class CompanionController {
       .where((DeviceCapabilityDescriptor c) => c.isActive)
       .map((DeviceCapabilityDescriptor c) => c.id)
       .toList(growable: false);
+  List<ConnectedDevice> get connectedDevices => _connectedDevices;
+  bool get hasConnectedDevices => _connectedDevices.isNotEmpty;
   List<BridgeAlertEvent> get bridgeAlerts => _bridgeAlerts;
+  List<ApprovalRequestInfo> get pendingApprovals => _pendingApprovals;
+
+  String? approvalDecisionStatus(String approvalId) =>
+      _decidedApprovalStatuses[approvalId];
+
+  String? approvalNotice(String approvalId) => _approvalNotices[approvalId];
+
+  bool isDecidingApproval(String approvalId) =>
+      _decidingApprovalIds.contains(approvalId);
+
+  String resolveApprovalTargetLabel(ApprovalRequestInfo approval) {
+    final Object? rawDeviceId = approval.arguments['device_id'];
+    if (rawDeviceId is String && rawDeviceId.trim().isNotEmpty) {
+      final String cleanId = rawDeviceId.trim();
+      for (final ConnectedDevice dev in _connectedDevices) {
+        if (dev.deviceId == cleanId) {
+          return '${dev.name} (${dev.deviceId})';
+        }
+      }
+      return cleanId;
+    }
+    return approval.targetObject;
+  }
 
   String? get activeSessionId => _activeSessionId;
   String get activeSessionTitle => _activeSessionTitle;
@@ -405,14 +435,9 @@ class CompanionController {
         final BridgeAlertEvent alert = BridgeAlertEvent.fromJson(
           Map<String, dynamic>.from(frame),
         );
-        final List<BridgeAlertEvent> next = <BridgeAlertEvent>[
-          alert,
-          ..._bridgeAlerts,
-        ];
-        _bridgeAlerts = List<BridgeAlertEvent>.unmodifiable(
-          next.length > _maxBridgeAlerts
-              ? next.sublist(0, _maxBridgeAlerts)
-              : next,
+        _bridgeAlerts = _mergeBridgeAlerts(
+          <BridgeAlertEvent>[alert],
+          _bridgeAlerts,
         );
         notifyListeners();
       case 'device.revoked':
@@ -638,6 +663,236 @@ class CompanionController {
     notifyListeners();
   }
 
+  List<BridgeAlertEvent> _mergeBridgeAlerts(
+    List<BridgeAlertEvent> primary,
+    List<BridgeAlertEvent> secondary,
+  ) {
+    final Set<String> seenKeys = <String>{};
+    final List<BridgeAlertEvent> merged = <BridgeAlertEvent>[];
+    for (final BridgeAlertEvent item in <BridgeAlertEvent>[
+      ...primary,
+      ...secondary,
+    ]) {
+      final String dedupKey = item.alertId.isNotEmpty
+          ? 'id:${item.alertId}'
+          : '${item.bridgeId}|${item.deviceId}|${item.title}|${item.timestamp}';
+      if (seenKeys.add(dedupKey)) {
+        merged.add(item);
+        if (merged.length >= _maxBridgeAlerts) {
+          break;
+        }
+      }
+    }
+    return List<BridgeAlertEvent>.unmodifiable(merged);
+  }
+
+  void _upsertPendingApproval(ApprovalRequestInfo approval) {
+    _decidedApprovalStatuses.remove(approval.approvalId);
+    _approvalNotices.remove(approval.approvalId);
+    final List<ApprovalRequestInfo> next = <ApprovalRequestInfo>[
+      approval,
+      ..._pendingApprovals.where(
+        (ApprovalRequestInfo a) => a.approvalId != approval.approvalId,
+      ),
+    ];
+    _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(next);
+  }
+
+  void _applyApprovalDecision(
+    ApprovalRequestInfo approval,
+    ApprovalDecisionResult decision,
+  ) {
+    _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(
+      _pendingApprovals.where(
+        (ApprovalRequestInfo a) => a.approvalId != approval.approvalId,
+      ),
+    );
+    _decidedApprovalStatuses[approval.approvalId] = decision.status;
+    _approvalNotices.remove(approval.approvalId);
+
+    final int msgIdx = _messages.indexWhere(
+      (ChatMessage m) =>
+          m.approvalRequest?.approvalId == approval.approvalId,
+    );
+    if (msgIdx >= 0) {
+      final List<ChatMessage> updatedList = List<ChatMessage>.from(_messages);
+      final ChatMessage current = updatedList[msgIdx];
+      final String existingText = current.text.trim();
+      final String replyText = decision.reply.trim();
+      final String combinedText = existingText.isEmpty
+          ? replyText
+          : (replyText.isEmpty ? existingText : '$existingText\n\n$replyText');
+      updatedList[msgIdx] = current.copyWith(
+        text: combinedText,
+        isStreaming: false,
+        approvalRequest: current.approvalRequest?.copyWith(
+          status: decision.status,
+        ),
+      );
+      _messages = updatedList;
+    }
+  }
+
+  Future<bool> approveRequest(
+    ApprovalRequestInfo approval, {
+    String reason = '',
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || _decidingApprovalIds.contains(approval.approvalId)) {
+      return false;
+    }
+    _decidingApprovalIds.add(approval.approvalId);
+    _approvalNotices.remove(approval.approvalId);
+    notifyListeners();
+
+    bool completed = false;
+    try {
+      final bool available = await biometric.isAvailable();
+      if (!available) {
+        _approvalNotices[approval.approvalId] =
+            'Thiết bị chưa thiết lập xác thực sinh trắc học / mã khóa chủ máy — không thể phê duyệt lệnh mức HIGH.';
+        return false;
+      }
+      final bool authenticated = await biometric.authenticate(
+        reason: 'Xác thực chủ máy để phê duyệt ${approval.toolName}',
+      );
+      if (!authenticated) {
+        _approvalNotices[approval.approvalId] =
+            'Xác thực sinh trắc học thất bại hoặc đã bị hủy — lệnh chưa được phê duyệt.';
+        return false;
+      }
+
+      final ApprovalDecisionResult result = await transport.decideApproval(
+        creds,
+        approvalId: approval.approvalId,
+        decision: 'approve',
+        reason: reason,
+        companionDeviceId: _registeredDeviceId,
+      );
+      _isCoreOnline = true;
+      _applyApprovalDecision(approval, result);
+      completed = true;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _approvalNotices[approval.approvalId] =
+          'Assistant Core tạm thời ngoại tuyến — vui lòng thử lại.';
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return false;
+      }
+      _approvalNotices[approval.approvalId] = e.message;
+    } on AssistantApiException catch (e) {
+      _approvalNotices[approval.approvalId] = e.message;
+    } finally {
+      _decidingApprovalIds.remove(approval.approvalId);
+      notifyListeners();
+    }
+
+    if (completed && _isCoreOnline) {
+      await refreshWorkspace();
+    }
+    return completed;
+  }
+
+  Future<bool> rejectRequest(
+    ApprovalRequestInfo approval, {
+    String reason = '',
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || _decidingApprovalIds.contains(approval.approvalId)) {
+      return false;
+    }
+    _decidingApprovalIds.add(approval.approvalId);
+    _approvalNotices.remove(approval.approvalId);
+    notifyListeners();
+
+    bool completed = false;
+    try {
+      final ApprovalDecisionResult result = await transport.decideApproval(
+        creds,
+        approvalId: approval.approvalId,
+        decision: 'reject',
+        reason: reason,
+        companionDeviceId: _registeredDeviceId,
+      );
+      _isCoreOnline = true;
+      _applyApprovalDecision(approval, result);
+      completed = true;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _approvalNotices[approval.approvalId] =
+          'Assistant Core tạm thời ngoại tuyến — vui lòng thử lại.';
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return false;
+      }
+      _approvalNotices[approval.approvalId] = e.message;
+    } on AssistantApiException catch (e) {
+      _approvalNotices[approval.approvalId] = e.message;
+    } finally {
+      _decidingApprovalIds.remove(approval.approvalId);
+      notifyListeners();
+    }
+
+    if (completed && _isCoreOnline) {
+      await refreshWorkspace();
+    }
+    return completed;
+  }
+
+  Future<ConnectedDeviceActionResult?> controlConnectedDevice(
+    ConnectedDevice device, {
+    required String action,
+    Object? value,
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || device.controlType == 'sensor') {
+      return null;
+    }
+    try {
+      final ConnectedDeviceActionResult result = await transport
+          .executeConnectedDeviceAction(
+            creds,
+            deviceId: device.deviceId,
+            action: action,
+            value: value,
+            sessionId: _activeSessionId,
+            companionDeviceId: _registeredDeviceId,
+          );
+      _isCoreOnline = true;
+      if (result.isPendingApproval && result.approvalRequest != null) {
+        _upsertPendingApproval(result.approvalRequest!);
+      } else if (result.device != null) {
+        _connectedDevices = List<ConnectedDevice>.unmodifiable(
+          _connectedDevices.map(
+            (ConnectedDevice item) =>
+                item.deviceId == result.device!.deviceId ? result.device! : item,
+          ),
+        );
+      }
+      notifyListeners();
+      return result;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      notifyListeners();
+      return null;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return null;
+      }
+      _chatError = e.message;
+      notifyListeners();
+      return null;
+    } on AssistantApiException catch (e) {
+      _chatError = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
   Future<void> refreshWorkspace() async {
     final PairedCredentials? creds = _credentials;
     if (creds == null) {
@@ -654,8 +909,19 @@ class CompanionController {
         creds,
       );
       final List<TaskItem> loadedTasks = await transport.listTasks(creds);
+      final List<ConnectedDevice> loadedDevices = await transport
+          .listConnectedDevices(creds);
+      final List<BridgeAlertEvent> loadedAlerts = await transport
+          .listDeviceAlerts(creds);
+      final List<ApprovalRequestInfo> loadedApprovals = await transport
+          .listPendingApprovals(creds);
       _sessions = loadedSessions;
       _tasks = loadedTasks;
+      _connectedDevices = List<ConnectedDevice>.unmodifiable(loadedDevices);
+      _bridgeAlerts = _mergeBridgeAlerts(_bridgeAlerts, loadedAlerts);
+      _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(
+        loadedApprovals,
+      );
       _isCoreOnline = true;
       _chatError = null;
       await _ensureDeviceRegisteredAndRealtimeConnected();
@@ -855,6 +1121,7 @@ class CompanionController {
                 if (approval.sessionId.isNotEmpty) {
                   _activeSessionId = approval.sessionId;
                 }
+                _upsertPendingApproval(approval);
                 updateAssistantBubble(
                   (ChatMessage cur) => cur.copyWith(
                     isStreaming: false,
@@ -1056,7 +1323,12 @@ class CompanionController {
     _chatError = null;
     _sessions = const <SessionSummary>[];
     _tasks = const <TaskItem>[];
+    _connectedDevices = const <ConnectedDevice>[];
     _bridgeAlerts = const <BridgeAlertEvent>[];
+    _pendingApprovals = const <ApprovalRequestInfo>[];
+    _decidedApprovalStatuses.clear();
+    _approvalNotices.clear();
+    _decidingApprovalIds.clear();
     _voiceNotice = null;
     _pendingQuickAssist = null;
     final StreamSubscription<ChatStreamEvent>? chatSub = _chatStreamSub;

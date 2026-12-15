@@ -100,4 +100,31 @@ abstract class AssistantTransportPort {
     required String status,
   });
   Future<void> deleteTask(PairedCredentials credentials, int taskId);
+
+  Future<List<ConnectedDevice>> listConnectedDevices(
+    PairedCredentials credentials,
+  );
+  Future<List<BridgeAlertEvent>> listDeviceAlerts(
+    PairedCredentials credentials, {
+    int limit = 50,
+  });
+  Future<ConnectedDeviceActionResult> executeConnectedDeviceAction(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String action,
+    Object? value,
+    String? sessionId,
+    String? companionDeviceId,
+  });
+
+  Future<List<ApprovalRequestInfo>> listPendingApprovals(
+    PairedCredentials credentials,
+  );
+  Future<ApprovalDecisionResult> decideApproval(
+    PairedCredentials credentials, {
+    required String approvalId,
+    required String decision,
+    String reason = '',
+    String? companionDeviceId,
+  });
 }

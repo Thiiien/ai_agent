@@ -245,9 +245,16 @@ void main() {
             if (data is String) {
               final Map<String, dynamic> frame =
                   jsonDecode(data) as Map<String, dynamic>;
-              serverReceivedFrames.add(frame);
-              if (frame['type'] == 'ping') {
-                ws.add(jsonEncode(<String, String>{'type': 'pong'}));
+              if (!serverReceivedFrames.isClosed) {
+                serverReceivedFrames.add(frame);
+              }
+              if (frame['type'] == 'ping' &&
+                  ws.readyState == WebSocket.open) {
+                try {
+                  ws.add(jsonEncode(<String, String>{'type': 'pong'}));
+                } on StateError {
+                  // Ignore late ping arriving while server socket is closing.
+                }
               }
             }
           });
@@ -361,6 +368,334 @@ void main() {
       );
       expect(reconnectedWs, isNotNull);
       expect(wsConnectionCount, greaterThanOrEqualTo(2));
+    },
+  );
+
+  test(
+    'HttpAssistantTransport loads Connected Devices & alerts, executes LOW (200) vs HIGH/Taint-Lock (202 pending_approval) device actions, and submits approval decisions with X-Companion-Device-Id',
+    () async {
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+
+      final List<String?> actionDeviceHeaders = <String?>[];
+      final List<Map<String, dynamic>> actionBodies = <Map<String, dynamic>>[];
+      String? decideDeviceHeader;
+      Map<String, dynamic>? decideBody;
+
+      server.listen((HttpRequest req) async {
+        final String path = req.uri.path;
+        final String? auth = req.headers.value(HttpHeaders.authorizationHeader);
+        if (auth != 'Bearer ag_bridge_tok') {
+          req.response
+            ..statusCode = HttpStatus.unauthorized
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(<String, String>{'detail': 'Invalid token'}));
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected' && req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'devices': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'bridge_id': 'office_bridge',
+                    'device_id': 'office_bridge:desk_lamp',
+                    'external_id': 'desk_lamp',
+                    'name': 'Đèn bàn làm việc',
+                    'area': 'Phòng làm việc',
+                    'control_type': 'toggle',
+                    'state': 'off',
+                    'attributes': <String, Object?>{'value': false},
+                    'risk_tier': 'low',
+                  },
+                  <String, Object?>{
+                    'bridge_id': 'office_bridge',
+                    'device_id': 'office_bridge:ac_setpoint',
+                    'external_id': 'ac_setpoint',
+                    'name': 'Điều hòa',
+                    'area': 'Phòng làm việc',
+                    'control_type': 'slider',
+                    'state': '26',
+                    'attributes': <String, Object?>{
+                      'value': 26,
+                      'min': 18,
+                      'max': 30,
+                      'unit': '°C',
+                    },
+                    'risk_tier': 'medium',
+                  },
+                  <String, Object?>{
+                    'bridge_id': 'office_bridge',
+                    'device_id': 'office_bridge:temp_sensor',
+                    'external_id': 'temp_sensor',
+                    'name': 'Cảm biến nhiệt',
+                    'area': 'Phòng làm việc',
+                    'control_type': 'sensor',
+                    'state': '24.5',
+                    'attributes': <String, Object?>{
+                      'value': 24.5,
+                      'unit': '°C',
+                    },
+                    'risk_tier': 'low',
+                  },
+                  <String, Object?>{
+                    'bridge_id': 'office_bridge',
+                    'device_id': 'office_bridge:front_lock',
+                    'external_id': 'front_lock',
+                    'name': 'Khóa cửa chính',
+                    'area': 'Cửa ra vào',
+                    'control_type': 'toggle',
+                    'state': 'locked',
+                    'attributes': <String, Object?>{'locked': true},
+                    'risk_tier': 'high',
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/alerts' && req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'alerts': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'type': 'bridge.alert.v1',
+                    'alert_id': 'alrt_01',
+                    'bridge_id': 'office_bridge',
+                    'device_id': 'office_bridge:smoke_sensor',
+                    'severity': 'critical',
+                    'title': 'Cảnh báo khói',
+                    'message': 'Phát hiện khói tại khu vực bếp',
+                    'timestamp': '2026-12-15T11:00:00Z',
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected/office_bridge:desk_lamp/action' &&
+            req.method == 'POST') {
+          actionDeviceHeaders.add(req.headers.value('x-companion-device-id'));
+          final Map<String, dynamic> body =
+              jsonDecode(await utf8.decoder.bind(req).join())
+                  as Map<String, dynamic>;
+          actionBodies.add(body);
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'device': <String, Object?>{
+                  'bridge_id': 'office_bridge',
+                  'device_id': 'office_bridge:desk_lamp',
+                  'external_id': 'desk_lamp',
+                  'name': 'Đèn bàn làm việc',
+                  'area': 'Phòng làm việc',
+                  'control_type': 'toggle',
+                  'state': 'on',
+                  'attributes': <String, Object?>{'value': true},
+                  'risk_tier': 'low',
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/connected/office_bridge:front_lock/action' &&
+            req.method == 'POST') {
+          actionDeviceHeaders.add(req.headers.value('x-companion-device-id'));
+          final Map<String, dynamic> body =
+              jsonDecode(await utf8.decoder.bind(req).join())
+                  as Map<String, dynamic>;
+          actionBodies.add(body);
+          req.response
+            ..statusCode = HttpStatus.accepted
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'pending_approval',
+                'taint_warning': true,
+                'approval_request': <String, Object?>{
+                  'approval_id': 'appr_lock_99',
+                  'tool_name': 'control_connected_device',
+                  'arguments': <String, Object?>{
+                    'device_id': 'office_bridge:front_lock',
+                    'action': 'turn_on',
+                  },
+                  'risk_tier': 'high',
+                  'expires_at': '2026-12-15T12:15:00Z',
+                  'taint_source': 'untrusted_external_content',
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/approvals/pending' && req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<Map<String, Object?>>[
+                <String, Object?>{
+                  'approval_id': 'appr_lock_99',
+                  'session_id': 'sess_taint_1',
+                  'user_id': 'alice',
+                  'tool_name': 'control_connected_device',
+                  'arguments': <String, Object?>{
+                    'device_id': 'office_bridge:front_lock',
+                    'action': 'turn_on',
+                  },
+                  'risk_tier': 'high',
+                  'requires_owner': false,
+                  'status': 'pending',
+                  'created_at': '2026-12-15T12:00:00Z',
+                  'expires_at': '2026-12-15T12:15:00Z',
+                  'taint_source': 'untrusted_external_content',
+                },
+              ]),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/approvals/appr_lock_99/decide' &&
+            req.method == 'POST') {
+          decideDeviceHeader = req.headers.value('x-companion-device-id');
+          decideBody =
+              jsonDecode(await utf8.decoder.bind(req).join())
+                  as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'approval_id': 'appr_lock_99',
+                'session_id': 'sess_taint_1',
+                'status': 'approved',
+                'tool_output': 'Đã mở khóa cửa chính.',
+                'reply': 'Đã xác thực và mở khóa cửa chính hoàn tất.',
+                'approval_receipt_seq': 14,
+                'execution_receipt_seq': 15,
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final PairedCredentials creds = PairedCredentials(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        userId: 'alice',
+        token: 'ag_bridge_tok',
+      );
+      final HttpAssistantTransport transport = HttpAssistantTransport(
+        clientFactory: () => HttpClient()..findProxy = (_) => 'DIRECT',
+      );
+
+      final List<ConnectedDevice> devices = await transport
+          .listConnectedDevices(creds);
+      expect(devices, hasLength(4));
+      expect(devices[0].controlType, 'toggle');
+      expect(devices[0].isToggleOn, isFalse);
+      expect(devices[1].controlType, 'slider');
+      expect(devices[1].sliderMin, 18.0);
+      expect(devices[1].sliderMax, 30.0);
+      expect(devices[1].sliderValue, 26.0);
+      expect(devices[1].unit, '°C');
+      expect(devices[2].controlType, 'sensor');
+      expect(devices[2].displayValue, '24.5 °C');
+      expect(devices[3].riskTier, 'high');
+
+      final List<BridgeAlertEvent> alerts = await transport.listDeviceAlerts(
+        creds,
+      );
+      expect(alerts, hasLength(1));
+      expect(alerts.single.alertId, 'alrt_01');
+      expect(alerts.single.severity, 'critical');
+
+      // 1. LOW-risk toggle returns HTTP 200 status=ok with updated device state
+      final ConnectedDeviceActionResult lowRes = await transport
+          .executeConnectedDeviceAction(
+            creds,
+            deviceId: 'office_bridge:desk_lamp',
+            action: 'turn_on',
+            sessionId: 'sess_taint_1',
+            companionDeviceId: 'android-pixel8-alice',
+          );
+      expect(lowRes.isPendingApproval, isFalse);
+      expect(lowRes.device, isNotNull);
+      expect(lowRes.device!.state, 'on');
+      expect(lowRes.device!.isToggleOn, isTrue);
+
+      // 2. HIGH-risk / Taint-Lock device returns HTTP 202 status=pending_approval
+      final ConnectedDeviceActionResult highRes = await transport
+          .executeConnectedDeviceAction(
+            creds,
+            deviceId: 'office_bridge:front_lock',
+            action: 'turn_on',
+            sessionId: 'sess_taint_1',
+            companionDeviceId: 'android-pixel8-alice',
+          );
+      expect(highRes.isPendingApproval, isTrue);
+      expect(highRes.taintWarning, isTrue);
+      expect(highRes.approvalRequest, isNotNull);
+      expect(highRes.approvalRequest!.approvalId, 'appr_lock_99');
+      expect(highRes.approvalRequest!.hasTaintWarning, isTrue);
+      expect(
+        highRes.approvalRequest!.effectiveTaintSource,
+        'untrusted_external_content',
+      );
+      expect(
+        actionDeviceHeaders,
+        equals(<String?>['android-pixel8-alice', 'android-pixel8-alice']),
+      );
+      expect(actionBodies[0]['action'], 'turn_on');
+      expect(actionBodies[1]['session_id'], 'sess_taint_1');
+
+      // 3. Pending approvals & biometric-approved decision round-trip
+      final List<ApprovalRequestInfo> pending = await transport
+          .listPendingApprovals(creds);
+      expect(pending, hasLength(1));
+      expect(pending.single.approvalId, 'appr_lock_99');
+      expect(pending.single.hasTaintWarning, isTrue);
+
+      final ApprovalDecisionResult decided = await transport.decideApproval(
+        creds,
+        approvalId: 'appr_lock_99',
+        decision: 'approve',
+        reason: 'Đã xác thực sinh trắc học trên Companion Device',
+        companionDeviceId: 'android-pixel8-alice',
+      );
+      expect(decideDeviceHeader, 'android-pixel8-alice');
+      expect(decideBody?['decision'], 'approve');
+      expect(decided.status, 'approved');
+      expect(decided.reply, contains('mở khóa cửa chính'));
+      expect(decided.approvalReceiptSeq, 14);
+      expect(decided.executionReceiptSeq, 15);
     },
   );
 }

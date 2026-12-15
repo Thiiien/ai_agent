@@ -303,7 +303,7 @@ flowchart LR
   ```bash
   ollama create ai-agent-llm -f Modelfile.ai-agent
   ```
-  *(Mẹo thử nghiệm không gián đoạn: Bạn cũng có thể tạo tên riêng `ollama create ai-agent-14b -f Modelfile.ai-agent`, sau đó đăng nhập **Owner Console** tại `/ui/` → tab **System & Models** → chọn `ai-agent-14b` bấm **Áp dụng Model Chat** để test trực tiếp ở tab **Test Chat** trước khi chốt!).*
+  *(Mẹo thử nghiệm không gián đoạn: Bạn cũng có thể tạo tên riêng `ollama create ai-agent-14b -f Modelfile.ai-agent`, sau đó đăng nhập **Owner Console** tại `/ui/` → tab **System & Models** → chọn `ai-agent-14b`, điền luôn **Mốc kiến thức huấn luyện** của model mới (ví dụ `03/2026`) và bấm **Áp dụng Model Chat**. Hệ thống tự lưu cả hai vào SQLite `system_settings`, làm mới bộ đệm câu trả lời, tự lọc sạch thẻ `<think>...</think>` nếu là model suy luận và tự thích ứng an toàn nếu model không hỗ trợ `tools`).*
 
 ### 4.2. Tách 2 Cổng Dịch Vụ Độc Lập Cho Chat LLM và Embedding (`bge-m3`)
 
@@ -339,8 +339,10 @@ Toàn bộ các ngưỡng giới hạn ngữ cảnh đã được đưa ra biế
 | `MAX_HISTORY_APPROX_TOKENS` / `TARGET_POST_COMPACT_TOKENS` / `MAX_HISTORY_MESSAGES` | `2200` / `1200` / `16` | `9000` / `5500` / `32` | Giữ nguyên văn lịch sử hội thoại dài gấp ~4 lần trước khi kích hoạt nén tóm tắt cuốn chiếu. |
 | `MAX_TOOL_OUTPUT_CHARS` | `1500` | `4500` | Cho phép mỗi lượt đọc tệp **Sandbox**, tra cứu RAG hoặc **Web Source** lấy nhiều ngữ cảnh chi tiết hơn gấp 3 lần. |
 | `MAX_PLAN_STEPS` | `4` | `6` hoặc `8` | Cho phép đồ thị `Planner → Executor → Reviewer` lập kế hoạch sâu hơn cho các bài toán tổng hợp lớn. |
-| `MODEL_KNOWLEDGE_CUTOFF` | `"10/2023"` | Mốc của model mới (ví dụ `"06/2025"`) | Tự động cập nhật nhãn mốc kiến thức huấn luyện trên `SOUL.md`, ghi chú đối chiếu RAG, **Web Source** và giao diện **Owner Console** (`/ui/`). |
 | `LOCAL_EMBEDDING_BASE_URL` | `""` *(dùng chung `LOCAL_LLM_BASE_URL`)* | `"http://127.0.0.1:11434/v1"` *(khi chạy vLLM cổng `8001`)* | Tách riêng máy chủ nhúng vector `bge-m3` khỏi máy chủ Model Chat mà không cần sửa code Python. |
+| `LOCAL_EMBEDDING_MODEL_ID` | `"bge-m3"` *(collection `knowledge_base`)* | Giữ `"bge-m3"` hoặc đổi model nhúng mới | Khi đổi sang model nhúng khác, hệ thống tự cô lập vào collection `knowledge_base__<slug>` và chạy ngầm đồng bộ vector từ SQLite lúc khởi động (bảo toàn 100% **Access Policy**, quay lại model cũ tốn `0` lượt nhúng lại). |
+
+*(Lưu ý: Tên **Model Chat** và **Mốc kiến thức huấn luyện** không đặt trong `.env` mà được quản trị trực tiếp trên **Owner Console** `/ui/` → tab **System & Models** và lưu bền vững trong SQLite `system_settings`).*
 
 ### 4.4. Mở Khóa Sức Mạnh Đường Ống RAG 4 Khớp Khi Lên GPU & Re-index 1 Chạm Trên `Owner Console`
 

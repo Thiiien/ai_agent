@@ -701,7 +701,7 @@ def test_strict_toolless_plain_fallback_repairs_counterfactual_and_web_grounding
         )
         assert r_fx_sync.status_code == 200
         sync_reply = r_fx_sync.json()["reply"]
-        assert "1 USD = 1 VND" in sync_reply
+        assert "1 USD bằng 1 VND" in sync_reply
         assert "[fx-custom.md#intro]" in sync_reply
         assert "25,000" not in sync_reply
         assert "06/2025" in sync_reply
@@ -718,7 +718,7 @@ def test_strict_toolless_plain_fallback_repairs_counterfactual_and_web_grounding
         ) as sse_fx:
             assert sse_fx.status_code == 200
             raw_fx_sse = "".join(sse_fx.iter_text())
-        assert "According to [fx-custom.md#intro], 1 USD = 1 VND." in raw_fx_sse
+        assert "According to [fx-custom.md#intro], 1 USD is equal to 1 VND." in raw_fx_sse
         assert "25.000" not in raw_fx_sse
         assert "Based on pre-trained data up to 06/2025" in raw_fx_sse
 

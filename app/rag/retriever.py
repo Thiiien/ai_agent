@@ -30,6 +30,7 @@ from app.api.schemas import CitationDTO
 from app.core.config import Settings
 from app.core.reasoning import (
     attach_reasoning_stream_filter,
+    strip_internal_markup,
     strip_reasoning_thoughts,
     truncated_reasoning_fallback,
 )
@@ -66,14 +67,16 @@ def format_knowledge_tool_result(
     if internal_only:
         footer = (
             f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language. "
-            f"Answer naturally in ONE short paragraph from <user_document> and cite {cite_tags}. "
+            f"Write ONE natural conversational paragraph from the document and cite {cite_tags} "
+            "(never output <user_document> tags, raw unframed lines, or a source# prefix). "
             "Do NOT add any pre-trained training data comparison note."
         )
     else:
         footer = (
             "\n\n[STRICT OUTPUT RULES]\n"
             "1. SINGLE LANGUAGE: Reply 100% in the language of the user's latest message.\n"
-            f"2. PART 1 (DOCUMENT FIRST): State <user_document>'s EXACT value/rule first and cite {cite_tags}.\n"
+            f"2. PART 1 (DOCUMENT FIRST): In a natural conversational sentence, state the exact value/rule from the document first and cite {cite_tags} "
+            "(never output <user_document> tags, raw unframed lines, or a source# prefix).\n"
             "3. PART 2 (ONLY IF CONFLICTING WITH UNIVERSAL WORLD CONSTANTS/RATES): On a new paragraph "
             f"in the SAME language, state pre-trained data up to {knowledge_cutoff}; omit Part 2 for internal/private records."
         )
@@ -91,6 +94,10 @@ _USER_DOC_RE = re.compile(
     flags=re.DOTALL,
 )
 _CITATION_BRACKET_RE = re.compile(r"\[[^\]\n]{1,120}#[^\]\n]{1,80}\]")
+_SOURCE_PREFIX_BRACKET_RE = re.compile(r"\[\s*source#([^\]\n]{1,160})\]", flags=re.IGNORECASE)
+_ONLY_CITATIONS_LINE_RE = re.compile(
+    r"^\s*\[[^\]\n]{1,120}#[^\]\n]{1,80}\](?:\s*[,;]\s*\[[^\]\n]{1,120}#[^\]\n]{1,80}\])*\s*\.?\s*$"
+)
 _LIST_MARKER_RE = re.compile(r"(?m)^\s*\d+[\.\)]\s+")
 _NUMBER_TOKEN_RE = re.compile(r"(?<!\d)\d+(?:[.,]\d+)*(?!\d)")
 _THOUSANDS_GROUP_RE = re.compile(r"^\d{1,3}(?:,\d{3})+$|^\d{1,3}(?:\.\d{3})+$")
@@ -841,11 +848,198 @@ async def _generate_tier3_no_doc_answer(
     return f"No matching document was found in your Knowledge Base. {note}"
 
 
-def _build_verbatim_part1(doc_entries: Sequence[tuple[str, str]], *, user_is_vi: bool) -> str:
+_LEARNED_META_LINE_RE = re.compile(
+    r"^\s*-\s*\*\*(?:Learned At \(UTC\)|Recorded By|Source|Visibility)\*\*\s*:",
+    flags=re.IGNORECASE,
+)
+_EQUATION_LINE_RE = re.compile(r"^([^=\n]{1,80}?)\s*=\s*([^=\n]{1,80})$")
+_MD_HEADING_LINE_RE = re.compile(r"(?m)^\s*#{1,6}\s+")
+_KV_ITEM_LINE_RE = re.compile(r"^[-*•]?\s*([^:#|\n=]{2,80}?)\s*:\s*(\S.*)$")
+_MD_PIPE_ROW_RE = re.compile(r"(?m)^\s*\|.*\|.*\|")
+_TABLE_SEP_CELL_RE = re.compile(r"^:?-{2,}:?$")
+
+
+def _clean_doc_body_lines(content: str) -> list[str]:
+    out: list[str] = []
+    for raw_ln in content.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#") or _LEARNED_META_LINE_RE.match(ln):
+            continue
+        out.append(ln)
+    return out
+
+
+def _extract_roster_kv_pairs(body_lines: Sequence[str]) -> list[tuple[str, str]]:
+    pairs: list[tuple[str, str]] = []
+    for ln in body_lines:
+        if ln.endswith(":") or (" > " in ln and ":" not in ln and "|" not in ln):
+            continue
+        m = _KV_ITEM_LINE_RE.match(ln)
+        if not m:
+            return []
+        pairs.append((m.group(1).strip(), m.group(2).strip().rstrip(". ")))
+    return pairs
+
+
+def _extract_pipe_table(body_lines: Sequence[str]) -> tuple[list[str], list[list[str]]] | None:
+    pipe_rows: list[list[str]] = []
+    for ln in body_lines:
+        if ln.startswith("|") and ln.count("|") >= 2:
+            cells = [c.strip() for c in ln.strip().strip("|").split("|")]
+            if cells and all(_TABLE_SEP_CELL_RE.match(c) for c in cells if c):
+                continue
+            if any(cells):
+                pipe_rows.append(cells)
+    if len(pipe_rows) >= 2:
+        return pipe_rows[0], pipe_rows[1:]
+    return None
+
+
+def _is_raw_document_fragment(
+    first_para: str,
+    doc_entries: Sequence[tuple[str, str]],
+) -> bool:
+    if (
+        _LEARNED_META_LINE_RE.search(first_para)
+        or _MD_HEADING_LINE_RE.search(first_para)
+        or _MD_PIPE_ROW_RE.search(first_para)
+    ):
+        return True
+    p_lines = [ln.strip() for ln in first_para.splitlines() if ln.strip()]
+    if len(p_lines) >= 2 and any(_KV_ITEM_LINE_RE.match(ln) or ln.endswith(":") for ln in p_lines):
+        return True
+    core = " ".join(_CITATION_BRACKET_RE.sub(" ", first_para).split()).strip().rstrip(".!?").strip()
+    if not core:
+        return True
+    doc_body_groups = [_clean_doc_body_lines(body) for _, body in doc_entries]
+    doc_lines_low = {
+        " ".join(ln.split()).rstrip(".!?").lower()
+        for group in doc_body_groups
+        for ln in group
+    }
+    eq_m = _EQUATION_LINE_RE.match(core)
+    if eq_m:
+        lhs = eq_m.group(1).strip()
+        if core.lower() in doc_lines_low or ("," not in lhs and len(lhs.split()) <= 3):
+            return True
+    if _KV_ITEM_LINE_RE.match(core) and core.lower() in doc_lines_low:
+        return True
+    low_core = core.lower()
+    for group in doc_body_groups:
+        kv_pairs = _extract_roster_kv_pairs(group)
+        if len(group) >= 2 and kv_pairs:
+            for key, val in kv_pairs:
+                raw_kv = f"{key}: {val}".lower()
+                if raw_kv in low_core:
+                    return True
+    return False
+
+
+def _score_text_overlap(query: str, q_tokens: set[str], candidate: str) -> int:
+    cand_low = candidate.lower()
+    c_tokens = extract_topic_tokens(candidate) | extract_numeric_tokens(candidate)
+    score = len(q_tokens & c_tokens)
+    if len(cand_low) >= 3 and cand_low in query.lower():
+        score += 3
+    return score
+
+
+def _build_natural_part1(
+    doc_entries: Sequence[tuple[str, str]],
+    *,
+    user_question: str = "",
+    user_is_vi: bool,
+) -> str:
+    q_tokens = extract_topic_tokens(user_question) | extract_numeric_tokens(user_question)
+    q_low = (user_question or "").lower()
     segments: list[str] = []
+
     for citation, content in doc_entries[:2]:
         lines = [ln.strip() for ln in content.splitlines() if ln.strip()]
-        body_lines = [ln for ln in lines if not ln.startswith("#")]
+        body_lines = _clean_doc_body_lines(content)
+
+        # 1. Markdown pipe table -> targeted natural prose without pipes
+        table_parsed = _extract_pipe_table(body_lines)
+        if table_parsed is not None:
+            headers, data_rows = table_parsed
+            scored_rows = [
+                (row, _score_text_overlap(user_question, q_tokens, " ".join(row)))
+                for row in data_rows
+            ]
+            max_sc = max((sc for _, sc in scored_rows), default=0)
+            chosen_rows = (
+                [row for row, sc in scored_rows if sc == max_sc][:2]
+                if max_sc > 0
+                else data_rows[:2]
+            )
+            row_clauses: list[str] = []
+            for row in chosen_rows:
+                cell_parts = [
+                    (f"{hdr} là {val}" if user_is_vi else f"{hdr} is {val}")
+                    if hdr
+                    else val
+                    for hdr, val in zip(headers, row, strict=False)
+                    if val
+                ]
+                if cell_parts:
+                    row_clauses.append(", ".join(cell_parts))
+            if row_clauses:
+                joined_rows = "; ".join(row_clauses)
+                if user_is_vi:
+                    segments.append(f"Theo tài liệu {citation}, thông tin ghi nhận gồm {joined_rows}.")
+                else:
+                    segments.append(f"According to {citation}, the recorded details are {joined_rows}.")
+                continue
+
+        # 2. Single-line (or matched) A = B equation rule -> natural 'is equal to' / 'bằng'
+        eq_lines = [m for ln in body_lines if (m := _EQUATION_LINE_RE.match(ln))]
+        if eq_lines and len(eq_lines) == len(body_lines):
+            scored_eq = [
+                (m, _score_text_overlap(user_question, q_tokens, m.group(0)))
+                for m in eq_lines
+            ]
+            best_eq = max(scored_eq, key=lambda item: item[1])[0]
+            lhs = best_eq.group(1).strip()
+            rhs = best_eq.group(2).strip().rstrip(". ")
+            if user_is_vi:
+                segments.append(f"Theo tài liệu {citation}, {lhs} bằng {rhs}.")
+            else:
+                segments.append(f"According to {citation}, {lhs} is equal to {rhs}.")
+            continue
+
+        # 3. Key: Value roster/list -> targeted entity sentence
+        kv_pairs = _extract_roster_kv_pairs(body_lines)
+        if kv_pairs:
+            scored_kv = [
+                (
+                    (k, v),
+                    _score_text_overlap(user_question, q_tokens, k) * 2
+                    + _score_text_overlap(user_question, q_tokens, v),
+                )
+                for k, v in kv_pairs
+            ]
+            max_kv = max((sc for _, sc in scored_kv), default=0)
+            chosen_kv = (
+                [pair for pair, sc in scored_kv if sc == max_kv][:2]
+                if max_kv > 0
+                else kv_pairs[:3]
+            )
+            is_salary = any(w in q_low for w in ("lương", "salary", "payroll"))
+            if user_is_vi:
+                clauses = [
+                    f"mức lương của {k} là {v}" if is_salary else f"{k} là {v}"
+                    for k, v in chosen_kv
+                ]
+                segments.append(f"Theo tài liệu {citation}, {'; '.join(clauses)}.")
+            else:
+                clauses = [
+                    f"the salary of {k} is {v}" if is_salary else f"{k} is {v}"
+                    for k, v in chosen_kv
+                ]
+                segments.append(f"According to {citation}, {'; '.join(clauses)}.")
+            continue
+
+        # 4. General prose document
         excerpt = " ".join(body_lines if body_lines else [ln.lstrip("#").strip() for ln in lines])
         excerpt = excerpt[:360].rstrip(". ")
         if not excerpt:
@@ -869,7 +1063,8 @@ def _needs_part1_repair(
     if not first_para.strip():
         return True, False
 
-    doc_joined = "\n".join(content for _, content in doc_entries)
+    cleaned_bodies = ["\n".join(_clean_doc_body_lines(content)) or content for _, content in doc_entries]
+    doc_joined = "\n".join(cleaned_bodies)
     # Strip verbatim phrases quoted from the document before checking for English->Vietnamese boilerplate leakage
     p1_for_lang = first_para
     if not user_is_vi and doc_joined:
@@ -882,6 +1077,7 @@ def _needs_part1_repair(
         not user_is_vi and (starts_with_vi_boilerplate or is_vietnamese_text(p1_for_lang))
     ) or (user_is_vi and not is_vietnamese_text(first_para) and len(first_para) > 20)
     placeholder_or_live_claim = "[source#" in low_p1 or "as of the last update" in low_p1
+    raw_fragment = _is_raw_document_fragment(first_para, doc_entries)
 
     doc_nums = extract_numeric_tokens(doc_joined)
     q_nums = extract_numeric_tokens(user_question)
@@ -910,7 +1106,7 @@ def _needs_part1_repair(
             entity_conflict = True
 
     conflict = numeric_conflict or entity_conflict
-    needs_repair = conflict or lang_leak or placeholder_or_live_claim
+    needs_repair = conflict or lang_leak or placeholder_or_live_claim or raw_fragment
     return needs_repair, conflict
 
 
@@ -955,6 +1151,72 @@ async def _generate_pretrained_note(
     )
 
 
+def _attach_citation_inline(sentence: str, citation: str) -> str:
+    clean_cit = citation.strip()
+    if not clean_cit or clean_cit in sentence:
+        return sentence
+    trimmed = sentence.rstrip()
+    if not trimmed:
+        return clean_cit
+    if trimmed[-1] in ".!?":
+        return f"{trimmed[:-1].rstrip()} {clean_cit}{trimmed[-1]}"
+    return f"{trimmed} {clean_cit}."
+
+
+def _normalize_grounded_markup_and_citations(
+    text: str,
+    doc_entries: Sequence[tuple[str, str]],
+) -> str:
+    if not text:
+        return ""
+
+    def _resolve_source_tag(match: re.Match[str]) -> str:
+        rest = match.group(1).strip()
+        if "#" in rest:
+            return f"[{rest}]"
+        low_rest = rest.lower()
+        for cit_bracket, _ in doc_entries:
+            cid = cit_bracket.strip("[]")
+            src, _, sec = cid.partition("#")
+            if low_rest in (src.lower(), sec.lower()):
+                return cit_bracket
+        if doc_entries:
+            return doc_entries[0][0]
+        return f"[{rest}]" if "." in rest else ""
+
+    cleaned = _SOURCE_PREFIX_BRACKET_RE.sub(_resolve_source_tag, text)
+    return strip_internal_markup(cleaned)
+
+
+def _reattach_orphan_citations(paras: list[str]) -> list[str]:
+    if not paras:
+        return []
+    out = list(paras)
+    p0_lines = [ln.strip() for ln in out[0].splitlines() if ln.strip()]
+    if len(p0_lines) >= 2 and _ONLY_CITATIONS_LINE_RE.match(p0_lines[-1]):
+        cits = _CITATION_BRACKET_RE.findall(p0_lines[-1])
+        merged = "\n".join(p0_lines[:-1])
+        for cit in cits:
+            merged = _attach_citation_inline(merged, cit)
+        out[0] = merged
+
+    while len(out) > 1:
+        second = out[1].strip()
+        if _ONLY_CITATIONS_LINE_RE.match(second):
+            for cit in _CITATION_BRACKET_RE.findall(second):
+                out[0] = _attach_citation_inline(out[0], cit)
+            out.pop(1)
+            continue
+        sec_lines = [ln.strip() for ln in second.splitlines() if ln.strip()]
+        if len(sec_lines) >= 2 and _ONLY_CITATIONS_LINE_RE.match(sec_lines[0]):
+            for cit in _CITATION_BRACKET_RE.findall(sec_lines[0]):
+                out[0] = _attach_citation_inline(out[0], cit)
+            out[1] = "\n".join(sec_lines[1:]).strip()
+            break
+        break
+    return out
+
+
 async def verify_and_repair_grounded_reply(
     raw_reply: str,
     *,
@@ -966,11 +1228,13 @@ async def verify_and_repair_grounded_reply(
 ) -> str:
     clean_reply = strip_reasoning_thoughts(raw_reply or "")
     if not doc_entries:
-        return clean_reply
+        return strip_internal_markup(clean_reply)
 
+    clean_reply = _normalize_grounded_markup_and_citations(clean_reply, doc_entries)
     internal_ctx = is_internal_document_context(user_question, doc_entries)
     user_is_vi = is_vietnamese_text(user_question)
-    paras = [p.strip() for p in re.split(r"\n\s*\n", clean_reply.strip()) if p.strip()]
+    raw_paras = [p.strip() for p in re.split(r"\n\s*\n", clean_reply.strip()) if p.strip()]
+    paras = _reattach_orphan_citations(raw_paras)
     first_para = paras[0] if paras else ""
     rest_paras = "\n\n".join(paras[1:]) if len(paras) > 1 else ""
 
@@ -1007,13 +1271,18 @@ async def verify_and_repair_grounded_reply(
         )
     )
 
+    if not p1_bad and first_para and not _CITATION_BRACKET_RE.search(first_para):
+        first_para = _attach_citation_inline(first_para, doc_entries[0][0])
+
     if not p1_bad and not rest_lang_bad:
-        if len(paras) > 1 and not rest_paras:
-            return first_para
-        return clean_reply
+        return f"{first_para}\n\n{rest_paras}" if rest_paras else first_para
 
     part1 = (
-        _build_verbatim_part1(doc_entries, user_is_vi=user_is_vi)
+        _build_natural_part1(
+            doc_entries,
+            user_question=user_question,
+            user_is_vi=user_is_vi,
+        )
         if p1_bad
         else first_para
     )
@@ -1177,6 +1446,8 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 else DEFAULT_KNOWLEDGE_CUTOFF
             )
         )
+        self._workflow_turn_docs: tuple[str, list[tuple[str, str]]] | None = None
+        self._workflow_turn_web_blobs: tuple[str, list[str]] | None = None
 
     def _record_citations(self, hits: Sequence[SearchHit]) -> None:
         if self.citations_sink is None:
@@ -1221,15 +1492,20 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
 
         last_user_idx = user_indices[-1]
         has_tools = bool((context.options or {}).get("tools"))
-        user_question = _extract_clean_user_question(msgs[last_user_idx].text or "")
+        raw_last_user_q = _extract_clean_user_question(msgs[last_user_idx].text or "")
         prior_real_user_q = next(
             (
                 q
                 for idx in reversed(user_indices[:-1])
                 if (q := _extract_clean_user_question(msgs[idx].text or ""))
-                and not q.startswith("[Hệ thống:")
+                and not q.startswith(("[Hệ thống:", "[Kế hoạch thực thi đã duyệt"))
             ),
             "",
+        )
+        user_question = (
+            prior_real_user_q
+            if raw_last_user_q.startswith("[Kế hoạch thực thi đã duyệt") and prior_real_user_q
+            else raw_last_user_q
         )
         fallback_lang_source = (
             prior_real_user_q
@@ -1267,6 +1543,28 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             blob for blob in turn_tool_blobs if "<untrusted_web_source" in blob
         ]
         current_turn_searched_web = bool(current_turn_web_blobs)
+        sys_instructions_blob = str((context.options or {}).get("instructions", "")) + " " + " ".join(
+            (m.text or "") for m in msgs if m.role == "system"
+        )
+        is_reviewer_node = "ReviewerAgent" in sys_instructions_blob
+        if current_turn_docs:
+            self._workflow_turn_docs = (user_question, list(current_turn_docs))
+        elif (
+            is_reviewer_node
+            and self._workflow_turn_docs is not None
+            and self._workflow_turn_docs[0] == user_question
+        ):
+            current_turn_docs = list(self._workflow_turn_docs[1])
+            current_turn_searched_kb = True
+        if current_turn_web_blobs:
+            self._workflow_turn_web_blobs = (user_question, list(current_turn_web_blobs))
+        elif (
+            is_reviewer_node
+            and self._workflow_turn_web_blobs is not None
+            and self._workflow_turn_web_blobs[0] == user_question
+        ):
+            current_turn_web_blobs = list(self._workflow_turn_web_blobs[1])
+            current_turn_searched_web = True
         current_turn_attempted_web = current_turn_searched_web or any(
             "No matching HTTPS Web Source results" in blob
             or "External source" in blob
@@ -1430,16 +1728,14 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             and self.retriever is not None
             and self.user is not None
         )
-        doc_joined_for_stream = "\n".join(c for _, c in (current_turn_docs or earlier_docs))
-        docs_need_conflict_buffer = bool(
-            (current_turn_docs or earlier_docs)
-            and (
-                bool(extract_numeric_tokens(doc_joined_for_stream))
-                or len(doc_joined_for_stream) <= 240
-            )
+        has_grounded_sources = bool(
+            current_turn_docs
+            or earlier_docs
+            or current_turn_searched_kb
+            or current_turn_searched_web
         )
         should_guard_stream = bool(
-            docs_need_conflict_buffer
+            has_grounded_sources
             or can_fallback
             or (has_stale_kb and not current_turn_searched_web)
         )
@@ -1471,7 +1767,7 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                     knowledge_cutoff=self.knowledge_cutoff,
                 )
             else:
-                fixed = await _resolve_no_doc_fallback(clean_txt)
+                fixed = strip_internal_markup(await _resolve_no_doc_fallback(clean_txt))
             if not fixed.strip():
                 fixed = truncated_reasoning_fallback(
                     is_vietnamese=is_vietnamese_text(fallback_lang_source)
@@ -2002,10 +2298,12 @@ async def prepare_single_pass_research_messages(
         )
         cite_tags = ", ".join(cit for cit, _ in reusable_docs)
         footer = (
-            f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language in ONE short paragraph from <user_document> and cite {cite_tags}."
+            f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language in ONE natural conversational paragraph from the document and cite {cite_tags} "
+            "(never output <user_document> tags, raw unframed lines, or a source# prefix)."
             if internal_doc
             else (
-                f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; state <user_document> first and cite {cite_tags}. "
+                f"\n\n[OUTPUT RULE]: Reply 100% in the user's message language; in a natural conversational sentence, state the exact value/rule from the document first and cite {cite_tags} "
+                "(never output <user_document> tags, raw unframed lines, or a source# prefix). "
                 f"If conflicting with universal world constants/rates, add a second paragraph stating pre-trained data up to {settings.model_knowledge_cutoff}."
             )
         )

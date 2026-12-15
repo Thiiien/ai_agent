@@ -284,7 +284,7 @@ def test_grounded_middleware_repairs_counterfactual_3b_hallucinations_sync_and_s
         sync_reply = r_sync.json()["reply"]
         paras = [p.strip() for p in sync_reply.split("\n\n") if p.strip()]
         assert len(paras) == 2
-        assert paras[0] == "According to [test.md#intro], 1 usd = 1 VND."
+        assert paras[0] == "According to [test.md#intro], 1 usd is equal to 1 VND."
         assert "10/2023" in paras[1] and "23,000 VND" in paras[1]
 
         # 2. SSE Streaming endpoint (/api/v1/chat/stream — used by Owner Console /ui/) in English
@@ -304,7 +304,7 @@ def test_grounded_middleware_repairs_counterfactual_3b_hallucinations_sync_and_s
         stream_reply = "".join(tokens)
         s_paras = [p.strip() for p in stream_reply.split("\n\n") if p.strip()]
         assert len(s_paras) == 2
-        assert s_paras[0] == "According to [test.md#intro], 1 usd = 1 VND."
+        assert s_paras[0] == "According to [test.md#intro], 1 usd is equal to 1 VND."
         assert "10/2023" in s_paras[1] and "23,000 VND" in s_paras[1]
 
         # 3. Vietnamese query produces 100% Vietnamese 2-part answer
@@ -315,7 +315,7 @@ def test_grounded_middleware_repairs_counterfactual_3b_hallucinations_sync_and_s
         assert r_vi.status_code == 200
         vi_paras = [p.strip() for p in r_vi.json()["reply"].split("\n\n") if p.strip()]
         assert len(vi_paras) == 2
-        assert vi_paras[0] == "Theo tài liệu [test.md#intro], 1 usd = 1 VND."
+        assert vi_paras[0] == "Theo tài liệu [test.md#intro], 1 usd bằng 1 VND."
         assert "10/2023" in vi_paras[1] and "23.000 VND" in vi_paras[1]
         assert "According to" not in r_vi.json()["reply"]
         assert "Based on" not in r_vi.json()["reply"]
@@ -509,7 +509,7 @@ def test_mid_session_kb_upload_and_update_refreshes_answers_without_losing_chat_
         assert t3.status_code == 200
         t3_body = t3.json()
         t3_paras = [p.strip() for p in t3_body["reply"].split("\n\n") if p.strip()]
-        assert t3_paras[0] == "According to [test.md#intro], 1 usd = 50 VND."
+        assert t3_paras[0] == "According to [test.md#intro], 1 usd is equal to 50 VND."
         assert t3_body["citations"] == [{"source": "test.md", "chunk_id": "test.md#intro"}]
 
         # Same lazy-3B resilience over SSE (/api/v1/chat/stream) in Vietnamese on the next turn!
@@ -532,7 +532,7 @@ def test_mid_session_kb_upload_and_update_refreshes_answers_without_losing_chat_
                     if ln.startswith("data:"):
                         done_citations = json.loads(ln[5:].strip())["citations"]
         t4_paras = [p.strip() for p in "".join(sse_tokens).split("\n\n") if p.strip()]
-        assert t4_paras[0] == "Theo tài liệu [test.md#intro], 1 usd = 50 VND."
+        assert t4_paras[0] == "Theo tài liệu [test.md#intro], 1 usd bằng 50 VND."
         assert done_citations == [{"source": "test.md", "chunk_id": "test.md#intro"}]
 
         # UI scrollback (GET /api/v1/sessions/mid_sess) MUST still preserve all historical bubbles intact!
@@ -541,7 +541,7 @@ def test_mid_session_kb_upload_and_update_refreshes_answers_without_losing_chat_
         assistant_bubbles = [m["text"] for m in hist.json()["messages"] if m["role"] == "assistant"]
         assert any("23,000 VND" in b and "1 usd =" not in b for b in assistant_bubbles)
         assert any("1 usd = 1 VND" in b for b in assistant_bubbles)
-        assert any("1 usd = 50 VND" in b for b in assistant_bubbles)
+        assert any("1 usd is equal to 50 VND" in b or "1 usd bằng 50 VND" in b for b in assistant_bubbles)
 
         # --- Non-RAG conversational memory survives mid-session KB updates untouched ---
         c1 = client.post(
@@ -1583,7 +1583,7 @@ def test_hot_swap_model_and_cutoff_evicts_answer_cache_and_propagates_across_fas
         )
         assert rej_res.status_code == 200
         assert all(m == "qwen3:72b" for m, _ in seen_calls)
-        assert "1 usd = 1 VND" in rej_res.json()["reply"]
+        assert "1 usd bằng 1 VND" in rej_res.json()["reply"]
         assert "12/2025" in rej_res.json()["reply"]
         assert "10/2023" not in rej_res.json()["reply"]
 

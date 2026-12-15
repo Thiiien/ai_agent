@@ -78,24 +78,27 @@ class UserStore:
 
         return await run_db(_query)
 
+    def has_owner_credential_sync(self, env_tokens: Mapping[str, str]) -> bool:
+        if OWNER_USER_ID in env_tokens.values():
+            return True
+        if not self.db_path.is_file():
+            return False
+        try:
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    "SELECT 1 FROM users WHERE user_id = ? AND token_hash != '' AND is_active = 1",
+                    (OWNER_USER_ID,),
+                ).fetchone()
+                return row is not None
+        except sqlite3.OperationalError:
+            return False
+
     async def has_owner_credential(self, env_tokens: Mapping[str, str]) -> bool:
         if OWNER_USER_ID in env_tokens.values():
             return True
         if not self.db_path.is_file():
             return False
-
-        def _query() -> bool:
-            try:
-                with connect_db(self.db_path) as conn:
-                    row = conn.execute(
-                        "SELECT 1 FROM users WHERE user_id = ? AND token_hash != '' AND is_active = 1",
-                        (OWNER_USER_ID,),
-                    ).fetchone()
-                    return row is not None
-            except sqlite3.OperationalError:
-                return False
-
-        return await run_db(_query)
+        return await run_db(self.has_owner_credential_sync, env_tokens)
 
     async def bootstrap_owner_token(
         self,

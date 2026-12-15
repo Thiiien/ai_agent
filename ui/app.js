@@ -47,9 +47,23 @@ function showToast(msg) {
   toastTimer = setTimeout(() => bar.classList.add("hidden"), 4000);
 }
 
-function showSecretModal(title, secretValue) {
+function showSecretModal(title, secretValue, { qrSvg = "", qrPayload = null } = {}) {
   $("token-modal-title").textContent = title;
   $("token-modal-value").textContent = secretValue;
+  const qrSection = $("token-qr-section");
+  const qrBox = $("token-qr-box");
+  const qrMeta = $("token-qr-meta");
+  if (qrSection && qrBox && qrSvg && qrSvg.trim().startsWith("<svg")) {
+    qrBox.innerHTML = qrSvg;
+    if (qrMeta && qrPayload) {
+      qrMeta.textContent = `User: ${qrPayload.user_id || ""} · Assistant Core: ${qrPayload.base_url || ""}`;
+    }
+    qrSection.classList.remove("hidden");
+  } else if (qrSection) {
+    if (qrBox) qrBox.innerHTML = "";
+    if (qrMeta) qrMeta.textContent = "";
+    qrSection.classList.add("hidden");
+  }
   $("token-modal").classList.remove("hidden");
 }
 
@@ -179,8 +193,13 @@ async function refreshGlobalHeaderAndUsers() {
   renderToolCallingStatus(overview.tool_calling_supported, overview.active_chat_model);
 
   const embPill = $("top-embed-status");
-  embPill.className = `pill ${overview.llm?.embedding_model_ready ? "pill-ok" : "pill-neutral"}`;
-  embPill.textContent = `Embedding: ${overview.locked_embedding_model} (Locked)`;
+  if (overview.embedding_circuit_open) {
+    embPill.className = "pill pill-warn";
+    embPill.textContent = `Embedding: ${overview.locked_embedding_model} (Circuit Open · FTS5 0ms)`;
+  } else {
+    embPill.className = `pill ${overview.llm?.embedding_model_ready ? "pill-ok" : "pill-neutral"}`;
+    embPill.textContent = `Embedding: ${overview.locked_embedding_model} (Locked)`;
+  }
 
   const webPill = $("top-web-status");
   if (webPill) {
@@ -612,11 +631,13 @@ function renderOverviewKpis(overview) {
   const vecCol = overview.vector_collection || "knowledge_base";
   const sqlChunks = overview.sqlite_chunks ?? c.knowledge_chunks ?? 0;
   const vecCount = overview.chroma_vectors ?? c.chroma_vectors ?? 0;
-  const syncNote = overview.vector_sync_in_progress
-    ? "Đang đồng bộ…"
-    : vecCount === sqlChunks
-      ? "Đã đồng bộ"
-      : "Chờ đồng bộ";
+  const syncNote = overview.embedding_circuit_open
+    ? "Ngắt mạch tạm · FTS5"
+    : overview.vector_sync_in_progress
+      ? "Đang đồng bộ…"
+      : vecCount === sqlChunks
+        ? "Đã đồng bộ"
+        : "Chờ đồng bộ";
   const items = [
     ["Users", c.users ?? 0],
     ["Sessions", c.sessions ?? 0],
@@ -1157,7 +1178,10 @@ function bindEvents() {
       state.token = res.token;
       sessionStorage.setItem(TOKEN_STORAGE_KEY, res.token);
       $("setup-token-input").value = "";
-      showSecretModal("Khóa Truy cập Owner Của Bạn (Chỉ hiện 1 lần)", res.token);
+      showSecretModal("Khóa Truy cập Owner Của Bạn (Chỉ hiện 1 lần)", res.token, {
+        qrSvg: res.pairing_qr_svg,
+        qrPayload: res.pairing_qr_payload,
+      });
       await enterConsole();
     } catch (err) {
       $("auth-error").textContent = err.message;
@@ -1293,7 +1317,10 @@ function bindEvents() {
         body: { user_id: userId, display_name: displayName, token: rawTok },
       });
       $("create-user-form").reset();
-      showSecretModal(`Bearer Token của User '${res.user.user_id}' (Chỉ hiện 1 lần)`, res.token);
+      showSecretModal(`Bearer Token của User '${res.user.user_id}' (Chỉ hiện 1 lần)`, res.token, {
+        qrSvg: res.pairing_qr_svg,
+        qrPayload: res.pairing_qr_payload,
+      });
       await loadUsersTab();
       await refreshGlobalHeaderAndUsers();
     } catch (err) {
@@ -1321,7 +1348,10 @@ function bindEvents() {
           state.token = res.token;
           sessionStorage.setItem(TOKEN_STORAGE_KEY, res.token);
         }
-        showSecretModal(`Token mới của '${uid}' (Chỉ hiện 1 lần)`, res.token);
+        showSecretModal(`Token mới của '${uid}' (Chỉ hiện 1 lần)`, res.token, {
+          qrSvg: res.pairing_qr_svg,
+          qrPayload: res.pairing_qr_payload,
+        });
         await loadUsersTab();
       } else if (btn.classList.contains("act-toggle-user")) {
         const currentlyActive = btn.dataset.active === "1";

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import re
 from pathlib import Path
@@ -13,6 +14,25 @@ DOMAIN_PATTERN = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
 _BLOCKED_DOMAIN_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa", ".localhost")
+_LOOPBACK_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "testclient"})
+
+
+def is_loopback_host(raw_host: str) -> bool:
+    token = (raw_host or "").strip().lower()
+    if token.startswith("[") and "]" in token:
+        token = token[1 : token.index("]")]
+    elif token.count(":") == 1:
+        host_part, port_part = token.rsplit(":", 1)
+        if port_part.isdigit():
+            token = host_part
+    if not token:
+        return False
+    if token in _LOOPBACK_HOST_NAMES:
+        return True
+    try:
+        return ipaddress.ip_address(token).is_loopback
+    except ValueError:
+        return False
 
 
 def validate_user_id(user_id: str) -> str:
@@ -75,6 +95,24 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("local_embedding_api_key", "LOCAL_EMBEDDING_API_KEY"),
     )
     local_llm_timeout_seconds: float = 180.0
+    embedding_connect_timeout_seconds: float = Field(
+        default=0.25,
+        ge=0.05,
+        le=30.0,
+        validation_alias=AliasChoices(
+            "embedding_connect_timeout_seconds",
+            "EMBEDDING_CONNECT_TIMEOUT_SECONDS",
+        ),
+    )
+    embedding_circuit_cooldown_seconds: float = Field(
+        default=60.0,
+        ge=0.1,
+        le=3600.0,
+        validation_alias=AliasChoices(
+            "embedding_circuit_cooldown_seconds",
+            "EMBEDDING_CIRCUIT_COOLDOWN_SECONDS",
+        ),
+    )
     model_knowledge_cutoff: str = Field(
         default="10/2023",
         min_length=2,
@@ -91,6 +129,10 @@ class Settings(BaseSettings):
 
     backend_host: str = "127.0.0.1"
     backend_port: int = 8000
+    public_base_url: str = Field(
+        default="",
+        validation_alias=AliasChoices("public_base_url", "PUBLIC_BASE_URL"),
+    )
     api_tokens_raw: str = Field(
         default="",
         validation_alias=AliasChoices("api_tokens_raw", "API_TOKENS"),
@@ -261,6 +303,10 @@ class Settings(BaseSettings):
         _ = self.mcp_http_servers
         _ = self.mcp_stdio_servers
         _ = self.allowed_web_domains
+        if self.public_base_url.strip() and not self.public_base_url.strip().startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("PUBLIC_BASE_URL must start with http:// or https://")
         if self.local_embedding_base_url.strip() and not self.local_embedding_base_url.strip().startswith(
             ("http://", "https://")
         ):

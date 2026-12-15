@@ -245,6 +245,7 @@ class RollingContextMiddleware(ChatMiddleware):
         max_history_tokens: int = MAX_HISTORY_APPROX_TOKENS,
         target_post_compact_tokens: int = TARGET_POST_COMPACT_TOKENS,
         max_history_messages: int = MAX_HISTORY_MESSAGES,
+        allow_llm_summary: bool = True,
     ) -> None:
         self.chat_client = chat_client
         self.summary = initial_summary
@@ -252,6 +253,7 @@ class RollingContextMiddleware(ChatMiddleware):
         self.max_history_tokens = max_history_tokens
         self.target_post_compact_tokens = target_post_compact_tokens
         self.max_history_messages = max_history_messages
+        self.allow_llm_summary = allow_llm_summary
 
     async def process(
         self,
@@ -278,13 +280,14 @@ class RollingContextMiddleware(ChatMiddleware):
                 max_tail_tokens=self.target_post_compact_tokens,
             )
             if cut_idx > 0:
-                self.summary = await summarize_history_slice(
-                    self.chat_client,
-                    self.summary,
-                    convo[:cut_idx],
-                )
+                if self.allow_llm_summary:
+                    self.summary = await summarize_history_slice(
+                        self.chat_client,
+                        self.summary,
+                        convo[:cut_idx],
+                    )
+                    self.compacted = True
                 convo = list(convo[cut_idx:])
-                self.compacted = True
 
         if self.summary.strip():
             summary_msg = Message(

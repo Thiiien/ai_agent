@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import json
 import re
+import time
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -11,6 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import chromadb
+import httpx
 from pypdf import PdfReader
 
 from app.core.config import Settings
@@ -56,6 +58,21 @@ def _is_dimension_mismatch_error(exc: BaseException) -> bool:
     if exc.__class__.__name__ == "InvalidDimensionException":
         return True
     return "dimension" in str(exc).lower()
+
+
+def _is_embedding_connection_error(exc: BaseException) -> bool:
+    return isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.ConnectTimeout,
+            httpx.PoolTimeout,
+            httpx.NetworkError,
+            ConnectionError,
+            TimeoutError,
+            OSError,
+        ),
+    )
 
 
 def _utc_now_iso() -> str:
@@ -420,10 +437,56 @@ class KnowledgeIngestor:
         self._chroma = chroma_client or chromadb.PersistentClient(
             path=str(settings.data_dir / "chroma")
         )
-        self._embed_fn: EmbedFn = embed_fn or (lambda texts: embed_texts(texts, settings))
+        self._raw_embed_fn: EmbedFn = embed_fn or (lambda texts: embed_texts(texts, settings))
+        self._embed_fn: EmbedFn = self._embed_with_circuit_breaker
+        self._circuit_open_until: float = 0.0
+        self._circuit_last_error: str | None = None
         self.vector_sync_in_progress: bool = False
         self._sync_lock = asyncio.Lock()
         self._inflight_doc_ids: set[str] = set()
+
+    @property
+    def is_embedding_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def _trip_embedding_circuit(self, exc: BaseException) -> None:
+        self._circuit_open_until = (
+            time.monotonic() + self.settings.embedding_circuit_cooldown_seconds
+        )
+        self._circuit_last_error = str(exc)
+
+    def _close_embedding_circuit(self) -> None:
+        self._circuit_open_until = 0.0
+        self._circuit_last_error = None
+
+    async def _embed_with_circuit_breaker(self, texts: list[str]) -> list[list[float]]:
+        try:
+            vectors = await self._raw_embed_fn(texts)
+        except BaseException as exc:
+            if _is_embedding_connection_error(exc):
+                self._trip_embedding_circuit(exc)
+            raise
+        self._close_embedding_circuit()
+        return vectors
+
+    async def embed_query_vectors(self, queries: list[str]) -> list[list[float]]:
+        if not queries or self.is_embedding_circuit_open:
+            return []
+        return await self._embed_with_circuit_breaker(queries)
+
+    def get_vector_sync_status(self) -> dict[str, Any]:
+        now = time.monotonic()
+        is_open = now < self._circuit_open_until
+        rem = max(0.0, self._circuit_open_until - now) if is_open else 0.0
+        return {
+            "vector_collection": self.collection_name,
+            "vector_sync_in_progress": self.vector_sync_in_progress,
+            "embedding_circuit_open": is_open,
+            "embedding_circuit_state": "open" if is_open else "closed",
+            "embedding_circuit_remaining_seconds": round(rem, 2),
+            "embedding_circuit_last_error": self._circuit_last_error if is_open else None,
+            "retrieval_mode": "fts5_only" if is_open else "hybrid_vector_fts5",
+        }
 
     @property
     def collection_name(self) -> str:

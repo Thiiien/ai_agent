@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aegis_companion/companion_core/models.dart';
+import 'package:aegis_companion/companion_core/otp_redactor.dart';
 import 'package:aegis_companion/companion_core/ports.dart';
 
 class CompanionController {
@@ -11,7 +12,11 @@ class CompanionController {
     required this.biometric,
     required this.capabilities,
     required this.qrScanner,
+    this.reconnectBaseDelay = const Duration(seconds: 1),
+    this.maxReconnectDelay = const Duration(seconds: 30),
   });
+
+  static const int _maxBridgeAlerts = 50;
 
   final SecureVaultPort vault;
   final AssistantTransportPort transport;
@@ -19,20 +24,40 @@ class CompanionController {
   final BiometricPort biometric;
   final DeviceCapabilityPort capabilities;
   final QrScannerPort qrScanner;
+  final Duration reconnectBaseDelay;
+  final Duration maxReconnectDelay;
 
   final List<void Function()> _listeners = <void Function()>[];
   StreamSubscription<ChatStreamEvent>? _chatStreamSub;
   StreamSubscription<VoiceTranscriptUpdate>? _voiceSub;
+  CompanionRealtimeSession? _realtimeSession;
+  StreamSubscription<Map<String, Object?>>? _realtimeSub;
+  Timer? _reconnectTimer;
+  int _reconnectAttempt = 0;
+  bool _connectingRealtime = false;
+  bool _disposed = false;
   int _messageSeq = 0;
 
   bool _initialized = false;
   bool _isBusy = false;
+  bool _isAppInForeground = true;
   PairedCredentials? _credentials;
   String? _pairingError;
   int _selectedTabIndex = 0;
   bool _isCoreOnline = true;
+  bool _isRealtimeConnected = false;
+  String? _registeredDeviceId;
+  DateTime? _lastPongAt;
+  CompanionDeviceProfile _deviceProfile = const CompanionDeviceProfile(
+    deviceId: 'aegis-companion-default',
+    deviceName: 'Aegis Companion',
+    platform: 'android',
+    supportsBackgroundNotificationCollector: false,
+    backgroundNotificationCollectorEnabled: false,
+  );
   List<DeviceCapabilityDescriptor> _supportedCapabilities =
       const <DeviceCapabilityDescriptor>[];
+  List<BridgeAlertEvent> _bridgeAlerts = const <BridgeAlertEvent>[];
 
   String? _activeSessionId;
   String _activeSessionTitle = '';
@@ -52,12 +77,22 @@ class CompanionController {
   bool get initialized => _initialized;
   bool get isBusy => _isBusy;
   bool get isPaired => _credentials != null;
+  bool get isAppInForeground => _isAppInForeground;
   PairedCredentials? get credentials => _credentials;
   String? get pairingError => _pairingError;
   int get selectedTabIndex => _selectedTabIndex;
   bool get isCoreOnline => _isCoreOnline;
+  bool get isRealtimeConnected => _isRealtimeConnected;
+  String? get registeredDeviceId => _registeredDeviceId;
+  DateTime? get lastPongAt => _lastPongAt;
+  CompanionDeviceProfile get deviceProfile => _deviceProfile;
   List<DeviceCapabilityDescriptor> get supportedCapabilities =>
       _supportedCapabilities;
+  List<String> get activeCapabilityIds => _supportedCapabilities
+      .where((DeviceCapabilityDescriptor c) => c.isActive)
+      .map((DeviceCapabilityDescriptor c) => c.id)
+      .toList(growable: false);
+  List<BridgeAlertEvent> get bridgeAlerts => _bridgeAlerts;
 
   String? get activeSessionId => _activeSessionId;
   String get activeSessionTitle => _activeSessionTitle;
@@ -73,6 +108,13 @@ class CompanionController {
   String get partialTranscript => _partialTranscript;
   String? get voiceNotice => _voiceNotice;
 
+  bool get _shouldMaintainRealtimeConnection =>
+      !_disposed &&
+      isPaired &&
+      (_isAppInForeground ||
+          (_deviceProfile.supportsBackgroundNotificationCollector &&
+              _deviceProfile.backgroundNotificationCollectorEnabled));
+
   void addListener(void Function() listener) {
     if (!_listeners.contains(listener)) {
       _listeners.add(listener);
@@ -84,6 +126,9 @@ class CompanionController {
   }
 
   void notifyListeners() {
+    if (_disposed) {
+      return;
+    }
     for (final void Function() listener in List<void Function()>.from(
       _listeners,
     )) {
@@ -102,6 +147,7 @@ class CompanionController {
     notifyListeners();
     try {
       _credentials = await vault.readCredentials();
+      _deviceProfile = await capabilities.getDeviceProfile();
       _supportedCapabilities = await capabilities.getSupportedCapabilities();
       if (_credentials != null) {
         await refreshWorkspace();
@@ -114,6 +160,350 @@ class CompanionController {
     if (initialLink != null && initialLink.trim().isNotEmpty) {
       await handleIncomingLink(initialLink);
     }
+  }
+
+  Future<void> setAppForegroundState(bool isForeground) async {
+    if (_disposed || _isAppInForeground == isForeground) {
+      return;
+    }
+    _isAppInForeground = isForeground;
+    if (!_shouldMaintainRealtimeConnection) {
+      await _disconnectRealtime();
+      notifyListeners();
+      return;
+    }
+    if (isForeground && isPaired) {
+      _deviceProfile = await capabilities.getDeviceProfile();
+      _supportedCapabilities = await capabilities.getSupportedCapabilities();
+      await _ensureDeviceRegisteredAndRealtimeConnected();
+      await _syncRealtimeCapabilities();
+      notifyListeners();
+    }
+  }
+
+  Future<void> toggleCapability(String capabilityId, bool enabled) async {
+    DeviceCapabilityDescriptor updated = await capabilities.setCapabilityEnabled(
+      capabilityId,
+      enabled,
+    );
+    if (enabled && updated.supportedOnPlatform && !updated.permissionGranted) {
+      updated = await capabilities.requestCapabilityPermission(capabilityId);
+    }
+    _supportedCapabilities = await capabilities.getSupportedCapabilities();
+    await _syncRealtimeCapabilities();
+    notifyListeners();
+  }
+
+  Future<void> requestCapabilityPermission(String capabilityId) async {
+    await capabilities.requestCapabilityPermission(capabilityId);
+    _supportedCapabilities = await capabilities.getSupportedCapabilities();
+    await _syncRealtimeCapabilities();
+    notifyListeners();
+  }
+
+  Future<void> setBackgroundNotificationCollectorEnabled(bool enabled) async {
+    final bool effective = await capabilities
+        .setBackgroundNotificationCollectorEnabled(enabled);
+    _deviceProfile = _deviceProfile.copyWith(
+      backgroundNotificationCollectorEnabled: effective,
+    );
+    if (!_shouldMaintainRealtimeConnection) {
+      await _disconnectRealtime();
+    } else if (_isCoreOnline && !_isRealtimeConnected) {
+      await _ensureDeviceRegisteredAndRealtimeConnected();
+    }
+    notifyListeners();
+  }
+
+  Future<void> sendHeartbeatPing() async {
+    final CompanionRealtimeSession? session = _realtimeSession;
+    if (session != null && _isRealtimeConnected) {
+      await session.sendFrame(const <String, Object?>{'type': 'ping'});
+    }
+  }
+
+  Future<void> _syncRealtimeCapabilities() async {
+    final PairedCredentials? creds = _credentials;
+    final List<String> activeCaps = activeCapabilityIds;
+    final CompanionRealtimeSession? session = _realtimeSession;
+    if (session != null && _isRealtimeConnected) {
+      await session.sendFrame(<String, Object?>{
+        'type': 'capabilities.sync',
+        'capabilities': activeCaps,
+      });
+      return;
+    }
+    if (creds != null && _isCoreOnline) {
+      try {
+        await transport.registerCompanionDevice(
+          creds,
+          deviceId: _deviceProfile.deviceId,
+          deviceName: _deviceProfile.deviceName,
+          platform: _deviceProfile.platform,
+          capabilities: activeCaps,
+        );
+        _registeredDeviceId = _deviceProfile.deviceId;
+      } on AssistantAuthException catch (e) {
+        if (e.isDeviceRevoked) {
+          await _handleDeviceRevoked(e.message);
+        }
+      } on AssistantOfflineException {
+        _isCoreOnline = false;
+      }
+    }
+  }
+
+  Future<void> _ensureDeviceRegisteredAndRealtimeConnected() async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || _disposed) {
+      return;
+    }
+    try {
+      await transport.registerCompanionDevice(
+        creds,
+        deviceId: _deviceProfile.deviceId,
+        deviceName: _deviceProfile.deviceName,
+        platform: _deviceProfile.platform,
+        capabilities: activeCapabilityIds,
+      );
+      _registeredDeviceId = _deviceProfile.deviceId;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+      }
+      return;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      return;
+    } on AssistantApiException {
+      return;
+    }
+
+    if (_shouldMaintainRealtimeConnection && !_isRealtimeConnected) {
+      await _openRealtimeSession();
+    }
+  }
+
+  Future<void> _openRealtimeSession() async {
+    final PairedCredentials? creds = _credentials;
+    final String? deviceId = _registeredDeviceId ?? _deviceProfile.deviceId;
+    if (creds == null ||
+        deviceId == null ||
+        deviceId.isEmpty ||
+        !_shouldMaintainRealtimeConnection ||
+        _connectingRealtime ||
+        _isRealtimeConnected) {
+      return;
+    }
+    _connectingRealtime = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    try {
+      final CompanionRealtimeSession session = await transport
+          .connectCompanionRealtime(creds, deviceId: deviceId);
+      if (!_shouldMaintainRealtimeConnection || _credentials == null) {
+        await session.close();
+        return;
+      }
+      final StreamSubscription<Map<String, Object?>>? prevSub = _realtimeSub;
+      final CompanionRealtimeSession? prevSession = _realtimeSession;
+      _realtimeSub = null;
+      _realtimeSession = null;
+      unawaited(prevSub?.cancel());
+      await prevSession?.close();
+      _realtimeSession = session;
+      _isRealtimeConnected = true;
+      _isCoreOnline = true;
+      _reconnectAttempt = 0;
+
+      _realtimeSub = session.incomingFrames.listen(
+        (Map<String, Object?> frame) {
+          unawaited(_handleRealtimeFrame(session, frame));
+        },
+        onError: (Object _) {
+          _onUnexpectedRealtimeClosed(session);
+        },
+        onDone: () {
+          _onUnexpectedRealtimeClosed(session);
+        },
+        cancelOnError: false,
+      );
+
+      await session.sendFrame(<String, Object?>{
+        'type': 'capabilities.sync',
+        'capabilities': activeCapabilityIds,
+      });
+      notifyListeners();
+    } on AssistantAuthException catch (e) {
+      _isRealtimeConnected = false;
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+      }
+    } on AssistantOfflineException {
+      _isRealtimeConnected = false;
+      _scheduleRealtimeReconnect();
+    } finally {
+      _connectingRealtime = false;
+    }
+  }
+
+  void _onUnexpectedRealtimeClosed(CompanionRealtimeSession closedSession) {
+    if (!identical(_realtimeSession, closedSession)) {
+      return;
+    }
+    _realtimeSession = null;
+    _realtimeSub = null;
+    _isRealtimeConnected = false;
+    notifyListeners();
+    if (_shouldMaintainRealtimeConnection) {
+      _scheduleRealtimeReconnect();
+    }
+  }
+
+  void _scheduleRealtimeReconnect() {
+    if (!_shouldMaintainRealtimeConnection || _reconnectTimer != null) {
+      return;
+    }
+    final int shift = _reconnectAttempt.clamp(0, 5);
+    _reconnectAttempt += 1;
+    final Duration computed = reconnectBaseDelay * (1 << shift);
+    final Duration delay = computed > maxReconnectDelay
+        ? maxReconnectDelay
+        : computed;
+    _reconnectTimer = Timer(delay, () {
+      _reconnectTimer = null;
+      if (_shouldMaintainRealtimeConnection && !_isRealtimeConnected) {
+        unawaited(_openRealtimeSession());
+      }
+    });
+  }
+
+  Future<void> _disconnectRealtime() async {
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    final StreamSubscription<Map<String, Object?>>? sub = _realtimeSub;
+    final CompanionRealtimeSession? session = _realtimeSession;
+    _realtimeSub = null;
+    _realtimeSession = null;
+    _isRealtimeConnected = false;
+    unawaited(sub?.cancel());
+    await session?.close();
+  }
+
+  Future<void> _handleRealtimeFrame(
+    CompanionRealtimeSession session,
+    Map<String, Object?> frame,
+  ) async {
+    final String type = ((frame['type'] as String?) ?? '').trim();
+    switch (type) {
+      case 'pong':
+        _lastPongAt = DateTime.now().toUtc();
+        notifyListeners();
+      case 'action.invoke':
+        await _handleActionInvoke(session, frame);
+      case 'bridge.alert.v1':
+        final BridgeAlertEvent alert = BridgeAlertEvent.fromJson(
+          Map<String, dynamic>.from(frame),
+        );
+        final List<BridgeAlertEvent> next = <BridgeAlertEvent>[
+          alert,
+          ..._bridgeAlerts,
+        ];
+        _bridgeAlerts = List<BridgeAlertEvent>.unmodifiable(
+          next.length > _maxBridgeAlerts
+              ? next.sublist(0, _maxBridgeAlerts)
+              : next,
+        );
+        notifyListeners();
+      case 'device.revoked':
+        await _handleDeviceRevoked(
+          'Thiết bị Companion Device đã bị Owner thu hồi quyền truy cập.',
+        );
+    }
+  }
+
+  Future<void> _handleActionInvoke(
+    CompanionRealtimeSession session,
+    Map<String, Object?> frame,
+  ) async {
+    final String requestId = ((frame['request_id'] as String?) ?? '').trim();
+    if (requestId.isEmpty) {
+      return;
+    }
+    final String action = ((frame['action'] as String?) ?? '').trim();
+    final Object? rawArgs = frame['arguments'];
+    final Map<String, Object?> arguments = rawArgs is Map<Object?, Object?>
+        ? <String, Object?>{
+            for (final MapEntry<Object?, Object?> entry in rawArgs.entries)
+              if (entry.key is String) entry.key as String: entry.value,
+          }
+        : <String, Object?>{};
+
+    if (!activeCapabilityIds.contains(action)) {
+      await session.sendFrame(<String, Object?>{
+        'type': 'action.result',
+        'request_id': requestId,
+        'ok': false,
+        'result': null,
+        'error': "Companion Device chưa bật quyền năng lực '$action'.",
+      });
+      return;
+    }
+
+    if (action == 'contacts.search') {
+      final String query = ((arguments['query'] as String?) ?? '').trim();
+      if (query.isEmpty) {
+        await session.sendFrame(<String, Object?>{
+          'type': 'action.result',
+          'request_id': requestId,
+          'ok': false,
+          'result': null,
+          'error':
+              'Từ khóa tìm kiếm danh bạ không được để trống (không tải toàn bộ danh bạ).',
+        });
+        return;
+      }
+    }
+
+    try {
+      Map<String, Object?> result = await capabilities.executeAction(
+        action,
+        arguments,
+      );
+      if (action == 'notifications.read') {
+        result = redactNotificationsPayload(result);
+      } else if (action == 'contacts.search') {
+        final String query = ((arguments['query'] as String?) ?? '').trim();
+        final Object? rawLimit = arguments['limit'];
+        final int limit = rawLimit is int ? rawLimit : 5;
+        result = filterContactsSearchPayload(
+          result,
+          query: query,
+          limit: limit,
+        );
+      }
+      await session.sendFrame(<String, Object?>{
+        'type': 'action.result',
+        'request_id': requestId,
+        'ok': true,
+        'result': result,
+        'error': '',
+      });
+    } on Object catch (error) {
+      await session.sendFrame(<String, Object?>{
+        'type': 'action.result',
+        'request_id': requestId,
+        'ok': false,
+        'result': null,
+        'error': error.toString(),
+      });
+    }
+  }
+
+  Future<void> _handleDeviceRevoked(String message) async {
+    await unpair();
+    _pairingError = message;
+    notifyListeners();
   }
 
   Future<void> handleIncomingLink(String? rawLink) async {
@@ -268,8 +658,15 @@ class CompanionController {
       _tasks = loadedTasks;
       _isCoreOnline = true;
       _chatError = null;
+      await _ensureDeviceRegisteredAndRealtimeConnected();
     } on AssistantOfflineException {
       _isCoreOnline = false;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return;
+      }
+      _chatError = e.message;
     } on AssistantApiException catch (e) {
       _chatError = e.message;
     }
@@ -335,9 +732,10 @@ class CompanionController {
       _credentials = candidate;
       _isCoreOnline = true;
       _selectedTabIndex = 0;
+      _deviceProfile = await capabilities.getDeviceProfile();
       _supportedCapabilities = await capabilities.getSupportedCapabilities();
       await refreshWorkspace();
-      pairedOk = true;
+      pairedOk = _credentials != null;
     } on AssistantAuthException catch (e) {
       _pairingError = e.message;
     } on AssistantOfflineException catch (e) {
@@ -428,6 +826,7 @@ class CompanionController {
           credentials: creds,
           message: text,
           sessionId: _activeSessionId,
+          companionDeviceId: _registeredDeviceId,
         )
         .listen(
           (ChatStreamEvent event) {
@@ -645,12 +1044,8 @@ class CompanionController {
   }
 
   Future<void> unpair() async {
-    await _chatStreamSub?.cancel();
-    _chatStreamSub = null;
-    await stopVoiceListening();
-    await voice.stopSpeaking();
-    await vault.clearCredentials();
     _credentials = null;
+    _registeredDeviceId = null;
     _pairingError = null;
     _selectedTabIndex = 0;
     _isCoreOnline = true;
@@ -661,12 +1056,28 @@ class CompanionController {
     _chatError = null;
     _sessions = const <SessionSummary>[];
     _tasks = const <TaskItem>[];
+    _bridgeAlerts = const <BridgeAlertEvent>[];
     _voiceNotice = null;
     _pendingQuickAssist = null;
+    final StreamSubscription<ChatStreamEvent>? chatSub = _chatStreamSub;
+    _chatStreamSub = null;
+    unawaited(chatSub?.cancel());
+    await _disconnectRealtime();
+    await stopVoiceListening();
+    await voice.stopSpeaking();
+    await vault.clearCredentials();
     notifyListeners();
   }
 
   void dispose() {
+    _disposed = true;
+    _reconnectTimer?.cancel();
+    _reconnectTimer = null;
+    unawaited(_realtimeSub?.cancel());
+    unawaited(_realtimeSession?.close());
+    _realtimeSub = null;
+    _realtimeSession = null;
+    _isRealtimeConnected = false;
     unawaited(_chatStreamSub?.cancel());
     unawaited(_voiceSub?.cancel());
     _listeners.clear();

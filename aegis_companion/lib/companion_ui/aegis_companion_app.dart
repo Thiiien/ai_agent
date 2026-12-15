@@ -21,11 +21,14 @@ class AegisCompanionApp extends StatefulWidget {
   State<AegisCompanionApp> createState() => _AegisCompanionAppState();
 }
 
-class _AegisCompanionAppState extends State<AegisCompanionApp> {
+class _AegisCompanionAppState extends State<AegisCompanionApp>
+    with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     widget.controller.addListener(_onChanged);
+    unawaited(widget.controller.setAppForegroundState(true));
     unawaited(widget.controller.initialize(initialLink: widget.initialLink));
   }
 
@@ -34,14 +37,31 @@ class _AegisCompanionAppState extends State<AegisCompanionApp> {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onChanged);
+      unawaited(oldWidget.controller.setAppForegroundState(false));
       widget.controller.addListener(_onChanged);
+      unawaited(widget.controller.setAppForegroundState(true));
       unawaited(widget.controller.initialize(initialLink: widget.initialLink));
     }
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    switch (state) {
+      case AppLifecycleState.resumed:
+      case AppLifecycleState.inactive:
+        unawaited(widget.controller.setAppForegroundState(true));
+      case AppLifecycleState.hidden:
+      case AppLifecycleState.paused:
+      case AppLifecycleState.detached:
+        unawaited(widget.controller.setAppForegroundState(false));
+    }
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     widget.controller.removeListener(_onChanged);
+    unawaited(widget.controller.setAppForegroundState(false));
     super.dispose();
   }
 

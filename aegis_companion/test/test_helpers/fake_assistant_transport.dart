@@ -3,6 +3,53 @@ import 'dart:convert';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 
+class _FakeCompanionRealtimeSession implements CompanionRealtimeSession {
+  _FakeCompanionRealtimeSession({
+    required this.deviceId,
+    required this.onClientFrame,
+    required this.onClosed,
+  });
+
+  final String deviceId;
+  final void Function(Map<String, Object?> frame) onClientFrame;
+  final void Function(_FakeCompanionRealtimeSession session) onClosed;
+  final StreamController<Map<String, Object?>> _serverToClient =
+      StreamController<Map<String, Object?>>.broadcast();
+  bool isClosed = false;
+
+  @override
+  Stream<Map<String, Object?>> get incomingFrames => _serverToClient.stream;
+
+  @override
+  Future<void> sendFrame(Map<String, Object?> frame) async {
+    if (isClosed) {
+      return;
+    }
+    onClientFrame(frame);
+    if (frame['type'] == 'ping' && !_serverToClient.isClosed) {
+      _serverToClient.add(const <String, Object?>{'type': 'pong'});
+    }
+  }
+
+  void pushServerFrame(Map<String, Object?> frame) {
+    if (!isClosed && !_serverToClient.isClosed) {
+      _serverToClient.add(frame);
+    }
+  }
+
+  @override
+  Future<void> close() async {
+    if (isClosed) {
+      return;
+    }
+    isClosed = true;
+    onClosed(this);
+    if (!_serverToClient.isClosed) {
+      unawaited(_serverToClient.close());
+    }
+  }
+}
+
 class FakeAssistantTransport implements AssistantTransportPort {
   FakeAssistantTransport({
     Map<String, String>? validTokensByUser,
@@ -20,10 +67,26 @@ class FakeAssistantTransport implements AssistantTransportPort {
 
   final List<SessionDetail> sessions = <SessionDetail>[];
   final List<TaskItem> tasks = <TaskItem>[];
+  final List<Map<String, Object?>> registeredDevices = <Map<String, Object?>>[];
+  final List<Map<String, Object?>> sentRealtimeFrames =
+      <Map<String, Object?>>[];
+  final Set<String> revokedDeviceIds = <String>{};
+  String? lastChatCompanionDeviceId;
+
+  _FakeCompanionRealtimeSession? _activeRealtime;
+  final Map<String, Completer<Map<String, Object?>>> _pendingActions =
+      <String, Completer<Map<String, Object?>>>{};
+
+  bool get hasOpenRealtimeSession =>
+      _activeRealtime != null && !_activeRealtime!.isClosed;
+
   int _nextTaskId = 1;
   int _nextSessionSeq = 1;
 
-  void _checkOnlineAndAuth(PairedCredentials credentials) {
+  void _checkOnlineAndAuth(
+    PairedCredentials credentials, {
+    String? deviceId,
+  }) {
     if (isOffline) {
       throw const AssistantOfflineException(
         'Assistant Core đang tạm thời ngoại tuyến.',
@@ -32,6 +95,12 @@ class FakeAssistantTransport implements AssistantTransportPort {
     final String? expected = _validTokensByUser[credentials.userId];
     if (expected == null || expected != credentials.token) {
       throw const AssistantAuthException();
+    }
+    if (deviceId != null && revokedDeviceIds.contains(deviceId)) {
+      throw const AssistantAuthException(
+        'Companion Device has been revoked by Owner',
+        true,
+      );
     }
   }
 
@@ -44,13 +113,122 @@ class FakeAssistantTransport implements AssistantTransportPort {
   Future<bool> checkHealth(String baseUrl) async => !isOffline;
 
   @override
+  Future<void> registerCompanionDevice(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    required List<String> capabilities,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: deviceId);
+    final Map<String, Object?> record = <String, Object?>{
+      'user_id': credentials.userId,
+      'device_id': deviceId,
+      'device_name': deviceName,
+      'platform': platform,
+      'capabilities': List<String>.from(capabilities),
+    };
+    final int idx = registeredDevices.indexWhere(
+      (Map<String, Object?> d) => d['device_id'] == deviceId,
+    );
+    if (idx >= 0) {
+      registeredDevices[idx] = record;
+    } else {
+      registeredDevices.add(record);
+    }
+  }
+
+  @override
+  Future<CompanionRealtimeSession> connectCompanionRealtime(
+    PairedCredentials credentials, {
+    required String deviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: deviceId);
+    await _activeRealtime?.close();
+    late final _FakeCompanionRealtimeSession session;
+    session = _FakeCompanionRealtimeSession(
+      deviceId: deviceId,
+      onClientFrame: (Map<String, Object?> frame) {
+        sentRealtimeFrames.add(Map<String, Object?>.from(frame));
+        if (frame['type'] == 'capabilities.sync') {
+          final Object? rawCaps = frame['capabilities'];
+          if (rawCaps is List<Object?>) {
+            final int idx = registeredDevices.indexWhere(
+              (Map<String, Object?> d) => d['device_id'] == deviceId,
+            );
+            if (idx >= 0) {
+              registeredDevices[idx]['capabilities'] = rawCaps
+                  .whereType<String>()
+                  .toList();
+            }
+          }
+        } else if (frame['type'] == 'action.result') {
+          final String reqId = (frame['request_id'] as String?) ?? '';
+          final Completer<Map<String, Object?>>? pending = _pendingActions
+              .remove(reqId);
+          if (pending != null && !pending.isCompleted) {
+            pending.complete(Map<String, Object?>.from(frame));
+          }
+        }
+      },
+      onClosed: (_FakeCompanionRealtimeSession closed) {
+        if (identical(_activeRealtime, closed)) {
+          _activeRealtime = null;
+        }
+      },
+    );
+    _activeRealtime = session;
+    return session;
+  }
+
+  Future<Map<String, Object?>> simulateServerActionInvoke({
+    required String requestId,
+    required String action,
+    required Map<String, Object?> arguments,
+  }) async {
+    final _FakeCompanionRealtimeSession? session = _activeRealtime;
+    if (session == null || session.isClosed) {
+      throw StateError('No active Companion Device realtime session.');
+    }
+    final Completer<Map<String, Object?>> completer =
+        Completer<Map<String, Object?>>();
+    _pendingActions[requestId] = completer;
+    session.pushServerFrame(<String, Object?>{
+      'type': 'action.invoke',
+      'request_id': requestId,
+      'action': action,
+      'arguments': arguments,
+    });
+    return completer.future.timeout(const Duration(seconds: 5));
+  }
+
+  void simulateServerFrame(Map<String, Object?> frame) {
+    _activeRealtime?.pushServerFrame(frame);
+  }
+
+  Future<void> simulateServerRevoke(String deviceId) async {
+    revokedDeviceIds.add(deviceId);
+    _activeRealtime?.pushServerFrame(
+      const <String, Object?>{'type': 'device.revoked'},
+    );
+    await Future<void>.delayed(Duration.zero);
+    await _activeRealtime?.close();
+  }
+
+  Future<void> simulateServerDisconnect() async {
+    await _activeRealtime?.close();
+  }
+
+  @override
   Stream<ChatStreamEvent> streamChat({
     required PairedCredentials credentials,
     required String message,
     String? sessionId,
     String mode = 'auto',
+    String? companionDeviceId,
   }) async* {
-    _checkOnlineAndAuth(credentials);
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastChatCompanionDeviceId = companionDeviceId;
     final String resolvedSessionId =
         (sessionId != null && sessionId.isNotEmpty)
         ? sessionId

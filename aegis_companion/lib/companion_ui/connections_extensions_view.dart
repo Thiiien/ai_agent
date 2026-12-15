@@ -12,10 +12,11 @@ class ConnectionsExtensionsView extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final PairedCredentials? creds = controller.credentials;
+    final CompanionDeviceProfile profile = controller.deviceProfile;
     final List<DeviceCapabilityDescriptor> visibleCapabilities = controller
         .supportedCapabilities
         .where((DeviceCapabilityDescriptor c) => c.supportedOnPlatform)
-        .toList();
+        .toList(growable: false);
 
     return ListView(
       padding: const EdgeInsets.all(16),
@@ -33,6 +34,7 @@ class ConnectionsExtensionsView extends StatelessWidget {
                 const SizedBox(height: 8),
                 Text('Máy chủ: ${creds?.baseUrl ?? ""}'),
                 Text('Người dùng (User): ${creds?.userId ?? ""}'),
+                Text('Thiết bị (Companion Device): ${profile.deviceName}'),
                 const SizedBox(height: 8),
                 Row(
                   children: <Widget>[
@@ -46,10 +48,14 @@ class ConnectionsExtensionsView extends StatelessWidget {
                           : Theme.of(context).colorScheme.error,
                     ),
                     const SizedBox(width: 6),
-                    Text(
-                      controller.isCoreOnline
-                          ? 'Trực tuyến'
-                          : 'Tạm thời ngoại tuyến',
+                    Expanded(
+                      child: Text(
+                        controller.isCoreOnline
+                            ? (controller.isRealtimeConnected
+                                  ? 'Trực tuyến (kênh điều phối thiết bị đang hoạt động)'
+                                  : 'Trực tuyến (tạm nghỉ kênh chạy nền tiết kiệm pin)')
+                            : 'Tạm thời ngoại tuyến',
+                      ),
                     ),
                   ],
                 ),
@@ -64,6 +70,22 @@ class ConnectionsExtensionsView extends StatelessWidget {
             ),
           ),
         ),
+        if (profile.supportsBackgroundNotificationCollector) ...<Widget>[
+          const SizedBox(height: 16),
+          Card(
+            child: SwitchListTile(
+              key: const Key('background_notification_collector_switch'),
+              title: const Text('Chạy nền gom thông báo'),
+              subtitle: const Text(
+                'Mặc định tắt để tiết kiệm tối đa pin. Chỉ bật khi cần giữ kết nối gom thông báo lúc tắt màn hình.',
+              ),
+              value: profile.backgroundNotificationCollectorEnabled,
+              onChanged: (bool next) {
+                controller.setBackgroundNotificationCollectorEnabled(next);
+              },
+            ),
+          ),
+        ],
         const SizedBox(height: 16),
         if (visibleCapabilities.isNotEmpty) ...<Widget>[
           Text(
@@ -73,13 +95,62 @@ class ConnectionsExtensionsView extends StatelessWidget {
           const SizedBox(height: 8),
           for (final DeviceCapabilityDescriptor cap in visibleCapabilities)
             Card(
-              child: ListTile(
-                title: Text(cap.title),
-                subtitle: Text(cap.description),
-                trailing: Icon(
-                  cap.enabled
-                      ? Icons.toggle_on_outlined
-                      : Icons.toggle_off_outlined,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: 12,
+                  vertical: 8,
+                ),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Row(
+                      children: <Widget>[
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: <Widget>[
+                              Text(
+                                cap.title,
+                                style: Theme.of(context).textTheme.titleSmall,
+                              ),
+                              const SizedBox(height: 4),
+                              Text(
+                                cap.description,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                            ],
+                          ),
+                        ),
+                        Switch(
+                          key: Key('capability_switch_${cap.id}'),
+                          value: cap.isActive,
+                          onChanged: (bool next) {
+                            controller.toggleCapability(cap.id, next);
+                          },
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 4),
+                    Row(
+                      children: <Widget>[
+                        Text(
+                          'Risk Tier: ${cap.riskTier.toUpperCase()} • '
+                          '${cap.permissionGranted ? "Đã cấp quyền hệ thống" : "Chưa cấp quyền hệ thống"}',
+                          style: Theme.of(context).textTheme.labelSmall,
+                        ),
+                        const Spacer(),
+                        if (!cap.permissionGranted)
+                          TextButton.icon(
+                            key: Key('capability_permission_button_${cap.id}'),
+                            onPressed: () {
+                              controller.requestCapabilityPermission(cap.id);
+                            },
+                            icon: const Icon(Icons.security, size: 16),
+                            label: const Text('Cấp quyền hệ thống'),
+                          ),
+                      ],
+                    ),
+                  ],
                 ),
               ),
             ),

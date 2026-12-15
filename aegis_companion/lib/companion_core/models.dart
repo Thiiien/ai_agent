@@ -3,9 +3,11 @@ import 'dart:convert';
 class AssistantAuthException implements Exception {
   const AssistantAuthException([
     this.message = 'Khóa truy cập không hợp lệ hoặc đã bị thu hồi.',
+    this.isDeviceRevoked = false,
   ]);
 
   final String message;
+  final bool isDeviceRevoked;
 
   @override
   String toString() => message;
@@ -498,6 +500,18 @@ class DeviceCapabilityDescriptor {
     );
   }
 
+  bool get isActive => supportedOnPlatform && enabled && permissionGranted;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'id': id,
+    'title': title,
+    'description': description,
+    'supportedOnPlatform': supportedOnPlatform,
+    'enabled': enabled,
+    'permissionGranted': permissionGranted,
+    'riskTier': riskTier,
+  };
+
   factory DeviceCapabilityDescriptor.fromJson(Map<String, dynamic> json) {
     return DeviceCapabilityDescriptor(
       id: (json['id'] as String?) ?? '',
@@ -507,6 +521,104 @@ class DeviceCapabilityDescriptor {
       enabled: (json['enabled'] as bool?) ?? false,
       permissionGranted: (json['permissionGranted'] as bool?) ?? false,
       riskTier: (json['riskTier'] as String?) ?? 'low',
+    );
+  }
+}
+
+class CompanionDeviceProfile {
+  const CompanionDeviceProfile({
+    required this.deviceId,
+    required this.deviceName,
+    required this.platform,
+    this.supportsBackgroundNotificationCollector = false,
+    this.backgroundNotificationCollectorEnabled = false,
+  });
+
+  final String deviceId;
+  final String deviceName;
+  final String platform;
+  final bool supportsBackgroundNotificationCollector;
+  final bool backgroundNotificationCollectorEnabled;
+
+  CompanionDeviceProfile copyWith({
+    String? deviceId,
+    String? deviceName,
+    String? platform,
+    bool? supportsBackgroundNotificationCollector,
+    bool? backgroundNotificationCollectorEnabled,
+  }) {
+    return CompanionDeviceProfile(
+      deviceId: deviceId ?? this.deviceId,
+      deviceName: deviceName ?? this.deviceName,
+      platform: platform ?? this.platform,
+      supportsBackgroundNotificationCollector:
+          supportsBackgroundNotificationCollector ??
+          this.supportsBackgroundNotificationCollector,
+      backgroundNotificationCollectorEnabled:
+          backgroundNotificationCollectorEnabled ??
+          this.backgroundNotificationCollectorEnabled,
+    );
+  }
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'deviceId': deviceId,
+    'deviceName': deviceName,
+    'platform': platform,
+    'supportsBackgroundNotificationCollector':
+        supportsBackgroundNotificationCollector,
+    'backgroundNotificationCollectorEnabled':
+        backgroundNotificationCollectorEnabled,
+  };
+
+  factory CompanionDeviceProfile.fromJson(Map<String, dynamic> json) {
+    final String rawPlatform = ((json['platform'] as String?) ?? 'android')
+        .trim()
+        .toLowerCase();
+    final String cleanPlatform = rawPlatform == 'ios' ? 'ios' : 'android';
+    final bool supportsBg =
+        cleanPlatform == 'android' &&
+        ((json['supportsBackgroundNotificationCollector'] as bool?) ?? true);
+    return CompanionDeviceProfile(
+      deviceId: ((json['deviceId'] as String?) ?? 'aegis-companion-default')
+          .trim(),
+      deviceName: ((json['deviceName'] as String?) ?? 'Aegis Companion').trim(),
+      platform: cleanPlatform,
+      supportsBackgroundNotificationCollector: supportsBg,
+      backgroundNotificationCollectorEnabled:
+          supportsBg &&
+          ((json['backgroundNotificationCollectorEnabled'] as bool?) ?? false),
+    );
+  }
+}
+
+class BridgeAlertEvent {
+  const BridgeAlertEvent({
+    required this.bridgeId,
+    required this.deviceId,
+    required this.severity,
+    required this.title,
+    required this.message,
+    required this.timestamp,
+    this.alertId = '',
+  });
+
+  final String bridgeId;
+  final String deviceId;
+  final String severity;
+  final String title;
+  final String message;
+  final String timestamp;
+  final String alertId;
+
+  factory BridgeAlertEvent.fromJson(Map<String, dynamic> json) {
+    return BridgeAlertEvent(
+      bridgeId: (json['bridge_id'] as String?) ?? '',
+      deviceId: (json['device_id'] as String?) ?? '',
+      severity: (json['severity'] as String?) ?? 'info',
+      title: (json['title'] as String?) ?? '',
+      message: (json['message'] as String?) ?? '',
+      timestamp: (json['timestamp'] as String?) ?? '',
+      alertId: (json['alert_id'] as String?) ?? '',
     );
   }
 }

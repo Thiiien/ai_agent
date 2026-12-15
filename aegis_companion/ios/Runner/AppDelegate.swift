@@ -1,8 +1,11 @@
 import AVFoundation
+import Contacts
+import EventKit
 import Flutter
 import Security
 import Speech
 import UIKit
+import UserNotifications
 
 final class AegisDeepLinkCoordinator {
   static let shared = AegisDeepLinkCoordinator()
@@ -19,11 +22,474 @@ final class AegisDeepLinkCoordinator {
   }
 }
 
+final class AegisIosCapabilityHandler {
+  private let eventStore = EKEventStore()
+  private let contactStore = CNContactStore()
+  private let defaults = UserDefaults.standard
+  private let deviceIdKey = "vn.aegis.companion.device_id"
+
+  private struct CapSpec {
+    let id: String
+    let title: String
+    let description: String
+    let supported: Bool
+    let riskTier: String
+    let defaultEnabled: Bool
+  }
+
+  private let specs: [CapSpec] = [
+    CapSpec(
+      id: "notifications.read",
+      title: "Đọc thông báo đến",
+      description: "iOS không cấp quyền đọc thông báo của ứng dụng bên thứ ba.",
+      supported: false,
+      riskTier: "low",
+      defaultEnabled: false
+    ),
+    CapSpec(
+      id: "calendar.read",
+      title: "Đọc lịch biểu (EventKit)",
+      description: "Xem lịch trình trong ngày trên lịch iOS.",
+      supported: true,
+      riskTier: "low",
+      defaultEnabled: false
+    ),
+    CapSpec(
+      id: "calendar.write",
+      title: "Tạo sự kiện lịch (EventKit)",
+      description: "Thêm sự kiện mới vào lịch hệ thống iOS.",
+      supported: true,
+      riskTier: "medium",
+      defaultEnabled: false
+    ),
+    CapSpec(
+      id: "contacts.search",
+      title: "Tìm kiếm danh bạ (Contacts)",
+      description: "Tra cứu liên hệ cục bộ theo từ khóa tên.",
+      supported: true,
+      riskTier: "low",
+      defaultEnabled: false
+    ),
+    CapSpec(
+      id: "alarms.set",
+      title: "Nhắc nhở chuông báo & Hẹn giờ",
+      description: "Đặt nhắc nhở có chuông (EventKit) và bộ đếm giờ (UNUserNotificationCenter).",
+      supported: true,
+      riskTier: "low",
+      defaultEnabled: true
+    ),
+    CapSpec(
+      id: "apps.launch",
+      title: "Mở ứng dụng & Bản đồ",
+      description: "Mở ứng dụng qua Universal Links / URL Schemes và chỉ đường Apple/Google Maps.",
+      supported: true,
+      riskTier: "low",
+      defaultEnabled: true
+    ),
+  ]
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "getDeviceProfile":
+      result(buildDeviceProfile())
+    case "getSupportedCapabilities":
+      buildSupportedCapabilities { list in
+        result(list)
+      }
+    case "setCapabilityEnabled":
+      guard let args = call.arguments as? [String: Any],
+            let capId = args["id"] as? String,
+            let enabled = args["enabled"] as? Bool,
+            let spec = specs.first(where: { $0.id == capId }) else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Tham số năng lực không hợp lệ.", details: nil))
+        return
+      }
+      if spec.supported {
+        defaults.set(enabled, forKey: "cap_enabled_\(capId)")
+      }
+      descriptorMap(for: spec) { desc in
+        result(desc)
+      }
+    case "requestCapabilityPermission":
+      guard let args = call.arguments as? [String: Any],
+            let capId = args["id"] as? String,
+            let spec = specs.first(where: { $0.id == capId }) else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Không tìm thấy năng lực yêu cầu.", details: nil))
+        return
+      }
+      requestPermission(for: spec, result: result)
+    case "setBackgroundNotificationCollectorEnabled":
+      result(false)
+    case "executeAction":
+      guard let args = call.arguments as? [String: Any],
+            let action = args["action"] as? String else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Thiếu tên Device Action.", details: nil))
+        return
+      }
+      let actionArgs = (args["arguments"] as? [String: Any]) ?? [:]
+      executeAction(action: action, arguments: actionArgs, result: result)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+
+  private func getOrCreateDeviceId() -> String {
+    if let existing = defaults.string(forKey: deviceIdKey), !existing.isEmpty {
+      return existing
+    }
+    let rawUuid = UIDevice.current.identifierForVendor?.uuidString ?? UUID().uuidString
+    let clean = "ios-" + rawUuid.replacingOccurrences(of: "-", with: "").prefix(16)
+    let idStr = String(clean)
+    defaults.set(idStr, forKey: deviceIdKey)
+    return idStr
+  }
+
+  private func buildDeviceProfile() -> [String: Any] {
+    return [
+      "deviceId": getOrCreateDeviceId(),
+      "deviceName": UIDevice.current.name,
+      "platform": "ios",
+      "supportsBackgroundNotificationCollector": false,
+      "backgroundNotificationCollectorEnabled": false,
+    ]
+  }
+
+  private func checkPermissionGranted(for capId: String, completion: @escaping (Bool) -> Void) {
+    switch capId {
+    case "notifications.read":
+      completion(false)
+    case "calendar.read", "calendar.write":
+      let status = EKEventStore.authorizationStatus(for: .event)
+      if #available(iOS 17.0, *) {
+        if capId == "calendar.write" {
+          completion(status == .fullAccess || status == .writeOnly)
+        } else {
+          completion(status == .fullAccess)
+        }
+      } else {
+        completion(status == .authorized)
+      }
+    case "contacts.search":
+      let status = CNContactStore.authorizationStatus(for: .contacts)
+      completion(status == .authorized)
+    case "alarms.set":
+      UNUserNotificationCenter.current().getNotificationSettings { settings in
+        let ok = settings.authorizationStatus == .authorized || settings.authorizationStatus == .provisional
+        DispatchQueue.main.async {
+          completion(ok)
+        }
+      }
+    case "apps.launch":
+      completion(true)
+    default:
+      completion(false)
+    }
+  }
+
+  private func descriptorMap(for spec: CapSpec, completion: @escaping ([String: Any]) -> Void) {
+    if !spec.supported {
+      completion([
+        "id": spec.id,
+        "title": spec.title,
+        "description": spec.description,
+        "supportedOnPlatform": false,
+        "enabled": false,
+        "permissionGranted": false,
+        "riskTier": spec.riskTier,
+      ])
+      return
+    }
+    let stored = defaults.object(forKey: "cap_enabled_\(spec.id)") as? Bool
+    let enabled = stored ?? spec.defaultEnabled
+    checkPermissionGranted(for: spec.id) { granted in
+      completion([
+        "id": spec.id,
+        "title": spec.title,
+        "description": spec.description,
+        "supportedOnPlatform": true,
+        "enabled": enabled,
+        "permissionGranted": granted,
+        "riskTier": spec.riskTier,
+      ])
+    }
+  }
+
+  private func buildSupportedCapabilities(completion: @escaping ([[String: Any]]) -> Void) {
+    let group = DispatchGroup()
+    var ordered = Array(repeating: [String: Any](), count: specs.count)
+    for (idx, spec) in specs.enumerated() {
+      group.enter()
+      descriptorMap(for: spec) { map in
+        ordered[idx] = map
+        group.leave()
+      }
+    }
+    group.notify(queue: .main) {
+      completion(ordered)
+    }
+  }
+
+  private func requestPermission(for spec: CapSpec, result: @escaping FlutterResult) {
+    if !spec.supported {
+      descriptorMap(for: spec) { result($0) }
+      return
+    }
+    switch spec.id {
+    case "calendar.read", "calendar.write":
+      if #available(iOS 17.0, *) {
+        eventStore.requestFullAccessToEvents { [weak self] _, _ in
+          DispatchQueue.main.async {
+            self?.descriptorMap(for: spec) { result($0) }
+          }
+        }
+      } else {
+        eventStore.requestAccess(to: .event) { [weak self] _, _ in
+          DispatchQueue.main.async {
+            self?.descriptorMap(for: spec) { result($0) }
+          }
+        }
+      }
+    case "contacts.search":
+      contactStore.requestAccess(for: .contacts) { [weak self] _, _ in
+        DispatchQueue.main.async {
+          self?.descriptorMap(for: spec) { result($0) }
+        }
+      }
+    case "alarms.set":
+      UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound, .badge]) { [weak self] _, _ in
+        if #available(iOS 17.0, *) {
+          self?.eventStore.requestFullAccessToReminders { _, _ in
+            DispatchQueue.main.async {
+              self?.descriptorMap(for: spec) { result($0) }
+            }
+          }
+        } else {
+          self?.eventStore.requestAccess(to: .reminder) { _, _ in
+            DispatchQueue.main.async {
+              self?.descriptorMap(for: spec) { result($0) }
+            }
+          }
+        }
+      }
+    default:
+      descriptorMap(for: spec) { result($0) }
+    }
+  }
+
+  private func parseIsoDate(_ raw: String?, fallback: Date) -> Date {
+    guard let clean = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !clean.isEmpty else {
+      return fallback
+    }
+    let iso = ISO8601DateFormatter()
+    if let parsed = iso.date(from: clean) {
+      return parsed
+    }
+    let ymd = DateFormatter()
+    ymd.locale = Locale(identifier: "en_US_POSIX")
+    ymd.dateFormat = "yyyy-MM-dd"
+    return ymd.date(from: clean) ?? fallback
+  }
+
+  private func executeAction(
+    action: String,
+    arguments: [String: Any],
+    result: @escaping FlutterResult
+  ) {
+    let iso = ISO8601DateFormatter()
+    switch action {
+    case "calendar.read":
+      let now = Date()
+      let start = parseIsoDate(arguments["date_from"] as? String, fallback: now)
+      let end = parseIsoDate(arguments["date_to"] as? String, fallback: start.addingTimeInterval(7 * 86400))
+      let limit = min(max((arguments["limit"] as? Int) ?? 10, 1), 50)
+      let predicate = eventStore.predicateForEvents(withStart: start, end: max(end, start.addingTimeInterval(60)), calendars: nil)
+      let matched = eventStore.events(matching: predicate).prefix(limit).map { evt -> [String: Any] in
+        [
+          "event_id": evt.eventIdentifier ?? "",
+          "title": evt.title ?? "",
+          "start_time": iso.string(from: evt.startDate),
+          "end_time": iso.string(from: evt.endDate),
+          "location": evt.location ?? "",
+          "notes": evt.notes ?? "",
+        ]
+      }
+      result(["events": matched, "count": matched.count])
+
+    case "calendar.write":
+      let title = ((arguments["title"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !title.isEmpty else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Tiêu đề sự kiện lịch không được để trống.", details: nil))
+        return
+      }
+      guard let calendar = eventStore.defaultCalendarForNewEvents else {
+        result(FlutterError(code: "NO_CALENDAR", message: "Không tìm thấy lịch mặc định trên iOS.", details: nil))
+        return
+      }
+      let start = parseIsoDate(arguments["start_time"] as? String, fallback: Date().addingTimeInterval(3600))
+      let end = parseIsoDate(arguments["end_time"] as? String, fallback: start.addingTimeInterval(3600))
+      let event = EKEvent(eventStore: eventStore)
+      event.calendar = calendar
+      event.title = title
+      event.startDate = start
+      event.endDate = max(end, start.addingTimeInterval(60))
+      event.location = (arguments["location"] as? String) ?? ""
+      event.notes = (arguments["notes"] as? String) ?? ""
+      do {
+        try eventStore.save(event, span: .thisEvent)
+        result([
+          "created": true,
+          "event_id": event.eventIdentifier ?? "",
+          "title": title,
+          "start_time": iso.string(from: event.startDate),
+          "end_time": iso.string(from: event.endDate),
+          "location": event.location ?? "",
+        ])
+      } catch {
+        result(FlutterError(code: "CALENDAR_WRITE_FAILED", message: error.localizedDescription, details: nil))
+      }
+
+    case "contacts.search":
+      let query = ((arguments["query"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !query.isEmpty else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Từ khóa tìm kiếm danh bạ không được để trống.", details: nil))
+        return
+      }
+      let limit = min(max((arguments["limit"] as? Int) ?? 5, 1), 20)
+      let keys: [CNKeyDescriptor] = [
+        CNContactFormatter.descriptorForRequiredKeys(for: .fullName),
+        CNContactPhoneNumbersKey as CNKeyDescriptor,
+        CNContactEmailAddressesKey as CNKeyDescriptor,
+      ]
+      do {
+        let predicate = CNContact.predicateForContacts(matchingName: query)
+        let found = try contactStore.unifiedContacts(matching: predicate, keysToFetch: keys)
+        let mapped = found.prefix(limit).map { c -> [String: Any] in
+          let fullName = CNContactFormatter.string(from: c, style: .fullName) ?? query
+          let phones = c.phoneNumbers.map { $0.value.stringValue }
+          let emails = c.emailAddresses.map { String($0.value) }
+          return [
+            "display_name": fullName,
+            "phones": phones,
+            "emails": emails,
+          ]
+        }
+        result(["contacts": mapped, "count": mapped.count])
+      } catch {
+        result(FlutterError(code: "CONTACTS_FAILED", message: error.localizedDescription, details: nil))
+      }
+
+    case "alarms.set":
+      let kind = ((arguments["kind"] as? String) ?? "alarm").lowercased()
+      let label = ((arguments["label"] as? String) ?? "Aegis").trimmingCharacters(in: .whitespacesAndNewlines)
+      if kind == "timer" {
+        let duration = TimeInterval(min(max((arguments["duration_seconds"] as? Int) ?? 60, 1), 86400))
+        let content = UNMutableNotificationContent()
+        content.title = "Hẹn giờ Aegis"
+        content.body = label.isEmpty ? "Đã hết thời gian hẹn giờ." : label
+        content.sound = .default
+        let trigger = UNTimeIntervalNotificationTrigger(timeInterval: duration, repeats: false)
+        let req = UNNotificationRequest(identifier: "aegis_timer_\(UUID().uuidString.prefix(8))", content: content, trigger: trigger)
+        UNUserNotificationCenter.current().add(req) { err in
+          DispatchQueue.main.async {
+            if let err = err {
+              result(FlutterError(code: "TIMER_FAILED", message: err.localizedDescription, details: nil))
+            } else {
+              result([
+                "scheduled": true,
+                "kind": "timer",
+                "duration_seconds": Int(duration),
+                "label": label,
+              ])
+            }
+          }
+        }
+        return
+      }
+
+      guard let hour = arguments["hour"] as? Int else {
+        result(FlutterError(code: "INVALID_ARGS", message: "Cần cung cấp giờ (0-23) cho nhắc nhở chuông báo.", details: nil))
+        return
+      }
+      let minute = (arguments["minute"] as? Int) ?? 0
+      var comps = Calendar.current.dateComponents([.year, .month, .day], from: Date())
+      comps.hour = min(max(hour, 0), 23)
+      comps.minute = min(max(minute, 0), 59)
+      comps.second = 0
+      var targetDate = Calendar.current.date(from: comps) ?? Date().addingTimeInterval(60)
+      if targetDate <= Date() {
+        targetDate = Calendar.current.date(byAdding: .day, value: 1, to: targetDate) ?? targetDate
+      }
+
+      if let reminderCalendar = eventStore.defaultCalendarForNewReminders() {
+        let reminder = EKReminder(eventStore: eventStore)
+        reminder.calendar = reminderCalendar
+        reminder.title = label.isEmpty ? "Báo thức Aegis" : label
+        reminder.dueDateComponents = Calendar.current.dateComponents([.year, .month, .day, .hour, .minute], from: targetDate)
+        reminder.addAlarm(EKAlarm(absoluteDate: targetDate))
+        try? eventStore.save(reminder, commit: true)
+      }
+      var triggerComps = DateComponents()
+      triggerComps.hour = comps.hour
+      triggerComps.minute = comps.minute
+      let content = UNMutableNotificationContent()
+      content.title = "Báo thức Aegis"
+      content.body = label.isEmpty ? "Đến giờ đã đặt." : label
+      content.sound = .default
+      let trigger = UNCalendarNotificationTrigger(dateMatching: triggerComps, repeats: false)
+      let req = UNNotificationRequest(identifier: "aegis_alarm_\(UUID().uuidString.prefix(8))", content: content, trigger: trigger)
+      UNUserNotificationCenter.current().add(req) { _ in
+        DispatchQueue.main.async {
+          result([
+            "scheduled": true,
+            "kind": "alarm",
+            "hour": comps.hour ?? hour,
+            "minute": comps.minute ?? minute,
+            "label": label,
+          ])
+        }
+      }
+
+    case "apps.launch":
+      let targetType = ((arguments["target_type"] as? String) ?? "app").lowercased()
+      let destination = ((arguments["destination"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      var candidateUrl: URL?
+      if targetType == "map", !destination.isEmpty,
+         let encoded = destination.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+         let gmaps = URL(string: "comgooglemaps://?daddr=\(encoded)"),
+         UIApplication.shared.canOpenURL(gmaps) {
+        candidateUrl = gmaps
+      } else if let resolved = arguments["resolved_ios_url"] as? String,
+                let url = URL(string: resolved) {
+        candidateUrl = url
+      }
+      guard let openUrl = candidateUrl else {
+        result(FlutterError(code: "INVALID_URL", message: "Không thể phân giải liên kết mở ứng dụng trên iOS.", details: nil))
+        return
+      }
+      UIApplication.shared.open(openUrl, options: [:]) { ok in
+        if ok {
+          result([
+            "launched": true,
+            "target_type": targetType,
+            "resolved_target": openUrl.absoluteString,
+          ])
+        } else {
+          result(FlutterError(code: "LAUNCH_FAILED", message: "iOS từ chối mở liên kết \(openUrl.absoluteString).", details: nil))
+        }
+      }
+
+    default:
+      result(FlutterError(code: "UNSUPPORTED_ACTION", message: "iOS không hỗ trợ Device Action '\(action)'.", details: nil))
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   private let vaultService = "vn.aegis.companion.vault"
   private let vaultAccount = "paired_credentials"
   private let synthesizer = AVSpeechSynthesizer()
+  private let capabilityHandler = AegisIosCapabilityHandler()
   private var audioEngine: AVAudioEngine?
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
@@ -135,7 +601,7 @@ final class AegisDeepLinkCoordinator {
       }
     }
 
-    // 4. Camera QR, Biometric & Capabilities channels (extended in Tickets 05 & 06)
+    // 4. Camera QR & Biometric channels
     let qrChannel = FlutterMethodChannel(name: "vn.aegis.companion/qr", binaryMessenger: messenger)
     qrChannel.setMethodCallHandler { call, result in
       if call.method == "scanQrCode" {
@@ -147,6 +613,15 @@ final class AegisDeepLinkCoordinator {
       } else {
         result(FlutterMethodNotImplemented)
       }
+    }
+
+    // 5. Symmetric iOS Device Capabilities Channel (vn.aegis.companion/capabilities)
+    let capabilitiesChannel = FlutterMethodChannel(
+      name: "vn.aegis.companion/capabilities",
+      binaryMessenger: messenger
+    )
+    capabilitiesChannel.setMethodCallHandler { [weak self] call, result in
+      self?.capabilityHandler.handle(call, result: result)
     }
   }
 

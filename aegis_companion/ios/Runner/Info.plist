@@ -47,6 +47,21 @@
 	<string>Aegis sử dụng nhận diện giọng nói gốc trên máy để chuyển lời nói thành yêu cầu.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Aegis cần Face ID để xác nhận chủ máy khi phê duyệt các hành động mức rủi ro cao.</string>
+	<key>NSCalendarsUsageDescription</key>
+	<string>Aegis cần quyền lịch để kiểm tra lịch trình và tạo sự kiện theo yêu cầu của bạn.</string>
+	<key>NSCalendarsFullAccessUsageDescription</key>
+	<string>Aegis cần quyền lịch để đọc lịch trình trong ngày và thêm sự kiện mới theo yêu cầu của bạn.</string>
+	<key>NSRemindersUsageDescription</key>
+	<string>Aegis sử dụng Nhắc nhở để đặt chuông báo theo giờ trên iOS.</string>
+	<key>NSRemindersFullAccessUsageDescription</key>
+	<string>Aegis sử dụng Nhắc nhở để tạo mục nhắc chuông báo theo giờ trên iOS.</string>
+	<key>NSContactsUsageDescription</key>
+	<string>Aegis chỉ tra cứu cục bộ các liên hệ khớp từ khóa tên bạn yêu cầu, không bao giờ tải toàn bộ danh bạ lên máy chủ.</string>
+	<key>LSApplicationQueriesSchemes</key>
+	<array>
+		<string>comgooglemaps</string>
+		<string>maps</string>
+	</array>
 	<key>UIApplicationSceneManifest</key>
 	<dict>
 		<key>UIApplicationSupportsMultipleScenes</key>

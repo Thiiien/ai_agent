@@ -231,6 +231,48 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
 
   final MethodChannel _channel;
 
+  static Map<String, Object?> _normalizeObjectMap(Map<Object?, Object?> raw) {
+    final Map<String, Object?> result = <String, Object?>{};
+    for (final MapEntry<Object?, Object?> entry in raw.entries) {
+      if (entry.key is String) {
+        result[entry.key as String] = _normalizeValue(entry.value);
+      }
+    }
+    return result;
+  }
+
+  static Object? _normalizeValue(Object? value) {
+    if (value is Map<Object?, Object?>) {
+      return _normalizeObjectMap(value);
+    }
+    if (value is List<Object?>) {
+      return value.map(_normalizeValue).toList();
+    }
+    return value;
+  }
+
+  @override
+  Future<CompanionDeviceProfile> getDeviceProfile() async {
+    try {
+      final Map<Object?, Object?>? raw = await _channel
+          .invokeMethod<Map<Object?, Object?>>('getDeviceProfile');
+      if (raw != null) {
+        return CompanionDeviceProfile.fromJson(
+          Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+        );
+      }
+    } on MissingPluginException {
+      // Fallback profile when native host channel is not attached.
+    }
+    return const CompanionDeviceProfile(
+      deviceId: 'android-companion-default',
+      deviceName: 'Aegis Android',
+      platform: 'android',
+      supportsBackgroundNotificationCollector: true,
+      backgroundNotificationCollectorEnabled: false,
+    );
+  }
+
   @override
   Future<List<DeviceCapabilityDescriptor>> getSupportedCapabilities() async {
     try {
@@ -245,10 +287,9 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
       for (final Object? item in rawList) {
         if (item is Map<Object?, Object?>) {
           parsed.add(
-            DeviceCapabilityDescriptor.fromJson(<String, dynamic>{
-              for (final MapEntry<Object?, Object?> e in item.entries)
-                if (e.key is String) e.key as String: e.value,
-            }),
+            DeviceCapabilityDescriptor.fromJson(
+              Map<String, dynamic>.from(_normalizeObjectMap(item)),
+            ),
           );
         }
       }
@@ -271,10 +312,63 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
     if (raw == null) {
       throw StateError('Không nhận được trạng thái năng lực từ hệ điều hành.');
     }
-    return DeviceCapabilityDescriptor.fromJson(<String, dynamic>{
-      for (final MapEntry<Object?, Object?> e in raw.entries)
-        if (e.key is String) e.key as String: e.value,
-    });
+    return DeviceCapabilityDescriptor.fromJson(
+      Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+    );
+  }
+
+  @override
+  Future<DeviceCapabilityDescriptor> requestCapabilityPermission(
+    String capabilityId,
+  ) async {
+    final Map<Object?, Object?>? raw = await _channel
+        .invokeMethod<Map<Object?, Object?>>(
+          'requestCapabilityPermission',
+          <String, Object?>{'id': capabilityId},
+        );
+    if (raw == null) {
+      throw StateError('Không thể yêu cầu quyền hệ thống cho $capabilityId.');
+    }
+    return DeviceCapabilityDescriptor.fromJson(
+      Map<String, dynamic>.from(_normalizeObjectMap(raw)),
+    );
+  }
+
+  @override
+  Future<bool> setBackgroundNotificationCollectorEnabled(bool enabled) async {
+    try {
+      final bool? updated = await _channel.invokeMethod<bool>(
+        'setBackgroundNotificationCollectorEnabled',
+        <String, Object?>{'enabled': enabled},
+      );
+      return updated ?? false;
+    } on MissingPluginException {
+      return false;
+    }
+  }
+
+  @override
+  Future<Map<String, Object?>> executeAction(
+    String action,
+    Map<String, Object?> arguments,
+  ) async {
+    if (action == 'contacts.search') {
+      final String query = ((arguments['query'] as String?) ?? '').trim();
+      if (query.isEmpty) {
+        throw ArgumentError(
+          'Từ khóa tìm kiếm danh bạ không được để trống.',
+        );
+      }
+    }
+    final Map<Object?, Object?>? raw = await _channel
+        .invokeMethod<Map<Object?, Object?>>(
+          'executeAction',
+          <String, Object?>{'action': action, 'arguments': arguments},
+        );
+    if (raw == null) {
+      return const <String, Object?>{};
+    }
+    return _normalizeObjectMap(raw);
   }
 }
 

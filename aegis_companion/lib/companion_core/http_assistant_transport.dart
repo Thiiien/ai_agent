@@ -6,18 +6,134 @@ import 'package:aegis_companion/companion_core/models.dart';
 import 'package:aegis_companion/companion_core/ports.dart';
 import 'package:aegis_companion/companion_core/sse_parser.dart';
 
+class _DartIoCompanionRealtimeSession implements CompanionRealtimeSession {
+  _DartIoCompanionRealtimeSession({
+    required WebSocket socket,
+    required HttpClient httpClient,
+    Duration? heartbeatInterval,
+  }) : _socket = socket,
+       _httpClient = httpClient {
+    _sub = _socket.listen(
+      (Object? raw) {
+        if (raw is! String || _incomingController.isClosed) {
+          return;
+        }
+        try {
+          final Object? decoded = jsonDecode(raw);
+          if (decoded is Map<String, dynamic>) {
+            _incomingController.add(Map<String, Object?>.from(decoded));
+          }
+        } on FormatException {
+          // Ignore malformed non-JSON text frame.
+        }
+      },
+      onError: (Object error, StackTrace stackTrace) {
+        _heartbeatTimer?.cancel();
+        if (!_incomingController.isClosed) {
+          _incomingController.addError(error, stackTrace);
+          unawaited(_incomingController.close());
+        }
+      },
+      onDone: () {
+        _heartbeatTimer?.cancel();
+        if (!_incomingController.isClosed) {
+          unawaited(_incomingController.close());
+        }
+      },
+      cancelOnError: false,
+    );
+
+    if (heartbeatInterval != null && heartbeatInterval > Duration.zero) {
+      _heartbeatTimer = Timer.periodic(heartbeatInterval, (_) {
+        if (!_closed && _socket.readyState == WebSocket.open) {
+          unawaited(sendFrame(const <String, Object?>{'type': 'ping'}));
+        }
+      });
+    }
+  }
+
+  final WebSocket _socket;
+  final HttpClient _httpClient;
+  final StreamController<Map<String, Object?>> _incomingController =
+      StreamController<Map<String, Object?>>.broadcast();
+  StreamSubscription<Object?>? _sub;
+  Timer? _heartbeatTimer;
+  bool _closed = false;
+
+  @override
+  Stream<Map<String, Object?>> get incomingFrames => _incomingController.stream;
+
+  @override
+  Future<void> sendFrame(Map<String, Object?> frame) async {
+    if (_closed || _socket.readyState != WebSocket.open) {
+      return;
+    }
+    _socket.add(jsonEncode(frame));
+  }
+
+  @override
+  Future<void> close() async {
+    if (_closed) {
+      return;
+    }
+    _closed = true;
+    _heartbeatTimer?.cancel();
+    _heartbeatTimer = null;
+    await _sub?.cancel();
+    _sub = null;
+    try {
+      await _socket.close(WebSocketStatus.normalClosure);
+    } on Object {
+      // Ignore close error on already-dropped socket.
+    }
+    _httpClient.close(force: false);
+    if (!_incomingController.isClosed) {
+      await _incomingController.close();
+    }
+  }
+}
+
 class HttpAssistantTransport implements AssistantTransportPort {
   HttpAssistantTransport({
     HttpClient Function()? clientFactory,
     this.requestTimeout = const Duration(seconds: 12),
+    this.wsHeartbeatInterval = const Duration(seconds: 25),
   }) : _clientFactory = clientFactory ?? HttpClient.new;
 
   final HttpClient Function() _clientFactory;
   final Duration requestTimeout;
+  final Duration? wsHeartbeatInterval;
 
   Uri _resolve(String baseUrl, String path) {
     final String cleanBase = QrPairingPayload.normalizeBaseUrl(baseUrl);
     return Uri.parse('$cleanBase$path');
+  }
+
+  Uri _resolveWebSocketUri(
+    String baseUrl, {
+    required String deviceId,
+    required String token,
+  }) {
+    final Uri httpUri = _resolve(baseUrl, '/api/v1/companion/ws');
+    final String wsScheme = httpUri.scheme == 'https' ? 'wss' : 'ws';
+    return httpUri.replace(
+      scheme: wsScheme,
+      queryParameters: <String, String>{
+        'device_id': deviceId,
+        'token': token,
+      },
+    );
+  }
+
+  AssistantAuthException _mapAuthException(String responseBody) {
+    final String lower = responseBody.toLowerCase();
+    if (lower.contains('revoked') || lower.contains('thu hồi')) {
+      return const AssistantAuthException(
+        'Thiết bị Companion Device đã bị Owner thu hồi quyền truy cập.',
+        true,
+      );
+    }
+    return const AssistantAuthException();
   }
 
   Future<Object?> _requestJson({
@@ -54,7 +170,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
           .timeout(requestTimeout);
       final int status = response.statusCode;
       if (status == HttpStatus.unauthorized || status == HttpStatus.forbidden) {
-        throw const AssistantAuthException();
+        throw _mapAuthException(responseBody);
       }
       if (status < 200 || status >= 300) {
         throw AssistantApiException(status, responseBody);
@@ -103,11 +219,84 @@ class HttpAssistantTransport implements AssistantTransportPort {
   }
 
   @override
+  Future<void> registerCompanionDevice(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    required List<String> capabilities,
+  }) async {
+    await _requestJson(
+      method: 'POST',
+      uri: _resolve(credentials.baseUrl, '/api/v1/companion/devices/register'),
+      bearerToken: credentials.token,
+      body: <String, Object?>{
+        'device_id': deviceId,
+        'device_name': deviceName,
+        'platform': platform,
+        'capabilities': capabilities,
+      },
+    );
+  }
+
+  @override
+  Future<CompanionRealtimeSession> connectCompanionRealtime(
+    PairedCredentials credentials, {
+    required String deviceId,
+  }) async {
+    final HttpClient client = _clientFactory();
+    client.connectionTimeout = requestTimeout;
+    final Uri wsUri = _resolveWebSocketUri(
+      credentials.baseUrl,
+      deviceId: deviceId,
+      token: credentials.token,
+    );
+    try {
+      // Ownership of `socket` transfers to `_DartIoCompanionRealtimeSession.close()`.
+      // ignore: close_sinks
+      final WebSocket socket = await WebSocket.connect(
+        wsUri.toString(),
+        headers: <String, Object>{
+          HttpHeaders.authorizationHeader: 'Bearer ${credentials.token}',
+        },
+        customClient: client,
+      ).timeout(requestTimeout);
+      return _DartIoCompanionRealtimeSession(
+        socket: socket,
+        httpClient: client,
+        heartbeatInterval: wsHeartbeatInterval,
+      );
+    } on WebSocketException catch (e) {
+      client.close(force: true);
+      final String msg = e.message.toLowerCase();
+      if (msg.contains('401') || msg.contains('403')) {
+        throw _mapAuthException(e.message);
+      }
+      throw AssistantOfflineException(e.message);
+    } on SocketException catch (e) {
+      client.close(force: true);
+      throw AssistantOfflineException(e.message);
+    } on HttpException catch (e) {
+      client.close(force: true);
+      throw AssistantOfflineException(e.message);
+    } on HandshakeException catch (e) {
+      client.close(force: true);
+      throw AssistantOfflineException(e.message);
+    } on TimeoutException {
+      client.close(force: true);
+      throw const AssistantOfflineException(
+        'Quá thời gian kết nối kênh thời gian thực tới Assistant Core.',
+      );
+    }
+  }
+
+  @override
   Stream<ChatStreamEvent> streamChat({
     required PairedCredentials credentials,
     required String message,
     String? sessionId,
     String mode = 'auto',
+    String? companionDeviceId,
   }) async* {
     final HttpClient client = _clientFactory();
     client.connectionTimeout = requestTimeout;
@@ -120,6 +309,12 @@ class HttpAssistantTransport implements AssistantTransportPort {
         HttpHeaders.authorizationHeader,
         'Bearer ${credentials.token}',
       );
+      if (companionDeviceId != null && companionDeviceId.trim().isNotEmpty) {
+        request.headers.set(
+          'X-Companion-Device-Id',
+          companionDeviceId.trim(),
+        );
+      }
       request.headers.contentType = ContentType.json;
       final Map<String, Object?> payload = <String, Object?>{
         'message': message,
@@ -137,7 +332,8 @@ class HttpAssistantTransport implements AssistantTransportPort {
       );
       if (response.statusCode == HttpStatus.unauthorized ||
           response.statusCode == HttpStatus.forbidden) {
-        throw const AssistantAuthException();
+        final String errText = await response.transform(utf8.decoder).join();
+        throw _mapAuthException(errText);
       }
       if (response.statusCode < 200 || response.statusCode >= 300) {
         final String errText = await response.transform(utf8.decoder).join();

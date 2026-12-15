@@ -1,8 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
+import 'package:aegis_companion/platform_adapters/ios_device_capability_adapter.dart';
 import 'package:aegis_companion/platform_adapters/method_channel_adapters.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -241,6 +243,94 @@ void main() {
       expect(appr.approval.toolName, 'delete_sandbox_file');
       expect(events[1], isA<ChatErrorEvent>());
       expect((events[1] as ChatErrorEvent).message, 'Luồng bị ngắt');
+    },
+  );
+
+  test(
+    'Android Native Kotlin & iOS Swift/AppIntents host adapters declare system assist entrypoints, OTP masking, and all 5 Device Action contracts with zero deferred Call/SMS permissions',
+    () {
+      // 1. Offline SDK-only rule: pubspec.yaml has zero external pub.dev runtime dependencies
+      final String pubspec = File('pubspec.yaml').readAsStringSync();
+      expect(pubspec.contains('web_socket_channel'), isFalse);
+      expect(pubspec.contains('http:'), isFalse);
+      expect(pubspec.contains('shared_preferences'), isFalse);
+
+      // 2. AndroidManifest.xml registers ACTION_ASSIST, Quick Settings Tile, NotificationListenerService, CollectorService, and 5 action permissions (zero Call/SMS)
+      final String manifest = File(
+        'android/app/src/main/AndroidManifest.xml',
+      ).readAsStringSync();
+      expect(manifest, contains('android.intent.action.ASSIST'));
+      expect(manifest, contains('android.service.quicksettings.action.QS_TILE'));
+      expect(
+        manifest,
+        contains('android.service.notification.NotificationListenerService'),
+      );
+      expect(manifest, contains('.AegisQuickAssistTileService'));
+      expect(manifest, contains('.AegisNotificationListenerService'));
+      expect(manifest, contains('.AegisNotificationCollectorService'));
+      expect(manifest, contains('android.permission.READ_CALENDAR'));
+      expect(manifest, contains('android.permission.WRITE_CALENDAR'));
+      expect(manifest, contains('android.permission.READ_CONTACTS'));
+      expect(manifest, contains('com.android.alarm.permission.SET_ALARM'));
+      expect(manifest, isNot(contains('CALL_PHONE')));
+      expect(manifest, isNot(contains('SEND_SMS')));
+      expect(manifest, isNot(contains('READ_SMS')));
+
+      // 3. Android Kotlin capability handler & OTP redactor implement all 5 Device Action groups and aegis://assist?mode=voice
+      final String otpKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/OtpRedactor.kt',
+      ).readAsStringSync();
+      expect(otpKt, contains('[REDACTED-OTP]'));
+
+      final String tileKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisQuickAssistTileService.kt',
+      ).readAsStringSync();
+      expect(tileKt, contains('aegis://assist?mode=voice'));
+
+      final String capKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AndroidCapabilityHandler.kt',
+      ).readAsStringSync();
+      for (final String actionId in const <String>[
+        'notifications.read',
+        'calendar.read',
+        'calendar.write',
+        'contacts.search',
+        'alarms.set',
+        'apps.launch',
+      ]) {
+        expect(capKt, contains(actionId));
+      }
+
+      // 4. iOS Info.plist, AppDelegate.swift, and AegisAppIntents.swift wire EventKit, Contacts, UNUserNotificationCenter, and OpenAegisVoiceAssistIntent -> aegis://assist?mode=voice
+      final String plist = File('ios/Runner/Info.plist').readAsStringSync();
+      expect(plist, contains('NSCalendarsUsageDescription'));
+      expect(plist, contains('NSContactsUsageDescription'));
+      expect(plist, contains('NSRemindersUsageDescription'));
+
+      final String appDelegateSwift = File(
+        'ios/Runner/AppDelegate.swift',
+      ).readAsStringSync();
+      expect(appDelegateSwift, contains('vn.aegis.companion/capabilities'));
+      expect(appDelegateSwift, contains('EventKit'));
+      expect(appDelegateSwift, contains('Contacts'));
+      expect(appDelegateSwift, contains('UserNotifications'));
+
+      final String intentsSwift = File(
+        'ios/Runner/AegisAppIntents.swift',
+      ).readAsStringSync();
+      expect(
+        intentsSwift,
+        contains(IosDeviceCapabilityAdapter.voiceAssistIntentIdentifier),
+      );
+      expect(
+        intentsSwift,
+        contains(IosDeviceCapabilityAdapter.quickAssistDeepLink),
+      );
+
+      final String pbxproj = File(
+        'ios/Runner.xcodeproj/project.pbxproj',
+      ).readAsStringSync();
+      expect(pbxproj, contains('AegisAppIntents.swift'));
     },
   );
 }

@@ -100,14 +100,40 @@ class InMemoryVoiceAdapter implements VoicePort {
   Future<void> stopSpeaking() async {}
 }
 
+typedef InMemoryActionHandler =
+    Future<Map<String, Object?>> Function(
+      String action,
+      Map<String, Object?> arguments,
+    );
+
 class InMemoryDeviceCapabilityAdapter implements DeviceCapabilityPort {
   InMemoryDeviceCapabilityAdapter({
+    CompanionDeviceProfile? deviceProfile,
     List<DeviceCapabilityDescriptor>? initialCapabilities,
-  }) : _capabilities = List<DeviceCapabilityDescriptor>.from(
+    this.permissionRequestGrantResult = true,
+    this.actionHandler,
+  }) : _deviceProfile =
+           deviceProfile ??
+           const CompanionDeviceProfile(
+             deviceId: 'in-memory-companion-01',
+             deviceName: 'In-Memory Companion',
+             platform: 'android',
+             supportsBackgroundNotificationCollector: true,
+             backgroundNotificationCollectorEnabled: false,
+           ),
+       _capabilities = List<DeviceCapabilityDescriptor>.from(
          initialCapabilities ?? const <DeviceCapabilityDescriptor>[],
        );
 
+  CompanionDeviceProfile _deviceProfile;
   final List<DeviceCapabilityDescriptor> _capabilities;
+  bool permissionRequestGrantResult;
+  InMemoryActionHandler? actionHandler;
+  final List<({String action, Map<String, Object?> arguments})>
+  executedActions = <({String action, Map<String, Object?> arguments})>[];
+
+  @override
+  Future<CompanionDeviceProfile> getDeviceProfile() async => _deviceProfile;
 
   @override
   Future<List<DeviceCapabilityDescriptor>> getSupportedCapabilities() async =>
@@ -124,12 +150,70 @@ class InMemoryDeviceCapabilityAdapter implements DeviceCapabilityPort {
     if (idx < 0) {
       throw StateError('Unknown capability: $capabilityId');
     }
+    if (!_capabilities[idx].supportedOnPlatform) {
+      return _capabilities[idx].copyWith(
+        enabled: false,
+        permissionGranted: false,
+      );
+    }
     final DeviceCapabilityDescriptor updated = _capabilities[idx].copyWith(
       enabled: enabled,
-      permissionGranted: enabled ? true : _capabilities[idx].permissionGranted,
     );
     _capabilities[idx] = updated;
     return updated;
+  }
+
+  @override
+  Future<DeviceCapabilityDescriptor> requestCapabilityPermission(
+    String capabilityId,
+  ) async {
+    final int idx = _capabilities.indexWhere(
+      (DeviceCapabilityDescriptor c) => c.id == capabilityId,
+    );
+    if (idx < 0) {
+      throw StateError('Unknown capability: $capabilityId');
+    }
+    if (!_capabilities[idx].supportedOnPlatform) {
+      return _capabilities[idx];
+    }
+    final DeviceCapabilityDescriptor updated = _capabilities[idx].copyWith(
+      permissionGranted: permissionRequestGrantResult,
+    );
+    _capabilities[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<bool> setBackgroundNotificationCollectorEnabled(bool enabled) async {
+    final bool effective =
+        _deviceProfile.supportsBackgroundNotificationCollector && enabled;
+    _deviceProfile = _deviceProfile.copyWith(
+      backgroundNotificationCollectorEnabled: effective,
+    );
+    return effective;
+  }
+
+  @override
+  Future<Map<String, Object?>> executeAction(
+    String action,
+    Map<String, Object?> arguments,
+  ) async {
+    executedActions.add((
+      action: action,
+      arguments: Map<String, Object?>.from(arguments),
+    ));
+    if (action == 'contacts.search') {
+      final String query = ((arguments['query'] as String?) ?? '').trim();
+      if (query.isEmpty) {
+        throw ArgumentError(
+          'Từ khóa tìm kiếm danh bạ không được để trống (không cho phép xuất toàn bộ danh bạ).',
+        );
+      }
+    }
+    if (actionHandler != null) {
+      return actionHandler!(action, arguments);
+    }
+    return <String, Object?>{'ok': true, 'action': action};
   }
 }
 

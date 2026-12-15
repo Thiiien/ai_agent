@@ -48,6 +48,7 @@ class MainActivity : FlutterActivity() {
     private var speechRecognizer: SpeechRecognizer? = null
     private var tts: TextToSpeech? = null
     private var ttsReady = false
+    private lateinit var capabilityHandler: AndroidCapabilityHandler
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -65,7 +66,10 @@ class MainActivity : FlutterActivity() {
 
     private fun extractAegisLink(intent: Intent?): String? {
         if (intent == null) return null
-        if (intent.action == Intent.ACTION_ASSIST) {
+        if (intent.action == Intent.ACTION_ASSIST ||
+            intent.action == Intent.ACTION_VOICE_COMMAND ||
+            intent.action == Intent.ACTION_SEARCH_LONG_PRESS
+        ) {
             return "aegis://assist?mode=voice"
         }
         return intent.dataString
@@ -194,7 +198,8 @@ class MainActivity : FlutterActivity() {
             }
         }
 
-        // 5. Biometric & Device Capability placeholders (extended in Tickets 05 & 06)
+        // 5. Biometric & Device Capability channels
+        capabilityHandler = AndroidCapabilityHandler(this)
         MethodChannel(messenger, BIOMETRIC_CHANNEL).setMethodCallHandler { call, result ->
             when (call.method) {
                 "isAvailable" -> result.success(false)
@@ -203,10 +208,7 @@ class MainActivity : FlutterActivity() {
             }
         }
         MethodChannel(messenger, CAPABILITIES_CHANNEL).setMethodCallHandler { call, result ->
-            when (call.method) {
-                "getSupportedCapabilities" -> result.success(emptyList<Map<String, Any?>>())
-                else -> result.notImplemented()
-            }
+            capabilityHandler.handleMethodCall(call, result)
         }
     }
 
@@ -273,6 +275,10 @@ class MainActivity : FlutterActivity() {
                 grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             pendingMicPermissionResult?.success(if (granted) "granted" else "denied")
             pendingMicPermissionResult = null
+            return
+        }
+        if (::capabilityHandler.isInitialized) {
+            capabilityHandler.onRequestPermissionsResult(requestCode)
         }
     }
 

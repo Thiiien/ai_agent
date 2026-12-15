@@ -30,10 +30,19 @@ abstract class VoicePort {
 }
 
 abstract class DeviceCapabilityPort {
+  Future<CompanionDeviceProfile> getDeviceProfile();
   Future<List<DeviceCapabilityDescriptor>> getSupportedCapabilities();
   Future<DeviceCapabilityDescriptor> setCapabilityEnabled(
     String capabilityId,
     bool enabled,
+  );
+  Future<DeviceCapabilityDescriptor> requestCapabilityPermission(
+    String capabilityId,
+  );
+  Future<bool> setBackgroundNotificationCollectorEnabled(bool enabled);
+  Future<Map<String, Object?>> executeAction(
+    String action,
+    Map<String, Object?> arguments,
   );
 }
 
@@ -41,15 +50,35 @@ abstract class QrScannerPort {
   Future<String?> scanQrCode();
 }
 
+abstract class CompanionRealtimeSession {
+  Stream<Map<String, Object?>> get incomingFrames;
+  Future<void> sendFrame(Map<String, Object?> frame);
+  Future<void> close();
+}
+
 abstract class AssistantTransportPort {
   Future<void> verifyPairing(PairedCredentials credentials);
   Future<bool> checkHealth(String baseUrl);
+
+  Future<void> registerCompanionDevice(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String deviceName,
+    required String platform,
+    required List<String> capabilities,
+  });
+
+  Future<CompanionRealtimeSession> connectCompanionRealtime(
+    PairedCredentials credentials, {
+    required String deviceId,
+  });
 
   Stream<ChatStreamEvent> streamChat({
     required PairedCredentials credentials,
     required String message,
     String? sessionId,
     String mode = 'auto',
+    String? companionDeviceId,
   });
 
   Future<List<SessionSummary>> listSessions(PairedCredentials credentials);

@@ -1,0 +1,24 @@
+analyzer:
+  errors:
+    unused_import: error
+    unused_local_variable: error
+    dead_code: warning
+
+linter:
+  rules:
+    - avoid_empty_else
+    - avoid_print
+    - avoid_relative_lib_imports
+    - cancel_subscriptions
+    - close_sinks
+    - collection_methods_unrelated_type
+    - no_duplicate_case_values
+    - prefer_const_constructors
+    - prefer_const_declarations
+    - prefer_final_fields
+    - unawaited_futures
+    - unnecessary_const
+    - unnecessary_new
+    - unrelated_type_equality_checks
+    - use_build_context_synchronously
+    - use_key_in_widget_constructors

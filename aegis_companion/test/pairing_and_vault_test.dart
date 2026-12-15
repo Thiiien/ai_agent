@@ -1,0 +1,134 @@
+import 'dart:convert';
+
+import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/companion_ui/aegis_companion_app.dart';
+import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'test_helpers/fake_assistant_transport.dart';
+
+void main() {
+  testWidgets(
+    'pairs via camera QR aegis.pair.v1 JSON, stores credentials in SecureVaultPort, renders 3 Personal Assistant spaces, and unpairs cleanly',
+    (WidgetTester tester) async {
+      final InMemorySecureVault vault = InMemorySecureVault();
+      final String qrJson = jsonEncode(<String, String>{
+        'type': 'aegis.pair.v1',
+        'base_url': 'http://192.168.1.10:8001/',
+        'user_id': 'alice',
+        'token': 'ag_alice_token_01',
+      });
+      final InMemoryQrScanner qrScanner = InMemoryQrScanner(nextCode: qrJson);
+      final FakeAssistantTransport transport = FakeAssistantTransport(
+        validTokensByUser: <String, String>{'alice': 'ag_alice_token_01'},
+      );
+      final CompanionController controller = CompanionController(
+        vault: vault,
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: qrScanner,
+      );
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // Starts on Pairing screen
+      expect(find.byKey(const Key('pairing_scan_qr_button')), findsOneWidget);
+
+      await tester.tap(find.byKey(const Key('pairing_scan_qr_button')));
+      await tester.pumpAndSettle();
+
+      // Stored normalized credentials in SecureVaultPort
+      final PairedCredentials? stored = await vault.readCredentials();
+      expect(stored, isNotNull);
+      expect(stored!.baseUrl, 'http://192.168.1.10:8001');
+      expect(stored.userId, 'alice');
+      expect(stored.token, 'ag_alice_token_01');
+
+      // Renders 3-space Personal Assistant shell with zero Smart Home tab
+      expect(find.text('Trợ lý'), findsWidgets);
+      expect(find.text('Không gian Cá nhân'), findsOneWidget);
+      expect(find.text('Kết nối & Tiện ích'), findsOneWidget);
+      expect(find.text('Nhà thông minh'), findsNothing);
+      expect(find.text('Smart Home'), findsNothing);
+
+      // Navigate to Kết nối & Tiện ích and unpair
+      await tester.tap(find.text('Kết nối & Tiện ích'));
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('http://192.168.1.10:8001'), findsOneWidget);
+      expect(find.textContaining('alice'), findsWidgets);
+
+      await tester.tap(find.byKey(const Key('unpair_button')));
+      await tester.pumpAndSettle();
+
+      expect(await vault.readCredentials(), isNull);
+      expect(find.byKey(const Key('pairing_scan_qr_button')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'manual fallback rejects invalid token without saving to vault, accepts aegis://pair URI, and restores session from vault on restart',
+    (WidgetTester tester) async {
+      final InMemorySecureVault vault = InMemorySecureVault();
+      final FakeAssistantTransport transport = FakeAssistantTransport(
+        validTokensByUser: <String, String>{'bob': 'ag_bob_valid_99'},
+      );
+      final CompanionController controller1 = CompanionController(
+        vault: vault,
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller1));
+      await tester.pumpAndSettle();
+
+      // Switch to manual fallback input and submit invalid token
+      await tester.enterText(
+        find.byKey(const Key('manual_qr_or_uri_field')),
+        'aegis://pair?base_url=http%3A%2F%2F10.0.0.5%3A8001&user_id=bob&token=wrong_token',
+      );
+      await tester.tap(find.byKey(const Key('manual_pair_submit_button')));
+      await tester.pumpAndSettle();
+
+      expect(await vault.readCredentials(), isNull);
+      expect(find.byKey(const Key('pairing_error_banner')), findsOneWidget);
+
+      // Submit valid aegis://pair URI
+      await tester.enterText(
+        find.byKey(const Key('manual_qr_or_uri_field')),
+        'aegis://pair?base_url=http%3A%2F%2F10.0.0.5%3A8001&user_id=bob&token=ag_bob_valid_99',
+      );
+      await tester.tap(find.byKey(const Key('manual_pair_submit_button')));
+      await tester.pumpAndSettle();
+
+      final PairedCredentials? saved = await vault.readCredentials();
+      expect(saved, isNotNull);
+      expect(saved!.baseUrl, 'http://10.0.0.5:8001');
+      expect(saved.userId, 'bob');
+
+      // Simulate app restart with same SecureVaultPort
+      final CompanionController controller2 = CompanionController(
+        vault: vault,
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      await tester.pumpWidget(
+        AegisCompanionApp(key: UniqueKey(), controller: controller2),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('pairing_scan_qr_button')), findsNothing);
+      expect(find.text('Không gian Cá nhân'), findsOneWidget);
+    },
+  );
+}

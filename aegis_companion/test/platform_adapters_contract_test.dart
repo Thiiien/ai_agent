@@ -1,0 +1,246 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
+import 'package:aegis_companion/platform_adapters/method_channel_adapters.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'test_helpers/fake_assistant_transport.dart';
+
+void main() {
+  TestWidgetsFlutterBinding.ensureInitialized();
+
+  test(
+    'MethodChannelSecureVault, MethodChannelQrScanner, MethodChannelBiometricAdapter, and MethodChannelDeviceCapabilityAdapter honor channel contracts',
+    () async {
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+      Map<String, Object?>? nativeVaultStore;
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.vault,
+        (MethodCall call) async {
+          switch (call.method) {
+            case 'readCredentials':
+              return nativeVaultStore;
+            case 'writeCredentials':
+              nativeVaultStore = Map<String, Object?>.from(
+                call.arguments as Map<Object?, Object?>,
+              );
+              return null;
+            case 'clearCredentials':
+              nativeVaultStore = null;
+              return null;
+            default:
+              return null;
+          }
+        },
+      );
+
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.qr,
+        (MethodCall call) async =>
+            '{"type":"aegis.pair.v1","base_url":"http://192.168.1.50:8001","user_id":"alice","token":"ag_1"}',
+      );
+
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.biometric,
+        (MethodCall call) async => call.method == 'isAvailable' || call.method == 'authenticate',
+      );
+
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.capabilities,
+        (MethodCall call) async {
+          if (call.method == 'getSupportedCapabilities') {
+            return <Map<String, Object?>>[
+              <String, Object?>{
+                'id': 'calendar.read',
+                'title': 'Lịch biểu',
+                'description': 'Đọc lịch cá nhân',
+                'supportedOnPlatform': true,
+                'enabled': true,
+                'permissionGranted': true,
+                'riskTier': 'low',
+              },
+              <String, Object?>{
+                'id': 'notifications.read',
+                'title': 'Thông báo',
+                'description': 'Đọc thông báo đến',
+                'supportedOnPlatform': false,
+                'enabled': false,
+                'permissionGranted': false,
+                'riskTier': 'low',
+              },
+            ];
+          }
+          return null;
+        },
+      );
+
+      final MethodChannelSecureVault vault = MethodChannelSecureVault();
+      expect(await vault.readCredentials(), isNull);
+
+      await vault.writeCredentials(
+        const PairedCredentials(
+          baseUrl: 'http://192.168.1.50:8001',
+          userId: 'alice',
+          token: 'ag_1',
+        ),
+      );
+      final PairedCredentials? loaded = await vault.readCredentials();
+      expect(loaded, isNotNull);
+      expect(loaded!.baseUrl, 'http://192.168.1.50:8001');
+      expect(loaded.userId, 'alice');
+      expect(loaded.token, 'ag_1');
+
+      await vault.clearCredentials();
+      expect(await vault.readCredentials(), isNull);
+
+      final MethodChannelQrScanner qr = MethodChannelQrScanner();
+      final String? scanned = await qr.scanQrCode();
+      expect(QrPairingPayload.parse(scanned!).userId, 'alice');
+
+      final MethodChannelBiometricAdapter bio = MethodChannelBiometricAdapter();
+      expect(await bio.isAvailable(), isTrue);
+      expect(await bio.authenticate(reason: 'Duyệt lệnh nhạy cảm'), isTrue);
+
+      final MethodChannelDeviceCapabilityAdapter caps =
+          MethodChannelDeviceCapabilityAdapter();
+      final List<DeviceCapabilityDescriptor> list =
+          await caps.getSupportedCapabilities();
+      expect(list, hasLength(2));
+      expect(list.first.supportedOnPlatform, isTrue);
+      expect(list.last.supportedOnPlatform, isFalse);
+    },
+  );
+
+  test(
+    'MethodChannelVoiceAdapter and MethodChannelDeepLinkBridge bridge native STT/TTS and aegis://assist?mode=voice',
+    () async {
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+
+      String? startedLocale;
+      Map<String, Object?>? spokenPayload;
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.voice,
+        (MethodCall call) async {
+          switch (call.method) {
+            case 'checkMicrophonePermission':
+            case 'requestMicrophonePermission':
+              return 'granted';
+            case 'startListening':
+              final Map<Object?, Object?> args =
+                  call.arguments as Map<Object?, Object?>;
+              startedLocale = args['localeId'] as String?;
+              return null;
+            case 'stopListening':
+              return null;
+            case 'speak':
+              spokenPayload = Map<String, Object?>.from(
+                call.arguments as Map<Object?, Object?>,
+              );
+              return null;
+            case 'stopSpeaking':
+              return null;
+            default:
+              return null;
+          }
+        },
+      );
+
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.deepLink,
+        (MethodCall call) async =>
+            call.method == 'getInitialLink' ? 'aegis://assist?mode=voice' : null,
+      );
+
+      final MethodChannelVoiceAdapter voice = MethodChannelVoiceAdapter();
+      expect(
+        await voice.checkMicrophonePermission(),
+        VoicePermissionStatus.granted,
+      );
+
+      final List<VoiceTranscriptUpdate> updates = <VoiceTranscriptUpdate>[];
+      final StreamSubscription<VoiceTranscriptUpdate> sub = voice
+          .startListening(localeId: 'vi-VN')
+          .listen(updates.add);
+      await Future<void>.delayed(Duration.zero);
+      expect(startedLocale, 'vi-VN');
+
+      // Simulate native Android/iOS SpeechRecognizer pushing partial + final transcript
+      await messenger.handlePlatformMessage(
+        PlatformChannelNames.voice.name,
+        const StandardMethodCodec().encodeMethodCall(
+          const MethodCall('onTranscript', <String, Object?>{
+            'text': 'Mở lịch hôm nay',
+            'isFinal': true,
+          }),
+        ),
+        (_) {},
+      );
+      await Future<void>.delayed(Duration.zero);
+      expect(updates, hasLength(1));
+      expect(updates.single.text, 'Mở lịch hôm nay');
+      expect(updates.single.isFinal, isTrue);
+
+      await sub.cancel();
+      await voice.stopListening();
+      await voice.speak(text: 'Bạn có 2 cuộc họp.', localeId: 'vi-VN');
+      expect(spokenPayload?['text'], 'Bạn có 2 cuộc họp.');
+      expect(spokenPayload?['localeId'], 'vi-VN');
+
+      // DeepLink bridge routes initialLink + runtime onDeepLink to CompanionController
+      final InMemoryVoiceAdapter fakeVoice = InMemoryVoiceAdapter();
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(
+          initialCredentials: const PairedCredentials(
+            baseUrl: 'http://192.168.1.10:8001',
+            userId: 'alice',
+            token: 'ag_alice_token_01',
+          ),
+        ),
+        transport: FakeAssistantTransport(),
+        voice: fakeVoice,
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      await controller.initialize();
+
+      final MethodChannelDeepLinkBridge bridge = MethodChannelDeepLinkBridge(
+        onLink: controller.handleIncomingLink,
+      );
+      final String? initial = await bridge.consumeInitialLink();
+      expect(initial, 'aegis://assist?mode=voice');
+      await controller.handleIncomingLink(initial);
+      expect(fakeVoice.isListening, isTrue);
+    },
+  );
+
+  test(
+    'parseSseByteStream decodes approval_required and error SSE frames accurately',
+    () async {
+      final Stream<List<int>> raw = Stream<List<int>>.fromIterable(<List<int>>[
+        utf8.encode(
+          ': keepalive\n'
+          'event: approval_required\n'
+          'data: {"approval_id":"appr_12","session_id":"s_9","tool_name":"delete_sandbox_file","arguments":{"path":"secret.md"},"risk_tier":"high","expires_at":"2026-12-15T12:00:00Z"}\n\n'
+          'event: error\n'
+          'data: {"detail":"Luồng bị ngắt"}\n\n',
+        ),
+      ]);
+      final List<ChatStreamEvent> events = await parseSseByteStream(raw).toList();
+      expect(events, hasLength(2));
+      expect(events[0], isA<ChatApprovalRequiredEvent>());
+      final ChatApprovalRequiredEvent appr =
+          events[0] as ChatApprovalRequiredEvent;
+      expect(appr.approval.approvalId, 'appr_12');
+      expect(appr.approval.toolName, 'delete_sandbox_file');
+      expect(events[1], isA<ChatErrorEvent>());
+      expect((events[1] as ChatErrorEvent).message, 'Luồng bị ngắt');
+    },
+  );
+}

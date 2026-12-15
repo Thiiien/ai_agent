@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from agent_framework import (
     ChatContext,
@@ -12,12 +14,14 @@ from agent_framework import (
     Message,
 )
 
+_OPEN_THINK_TAG = "<think>"
+_CLOSE_THINK_TAG = "</think>"
 _CLOSED_THINK_RE = re.compile(
-    r"<think(?:\s[^>]*)?>.*?</think\s*>",
+    r"<think>.*?</think>",
     flags=re.IGNORECASE | re.DOTALL,
 )
 _UNCLOSED_THINK_RE = re.compile(
-    r"<think(?:(?:\s[^>]*)?>.*|\s*\Z)",
+    r"<think>.*|<think\Z",
     flags=re.IGNORECASE | re.DOTALL,
 )
 
@@ -41,6 +45,37 @@ def truncated_reasoning_fallback(*, is_vietnamese: bool) -> str:
         "The model reached its output limit while reasoning before completing an answer. "
         "Please try a shorter or more specific prompt."
     )
+
+
+def sanitize_reply_text(raw_text: str, *, user_message: str) -> str:
+    """Strip <think> blocks and return a language-matched fallback if output was truncated mid-thought."""
+    clean = strip_reasoning_thoughts(raw_text or "")
+    if clean.strip():
+        return clean
+    from app.rag.retriever import is_vietnamese_text
+
+    return truncated_reasoning_fallback(is_vietnamese=is_vietnamese_text(user_message))
+
+
+def extract_first_json_value(
+    text: str,
+    expected_type: type[dict[str, Any]] | type[list[Any]],
+) -> Any | None:
+    """Scan opener positions with JSONDecoder so non-JSON braces/brackets in prose never corrupt parsing."""
+    opener = "{" if expected_type is dict else "["
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find(opener, pos)
+        if idx == -1:
+            return None
+        try:
+            parsed, _ = decoder.raw_decode(text, idx)
+            if isinstance(parsed, expected_type):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        pos = idx + 1
 
 
 class ReasoningStreamFilter:
@@ -70,21 +105,12 @@ class ReasoningStreamFilter:
                 if lt > 0:
                     self._buf = self._buf[lt:]
                 sub_low = self._buf.lower()
-                if "</think".startswith(sub_low):
+                if sub_low.startswith(_CLOSE_THINK_TAG):
+                    self._buf = self._buf[len(_CLOSE_THINK_TAG) :]
+                    self._in_think = False
+                    continue
+                if _CLOSE_THINK_TAG.startswith(sub_low):
                     break
-                if sub_low.startswith("</think"):
-                    rest = self._buf[7:]
-                    stripped_rest = rest.lstrip()
-                    if not stripped_rest:
-                        if len(rest) <= 16:
-                            break
-                        self._buf = self._buf[1:]
-                        continue
-                    if stripped_rest.startswith(">"):
-                        ws_len = len(rest) - len(stripped_rest)
-                        self._buf = self._buf[7 + ws_len + 1 :]
-                        self._in_think = False
-                        continue
                 self._buf = self._buf[1:]
                 continue
 
@@ -105,23 +131,12 @@ class ReasoningStreamFilter:
                 self._buf = self._buf[lt:]
 
             sub_low = self._buf.lower()
-            if "<think".startswith(sub_low):
+            if sub_low.startswith(_OPEN_THINK_TAG):
+                self._buf = self._buf[len(_OPEN_THINK_TAG) :]
+                self._in_think = True
+                continue
+            if _OPEN_THINK_TAG.startswith(sub_low):
                 break
-            if sub_low.startswith("<think"):
-                rest = self._buf[6:]
-                stripped_rest = rest.lstrip()
-                if not stripped_rest:
-                    if len(rest) <= 16:
-                        break
-                    out.append("<")
-                    self._emitted_any = True
-                    self._buf = self._buf[1:]
-                    continue
-                if stripped_rest.startswith(">"):
-                    ws_len = len(rest) - len(stripped_rest)
-                    self._buf = self._buf[6 + ws_len + 1 :]
-                    self._in_think = True
-                    continue
 
             out.append("<")
             self._emitted_any = True
@@ -135,7 +150,7 @@ class ReasoningStreamFilter:
             return ""
         tail = self._buf
         self._buf = ""
-        if len(tail) >= 2 and "<think".startswith(tail.lower()):
+        if len(tail) >= 2 and _OPEN_THINK_TAG.startswith(tail.lower()):
             return ""
         if not self._emitted_any:
             tail = tail.lstrip()

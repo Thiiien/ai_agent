@@ -162,7 +162,7 @@ def _wait_for_vector_sync(client: TestClient, timeout_s: float = 5.0) -> dict[st
     return last_ov
 
 
-def test_auto_sync_missing_vectors_across_dimension_upgrade_preserves_acl_and_instant_rollback(
+def test_auto_sync_missing_vectors_across_dimension_upgrade_preserves_access_policy_and_instant_rollback(
     tmp_path: Path,
 ) -> None:
     data_dir = tmp_path / "data"
@@ -671,4 +671,121 @@ def test_owner_overview_and_ui_expose_vector_sync_status_and_shutdown_cancels_cl
         assert "vector_collection" in js_body
         assert "sqlite_chunks" in js_body
         assert "vector_sync_in_progress" in js_body
+
+
+def test_rollback_ingest_skips_unchanged_files_and_reconciles_drifted_chroma_metadata_with_zero_reembeds(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    uploads = data_dir / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+
+    doc_stable = uploads / "stable-guide.md"
+    doc_stable.write_text("# Git Standard\nUse feature/branch-name for all PRs.", encoding="utf-8")
+    doc_policy = uploads / "policy-note.md"
+    doc_policy.write_text("# Compensation\nAnnual compensation review guideline 9876.", encoding="utf-8")
+
+    chroma_dir = tmp_path / "chroma_reconcile"
+
+    # Phase 1: Ingest on bge-m3 (doc_stable=public, doc_policy=private)
+    calls_bge_1: list[tuple[str, list[str]]] = []
+    t_bge_1 = _make_mock_embed_transport(3, calls_bge_1)
+    s_bge_1 = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        LOCAL_EMBEDDING_BASE_URL="http://embed.local/v1",
+        local_embedding_model_id="bge-m3",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    with TestClient(
+        create_app(
+            settings=s_bge_1,
+            chroma_client=chromadb.PersistentClient(path=str(chroma_dir)),
+            embed_fn=lambda texts: embed_texts(texts, s_bge_1, transport=t_bge_1),
+        )
+    ) as c1:
+        r_s = c1.post("/api/v1/knowledge/ingest", json={"path": str(doc_stable), "visibility": "public"})
+        r_p = c1.post("/api/v1/knowledge/ingest", json={"path": str(doc_policy), "visibility": "private"})
+        assert r_s.status_code == 200 and r_p.status_code == 200
+        policy_doc_id = r_p.json()["documents"][0]["doc_id"]
+
+    # Phase 2: Switch to qwen3-embedding:4b (6-dim), call ingest(force=False) on doc_stable,
+    # and mutate doc_policy visibility from private -> public while bge-m3 collection is inactive!
+    calls_qwen: list[tuple[str, list[str]]] = []
+    t_qwen = _make_mock_embed_transport(6, calls_qwen)
+    s_qwen = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        LOCAL_EMBEDDING_BASE_URL="http://embed.local/v1",
+        local_embedding_model_id="qwen3-embedding:4b",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    with TestClient(
+        create_app(
+            settings=s_qwen,
+            chroma_client=chromadb.PersistentClient(path=str(chroma_dir)),
+            embed_fn=lambda texts: embed_texts(texts, s_qwen, transport=t_qwen),
+        )
+    ) as c2:
+        _wait_for_vector_sync(c2)
+        ing_qwen = c2.post(
+            "/api/v1/knowledge/ingest",
+            json={"path": str(doc_stable), "visibility": "public"},
+        )
+        assert ing_qwen.status_code == 200
+        patch_res = c2.patch(
+            f"/api/v1/owner/knowledge/documents/{policy_doc_id}",
+            json={"visibility": "public", "allowed_users": []},
+        )
+        assert patch_res.status_code == 200
+        assert patch_res.json()["visibility"] == "public"
+
+    # Phase 3: Rollback to bge-m3 -> 0 re-embeds on startup auto-sync, Chroma metadata reconciled to 'public',
+    # and POST /api/v1/knowledge/ingest (force=False) on unchanged files performs 0 re-embeds!
+    calls_bge_rollback: list[tuple[str, list[str]]] = []
+    t_bge_rollback = _make_mock_embed_transport(3, calls_bge_rollback)
+    s_bge_2 = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        LOCAL_EMBEDDING_BASE_URL="http://embed.local/v1",
+        local_embedding_model_id="bge-m3",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    chroma_rollback = chromadb.PersistentClient(path=str(chroma_dir))
+    with TestClient(
+        create_app(
+            settings=s_bge_2,
+            chroma_client=chroma_rollback,
+            embed_fn=lambda texts: embed_texts(texts, s_bge_2, transport=t_bge_rollback),
+        )
+    ) as c3:
+        _wait_for_vector_sync(c3)
+        assert calls_bge_rollback == []
+
+        # (b) Verify Chroma metadata on bge-m3 collection reconciled 'visibility' from 'private' -> 'public'
+        bge_col = chroma_rollback.get_collection("knowledge_base")
+        stored_metas = bge_col.get(where={"doc_id": policy_doc_id}, include=["metadatas"])["metadatas"]
+        assert stored_metas and all(m["visibility"] == "public" for m in stored_metas)
+
+        # (a) Calling POST /api/v1/knowledge/ingest (force=False) on both unchanged files performs 0 re-embeds
+        re_s = c3.post("/api/v1/knowledge/ingest", json={"path": str(doc_stable), "visibility": "public"})
+        re_p = c3.post("/api/v1/knowledge/ingest", json={"path": str(doc_policy), "visibility": "public"})
+        assert re_s.status_code == 200 and re_s.json()["documents"][0]["skipped"] is True
+        assert re_p.status_code == 200 and re_p.json()["documents"][0]["skipped"] is True
+        assert calls_bge_rollback == []
+
+        # And Bob can immediately discover doc_policy via semantic search on bge-m3
+        bob_hits = c3.post(
+            "/api/v1/knowledge/search",
+            headers={"X-Act-As-User": "bob"},
+            json={"query": "thu nhập", "top_k": 3},
+        ).json()["hits"]
+        assert any(h["source"] == "policy-note.md" for h in bob_hits)
+
 

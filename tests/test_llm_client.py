@@ -138,7 +138,7 @@ async def test_env_wiring_uvicorn_port_llm_timeout_persisted_chat_model_and_plan
     from fastapi.testclient import TestClient
 
     from app.agents.assistant import load_prompt_file
-    from app.core.llm_client import get_persisted_chat_model_sync
+    from app.core.llm_client import get_persisted_chat_model_config_sync
     from app.main import build_uvicorn_run_kwargs, create_app
 
     # 1. BACKEND_HOST & BACKEND_PORT + reload_includes=['*.py', '.env']
@@ -186,7 +186,7 @@ async def test_env_wiring_uvicorn_port_llm_timeout_persisted_chat_model_and_plan
         assert res.status_code == 200
         assert res.json()["active_chat_model"] == "qwen2.5:14b"
 
-    assert get_persisted_chat_model_sync(s1.data_dir / "ai_agent.db") == "qwen2.5:14b"
+    assert get_persisted_chat_model_config_sync(s1.data_dir / "ai_agent.db")[0] == "qwen2.5:14b"
 
     # Simulated server restart with fresh Settings() restores 'qwen2.5:14b' from SQLite automatically
     s2 = Settings(

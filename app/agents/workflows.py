@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any
@@ -18,33 +17,13 @@ from app.agents.assistant import create_personal_assistant, load_prompt_file
 from app.core.reasoning import (
     ReasoningSanitizerMiddleware,
     ReasoningStreamFilter,
+    extract_first_json_value,
     strip_reasoning_thoughts,
 )
 from app.rag.retriever import DEFAULT_KNOWLEDGE_CUTOFF, GroundedKnowledgeMiddleware
 
 MAX_PLAN_STEPS = 4
 HARD_MAX_PLAN_STEPS = 12
-
-
-def _extract_plan_json_object(text: str) -> dict[str, Any] | None:
-    """Scan '{' positions with JSONDecoder so non-JSON braces in prose never corrupt plan parsing."""
-    decoder = json.JSONDecoder()
-    fallback_dict: dict[str, Any] | None = None
-    pos = 0
-    while True:
-        idx = text.find("{", pos)
-        if idx == -1:
-            return fallback_dict
-        try:
-            parsed, _ = decoder.raw_decode(text, idx)
-            if isinstance(parsed, dict):
-                if isinstance(parsed.get("steps"), list):
-                    return parsed
-                if fallback_dict is None:
-                    fallback_dict = parsed
-        except json.JSONDecodeError:
-            pass
-        pos = idx + 1
 
 STAGE_BY_EXECUTOR_ID: dict[str, str] = {
     "planner": "planning",
@@ -82,7 +61,7 @@ def parse_and_cap_plan(
     """Parse structured or fenced JSON plan output and enforce <= max_steps steps."""
     cap = max(1, min(max_steps, HARD_MAX_PLAN_STEPS))
     clean = strip_reasoning_thoughts(raw_text).strip()
-    parsed = _extract_plan_json_object(clean)
+    parsed = extract_first_json_value(clean, dict)
     if parsed is not None:
         raw_steps = parsed.get("steps") or []
         norm_steps: list[PlanStep] = []

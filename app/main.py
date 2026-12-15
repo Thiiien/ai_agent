@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
@@ -22,6 +21,7 @@ from app.api.routes_sessions import router as sessions_router
 from app.core.config import Settings
 from app.core.llm_client import (
     build_local_chat_client,
+    close_chat_client,
     close_shared_http_client,
     get_persisted_chat_model_config_sync,
     warmup_ollama_models,
@@ -54,19 +54,29 @@ def create_app(
     if dns_resolver is not None:
         resolved_settings._dns_resolver = dns_resolver
 
+    db_file = resolved_settings.data_dir / "ai_agent.db"
+    boot_config_loaded = db_file.is_file()
+    if boot_config_loaded:
+        persisted_boot_model, persisted_boot_cutoff = get_persisted_chat_model_config_sync(db_file)
+        if persisted_boot_model:
+            resolved_settings.local_llm_model_id = persisted_boot_model
+        if persisted_boot_cutoff:
+            resolved_settings.model_knowledge_cutoff = persisted_boot_cutoff
+
     # Initialize directories, SQLite WAL tables, ChromaDB index, and LLM adapter on startup.
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         resolved_settings.ensure_data_dirs()
         db_path = resolved_settings.data_dir / "ai_agent.db"
+        if not boot_config_loaded and db_path.is_file():
+            persisted_model, persisted_cutoff = await run_db(
+                get_persisted_chat_model_config_sync, db_path
+            )
+            if persisted_model:
+                resolved_settings.local_llm_model_id = persisted_model
+            if persisted_cutoff:
+                resolved_settings.model_knowledge_cutoff = persisted_cutoff
         await run_db(init_db, db_path)
-        persisted_model, persisted_cutoff = await run_db(
-            get_persisted_chat_model_config_sync, db_path
-        )
-        if persisted_model:
-            resolved_settings.local_llm_model_id = persisted_model
-        if persisted_cutoff:
-            resolved_settings.model_knowledge_cutoff = persisted_cutoff
         app.state.user_store = UserStore(db_path)
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
@@ -91,7 +101,11 @@ def create_app(
         async def _background_vector_sync() -> None:
             try:
                 summary = await active_ingestor.sync_missing_vectors()
-                if summary.get("synced_chunks", 0) or summary.get("deleted_orphans", 0):
+                if (
+                    summary.get("synced_chunks", 0)
+                    or summary.get("deleted_orphans", 0)
+                    or summary.get("updated_metadatas", 0)
+                ):
                     clear_grounded_answer_cache()
             except asyncio.CancelledError:
                 raise
@@ -101,10 +115,11 @@ def create_app(
         vector_sync_task: asyncio.Task[None] = asyncio.create_task(_background_vector_sync())
         app.state.vector_sync_task = vector_sync_task
 
-        owns_client = getattr(app.state, "chat_client", None) is None
+        owns_client = bool(getattr(app.state, "owns_chat_client", True))
         warmup_task: asyncio.Task[None] | None = None
-        if owns_client:
+        if getattr(app.state, "chat_client", None) is None:
             app.state.chat_client = build_local_chat_client(resolved_settings)
+            app.state.owns_chat_client = True
             warmup_task = asyncio.create_task(warmup_ollama_models(resolved_settings))
         try:
             yield
@@ -116,12 +131,7 @@ def create_app(
             if warmup_task is not None and not warmup_task.done():
                 warmup_task.cancel()
             if owns_client:
-                active_client = getattr(app.state, "chat_client", None)
-                close_fn = getattr(active_client, "close", None)
-                if callable(close_fn):
-                    maybe_coro = close_fn()
-                    if inspect.isawaitable(maybe_coro):
-                        await maybe_coro
+                await close_chat_client(getattr(app.state, "chat_client", None))
                 await close_shared_http_client()
 
     application = FastAPI(
@@ -129,14 +139,9 @@ def create_app(
         version="0.2.0",
         lifespan=lifespan,
     )
-    db_file = resolved_settings.data_dir / "ai_agent.db"
-    persisted_boot_model, persisted_boot_cutoff = get_persisted_chat_model_config_sync(db_file)
-    if persisted_boot_model:
-        resolved_settings.local_llm_model_id = persisted_boot_model
-    if persisted_boot_cutoff:
-        resolved_settings.model_knowledge_cutoff = persisted_boot_cutoff
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
+    application.state.owns_chat_client = chat_client is None
     application.state.tool_calling_supported = True
     application.state.tool_messages_supported = True
     application.state.user_store = UserStore(db_file)

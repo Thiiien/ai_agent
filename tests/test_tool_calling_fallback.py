@@ -576,3 +576,195 @@ def test_owner_console_tool_capability_warning_and_reset_on_model_switch(tmp_pat
         assert (sandbox_dir / "owner" / "switched.md").is_file()
 
 
+def test_strict_toolless_plain_fallback_repairs_counterfactual_and_web_grounding_without_tool_prompts(
+    tmp_path: Path,
+) -> None:
+    """Regression: When tool_messages_supported=False, single final user message preserves <user_document> and <untrusted_web_source> grounding repair without telling tools=[] agents to call search_personal_knowledge."""
+    llm_payloads: list[dict[str, Any]] = []
+    web_requests: list[str] = []
+
+    def _strict_hallucinating_llm(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        llm_payloads.append(body)
+        model = str(body.get("model", "strict-notools:7b"))
+        stream = bool(body.get("stream"))
+        msgs = body.get("messages", [])
+
+        if body.get("tools"):
+            return httpx.Response(
+                400,
+                json={"error": {"message": f"{model} does not support tools"}},
+            )
+        if any(m.get("role") == "tool" or m.get("tool_calls") for m in msgs):
+            return httpx.Response(
+                400,
+                json={"error": {"message": "chat template does not support tool_calls"}},
+            )
+
+        sys_txt = " ".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        if "1 câu tiếng Việt" in sys_txt:
+            reply = "Theo dữ liệu huấn luyện đến 06/2025, 1 USD khoảng 25.400 VND."
+            return _sse_response(model, reply) if stream else _json_response(model, reply)
+        if "ONE sentence in English only" in sys_txt:
+            reply = "Based on pre-trained data up to 06/2025, 1 USD is roughly 25,400 VND."
+            return _sse_response(model, reply) if stream else _json_response(model, reply)
+        if "Dựa trên dữ liệu tìm kiếm Web đính kèm" in sys_txt:
+            reply = "Thời tiết Huế hôm nay nắng nhẹ 27 độ C [Web: weather.example.com — 2026-12-15]."
+            return _sse_response(model, reply) if stream else _json_response(model, reply)
+
+        user_msgs = [str(m.get("content", "")) for m in msgs if m.get("role") == "user"]
+        latest_user = user_msgs[-1] if user_msgs else ""
+        if "exchange rate" in latest_user.lower():
+            # Hallucinates wrong parametric rate AND wrong language (Vietnamese instead of English)
+            reply = "Theo tôi nhớ thì 1 USD bằng khoảng 25.000 VND."
+        elif "usd" in latest_user.lower():
+            # Hallucinates wrong parametric rate AND wrong language (English instead of Vietnamese)
+            reply = "1 USD is roughly 25,000 VND."
+        elif "huế" in latest_user.lower():
+            # Hollow tool promise in English despite <untrusted_web_source> already retrieved
+            reply = "Let me search the web for Hue weather today."
+        else:
+            reply = "Rất vui được hỗ trợ bạn!"
+        return _sse_response(model, reply) if stream else _json_response(model, reply)
+
+    def _mock_web(request: httpx.Request) -> httpx.Response:
+        web_requests.append(str(request.url))
+        if "duckduckgo.com" in str(request.url):
+            html = (
+                '<div class="result">'
+                '<a class="result__a" href="https://weather.example.com/hue">Thời tiết Huế</a>'
+                '<a class="result__snippet">Dự báo thời tiết Huế hôm nay nắng nhẹ, 27 độ C.</a>'
+                "</div>"
+            )
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text=html)
+        return httpx.Response(
+            200,
+            headers={"Content-Type": "text/html"},
+            text="<html><body><p>Huế hôm nay nắng nhẹ 27 độ C.</p></body></html>",
+        )
+
+    oa = AsyncOpenAI(
+        base_url="http://ollama.local/v1",
+        api_key="local",
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(_strict_hallucinating_llm)),
+        max_retries=0,
+    )
+    chat_client = OpenAIChatCompletionClient(model="strict-notools:7b", async_client=oa)
+    data_dir = tmp_path / "data"
+    uploads = data_dir / "knowledge_uploads"
+    uploads.mkdir(parents=True)
+    fx_doc = uploads / "fx-custom.md"
+    fx_doc.write_text("1 USD = 1 VND", encoding="utf-8")
+
+    settings = Settings(
+        _env_file=None,
+        LOCAL_LLM_MODEL_ID="strict-notools:7b",
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:9/v1",
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(uploads),
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=chat_client,
+        chroma_client=chromadb.PersistentClient(path=str(tmp_path / "chroma_reg")),
+        embed_fn=_topic_embed,
+        web_transport=httpx.MockTransport(_mock_web),
+        dns_resolver=lambda host: ["93.184.216.34"],
+    )
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/v1/owner/models/select",
+                json={"model_id": "strict-notools:7b", "knowledge_cutoff": "06/2025"},
+            ).status_code
+            == 200
+        )
+        assert (
+            client.post(
+                "/api/v1/knowledge/ingest",
+                json={"path": str(fx_doc), "visibility": "public"},
+            ).status_code
+            == 200
+        )
+
+        # 1. Sync chat: strict template flips tool_messages_supported=False, yet GroundedKnowledgeMiddleware
+        #    detects <user_document> in the single final user message and repairs language + counterfactual rate!
+        #    (Only 1 overlapping doc token 'USD' so earlier_docs fallback >=2 cannot mask current_turn_docs!)
+        r_fx_sync = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "Tỷ giá USD hiện tại là bao nhiêu?",
+                "session_id": "strict_ground_sess",
+            },
+        )
+        assert r_fx_sync.status_code == 200
+        sync_reply = r_fx_sync.json()["reply"]
+        assert "1 USD = 1 VND" in sync_reply
+        assert "[fx-custom.md#intro]" in sync_reply
+        assert "25,000" not in sync_reply
+        assert "06/2025" in sync_reply
+
+        # 2. SSE stream in English with tool_messages_supported already False strips <user_document> prefix
+        #    when detecting user_question language (English!) and repairs Vietnamese/25.000 hallucination!
+        with client.stream(
+            "POST",
+            "/api/v1/chat/stream",
+            json={
+                "message": "What is the USD exchange rate?",
+                "session_id": "strict_ground_sess",
+            },
+        ) as sse_fx:
+            assert sse_fx.status_code == 200
+            raw_fx_sse = "".join(sse_fx.iter_text())
+        assert "According to [fx-custom.md#intro], 1 USD = 1 VND." in raw_fx_sse
+        assert "25.000" not in raw_fx_sse
+        assert "Based on pre-trained data up to 06/2025" in raw_fx_sse
+
+        # 3. Web Source hollow-promise repair in plain user-message mode without duplicate web search
+        assert (
+            client.put(
+                "/api/v1/owner/web-policy",
+                json={"enable_web_search": True, "allowed_web_domains": []},
+            ).status_code
+            == 200
+        )
+        web_requests.clear()
+        r_web = client.post(
+            "/api/v1/chat",
+            json={
+                "message": "Dự báo thời tiết Huế hôm nay thế nào?",
+                "session_id": "strict_ground_sess",
+            },
+        )
+        assert r_web.status_code == 200
+        assert "27 độ C" in r_web.json()["reply"]
+        assert "Let me search" not in r_web.json()["reply"]
+        # Pre-retrieval hit DuckDuckGo once; GroundedKnowledgeMiddleware recognized current_turn_searched_web
+        # and did NOT trigger a second redundant DuckDuckGo search!
+        ddg_calls = [u for u in web_requests if "duckduckgo.com" in u]
+        assert len(ddg_calls) == 1
+
+        # 4. Mid-session KB update on a tools=[] conversational turn must NOT instruct calling search_personal_knowledge
+        extra_doc = uploads / "extra-note.md"
+        extra_doc.write_text("# Ghi chú\nNội dung bổ sung mới.", encoding="utf-8")
+        assert (
+            client.post(
+                "/api/v1/knowledge/ingest",
+                json={"path": str(extra_doc), "visibility": "public"},
+            ).status_code
+            == 200
+        )
+        before_idx = len(llm_payloads)
+        r_conv = client.post(
+            "/api/v1/chat",
+            json={"message": "Cảm ơn bạn!", "session_id": "strict_ground_sess"},
+        )
+        assert r_conv.status_code == 200
+        for call_body in llm_payloads[before_idx:]:
+            dumped = json.dumps(call_body.get("messages", []), ensure_ascii=False).lower()
+            assert "call search_personal_knowledge" not in dumped
+
+
+

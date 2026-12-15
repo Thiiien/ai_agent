@@ -35,8 +35,8 @@ from app.core.config import Settings
 from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.reasoning import (
     ReasoningStreamFilter,
+    sanitize_reply_text,
     strip_reasoning_thoughts,
-    truncated_reasoning_fallback,
 )
 from app.core.telemetry import trace_chat_turn
 from app.memory.memory_store import MemoryStore
@@ -49,13 +49,13 @@ from app.memory.session_store import (
     extract_readable_messages,
 )
 from app.rag.retriever import (
+    PLAIN_USER_QUESTION_MARKER,
     GroundedKnowledgeMiddleware,
     KnowledgeRetriever,
     build_grounded_answer_cache_key,
     compute_user_kb_fingerprint,
     is_single_pass_lookup_query,
     is_toolless_lookup_query,
-    is_vietnamese_text,
     lookup_cached_grounded_answer,
     prepare_single_pass_research_messages,
     store_cached_grounded_answer,
@@ -103,28 +103,38 @@ def _build_plain_messages_from_session(
     loaded: LoadedSession,
     safe_message: str,
     pre_msgs: list[Message] | None = None,
+    *,
+    max_history_messages: int = 16,
 ) -> list[Message]:
+    prefix_msgs: list[Message] = []
+    if loaded.summary.strip():
+        prefix_msgs.append(
+            Message(
+                role="system",
+                contents=[f"[Tóm tắt hội thoại trước đó]\n{loaded.summary.strip()}"],
+            )
+        )
     prior = extract_readable_messages(
         loaded.session.to_dict(),
         skip_stale_assistant=True,
-    )[-8:]
+    )
+    if max_history_messages > 0:
+        prior = prior[-max_history_messages:]
     history = [Message(role=m["role"], contents=[m["text"]]) for m in prior]
+    tool_out = ""
     if pre_msgs:
-        tool_out = ""
         for msg in pre_msgs:
             if msg.role == "tool":
                 for item in msg.contents or []:
                     res = getattr(item, "result", None)
                     if res:
                         tool_out = str(res)
-        if tool_out:
-            return [
-                *history,
-                Message(role="user", contents=[tool_out]),
-                Message(role="assistant", contents=["OK."]),
-                Message(role="user", contents=[safe_message]),
-            ]
-    return [*history, Message(role="user", contents=[safe_message])]
+    final_user = (
+        f"{tool_out}{PLAIN_USER_QUESTION_MARKER}{safe_message}"
+        if tool_out
+        else safe_message
+    )
+    return [*prefix_msgs, *history, Message(role="user", contents=[final_user])]
 
 
 def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
@@ -237,24 +247,20 @@ async def chat_sync(
                 try:
                     target_input: Any = pre_msgs if pre_msgs is not None else safe_message
                     resp = await fast_agent.run(target_input, session=loaded.session)
-                    clean_text = strip_reasoning_thoughts(resp.text or "")
-                    if not clean_text.strip():
-                        clean_text = truncated_reasoning_fallback(
-                            is_vietnamese=is_vietnamese_text(safe_message)
-                        )
-                    return clean_text
+                    return sanitize_reply_text(resp.text or "", user_message=safe_message)
                 except Exception as exc:
                     if not is_tool_calling_unsupported_error(exc):
                         raise
                     request.app.state.tool_calling_supported = False
                     request.app.state.tool_messages_supported = False
-            plain_msgs = _build_plain_messages_from_session(loaded, safe_message, pre_msgs)
+            plain_msgs = _build_plain_messages_from_session(
+                loaded,
+                safe_message,
+                pre_msgs,
+                max_history_messages=settings.max_history_messages,
+            )
             resp = await fast_agent.run(plain_msgs)
-            clean_text = strip_reasoning_thoughts(resp.text or "")
-            if not clean_text.strip():
-                clean_text = truncated_reasoning_fallback(
-                    is_vietnamese=is_vietnamese_text(safe_message)
-                )
+            clean_text = sanitize_reply_text(resp.text or "", user_message=safe_message)
             append_turn_to_session(loaded.session, safe_message, clean_text)
             return clean_text
 
@@ -352,15 +358,15 @@ async def chat_sync(
                             max_plan_steps=settings.max_plan_steps,
                             knowledge_cutoff=settings.model_knowledge_cutoff,
                         )
-                        reply_text = strip_reasoning_thoughts(
-                            await run_plan_workflow_sync(workflow, safe_message)
-                        )
+                        raw_plan_reply = await run_plan_workflow_sync(workflow, safe_message)
                         if gate.pending_approval is None:
-                            if not reply_text.strip():
-                                reply_text = truncated_reasoning_fallback(
-                                    is_vietnamese=is_vietnamese_text(safe_message)
-                                )
+                            reply_text = sanitize_reply_text(
+                                raw_plan_reply,
+                                user_message=safe_message,
+                            )
                             append_turn_to_session(loaded.session, safe_message, reply_text)
+                        else:
+                            reply_text = strip_reasoning_thoughts(raw_plan_reply)
                     else:
                         agent = create_personal_assistant(
                             chat_client,
@@ -370,11 +376,11 @@ async def chat_sync(
                             knowledge_cutoff=settings.model_knowledge_cutoff,
                         )
                         resp = await agent.run(safe_message, session=loaded.session)
-                        reply_text = strip_reasoning_thoughts(resp.text or "")
-                        if not reply_text.strip() and gate.pending_approval is None:
-                            reply_text = truncated_reasoning_fallback(
-                                is_vietnamese=is_vietnamese_text(safe_message)
-                            )
+                        reply_text = (
+                            sanitize_reply_text(resp.text or "", user_message=safe_message)
+                            if gate.pending_approval is None
+                            else strip_reasoning_thoughts(resp.text or "")
+                        )
             except Exception as exc:
                 if not is_tool_calling_unsupported_error(exc):
                     raise
@@ -531,16 +537,19 @@ async def chat_stream(
                             emitted_parts.append(tail_chunk)
                             yield tail_chunk
                         if not emitted_parts:
-                            yield truncated_reasoning_fallback(
-                                is_vietnamese=is_vietnamese_text(safe_message)
-                            )
+                            yield sanitize_reply_text("", user_message=safe_message)
                         return
                     except Exception as exc:
                         if not is_tool_calling_unsupported_error(exc):
                             raise
                         request.app.state.tool_calling_supported = False
                         request.app.state.tool_messages_supported = False
-                plain_msgs = _build_plain_messages_from_session(loaded, safe_message, pre_msgs)
+                plain_msgs = _build_plain_messages_from_session(
+                    loaded,
+                    safe_message,
+                    pre_msgs,
+                    max_history_messages=settings.max_history_messages,
+                )
                 sse_filter = ReasoningStreamFilter()
                 plain_parts: list[str] = []
                 async for update in fast_agent.run(plain_msgs, stream=True):
@@ -553,9 +562,7 @@ async def chat_stream(
                     plain_parts.append(tail_chunk)
                     yield tail_chunk
                 if not plain_parts:
-                    fallback_chunk = truncated_reasoning_fallback(
-                        is_vietnamese=is_vietnamese_text(safe_message)
-                    )
+                    fallback_chunk = sanitize_reply_text("", user_message=safe_message)
                     plain_parts.append(fallback_chunk)
                     yield fallback_chunk
                 append_turn_to_session(loaded.session, safe_message, "".join(plain_parts))
@@ -679,8 +686,9 @@ async def chat_stream(
                                 yield _format_sse(ev_type, payload)
                             if gate.pending_approval is None:
                                 if not collected_reply:
-                                    fallback_chunk = truncated_reasoning_fallback(
-                                        is_vietnamese=is_vietnamese_text(safe_message)
+                                    fallback_chunk = sanitize_reply_text(
+                                        "",
+                                        user_message=safe_message,
                                     )
                                     collected_reply.append(fallback_chunk)
                                     yield _format_sse("token", {"text": fallback_chunk})
@@ -708,9 +716,7 @@ async def chat_stream(
                                 emitted_tokens.append(tail_chunk)
                                 yield _format_sse("token", {"text": tail_chunk})
                             if not emitted_tokens and gate.pending_approval is None:
-                                fallback_chunk = truncated_reasoning_fallback(
-                                    is_vietnamese=is_vietnamese_text(safe_message)
-                                )
+                                fallback_chunk = sanitize_reply_text("", user_message=safe_message)
                                 yield _format_sse("token", {"text": fallback_chunk})
 
                         while gate.sse_events:

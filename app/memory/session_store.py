@@ -258,7 +258,12 @@ class RollingContextMiddleware(ChatMiddleware):
         context: ChatContext,
         call_next: Callable[[], Awaitable[None]],
     ) -> None:
-        system_msgs = [m for m in context.messages if m.role == "system"]
+        system_msgs = [
+            m
+            for m in context.messages
+            if m.role == "system"
+            and not (m.text or "").startswith("[Tóm tắt hội thoại trước đó]")
+        ]
         convo = [m for m in context.messages if m.role != "system"]
 
         if (

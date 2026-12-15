@@ -563,7 +563,8 @@ def test_rolling_session_summarization_and_post_approval_persist_zero_think_draf
         observed_prompts.append(msgs)
 
         # High-risk tool call triggering pending_approval
-        if "Xóa tệp nháp temp.md" in last_txt:
+        if "Xóa tệp nháp temp.md" in last_txt or "en_temp.md" in last_txt:
+            target_file = "en_temp.md" if "en_temp.md" in last_txt else "temp.md"
             return httpx.Response(
                 200,
                 json={
@@ -584,7 +585,7 @@ def test_rolling_session_summarization_and_post_approval_persist_zero_think_draf
                                         "type": "function",
                                         "function": {
                                             "name": "delete_sandbox_file",
-                                            "arguments": json.dumps({"path": "temp.md"}),
+                                            "arguments": json.dumps({"path": target_file}),
                                         },
                                     }
                                 ],
@@ -593,6 +594,9 @@ def test_rolling_session_summarization_and_post_approval_persist_zero_think_draf
                     ],
                 },
             )
+
+        if "Keep it for review" in last_txt:
+            return _json_chat_response("<think>Truncated post-approval reasoning before closing tag")
 
         if "đã bị TỪ CHỐI" in last_txt:
             return _json_chat_response(
@@ -661,6 +665,20 @@ def test_rolling_session_summarization_and_post_approval_persist_zero_think_draf
             == "Đã giữ nguyên tệp temp.md theo quyết định từ chối của bạn."
         )
         assert "APPROVAL_DRAFT_882" not in r_decide.json()["reply"]
+
+        # English session post-approval truncated <think> uses English fallback (not hardcoded Vietnamese)
+        r_en_pause = client.post(
+            "/api/v1/chat",
+            json={"message": "Please delete sandbox file en_temp.md", "session_id": "s4_en_appr"},
+        )
+        assert r_en_pause.status_code == 202
+        en_appr_id = r_en_pause.json()["approval_request"]["approval_id"]
+        r_en_decide = client.post(
+            f"/api/v1/approvals/{en_appr_id}/decide",
+            json={"decision": "reject", "reason": "Keep it for review"},
+        )
+        assert r_en_decide.status_code == 200
+        assert "The model reached its output limit" in r_en_decide.json()["reply"]
 
         # Verify persisted Session summary & messages are 100% free of <think> drafts
         detail = client.get("/api/v1/sessions/s4_rolling").json()

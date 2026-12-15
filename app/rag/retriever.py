@@ -46,6 +46,13 @@ logger = logging.getLogger(__name__)
 MAX_COSINE_DISTANCE = 0.48
 RRF_K = 60
 DEFAULT_KNOWLEDGE_CUTOFF = "10/2023"
+PLAIN_USER_QUESTION_MARKER = "\n\n[User Question]\n"
+
+
+def _extract_clean_user_question(raw_text: str) -> str:
+    if "[User Question]\n" in raw_text:
+        return raw_text.rsplit("[User Question]\n", 1)[-1].strip()
+    return raw_text.strip()
 
 
 def format_knowledge_tool_result(
@@ -1051,6 +1058,7 @@ def _mask_stale_history_for_call(
     prior_msgs: Sequence[Message],
     *,
     current_question_topics: set[str],
+    has_tools: bool = True,
 ) -> list[Message]:
     """Call-locally mask pre-KB-update RAG tool payloads and stale factual assistant replies."""
     sanitized: list[Message] = []
@@ -1059,7 +1067,7 @@ def _mask_stale_history_for_call(
 
     for msg in prior_msgs:
         if msg.role == "user":
-            last_user_topics = extract_topic_tokens(msg.text or "")
+            last_user_topics = extract_topic_tokens(_extract_clean_user_question(msg.text or ""))
             saw_stale_kb_tool_in_turn = False
             sanitized.append(msg)
             continue
@@ -1089,13 +1097,17 @@ def _mask_stale_history_for_call(
             blob = _extract_message_blob(msg)
             if _is_kb_tool_blob(blob):
                 saw_stale_kb_tool_in_turn = True
+                stale_tool_note = (
+                    "[Superseded search_personal_knowledge result: Knowledge Base was "
+                    "updated after this turn. Call search_personal_knowledge for current data.]"
+                    if has_tools
+                    else "[Superseded Knowledge Base result: Knowledge Base was updated "
+                    "after this turn. Do not reuse superseded data.]"
+                )
                 new_contents = [
                     Content.from_function_result(
                         call_id=getattr(c, "call_id", "") or "stale_kb",
-                        result=(
-                            "[Superseded search_personal_knowledge result: Knowledge Base was "
-                            "updated after this turn. Call search_personal_knowledge for current data.]"
-                        ),
+                        result=stale_tool_note,
                     )
                     if getattr(c, "type", "") == "function_result"
                     else c
@@ -1115,15 +1127,17 @@ def _mask_stale_history_for_call(
             has_rag_markers = bool(_CITATION_BRACKET_RE.search(txt) or _PRETRAINED_MARKER_RE.search(txt))
             same_topic = bool(current_question_topics and (last_user_topics & current_question_topics))
             if saw_stale_kb_tool_in_turn or has_rag_markers or same_topic:
+                stale_assistant_note = (
+                    "[Outdated answer from before Knowledge Base update — "
+                    "call search_personal_knowledge for current data.]"
+                    if has_tools
+                    else "[Outdated answer from before Knowledge Base update — "
+                    "do not reuse earlier factual answers.]"
+                )
                 sanitized.append(
                     Message(
                         role="assistant",
-                        contents=[
-                            Content.from_text(
-                                "[Outdated answer from before Knowledge Base update — "
-                                "call search_personal_knowledge for current data.]"
-                            )
-                        ],
+                        contents=[Content.from_text(stale_assistant_note)],
                     )
                 )
                 continue
@@ -1206,7 +1220,22 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             return
 
         last_user_idx = user_indices[-1]
-        user_question = (msgs[last_user_idx].text or "").strip()
+        has_tools = bool((context.options or {}).get("tools"))
+        user_question = _extract_clean_user_question(msgs[last_user_idx].text or "")
+        prior_real_user_q = next(
+            (
+                q
+                for idx in reversed(user_indices[:-1])
+                if (q := _extract_clean_user_question(msgs[idx].text or ""))
+                and not q.startswith("[Hệ thống:")
+            ),
+            "",
+        )
+        fallback_lang_source = (
+            prior_real_user_q
+            if user_question.startswith("[Hệ thống:") and prior_real_user_q
+            else user_question
+        )
         prior_msgs = msgs[:last_user_idx]
         has_stale_kb = self.kb_changed or any(
             m.additional_properties.get("kb_stale") for m in prior_msgs
@@ -1219,25 +1248,30 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         )
 
         current_turn_tail = msgs[last_user_idx:]
+        turn_tool_blobs: list[str] = []
+        for m in current_turn_tail:
+            if m.role == "tool":
+                turn_tool_blobs.append(_extract_message_blob(m))
+            elif m.role == "user":
+                raw_u = _extract_message_blob(m)
+                if "[User Question]\n" in raw_u:
+                    turn_tool_blobs.append(raw_u.rsplit("[User Question]\n", 1)[0])
+                elif "<user_document" in raw_u or "<untrusted_web_source" in raw_u:
+                    turn_tool_blobs.append(raw_u)
+
         current_turn_docs = extract_user_documents_from_messages(current_turn_tail)
-        current_turn_searched_kb = any(
-            m.role == "tool" and _is_kb_tool_blob(_extract_message_blob(m))
-            for m in current_turn_tail
+        current_turn_searched_kb = bool(current_turn_docs) or any(
+            _is_kb_tool_blob(blob) for blob in turn_tool_blobs
         )
         current_turn_web_blobs = [
-            _extract_message_blob(m)
-            for m in current_turn_tail
-            if m.role == "tool" and "<untrusted_web_source" in _extract_message_blob(m)
+            blob for blob in turn_tool_blobs if "<untrusted_web_source" in blob
         ]
         current_turn_searched_web = bool(current_turn_web_blobs)
         current_turn_attempted_web = current_turn_searched_web or any(
-            m.role == "tool"
-            and (
-                "No matching HTTPS Web Source results" in _extract_message_blob(m)
-                or "External source" in _extract_message_blob(m)
-                or "Web search is disabled" in _extract_message_blob(m)
-            )
-            for m in current_turn_tail
+            "No matching HTTPS Web Source results" in blob
+            or "External source" in blob
+            or "Web search is disabled" in blob
+            for blob in turn_tool_blobs
         )
 
         earlier_docs = (
@@ -1254,9 +1288,9 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
         if (current_turn_docs or current_turn_searched_kb or current_turn_searched_web) and last_user_idx > 0:
             system_msgs = [m for m in prior_msgs if m.role == "system"]
             prior_questions = [
-                (m.text or "").strip()[:200]
+                q[:200]
                 for m in prior_msgs
-                if m.role == "user" and (m.text or "").strip()
+                if m.role == "user" and (q := _extract_clean_user_question(m.text or ""))
             ][-3:]
             context_bridge: list[Message] = []
             if has_stale_kb:
@@ -1282,17 +1316,22 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             masked_prior = _mask_stale_history_for_call(
                 prior_msgs,
                 current_question_topics=extract_topic_tokens(user_question),
+                has_tools=has_tools,
             )
             extra_sys: list[Message] = []
             if has_stale_kb:
+                stale_guidance = (
+                    "call search_personal_knowledge to fetch current data."
+                    if has_tools
+                    else "rely strictly on current retrieved context."
+                )
                 extra_sys.append(
                     Message(
                         role="system",
                         contents=[
                             "[KNOWLEDGE BASE UPDATED]: Documents in the user's Knowledge Base were "
                             "added, modified, or removed after earlier turns in this session. "
-                            "Never reuse earlier factual/document answers; call search_personal_knowledge "
-                            "to fetch current data."
+                            f"Never reuse earlier factual/document answers; {stale_guidance}"
                         ],
                     )
                 )
@@ -1405,60 +1444,18 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
             or (has_stale_kb and not current_turn_searched_web)
         )
 
-        if should_guard_stream and context.stream:
-            context.stream_buffer_updates = True
-            context.stream_result_to_updates = lambda r: [
-                ChatResponseUpdate(role=m.role or "assistant", contents=list(m.contents or []))
-                for m in (r.messages or [])
-            ]
-
-            async def _transform_stream_final(resp: ChatResponse) -> ChatResponse:
-                if _has_function_call(resp):
-                    return _strip_text_from_function_call_response(resp)
-                raw_txt = resp.text or ""
-                clean_txt = strip_reasoning_thoughts(raw_txt)
-                active_docs = _resolve_active_docs(clean_txt)
-                used_fallback = False
-                if not active_docs and can_fallback:
-                    active_docs = await self._fallback_retrieve_after_kb_update(user_question)
-                    used_fallback = bool(active_docs)
-                if active_docs:
-                    fixed = await verify_and_repair_grounded_reply(
-                        clean_txt,
-                        user_question=user_question,
-                        doc_entries=active_docs,
-                        chat_client=self.chat_client,
-                        force_part1_repair=used_fallback,
-                        knowledge_cutoff=self.knowledge_cutoff,
-                    )
-                else:
-                    fixed = await _resolve_no_doc_fallback(clean_txt)
-                if not fixed.strip():
-                    fixed = truncated_reasoning_fallback(
-                        is_vietnamese=is_vietnamese_text(user_question)
-                    )
-                if fixed == raw_txt:
-                    return resp
+        async def _finalize_grounded_response(resp: ChatResponse) -> ChatResponse:
+            if _has_function_call(resp):
+                return _strip_text_from_function_call_response(resp)
+            raw_txt = resp.text or ""
+            clean_txt = strip_reasoning_thoughts(raw_txt)
+            if "<think" in raw_txt.lower() and not clean_txt.strip():
+                fixed = truncated_reasoning_fallback(
+                    is_vietnamese=is_vietnamese_text(fallback_lang_source)
+                )
                 return ChatResponse(
                     messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
                 )
-
-            context.stream_result_transforms.append(_transform_stream_final)
-            await call_next()
-            return
-
-        if context.stream:
-            attach_reasoning_stream_filter(context)
-            await call_next()
-            return
-
-        await call_next()
-        if isinstance(context.result, ChatResponse):
-            if _has_function_call(context.result):
-                context.result = _strip_text_from_function_call_response(context.result)
-                return
-            raw_txt = context.result.text or ""
-            clean_txt = strip_reasoning_thoughts(raw_txt)
             active_docs = _resolve_active_docs(clean_txt)
             used_fallback = False
             if not active_docs and can_fallback:
@@ -1477,12 +1474,32 @@ class GroundedKnowledgeMiddleware(ChatMiddleware):
                 fixed = await _resolve_no_doc_fallback(clean_txt)
             if not fixed.strip():
                 fixed = truncated_reasoning_fallback(
-                    is_vietnamese=is_vietnamese_text(user_question)
+                    is_vietnamese=is_vietnamese_text(fallback_lang_source)
                 )
-            if fixed != raw_txt:
-                context.result = ChatResponse(
-                    messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
-                )
+            if fixed == raw_txt:
+                return resp
+            return ChatResponse(
+                messages=[Message(role="assistant", contents=[Content.from_text(fixed)])]
+            )
+
+        if should_guard_stream and context.stream:
+            context.stream_buffer_updates = True
+            context.stream_result_to_updates = lambda r: [
+                ChatResponseUpdate(role=m.role or "assistant", contents=list(m.contents or []))
+                for m in (r.messages or [])
+            ]
+            context.stream_result_transforms.append(_finalize_grounded_response)
+            await call_next()
+            return
+
+        if context.stream:
+            attach_reasoning_stream_filter(context)
+            await call_next()
+            return
+
+        await call_next()
+        if isinstance(context.result, ChatResponse):
+            context.result = await _finalize_grounded_response(context.result)
 
 
 @dataclass(slots=True)

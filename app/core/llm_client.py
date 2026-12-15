@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import inspect
 import json
 import time
 from collections import OrderedDict
@@ -30,7 +31,10 @@ _TOOL_UNSUPPORTED_MARKERS: tuple[str, ...] = (
     "does not support function",
     "functions is not supported",
     "functions are not supported",
-    "tool_calls",
+    "tool_calls is not supported",
+    "tool_calls are not supported",
+    "does not support tool_calls",
+    "unrecognized request argument supplied: tools",
     "unsupported parameter: 'tools'",
     "unsupported parameter: tools",
     "--enable-auto-tool-choice",
@@ -132,11 +136,6 @@ def get_persisted_chat_model_config_sync(db_path: Path) -> tuple[str | None, str
         return model_id, cutoff
 
 
-def get_persisted_chat_model_sync(db_path: Path) -> str | None:
-    model_id, _ = get_persisted_chat_model_config_sync(db_path)
-    return model_id
-
-
 async def save_persisted_chat_model(
     db_path: Path,
     model_id: str,
@@ -177,6 +176,14 @@ async def save_persisted_chat_model(
 
     await run_db(_write)
     return clean
+
+
+async def close_chat_client(client: Any) -> None:
+    close_fn = getattr(client, "close", None)
+    if callable(close_fn):
+        maybe_coro = close_fn()
+        if inspect.isawaitable(maybe_coro):
+            await maybe_coro
 
 
 async def close_shared_http_client() -> None:

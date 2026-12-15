@@ -23,10 +23,10 @@ from app.api.schemas import (
     PendingApprovalItemDTO,
 )
 from app.core.config import Settings
-from app.core.reasoning import strip_reasoning_thoughts, truncated_reasoning_fallback
+from app.core.reasoning import sanitize_reply_text
 from app.memory.db import run_db
 from app.memory.memory_store import MemoryStore
-from app.memory.session_store import SessionStore
+from app.memory.session_store import SessionStore, extract_readable_messages
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger, receipt_hash, verify_receipt_chain
@@ -209,10 +209,14 @@ async def decide_approval(
             "Hãy xác nhận chưa thực hiện thao tác đó và đề xuất phương án thay thế an toàn hơn."
         )
 
+    prior_user_msgs = [
+        m["text"]
+        for m in extract_readable_messages(loaded.session.to_dict())
+        if m["role"] == "user" and not m["text"].startswith("[Hệ thống:")
+    ]
+    latest_user_msg = prior_user_msgs[-1] if prior_user_msgs else "Xin chào"
     resp = await agent.run(followup_prompt, session=loaded.session)
-    clean_reply = strip_reasoning_thoughts(resp.text or "")
-    if not clean_reply.strip():
-        clean_reply = truncated_reasoning_fallback(is_vietnamese=True)
+    clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
     await session_store.save(
         session_id=loaded.session_id,
         user_id=target_uid,

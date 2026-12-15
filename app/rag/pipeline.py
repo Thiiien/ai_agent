@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 import logging
 import re
 from collections.abc import Callable, Sequence
@@ -9,7 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
-from app.core.reasoning import strip_reasoning_thoughts
+from app.core.reasoning import extract_first_json_value, strip_reasoning_thoughts
 
 logger = logging.getLogger(__name__)
 
@@ -17,22 +16,6 @@ QueryPlannerMode = Literal["direct", "llm_multi_query"]
 RerankerMode = Literal["heuristic", "cross_encoder"]
 
 _WORD_SEQ_RE = re.compile(r"[\wÀ-ỹ]{2,}", flags=re.UNICODE)
-
-
-def _extract_first_json_list(text: str) -> list[Any] | None:
-    decoder = json.JSONDecoder()
-    pos = 0
-    while True:
-        idx = text.find("[", pos)
-        if idx == -1:
-            return None
-        try:
-            parsed, _ = decoder.raw_decode(text, idx)
-            if isinstance(parsed, list):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-        pos = idx + 1
 
 
 @dataclass(slots=True)
@@ -74,7 +57,7 @@ async def plan_search_queries(
         resp = await planner.run(clean)
         raw = strip_reasoning_thoughts(resp.text or "").strip()
         sub_queries: list[str] = []
-        parsed_list = _extract_first_json_list(raw)
+        parsed_list = extract_first_json_value(raw, list)
         if parsed_list is not None:
             sub_queries = [str(x).strip() for x in parsed_list if str(x).strip()]
         else:

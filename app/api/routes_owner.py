@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -36,6 +35,7 @@ from app.core.llm_client import (
     _is_model_listed,
     build_local_chat_client,
     check_local_llm_health,
+    close_chat_client,
     inspect_ollama_runtime,
     save_persisted_chat_model,
     validate_knowledge_cutoff,
@@ -204,7 +204,6 @@ async def owner_overview(
             "tasks": tasks,
             "knowledge_documents": docs,
             "knowledge_chunks": chunks,
-            "sqlite_chunks": chunks,
             "chroma_vectors": chroma_vectors,
             "pending_approvals": pending,
             "db_size_bytes": db_bytes,
@@ -213,6 +212,11 @@ async def owner_overview(
 
     stats = await run_db(_collect_counts)
     web_policy = await get_runtime_web_policy(db_path, settings)
+    sync_task = getattr(request.app.state, "vector_sync_task", None)
+    sync_running = bool(
+        ingestor.vector_sync_in_progress
+        or (sync_task is not None and not sync_task.done())
+    )
     return {
         "counts": {
             "users": len(users),
@@ -227,9 +231,9 @@ async def owner_overview(
         "locked_embedding_model": settings.local_embedding_model_id,
         "embedding_base_url": settings.effective_embedding_base_url,
         "vector_collection": ingestor.collection_name,
-        "sqlite_chunks": stats["sqlite_chunks"],
+        "sqlite_chunks": stats["knowledge_chunks"],
         "chroma_vectors": stats["chroma_vectors"],
-        "vector_sync_in_progress": bool(ingestor.vector_sync_in_progress),
+        "vector_sync_in_progress": sync_running,
         "model_knowledge_cutoff": settings.model_knowledge_cutoff,
         "web_search_html_url": settings.web_search_html_url,
         "web_policy": web_policy.to_dict(),
@@ -364,15 +368,11 @@ async def owner_select_chat_model(
     clear_grounded_answer_cache()
 
     old_client = getattr(request.app.state, "chat_client", None)
-    if old_client is None or getattr(old_client, "_owns_client", False):
+    if old_client is None or getattr(request.app.state, "owns_chat_client", False):
         request.app.state.chat_client = build_local_chat_client(settings)
+        request.app.state.owns_chat_client = True
         asyncio.create_task(warmup_ollama_models(settings))
-        if old_client is not None:
-            close_fn = getattr(old_client, "close", None)
-            if callable(close_fn):
-                maybe_coro = close_fn()
-                if inspect.isawaitable(maybe_coro):
-                    await maybe_coro
+        await close_chat_client(old_client)
     elif (
         isinstance(old_client, OpenAIChatCompletionClient)
         and getattr(old_client, "client", None) is not None

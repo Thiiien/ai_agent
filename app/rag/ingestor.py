@@ -423,6 +423,7 @@ class KnowledgeIngestor:
         self._embed_fn: EmbedFn = embed_fn or (lambda texts: embed_texts(texts, settings))
         self.vector_sync_in_progress: bool = False
         self._sync_lock = asyncio.Lock()
+        self._inflight_doc_ids: set[str] = set()
 
     @property
     def collection_name(self) -> str:
@@ -436,11 +437,7 @@ class KnowledgeIngestor:
         )
 
     def _content_fingerprint(self, raw_bytes: bytes, visibility: str, allowed_json: str) -> str:
-        norm_embed = _normalize_embedding_model_id(self.settings.local_embedding_model_id)
-        embed_tag = "" if norm_embed == "bge-m3" else f":{norm_embed}"
-        chunk_cfg = (
-            f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}{embed_tag}"
-        )
+        chunk_cfg = f"pc2:{self.settings.rag_child_max_chars}:{self.settings.rag_parent_max_chars}"
         return hashlib.sha256(
             raw_bytes + f"|{visibility}|{allowed_json}|{chunk_cfg}".encode("utf-8")
         ).hexdigest()
@@ -476,6 +473,38 @@ class KnowledgeIngestor:
         fingerprint = self._content_fingerprint(raw_bytes, clean_vis, allowed_json)
         doc_id = compute_doc_id(clean_owner, target)
         display_source = _compute_display_source(target, roots)
+        self._inflight_doc_ids.add(doc_id)
+        try:
+            return await self._ingest_resolved_file(
+                target=target,
+                doc_id=doc_id,
+                display_source=display_source,
+                clean_owner=clean_owner,
+                clean_vis=clean_vis,
+                clean_allowed=clean_allowed,
+                raw_bytes=raw_bytes,
+                allowed_json=allowed_json,
+                fingerprint=fingerprint,
+                force=force,
+            )
+        finally:
+            self._inflight_doc_ids.discard(doc_id)
+
+    async def _ingest_resolved_file(
+        self,
+        *,
+        target: Path,
+        doc_id: str,
+        display_source: str,
+        clean_owner: str,
+        clean_vis: Visibility,
+        clean_allowed: list[str],
+        raw_bytes: bytes,
+        allowed_json: str,
+        fingerprint: str,
+        force: bool,
+    ) -> dict[str, Any]:
+        _ = (clean_allowed, raw_bytes)
 
         if not force:
             def _check_unchanged() -> int | None:
@@ -538,14 +567,6 @@ class KnowledgeIngestor:
         ]
 
         def _persist_both() -> None:
-            collection = self.get_collection()
-            collection.delete(where={"doc_id": doc_id})
-            collection.upsert(
-                ids=chunk_ids,
-                embeddings=vectors,
-                documents=[c.content for c in parsed_chunks],
-                metadatas=metadatas,
-            )
             with connect_db(self.db_path) as conn:
                 conn.execute("DELETE FROM knowledge_chunks WHERE doc_id = ?", (doc_id,))
                 conn.execute(
@@ -591,6 +612,14 @@ class KnowledgeIngestor:
                     ],
                 )
                 conn.commit()
+            collection = self.get_collection()
+            collection.delete(where={"doc_id": doc_id})
+            collection.upsert(
+                ids=chunk_ids,
+                embeddings=vectors,
+                documents=[c.content for c in parsed_chunks],
+                metadatas=metadatas,
+            )
 
         await run_db(_persist_both)
         return {
@@ -931,7 +960,23 @@ class KnowledgeIngestor:
                 self.vector_sync_in_progress = False
 
     async def _sync_missing_vectors_locked(self) -> dict[str, int]:
-        def _inspect_state() -> tuple[list[dict[str, str]], dict[str, str]]:
+        inflight_snapshot = set(self._inflight_doc_ids)
+
+        def _inspect_state() -> tuple[list[dict[str, str]], dict[str, tuple[str, dict[str, Any]]]]:
+            # Read Chroma BEFORE SQLite while writers commit SQLite BEFORE Chroma so in-flight
+            # upserts are never misclassified as orphaned vectors.
+            collection = self.get_collection()
+            existing = collection.get(include=["documents", "metadatas"])
+            ex_ids = existing.get("ids") or []
+            ex_docs = existing.get("documents") or []
+            ex_metas = existing.get("metadatas") or []
+            chroma_map: dict[str, tuple[str, dict[str, Any]]] = {}
+            for idx, raw_cid in enumerate(ex_ids):
+                doc_txt = str(ex_docs[idx] or "") if idx < len(ex_docs) else ""
+                raw_meta = ex_metas[idx] if idx < len(ex_metas) else None
+                meta_dict = dict(raw_meta) if isinstance(raw_meta, dict) else {}
+                chroma_map[str(raw_cid)] = (doc_txt, meta_dict)
+
             if not self.db_path.is_file():
                 rows_out: list[dict[str, str]] = []
             else:
@@ -960,19 +1005,16 @@ class KnowledgeIngestor:
                     }
                     for r in db_rows
                 ]
-            collection = self.get_collection()
-            existing = collection.get(include=["documents"])
-            ex_ids = existing.get("ids") or []
-            ex_docs = existing.get("documents") or []
-            chroma_map = {
-                str(cid): str(doc or "")
-                for cid, doc in zip(ex_ids, ex_docs, strict=False)
-            }
             return rows_out, chroma_map
 
         rows, chroma_map = await run_db(_inspect_state)
+        active_inflight = inflight_snapshot | self._inflight_doc_ids
         sqlite_ids = {r["chunk_id"] for r in rows}
-        orphan_ids = sorted(set(chroma_map.keys()) - sqlite_ids)
+        orphan_ids = sorted(
+            cid
+            for cid in (set(chroma_map.keys()) - sqlite_ids)
+            if cid.split(":", 1)[0] not in active_inflight
+        )
         if orphan_ids:
             def _delete_orphans() -> None:
                 col = self.get_collection()
@@ -981,12 +1023,47 @@ class KnowledgeIngestor:
 
             await run_db(_delete_orphans)
 
-        missing = [
-            r
-            for r in rows
-            if r["chunk_id"] not in chroma_map
-            or (chroma_map[r["chunk_id"]] and chroma_map[r["chunk_id"]] != r["content"])
-        ]
+        missing: list[dict[str, str]] = []
+        drifted_updates: list[tuple[str, dict[str, Any]]] = []
+        for r in rows:
+            if r["doc_id"] in active_inflight:
+                continue
+            cid = r["chunk_id"]
+            existing_entry = chroma_map.get(cid)
+            if existing_entry is None or (existing_entry[0] and existing_entry[0] != r["content"]):
+                missing.append(r)
+                continue
+            stored_meta = existing_entry[1]
+            if (
+                stored_meta.get("visibility") != r["visibility"]
+                or stored_meta.get("owner_id") != r["owner_id"]
+                or stored_meta.get("section") != r["section"]
+            ):
+                drifted_updates.append(
+                    (
+                        cid,
+                        {
+                            **stored_meta,
+                            "doc_id": r["doc_id"],
+                            "source": r["source"],
+                            "section": r["section"],
+                            "owner_id": r["owner_id"],
+                            "visibility": r["visibility"],
+                        },
+                    )
+                )
+
+        if drifted_updates:
+            def _update_drifted_metadatas() -> None:
+                col = self.get_collection()
+                for start in range(0, len(drifted_updates), 500):
+                    batch_slice = drifted_updates[start : start + 500]
+                    col.update(
+                        ids=[item[0] for item in batch_slice],
+                        metadatas=[item[1] for item in batch_slice],
+                    )
+
+            await run_db(_update_drifted_metadatas)
 
         async def _sync_rows(
             target_rows: list[dict[str, str]],
@@ -1048,4 +1125,5 @@ class KnowledgeIngestor:
             "chroma_vectors": chroma_total,
             "synced_chunks": synced_chunks,
             "deleted_orphans": len(orphan_ids),
+            "updated_metadatas": len(drifted_updates),
         }

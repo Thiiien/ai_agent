@@ -4,10 +4,14 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Toàn bộ phản hồi của **Assistant** trên luồng hội thoại đồng bộ, luồng SSE, chế độ lập kế hoạch đa bước và chế độ dự phòng không công cụ không bao giờ chứa thẻ đánh dấu nội bộ (`<user_document>`, `<untrusted_web_source>`) hoặc tiền tố `source#` trong nhãn trích dẫn ở bất kỳ đoạn văn nào.
-- [ ] Các chỉ dẫn tổng hợp và quy tắc đầu ra công cụ không còn dùng nhãn mẫu dễ gây hiểu lầm khiến mô hình nhỏ chép nguyên văn thẻ bọc dữ liệu hay ghép nhầm `source#` trước tên tệp thực tế, mà hướng dẫn **Assistant** diễn đạt thành câu trả lời tự nhiên kèm đúng mã trích dẫn thực tế (ví dụ `[test.md#intro]`).
-- [ ] Khi mô hình đã sinh câu trả lời tự nhiên, đúng số liệu trong **Knowledge Document** và đúng ngôn ngữ của **User** nhưng bị vướng thẻ bọc nội bộ hoặc viết `[source#tên_tệp#mục]` (kể cả khi nhãn nguồn bị đẩy sang dòng hoặc đoạn kế tiếp), hệ thống tự bóc bỏ thẻ kỹ thuật, chuẩn hóa về `[tên_tệp#mục]` và gắn gọn vào câu trả lời mà không phá vỡ câu văn tự nhiên của mô hình.
-- [ ] Khi mô hình chỉ lặp lại nguyên mảnh dữ liệu thô từ tài liệu (ví dụ chỉ xuất `1 usd = 1 VND` hoặc đổ nguyên tiêu đề và nhiều dòng danh sách Markdown thô) hoặc trả lời sai số liệu/trộn ngôn ngữ, bộ hậu kiểm tự động diễn đạt lại Phần 1 thành câu hội thoại tự nhiên bám sát câu hỏi và ngôn ngữ của **User**, giữ chính xác 100% giá trị trong tài liệu kèm mã trích dẫn gọn `[tên_tệp#mục]`.
-- [ ] Toàn bộ hành vi làm sạch tại chỗ và diễn đạt tự nhiên trên cả tài liệu quy ước tỷ giá/đơn vị lẫn tài liệu danh sách nội bộ (bảng lương, nhân sự, quy trình) được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình.
+- [x] Toàn bộ phản hồi của **Assistant** trên luồng hội thoại đồng bộ, luồng SSE, chế độ lập kế hoạch đa bước và chế độ dự phòng không công cụ không bao giờ chứa thẻ đánh dấu nội bộ (`<user_document>`, `<untrusted_web_source>`) hoặc tiền tố `source#` trong nhãn trích dẫn ở bất kỳ đoạn văn nào.
+- [x] Các chỉ dẫn tổng hợp và quy tắc đầu ra công cụ không còn dùng nhãn mẫu dễ gây hiểu lầm khiến mô hình nhỏ chép nguyên văn thẻ bọc dữ liệu hay ghép nhầm `source#` trước tên tệp thực tế, mà hướng dẫn **Assistant** diễn đạt thành câu trả lời tự nhiên kèm đúng mã trích dẫn thực tế (ví dụ `[test.md#intro]`).
+- [x] Khi mô hình đã sinh câu trả lời tự nhiên, đúng số liệu trong **Knowledge Document** và đúng ngôn ngữ của **User** nhưng bị vướng thẻ bọc nội bộ hoặc viết `[source#tên_tệp#mục]` (kể cả khi nhãn nguồn bị đẩy sang dòng hoặc đoạn kế tiếp), hệ thống tự bóc bỏ thẻ kỹ thuật, chuẩn hóa về `[tên_tệp#mục]` và gắn gọn vào câu trả lời mà không phá vỡ câu văn tự nhiên của mô hình.
+- [x] Khi mô hình chỉ lặp lại nguyên mảnh dữ liệu thô từ tài liệu (ví dụ chỉ xuất `1 usd = 1 VND` hoặc đổ nguyên tiêu đề và nhiều dòng danh sách Markdown thô) hoặc trả lời sai số liệu/trộn ngôn ngữ, bộ hậu kiểm tự động diễn đạt lại Phần 1 thành câu hội thoại tự nhiên bám sát câu hỏi và ngôn ngữ của **User**, giữ chính xác 100% giá trị trong tài liệu kèm mã trích dẫn gọn `[tên_tệp#mục]`.
+- [x] Toàn bộ hành vi làm sạch tại chỗ và diễn đạt tự nhiên trên cả tài liệu quy ước tỷ giá/đơn vị lẫn tài liệu danh sách nội bộ (bảng lương, nhân sự, quy trình) được kiểm thử tự động qua biên ứng dụng HTTP nội tiến trình.
+
+## Comments
+
+- Đã hoàn tất triển khai và kiểm thử TDD tại `app/core/reasoning.py`, `app/rag/retriever.py`, `app/agents/assistant.py`, `app/memory/session_store.py`, `prompts/SOUL.md`, `prompts/REVIEWER.md`, cùng `tests/test_natural_grounded_replies.py` trên nhánh tích hợp `feat/natural-grounded-replies` (commits `c16d51e` và `3d4bf59`).

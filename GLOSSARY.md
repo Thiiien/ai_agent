@@ -1,28 +1,32 @@
-﻿# Personal AI Assistant (`ai_agent`)
+﻿# Aegis — Personal AI Assistant
 
-Hệ thống trợ lý AI cục bộ quản lý hội thoại, trí nhớ cá nhân, kho tri thức có kiểm soát truy cập và thực thi công cụ an toàn, vận hành qua giao diện lập trình và **Owner Console**.
+Hệ thống trợ lý AI cá nhân (`Aegis`) quản lý hội thoại, trí nhớ, kho tri thức có kiểm soát truy cập, ứng dụng đồng hành trên thiết bị di động và các cầu nối thiết bị mở rộng an toàn, vận hành qua **Assistant Core**, **Companion Device**, giao diện lập trình và **Owner Console**.
 
 ## Language
 
 ### Actors & Access Control
 
 **Owner**:
-Chủ thể quản trị tối cao sở hữu hệ thống **Assistant**, có toàn quyền cấu hình, nạp tài liệu chung, thiết lập **Access Policy** và phê duyệt các hành động nhạy cảm.
+Chủ thể quản trị tối cao sở hữu hệ thống **Assistant**, có toàn quyền cấu hình **Assistant Core**, nạp tài liệu chung, gắn kết các **Device Bridge**, thiết lập **Access Policy** và phê duyệt các hành động nhạy cảm.
 _Avoid_: Admin, Superuser, Root
 
 **Owner Console**:
-Không gian điều hành dành riêng cho **Owner** để giám sát toàn bộ trạng thái hệ thống, quản lý **User**, **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, **Approval Request**, **Receipt** và kiểm thử **Assistant** dưới tư cách bất kỳ **User** nào.
+Không gian điều hành dành riêng cho **Owner** để giám sát toàn bộ trạng thái **Assistant Core**, quản lý **User**, **Companion Device**, **Device Bridge**, **Connected Device**, **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, **Approval Request**, **Receipt** và kiểm thử **Assistant** dưới tư cách bất kỳ **User** nào.
 _Avoid_: Admin UI, Admin panel, Backoffice, Dashboard
 
 **User**:
-Chủ thể đã định danh tương tác với **Assistant** qua các **Session** (trong đó **Owner** là **User** mặc định); mỗi **User** có không gian ngữ cảnh riêng và chỉ tiếp cận được tài nguyên nằm trong phạm vi **Access Policy** cho phép.
+Chủ thể đã định danh tương tác với **Assistant** qua các **Session** và **Companion Device** của riêng mình (trong đó **Owner** là **User** mặc định); mỗi **User** có không gian dữ liệu cá nhân cô lập và chỉ tiếp cận được tài liệu hoặc **Connected Device** nằm trong phạm vi **Access Policy** cho phép.
 _Avoid_: Account, Client, Caller
 
 **Access Policy**:
-Quy tắc phân định quyền đọc và tra cứu trên **Knowledge Document** (riêng tư của người tạo, chia sẻ giới hạn cho danh sách **User** chỉ định, hoặc công khai cho mọi **User**), luôn được hệ thống lọc tất định trước khi dữ liệu đi vào ngữ cảnh suy luận của **Assistant**.
+Quy tắc phân định quyền của từng **User** khi đọc **Knowledge Document** (riêng tư, chia sẻ giới hạn theo danh sách **User**, hoặc công khai) và khi xem hoặc điều khiển các **Connected Device**, luôn được **Assistant Core** kiểm định tất định ngoài tầng suy luận của **Assistant**.
 _Avoid_: Prompt restriction, Model permission, RBAC role tree
 
 ### Conversation, Memory & Work
+
+**Assistant Core**:
+Dịch vụ nhân trung tâm điều phối suy luận của **Assistant**, quản lý **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, cưỡng chế **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, ghi sổ cái **Receipt** và kết nối với các **Companion Device** cùng các **Device Bridge** mở rộng.
+_Avoid_: Home Brain, Smart home server, Cloud relay
 
 **Assistant**:
 Tác tử trợ lý trung tâm tiếp nhận yêu cầu của **User** trong một **Session**, kết hợp **Memory**, **Knowledge Base** và công cụ để phản hồi trong phạm vi **Access Policy**.
@@ -66,20 +70,38 @@ _Avoid_: Trusted website, Live internet, Raw HTML
 Tập hợp các **Knowledge Document** đã được lập chỉ mục để **Assistant** tra cứu có trích dẫn trong phạm vi **Access Policy** của **User** đang gọi.
 _Avoid_: Vector DB, Chroma, Knowledge graph
 
+### Devices & External Integrations
+
+**Companion Device**:
+Thiết bị cá nhân (như điện thoại thông minh) được ghép nối định danh với một **User** duy nhất, vừa là kênh giao tiếp trực tiếp với **Assistant** vừa là cầu nối thực thi các **Device Action** cục bộ trên ứng dụng và dữ liệu của chính thiết bị đó.
+_Avoid_: Edge server, Shared terminal, Anonymous handset
+
+**Device Action**:
+Thao tác do **Companion Device** thực thi trực tiếp trên các năng lực hoặc ứng dụng cài đặt sẵn trên máy của **User** (như thông báo, lịch, danh bạ, báo thức, cuộc gọi, tin nhắn hoặc mở ứng dụng), hoàn toàn cô lập theo **User** sở hữu thiết bị và chịu sự chi phối của **Risk Tier**, **Approval Request** cùng **Taint Lock**.
+_Avoid_: Server tool, Cross-user remote control, Unaudited background hook
+
+**Device Bridge**:
+Mô-đun hoặc dịch vụ cầu nối độc lập cắm rời vào **Assistant Core** theo một hợp đồng giao tiếp chuẩn để tích hợp các hệ sinh thái thiết bị bên ngoài (như cầu nối Home Assistant hoặc cầu nối cho thiết bị phần cứng tự phát triển), hoàn toàn tách biệt khỏi mã nguồn nhân trợ lý.
+_Avoid_: Smart Home Hub, Hardcoded IoT driver, Monolithic plugin
+
+**Connected Device**:
+Một thiết bị vật lý, cảm biến hoặc cơ cấu chức năng bên ngoài được công bố thông qua một **Device Bridge**, được phân quyền truy cập theo **Access Policy** và phân loại mức độ nhạy cảm theo **Risk Tier**.
+_Avoid_: Home Entity, Raw topic, Unprotected actuator
+
 ### Governance & Trust
 
 **Risk Tier**:
-Mức phân loại độ nhạy cảm của một hành động công cụ (`LOW`, `MEDIUM`, `HIGH`), quyết định hành động đó được thực thi tự động hay phải chờ **Approval Request**.
+Mức phân loại độ nhạy cảm của một hành động công cụ, **Device Action** hoặc lệnh điều khiển **Connected Device** (`LOW`, `MEDIUM`, `HIGH`), quyết định hành động đó được thực thi tự động hay phải chờ **Approval Request**.
 _Avoid_: Permission level, Priority, Severity
 
 **Approval Request**:
-Yêu cầu tạm dừng một hành động công cụ có **Risk Tier** mức `HIGH` trong **Session** để chờ quyết định chấp thuận hoặc từ chối tường minh, tự động hủy nếu hết hạn hoặc khi **User** chuyển sang yêu cầu mới.
+Yêu cầu tạm dừng một hành động có **Risk Tier** mức `HIGH` trong **Session** (như xóa dữ liệu, gửi thông điệp thật ra bên ngoài từ **Companion Device**, hoặc thao tác an ninh vật lý trên **Connected Device**) để chờ quyết định chấp thuận tường minh của **User**, tự động hủy nếu hết hạn hoặc khi **User** chuyển sang yêu cầu mới.
 _Avoid_: Confirmation popup, Lock, Pending job
 
 **Taint Lock**:
-Quy tắc cô lập luồng dữ liệu trong một lượt tương tác: khi **Assistant** đã đọc dữ liệu riêng tư từ **Sandbox**, **Memory** hoặc **Knowledge Base** thì không được tự động gửi truy vấn ra **Web Source**, và khi đã nạp nội dung từ **Web Source** thì không được tự động ghi vào kho cục bộ nếu chưa qua **Approval Request**.
+Quy tắc cô lập luồng dữ liệu trong một lượt tương tác: khi **Assistant** đã đọc dữ liệu riêng tư từ **Sandbox**, **Memory**, **Knowledge Base** hoặc **Companion Device** thì không được tự động gửi truy vấn ra **Web Source**; ngược lại, khi vừa nạp nội dung không tin cậy từ **Web Source** hoặc thông báo/tin nhắn bên ngoài trên **Companion Device** thì không được tự động ghi vào kho cục bộ, gửi thông điệp ra ngoài hay điều khiển **Connected Device** nếu chưa qua **Approval Request**.
 _Avoid_: Firewall, Prompt warning, Model self-censorship
 
 **Receipt**:
-Bằng chứng kiểm toán bất biến ghi nhận một lần thực thi công cụ, một quyết định trên **Approval Request**, hoặc một lần từ chối truy cập theo **Access Policy** gắn với **User** thực hiện, liên kết nối tiếp để phát hiện mọi sự can thiệp hậu kiểm.
+Bằng chứng kiểm toán bất biến ghi nhận một lần thực thi công cụ, **Device Action**, lệnh hoặc sự kiện trên **Connected Device**, quyết định trên **Approval Request**, hoặc một lần từ chối theo **Access Policy** gắn với **User** (và **Companion Device** hoặc **Device Bridge** liên quan), liên kết nối tiếp để phát hiện mọi sự can thiệp hậu kiểm.
 _Avoid_: Log line, Debug trace, Event record

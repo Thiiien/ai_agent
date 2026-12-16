@@ -50,6 +50,32 @@ Map<String, Object?> redactNotificationsPayload(Map<String, Object?> payload) {
   return const <String, Object?>{};
 }
 
+final RegExp _nonDigitPattern = RegExp(r'\D+');
+final RegExp _unicodeLetterPattern = RegExp(r'\p{L}', unicode: true);
+
+bool _matchesContactPhone(
+  Object? rawPhones,
+  String needle,
+  String queryDigits,
+) {
+  if (rawPhones is! List<Object?>) {
+    return false;
+  }
+  for (final Object? rawPhone in rawPhones) {
+    if (rawPhone is! String) {
+      continue;
+    }
+    if (rawPhone.toLowerCase().contains(needle)) {
+      return true;
+    }
+    if (queryDigits.isNotEmpty &&
+        rawPhone.replaceAll(_nonDigitPattern, '').contains(queryDigits)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 Map<String, Object?> filterContactsSearchPayload(
   Map<String, Object?> payload, {
   required String query,
@@ -62,6 +88,9 @@ Map<String, Object?> filterContactsSearchPayload(
       'count': 0,
     };
   }
+  final String queryDigits = _unicodeLetterPattern.hasMatch(needle)
+      ? ''
+      : needle.replaceAll(_nonDigitPattern, '');
   final int safeLimit = limit.clamp(1, 20);
   final Object? rawContacts = payload['contacts'];
   if (rawContacts is! List<Object?>) {
@@ -85,7 +114,8 @@ Map<String, Object?> filterContactsSearchPayload(
                 (normalized['name'] as String?) ??
                 '')
             .toLowerCase();
-    if (displayName.contains(needle)) {
+    if (displayName.contains(needle) ||
+        _matchesContactPhone(normalized['phones'], needle, queryDigits)) {
       matched.add(normalized);
       if (matched.length >= safeLimit) {
         break;

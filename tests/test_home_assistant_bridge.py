@@ -31,10 +31,19 @@ class MockHomeAssistantServer:
         entities: list[dict[str, Any]] | None = None,
         template_areas: dict[str, str] | None = None,
         automations: dict[str, dict[str, Any]] | None = None,
+        discovered_flows: list[dict[str, Any]] | None = None,
     ) -> None:
         self.expected_token = expected_token
         self.available = True
         self.automation_config_error: tuple[int, dict[str, Any]] | None = None
+        self.config_flows_error: tuple[int, dict[str, Any]] | None = None
+        self.discovered_flows: list[dict[str, Any]] = [
+            dict(item) for item in (discovered_flows or [])
+        ]
+        self.active_flows: dict[str, dict[str, Any]] = {}
+        self.flow_handlers: dict[str, Any] = {}
+        self.flow_requests: list[tuple[str, str, dict[str, Any] | None]] = []
+        self.cancelled_flow_ids: list[str] = []
         self.entities: dict[str, dict[str, Any]] = {
             item["entity_id"]: {
                 "entity_id": item["entity_id"],
@@ -291,6 +300,65 @@ class MockHomeAssistantServer:
                     self.entities.pop(eid, None)
                 return httpx.Response(200, json={"result": "ok"})
 
+        if path == "/api/config/config_entries/flow":
+            if self.config_flows_error is not None:
+                err_code, err_body = self.config_flows_error
+                return httpx.Response(err_code, json=err_body)
+            if request.method == "GET":
+                self.flow_requests.append(("GET", path, None))
+                return httpx.Response(200, json=list(self.discovered_flows))
+            if request.method == "POST":
+                payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+                self.flow_requests.append(("POST", path, payload))
+                handler_name = str(payload.get("handler") or "").strip()
+                cb = self.flow_handlers.get(handler_name)
+                if cb is None:
+                    return httpx.Response(400, json={"message": f"Invalid handler specified: {handler_name}"})
+                step = cb("start", None, payload)
+                if isinstance(step, httpx.Response):
+                    return step
+                fid = str(step.get("flow_id") or "")
+                if fid and step.get("type") not in {"create_entry", "abort"}:
+                    self.active_flows[fid] = dict(step)
+                return httpx.Response(200, json=step)
+
+        if path.startswith("/api/config/config_entries/flow/"):
+            if self.config_flows_error is not None:
+                err_code, err_body = self.config_flows_error
+                return httpx.Response(err_code, json=err_body)
+            flow_id = path[len("/api/config/config_entries/flow/") :]
+            if request.method == "GET":
+                self.flow_requests.append(("GET", path, None))
+                existing = self.active_flows.get(flow_id)
+                if existing is None:
+                    return httpx.Response(404, json={"message": "Flow not found"})
+                return httpx.Response(200, json=existing)
+            if request.method == "POST":
+                payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+                self.flow_requests.append(("POST", path, payload))
+                existing = self.active_flows.get(flow_id)
+                if existing is None:
+                    return httpx.Response(404, json={"message": "Flow not found"})
+                handler_name = str(existing.get("handler") or "")
+                cb = self.flow_handlers.get(handler_name)
+                if cb is None:
+                    return httpx.Response(404, json={"message": "Flow handler missing"})
+                step = cb("submit", flow_id, payload)
+                if isinstance(step, httpx.Response):
+                    return step
+                if step.get("type") in {"create_entry", "abort"}:
+                    self.active_flows.pop(flow_id, None)
+                else:
+                    self.active_flows[flow_id] = dict(step)
+                return httpx.Response(200, json=step)
+            if request.method == "DELETE":
+                self.flow_requests.append(("DELETE", path, None))
+                if flow_id not in self.active_flows:
+                    return httpx.Response(404, json={"message": "Flow not found"})
+                self.active_flows.pop(flow_id, None)
+                self.cancelled_flow_ids.append(flow_id)
+                return httpx.Response(200, json={"result": "ok"})
+
         if request.method == "POST" and path.startswith("/api/services/"):
             parts = path[len("/api/services/") :].split("/", 1)
             if len(parts) != 2:
@@ -415,15 +483,14 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         ha_server.requests.clear()
         health = client.get("/health", headers=auth_hdr)
         assert health.status_code == 200
-        assert health.json() == {
-            "status": "ok",
-            "bridge_id": "home_assistant",
-            "online": True,
-            "device_count": 0,
-            "supports_schedules": True,
-            "supports_onboarding": False,
-            "discovery_hints": [],
-        }
+        health_body = health.json()
+        assert health_body["status"] == "ok"
+        assert health_body["bridge_id"] == "home_assistant"
+        assert health_body["online"] is True
+        assert health_body["device_count"] == 0
+        assert health_body["supports_schedules"] is True
+        assert health_body["supports_onboarding"] is True
+        assert len(health_body["discovery_hints"]) >= 10
         assert ha_server.requests == [("GET", "/api/")]
 
         # When Home Assistant goes down, /health reports 503 offline without leaking ha_token
@@ -2016,6 +2083,699 @@ def test_ha_bridge_retries_automation_entity_lookup_during_async_reload() -> Non
         auto_eid = ha_server._find_automation_entity_id(sid)
         assert auto_eid is not None
         assert ha_server.entities[auto_eid]["state"] == "off"
+
+
+def test_ha_bridge_advertises_onboarding_hints_and_lists_discovered_plus_catalog_options() -> None:
+    ha_server = MockHomeAssistantServer(
+        expected_token="ha_onb_opts_secret",
+        discovered_flows=[
+            {
+                "flow_id": "ha_disc_cast_01",
+                "handler": "cast",
+                "step_id": "confirm",
+                "context": {
+                    "source": "zeroconf",
+                    "host": "192.168.1.55",
+                    "title_placeholders": {"name": "Chromecast Phòng khách"},
+                },
+            },
+            {
+                "flow_id": "ha_disc_custom_02",
+                "handler": "esphome",
+                "step_id": "discovery_confirm",
+                "context": {
+                    "source": "zeroconf",
+                    "host": "192.168.1.77",
+                    "title_placeholders": {"name": "ESPHome Đèn bàn"},
+                },
+            },
+            # User-initiated in-progress flow should not be presented as an auto-discovered device
+            {
+                "flow_id": "ha_user_flow_99",
+                "handler": "wled",
+                "step_id": "user",
+                "context": {"source": "user"},
+            },
+        ],
+    )
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_onb_opts_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_onb_opts_secret",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_onb_opts_tok"}
+
+    with TestClient(bridge.app) as client:
+        health = client.get("/health", headers=hdr)
+        assert health.status_code == 200
+        h_body = health.json()
+        assert h_body["supports_onboarding"] is True
+
+        devs = client.get("/devices", headers=hdr)
+        assert devs.status_code == 200
+        d_body = devs.json()
+        assert d_body["supports_onboarding"] is True
+        hints = d_body["discovery_hints"]
+        assert hints == h_body["discovery_hints"]
+
+        hints_by_handler = {h["handler"]: h for h in hints}
+        assert all(h["transport"] == "wifi" for h in hints)
+        assert "_googlecast._tcp" in hints_by_handler["cast"]["mdns_services"]
+        assert "_hue._tcp" in hints_by_handler["hue"]["mdns_services"]
+        assert "_esphomelib._tcp" in hints_by_handler["esphome"]["mdns_services"]
+        assert "_shelly._tcp" in hints_by_handler["shelly"]["mdns_services"]
+        assert "shelly" in hints_by_handler["shelly"]["ssdp_terms"]
+        assert "_wled._tcp" in hints_by_handler["wled"]["mdns_services"]
+        assert "_hap._tcp" in hints_by_handler["homekit_controller"]["mdns_services"]
+        assert {"_matter._tcp", "_matterc._tcp"}.issubset(
+            set(hints_by_handler["matter"]["mdns_services"])
+        )
+        assert "yeelight" in hints_by_handler["yeelight"]["ssdp_terms"]
+        assert "mediarenderer" in hints_by_handler["dlna_dmr"]["ssdp_terms"]
+        assert "internetgatewaydevice" in hints_by_handler["upnp"]["ssdp_terms"]
+        assert {"tplink", "kasa", "tapo"}.issubset(
+            set(hints_by_handler["tplink"]["ssdp_terms"])
+        )
+
+        # GET /onboarding/options merges HA discovered flows at top + curated catalog deduplicated
+        opts_resp = client.get("/onboarding/options", headers=hdr)
+        assert opts_resp.status_code == 200, opts_resp.text
+        options = opts_resp.json()["options"]
+        assert len(options) >= 20
+
+        # First two entries are the two HA auto-discovered flows in order
+        assert options[0]["discovered"] is True
+        assert options[0]["flow_id"] == "ha_disc_cast_01"
+        assert options[0]["handler"] == "cast"
+        assert options[0]["host"] == "192.168.1.55"
+        assert "Chromecast Phòng khách" in options[0]["label"]
+
+        assert options[1]["discovered"] is True
+        assert options[1]["flow_id"] == "ha_disc_custom_02"
+        assert options[1]["handler"] == "esphome"
+        assert options[1]["host"] == "192.168.1.77"
+        assert "ESPHome Đèn bàn" in options[1]["label"]
+
+        # Discovered handlers are deduplicated from curated catalog; rest of curated catalog present
+        handlers_list = [o["handler"] for o in options]
+        assert handlers_list.count("cast") == 1
+        assert handlers_list.count("esphome") == 1
+        assert all(o["flow_id"] != "ha_user_flow_99" for o in options)
+
+        expected_catalog = {
+            "esphome",
+            "hue",
+            "cast",
+            "shelly",
+            "wled",
+            "tplink",
+            "yeelight",
+            "homekit_controller",
+            "matter",
+            "tuya",
+            "xiaomi_miio",
+            "smartthings",
+            "lg_thinq",
+            "mqtt",
+            "upnp",
+            "dlna_dmr",
+            "sonos",
+            "broadlink",
+            "sensibo",
+            "lifx",
+        }
+        assert expected_catalog.issubset(set(handlers_list))
+        assert "ha_onb_opts_secret" not in opts_resp.text
+
+        # Modern HA (2024+) returns 405 on REST GET /api/config/config_entries/flow -> graceful catalog fallback
+        ha_server.config_flows_error = (405, {"message": "405: Method Not Allowed"})
+        fallback_resp = client.get("/onboarding/options", headers=hdr)
+        assert fallback_resp.status_code == 200, fallback_resp.text
+        fb_options = fallback_resp.json()["options"]
+        assert expected_catalog.issubset({o["handler"] for o in fb_options})
+        assert all(o["discovered"] is False for o in fb_options)
+        ha_server.config_flows_error = None
+
+
+def test_ha_bridge_starts_resumes_and_normalizes_all_config_flow_step_and_schema_types() -> None:
+    ha_server = MockHomeAssistantServer(expected_token="ha_schema_secret_777")
+
+    # 1. Rich form schema testing every HA data_schema & selector type + discovery prefill
+    def _esphome_flow(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_esphome_01",
+            "handler": "esphome",
+            "type": "form",
+            "step_id": "user",
+            "data_schema": [
+                {"name": "host", "type": "string", "required": True},
+                {
+                    "name": "port",
+                    "type": "integer",
+                    "optional": True,
+                    "default": 6053,
+                    "valueMin": 1,
+                    "valueMax": 65535,
+                },
+                {"name": "password", "type": "string", "optional": True},
+                {"name": "api_key", "type": "string", "required": True},
+                {"name": "access_token", "type": "string", "optional": True},
+                {"name": "client_secret", "type": "string", "optional": True},
+                {"name": "pin", "type": "string", "optional": True},
+                {"name": "passcode", "type": "string", "optional": True},
+                {
+                    "name": "custom_pw",
+                    "required": True,
+                    "selector": {"text": {"type": "password"}},
+                },
+                {
+                    "name": "gain",
+                    "optional": True,
+                    "selector": {"number": {"min": 0.5, "max": 10.5, "step": 0.5}},
+                },
+                {
+                    "name": "use_tls",
+                    "optional": True,
+                    "default": False,
+                    "selector": {"boolean": {}},
+                },
+                {
+                    "name": "region",
+                    "type": "select",
+                    "required": True,
+                    "options": [["vn", "Việt Nam"], ["sg", "Singapore"]],
+                },
+                {
+                    "name": "mode",
+                    "optional": True,
+                    "selector": {
+                        "select": {
+                            "options": [
+                                {"value": "auto", "label": "Tự động"},
+                                {"value": "manual", "label": "Thủ công"},
+                            ]
+                        }
+                    },
+                },
+                {"name": "protocol", "type": "constant", "value": "noise"},
+                {
+                    "name": "alias",
+                    "type": "string",
+                    "optional": True,
+                    "description": {"suggested_value": "Cảm biến cửa"},
+                },
+            ],
+            "errors": {},
+        }
+
+    # 2. Form with empty ip_address & empty port so discovery_data fills both
+    def _shelly_flow(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_shelly_01",
+            "handler": "shelly",
+            "type": "form",
+            "step_id": "user",
+            "data_schema": [
+                {"name": "ip_address", "type": "string", "required": True},
+                {"name": "port", "type": "integer", "optional": True},
+            ],
+        }
+
+    # 3. Menu step (list[str] format)
+    def _hue_menu_list(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_hue_list",
+            "handler": "hue",
+            "type": "menu",
+            "step_id": "init",
+            "menu_options": ["link_bridge", "manual_ip"],
+        }
+
+    # 4. Menu step (dict[str, str] format)
+    def _mqtt_menu_dict(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_mqtt_dict",
+            "handler": "mqtt",
+            "type": "menu",
+            "step_id": "broker",
+            "menu_options": {
+                "local": "Broker MQTT nội bộ",
+                "cloud": "Broker MQTT từ xa",
+            },
+        }
+
+    # 5. External OAuth step
+    def _tuya_external(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_tuya_oauth",
+            "handler": "tuya",
+            "type": "external",
+            "step_id": "auth",
+            "url": "https://openapi.tuyaus.com/oauth/authorize?client_id=demo",
+        }
+
+    # 6. Abort step
+    def _wled_abort(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_wled_abort",
+            "handler": "wled",
+            "type": "abort",
+            "reason": "already_configured",
+        }
+
+    # 7. Immediate create_entry step
+    def _cast_create(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_cast_done",
+            "handler": "cast",
+            "type": "create_entry",
+            "title": "Chromecast Phòng khách",
+            "result": {"entry_id": "entry_cast_1", "title": "Chromecast Phòng khách"},
+        }
+
+    ha_server.flow_handlers.update(
+        {
+            "esphome": _esphome_flow,
+            "shelly": _shelly_flow,
+            "hue": _hue_menu_list,
+            "mqtt": _mqtt_menu_dict,
+            "tuya": _tuya_external,
+            "wled": _wled_abort,
+            "cast": _cast_create,
+        }
+    )
+    # Pre-seed an auto-discovered flow in HA that can be resumed via GET /api/config/config_entries/flow/{flow_id}
+    ha_server.active_flows["disc_hue_99"] = {
+        "flow_id": "disc_hue_99",
+        "handler": "hue",
+        "type": "form",
+        "step_id": "link",
+        "data_schema": [],
+        "description_placeholders": {"host": "192.168.1.40"},
+    }
+
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_schema_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_schema_secret_777",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_schema_tok"}
+
+    with TestClient(bridge.app) as client:
+        # 1. Start esphome with discovery_data host & port -> fills empty host, keeps HA's explicit port default 6053
+        r_esp = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={
+                "handler": "esphome",
+                "discovery_data": {"host": "192.168.1.88", "port": 9999},
+            },
+        )
+        assert r_esp.status_code == 200, r_esp.text
+        step = r_esp.json()["step"]
+        assert step["flow_id"] == "flow_esphome_01"
+        assert step["handler"] == "esphome"
+        assert step["step_type"] == "form"
+        assert step["step_id"] == "user"
+        assert ha_server.flow_requests[-1] == (
+            "POST",
+            "/api/config/config_entries/flow",
+            {"handler": "esphome", "show_advanced_options": False},
+        )
+
+        fields = {f["name"]: f for f in step["fields"]}
+        assert fields["host"]["field_type"] == "text"
+        assert fields["host"]["required"] is True
+        assert fields["host"]["default"] == "192.168.1.88"
+
+        assert fields["port"]["field_type"] == "integer"
+        assert fields["port"]["required"] is False
+        assert fields["port"]["default"] == 6053
+        assert fields["port"]["min_value"] == 1
+        assert fields["port"]["max_value"] == 65535
+
+        for secret_field in (
+            "password",
+            "api_key",
+            "access_token",
+            "client_secret",
+            "pin",
+            "passcode",
+            "custom_pw",
+        ):
+            assert fields[secret_field]["field_type"] == "password", secret_field
+
+        assert fields["gain"]["field_type"] == "number"
+        assert fields["gain"]["min_value"] == 0.5
+        assert fields["gain"]["max_value"] == 10.5
+
+        assert fields["use_tls"]["field_type"] == "boolean"
+        assert fields["use_tls"]["default"] is False
+
+        assert fields["region"]["field_type"] == "select"
+        assert fields["region"]["options"] == [
+            {"value": "vn", "label": "Việt Nam"},
+            {"value": "sg", "label": "Singapore"},
+        ]
+
+        assert fields["mode"]["field_type"] == "select"
+        assert fields["mode"]["options"] == [
+            {"value": "auto", "label": "Tự động"},
+            {"value": "manual", "label": "Thủ công"},
+        ]
+
+        assert fields["protocol"]["field_type"] == "text"
+        assert fields["protocol"]["default"] == "noise"
+
+        assert fields["alias"]["default"] == "Cảm biến cửa"
+        assert "suggested_value" not in fields["alias"]["description"]
+
+        # 2. Shelly form without defaults gets both ip_address & port pre-filled from candidate
+        r_sh = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={
+                "handler": "shelly",
+                "discovery_data": {"host": "192.168.1.91", "port": 8080},
+            },
+        )
+        assert r_sh.status_code == 200, r_sh.text
+        sh_fields = {f["name"]: f for f in r_sh.json()["step"]["fields"]}
+        assert sh_fields["ip_address"]["default"] == "192.168.1.91"
+        assert sh_fields["port"]["default"] == 8080
+
+        # 3. Resume HA auto-discovered flow by flow_id uses GET /api/config/config_entries/flow/{flow_id}
+        r_resume = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={"handler": "hue", "flow_id": "disc_hue_99"},
+        )
+        assert r_resume.status_code == 200, r_resume.text
+        assert ha_server.flow_requests[-1] == ("GET", "/api/config/config_entries/flow/disc_hue_99", None)
+        assert r_resume.json()["step"]["flow_id"] == "disc_hue_99"
+        assert r_resume.json()["step"]["step_id"] == "link"
+
+        # Resuming non-existent flow_id returns 404
+        r_missing = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={"handler": "hue", "flow_id": "nonexistent_flow_404"},
+        )
+        assert r_missing.status_code == 404
+
+        # 4. Menu (list[str] and dict[str, str])
+        r_menu_list = client.post("/onboarding/flows", headers=hdr, json={"handler": "hue"})
+        assert r_menu_list.status_code == 200
+        ml_step = r_menu_list.json()["step"]
+        assert ml_step["step_type"] == "menu"
+        assert [m["id"] for m in ml_step["menu_options"]] == ["link_bridge", "manual_ip"]
+
+        r_menu_dict = client.post("/onboarding/flows", headers=hdr, json={"handler": "mqtt"})
+        assert r_menu_dict.status_code == 200
+        md_step = r_menu_dict.json()["step"]
+        assert md_step["step_type"] == "menu"
+        assert md_step["menu_options"] == [
+            {"id": "local", "label": "Broker MQTT nội bộ", "description": ""},
+            {"id": "cloud", "label": "Broker MQTT từ xa", "description": ""},
+        ]
+
+        # 5. External OAuth step returns external_url + Vietnamese browser guidance
+        r_ext = client.post("/onboarding/flows", headers=hdr, json={"handler": "tuya"})
+        assert r_ext.status_code == 200
+        ext_step = r_ext.json()["step"]
+        assert ext_step["step_type"] == "external"
+        assert ext_step["external_url"] == "https://openapi.tuyaus.com/oauth/authorize?client_id=demo"
+        assert "trình duyệt" in ext_step["description"].lower()
+        assert "Home Assistant" in ext_step["description"]
+
+        # 6. Abort step
+        r_abort = client.post("/onboarding/flows", headers=hdr, json={"handler": "wled"})
+        assert r_abort.status_code == 200
+        ab_step = r_abort.json()["step"]
+        assert ab_step["step_type"] == "abort"
+        assert ab_step["reason"] == "already_configured"
+        assert ab_step["description"]
+
+        # 7. Create entry step
+        r_done = client.post("/onboarding/flows", headers=hdr, json={"handler": "cast"})
+        assert r_done.status_code == 200
+        dn_step = r_done.json()["step"]
+        assert dn_step["step_type"] == "create_entry"
+        assert dn_step["entry_title"] == "Chromecast Phòng khách"
+
+        # 8. Unknown handler returns 400 without leaking HA token
+        r_bad = client.post("/onboarding/flows", headers=hdr, json={"handler": "unknown_integration_xyz"})
+        assert r_bad.status_code == 400
+        assert "ha_schema_secret_777" not in r_bad.text
+
+
+def test_ha_bridge_submits_multistep_flow_handles_errors_cancels_and_syncs_new_entity_to_core(
+    tmp_path: Any,
+) -> None:
+    ha_server = MockHomeAssistantServer(expected_token="ha_multi_secret_321")
+    stages: dict[str, str] = {}
+
+    def _wled_multistep(op: str, flow_id: str | None, payload: dict[str, Any]) -> Any:
+        if op == "start":
+            fid = "flow_wled_multi"
+            stages[fid] = "menu"
+            return {
+                "flow_id": fid,
+                "handler": "wled",
+                "type": "menu",
+                "step_id": "init",
+                "menu_options": {"manual": "Nhập địa chỉ IP WLED", "auto": "Tự tìm"},
+            }
+        assert flow_id is not None
+        stage = stages.get(flow_id)
+        if stage == "menu":
+            if payload.get("next_step_id") != "manual":
+                return httpx.Response(400, json={"message": "Unsupported menu step"})
+            stages[flow_id] = "form"
+            return {
+                "flow_id": flow_id,
+                "handler": "wled",
+                "type": "form",
+                "step_id": "manual",
+                "data_schema": [
+                    {"name": "host", "type": "string", "required": True},
+                    {"name": "password", "type": "string", "optional": True},
+                ],
+                "errors": {},
+            }
+        if stage == "form":
+            if payload.get("host") == "192.168.1.1":
+                return {
+                    "flow_id": flow_id,
+                    "handler": "wled",
+                    "type": "form",
+                    "step_id": "manual",
+                    "data_schema": [
+                        {"name": "host", "type": "string", "required": True},
+                        {"name": "password", "type": "string", "optional": True},
+                    ],
+                    "errors": {"host": "cannot_connect", "base": "invalid_auth"},
+                }
+            if payload.get("host") == "bad_schema":
+                return httpx.Response(400, json={"message": "Schema validation failed"})
+            # Add brand new WLED light entity into Home Assistant on completion
+            ha_server.entities["light.wled_desk_strip"] = {
+                "entity_id": "light.wled_desk_strip",
+                "state": "off",
+                "attributes": {
+                    "friendly_name": "Dải LED bàn làm việc",
+                    "area_name": "Phòng làm việc",
+                },
+            }
+            stages.pop(flow_id, None)
+            return {
+                "flow_id": flow_id,
+                "handler": "wled",
+                "type": "create_entry",
+                "title": "WLED Desk Strip",
+                "result": {"entry_id": "entry_wled_01", "title": "WLED Desk Strip"},
+            }
+        return httpx.Response(404, json={"message": "Flow not found"})
+
+    def _cancelable_flow(op: str, flow_id: str | None, payload: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "flow_id": "flow_cancel_me",
+            "handler": "esphome",
+            "type": "form",
+            "step_id": "user",
+            "data_schema": [{"name": "host", "type": "string", "required": True}],
+        }
+
+    ha_server.flow_handlers["wled"] = _wled_multistep
+    ha_server.flow_handlers["esphome"] = _cancelable_flow
+
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_multi_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_multi_secret_321",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_multi_tok"}
+
+    # Part A: Direct bridge HTTP seam (menu -> form error -> bad 400 -> create_entry + cancel + 404)
+    with TestClient(bridge.app) as client:
+        s0 = client.post("/onboarding/flows", headers=hdr, json={"handler": "wled"})
+        assert s0.status_code == 200, s0.text
+        fid = s0.json()["step"]["flow_id"]
+        assert s0.json()["step"]["step_type"] == "menu"
+
+        # Submit menu choice via next_step_id
+        s1 = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"next_step_id": "manual"},
+        )
+        assert s1.status_code == 200, s1.text
+        assert ha_server.flow_requests[-1] == (
+            "POST",
+            f"/api/config/config_entries/flow/{fid}",
+            {"next_step_id": "manual"},
+        )
+        assert s1.json()["step"]["step_type"] == "form"
+
+        # Validation errors returned cleanly on form step
+        s_err = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"user_input": {"host": "192.168.1.1", "password": "wrong_pw_value"}},
+        )
+        assert s_err.status_code == 200, s_err.text
+        assert s_err.json()["step"]["step_type"] == "form"
+        assert s_err.json()["step"]["errors"] == {"host": "cannot_connect", "base": "invalid_auth"}
+
+        # HA 400 schema rejection maps to 400 without leaking secrets
+        s_400 = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"user_input": {"host": "bad_schema"}},
+        )
+        assert s_400.status_code == 400
+        assert "ha_multi_secret_321" not in s_400.text
+
+        # Submit missing flow_id -> 404
+        s_404 = client.post(
+            "/onboarding/flows/missing_flow_xyz",
+            headers=hdr,
+            json={"user_input": {"host": "192.168.1.120"}},
+        )
+        assert s_404.status_code == 404
+
+        # Cancel an in-progress flow cleanly, and 404 on second cancel
+        c_start = client.post("/onboarding/flows", headers=hdr, json={"handler": "esphome"})
+        assert c_start.status_code == 200
+        cfid = c_start.json()["step"]["flow_id"]
+
+        c_del = client.delete(f"/onboarding/flows/{cfid}", headers=hdr)
+        assert c_del.status_code == 200, c_del.text
+        assert c_del.json() == {"status": "ok", "cancelled": True, "flow_id": cfid}
+        assert cfid in ha_server.cancelled_flow_ids
+
+        c_del_again = client.delete(f"/onboarding/flows/{cfid}", headers=hdr)
+        assert c_del_again.status_code == 404
+
+        # Cancel the first wled flow so Part B can drive the full flow end-to-end through Core
+        assert client.delete(f"/onboarding/flows/{fid}", headers=hdr).status_code == 200
+
+    # Part B: End-to-end through Assistant Core gateway (register_with_core -> match -> start -> submit -> immediate entity sync)
+    import functools
+    from pathlib import Path
+
+    bridge_with_core = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_multi_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_multi_secret_321",
+        base_url="http://ha-bridge.local:9120",
+        core_url="http://aegis-core.local",
+        ha_transport=ha_server.transport(),
+    )
+    core_app = build_test_core_app(
+        Path(tmp_path),
+        bridge_transport=httpx.ASGITransport(app=bridge_with_core.app),
+    )
+    core_tx = httpx.ASGITransport(app=core_app)
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+
+    with TestClient(core_app) as core_client:
+        assert core_client.portal is not None
+        core_client.portal.call(
+            functools.partial(
+                bridge_with_core.register_with_core,
+                owner_token="tok_owner",
+                transport=core_tx,
+            )
+        )
+
+        # Wi-Fi candidate match routes _wled._tcp to home_assistant/wled automatically
+        match_resp = core_client.post(
+            "/api/v1/devices/onboarding/match",
+            headers=owner_hdr,
+            json={
+                "candidates": [
+                    {
+                        "candidate_id": "wifi_wled_1",
+                        "transport": "wifi",
+                        "name": "WLED Desk",
+                        "host": "192.168.1.120",
+                        "mdns_service": "_wled._tcp",
+                    }
+                ]
+            },
+        )
+        assert match_resp.status_code == 200, match_resp.text
+        m_res = match_resp.json()["results"][0]
+        assert m_res["matched"] is True
+        assert m_res["bridge_id"] == "home_assistant"
+        assert m_res["handler"] == "wled"
+
+        # Start flow via Core -> select menu -> submit valid IP -> create_entry triggers immediate Core sync!
+        core_start = core_client.post(
+            "/api/v1/devices/onboarding/bridges/home_assistant/flows",
+            headers=owner_hdr,
+            json={"handler": "wled", "discovery_data": {"host": "192.168.1.120"}},
+        )
+        assert core_start.status_code == 200, core_start.text
+        core_fid = core_start.json()["step"]["flow_id"]
+
+        core_menu = core_client.post(
+            f"/api/v1/devices/onboarding/bridges/home_assistant/flows/{core_fid}",
+            headers=owner_hdr,
+            json={"next_step_id": "manual"},
+        )
+        assert core_menu.status_code == 200, core_menu.text
+        assert core_menu.json()["step"]["step_type"] == "form"
+
+        core_done = core_client.post(
+            f"/api/v1/devices/onboarding/bridges/home_assistant/flows/{core_fid}",
+            headers=owner_hdr,
+            json={"user_input": {"host": "192.168.1.120"}},
+        )
+        assert core_done.status_code == 200, core_done.text
+        done_body = core_done.json()
+        assert done_body["step"]["step_type"] == "create_entry"
+        assert done_body["step"]["entry_title"] == "WLED Desk Strip"
+        synced_ids = {d["device_id"] for d in done_body.get("synced_devices") or []}
+        assert "home_assistant:light.wled_desk_strip" in synced_ids
+
+        # Newly onboarded entity is immediately visible in Assistant Core connected device list
+        listed = core_client.get("/api/v1/devices/connected", headers=owner_hdr)
+        assert listed.status_code == 200
+        listed_ids = {d["device_id"] for d in listed.json()["devices"]}
+        assert "home_assistant:light.wled_desk_strip" in listed_ids
+
+
+
+
 
 
 

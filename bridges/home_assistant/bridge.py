@@ -22,7 +22,15 @@ from bridges.sdk import (
     DeviceScheduleCreate,
     DeviceScheduleUpdate,
     DeviceState,
+    DiscoveryHint,
     ExecuteCommand,
+    OnboardingField,
+    OnboardingFlowNotFoundError,
+    OnboardingMenuOption,
+    OnboardingOption,
+    OnboardingStartRequest,
+    OnboardingStep,
+    OnboardingSubmitRequest,
     RiskTier,
     ScheduleNotFoundError,
     validate_device_command,
@@ -84,6 +92,133 @@ _CRITICAL_EVENT_CLASSES: frozenset[str] = frozenset(
 )
 _SCHEDULE_ID_PREFIX = "aegis_sched_"
 _SCHEDULE_META_KEY = "aegis_schedule_v1"
+
+_HA_DISCOVERY_HINTS: tuple[DiscoveryHint, ...] = (
+    DiscoveryHint(
+        transport="wifi",
+        handler="cast",
+        label="Google Cast / Chromecast",
+        mdns_services=["_googlecast._tcp"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="hue",
+        label="Philips Hue",
+        mdns_services=["_hue._tcp"],
+        ssdp_terms=["philips hue", "ipbridge"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="esphome",
+        label="ESPHome",
+        mdns_services=["_esphomelib._tcp"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="shelly",
+        label="Shelly",
+        mdns_services=["_shelly._tcp"],
+        ssdp_terms=["shelly"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="wled",
+        label="WLED",
+        mdns_services=["_wled._tcp"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="homekit_controller",
+        label="HomeKit (LAN)",
+        mdns_services=["_hap._tcp"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="matter",
+        label="Matter (Wi-Fi / Thread)",
+        mdns_services=["_matter._tcp", "_matterc._tcp"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="yeelight",
+        label="Yeelight",
+        ssdp_terms=["yeelight"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="dlna_dmr",
+        label="DLNA Media Renderer",
+        ssdp_terms=["mediarenderer"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="upnp",
+        label="UPnP / IGD",
+        ssdp_terms=["internetgatewaydevice"],
+    ),
+    DiscoveryHint(
+        transport="wifi",
+        handler="tplink",
+        label="TP-Link Kasa / Tapo",
+        ssdp_terms=["tplink", "kasa", "tapo"],
+    ),
+)
+
+_HA_ONBOARDING_CATALOG: tuple[tuple[str, str, str], ...] = (
+    ("esphome", "ESPHome", "Thiết bị ESP32/ESP8266 chạy firmware ESPHome trong mạng Wi-Fi nội bộ."),
+    ("hue", "Philips Hue", "Đèn và cầu nối Philips Hue qua mạng LAN."),
+    ("cast", "Google Cast / Chromecast", "TV, loa Google Nest và thiết bị Chromecast nội bộ."),
+    ("shelly", "Shelly", "Công tắc, ổ cắm và cảm biến Wi-Fi Shelly."),
+    ("wled", "WLED", "Đèn LED địa chỉ chạy firmware WLED trong mạng Wi-Fi."),
+    ("tplink", "TP-Link Kasa / Tapo", "Ổ cắm, bóng đèn và công tắc thông minh TP-Link Kasa/Tapo."),
+    ("yeelight", "Yeelight", "Đèn Wi-Fi Yeelight hỗ trợ điều khiển LAN."),
+    ("homekit_controller", "HomeKit (LAN)", "Thiết bị hỗ trợ Apple HomeKit qua mạng Wi-Fi cục bộ."),
+    ("matter", "Matter", "Thiết bị chuẩn Matter qua Wi-Fi hoặc Thread."),
+    ("tuya", "Tuya Smart / Smart Life", "Thiết bị hệ sinh thái Tuya / Smart Life qua tài khoản cloud."),
+    ("xiaomi_miio", "Xiaomi Miio", "Thiết bị Wi-Fi Xiaomi / Mijia trong mạng nội bộ."),
+    ("smartthings", "Samsung SmartThings", "Thiết bị hệ sinh thái Samsung SmartThings qua tài khoản cloud."),
+    ("lg_thinq", "LG ThinQ", "Điều hòa, máy giặt và thiết bị gia dụng LG ThinQ qua cloud."),
+    ("mqtt", "MQTT", "Kết nối thiết bị IoT thông qua MQTT broker."),
+    ("upnp", "UPnP / IGD", "Bộ định tuyến và cổng mạng hỗ trợ UPnP/IGD."),
+    ("dlna_dmr", "DLNA Media Renderer", "TV và loa phát nhạc hỗ trợ chuẩn DLNA trong mạng LAN."),
+    ("sonos", "Sonos", "Loa thông minh Sonos trên mạng Wi-Fi nội bộ."),
+    ("broadlink", "Broadlink", "Bộ điều khiển hồng ngoại/RF và ổ cắm Wi-Fi Broadlink."),
+    ("sensibo", "Sensibo", "Bộ điều khiển điều hòa thông minh Sensibo."),
+    ("lifx", "LIFX", "Đèn thông minh LIFX điều khiển trực tiếp qua mạng Wi-Fi."),
+)
+_HA_CATALOG_LABELS: dict[str, str] = {h: lbl for h, lbl, _ in _HA_ONBOARDING_CATALOG}
+_HA_HOST_FIELD_NAMES: frozenset[str] = frozenset({"host", "ip", "ip_address", "hostname", "address"})
+_HA_SECRET_SUBSTRINGS: tuple[str, ...] = (
+    "password",
+    "passwd",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "passcode",
+    "psk",
+)
+_HA_FIELD_LABELS: dict[str, str] = {
+    "host": "Địa chỉ IP / Host",
+    "ip": "Địa chỉ IP",
+    "ip_address": "Địa chỉ IP",
+    "port": "Cổng (Port)",
+    "username": "Tên đăng nhập",
+    "password": "Mật khẩu",
+    "api_key": "API Key",
+    "access_token": "Access Token",
+    "token": "Token",
+    "pin": "Mã PIN",
+    "passcode": "Mã xác thực",
+    "name": "Tên thiết bị",
+}
+_HA_ABORT_DESCRIPTIONS: dict[str, str] = {
+    "already_configured": "Thiết bị hoặc tích hợp này đã được cấu hình sẵn trên Home Assistant.",
+    "single_instance_allowed": "Tích hợp này chỉ cho phép một cấu hình duy nhất trên Home Assistant.",
+    "cannot_connect": "Không thể kết nối tới thiết bị. Vui lòng kiểm tra địa chỉ IP và mạng Wi-Fi.",
+    "no_devices_found": "Không tìm thấy thiết bị phù hợp trong mạng cục bộ.",
+    "already_in_progress": "Một phiên thiết lập khác cho thiết bị này đang diễn ra trên Home Assistant.",
+}
 
 
 class HAEventPayload(BaseModel):
@@ -200,6 +335,12 @@ class HomeAssistantBridge(AegisDeviceBridge):
             create_schedule_handler=self._create_ha_schedule,
             update_schedule_handler=self._update_ha_schedule,
             delete_schedule_handler=self._delete_ha_schedule,
+            supports_onboarding=True,
+            discovery_hints=_HA_DISCOVERY_HINTS,
+            list_onboarding_options_handler=self._list_ha_onboarding_options,
+            start_onboarding_handler=self._start_ha_onboarding,
+            submit_onboarding_handler=self._submit_ha_onboarding,
+            cancel_onboarding_handler=self._cancel_ha_onboarding,
         )
         self._register_ha_event_routes()
 
@@ -1066,6 +1207,588 @@ class HomeAssistantBridge(AegisDeviceBridge):
                 detail=self._scrub_secrets(
                     f"Home Assistant Automation Config API rejected schedule delete (HTTP {del_resp.status_code}); "
                     "ensure automations.yaml is enabled."
+                ),
+            )
+        return True
+
+    @staticmethod
+    def _extract_flow_host(context: dict[str, Any]) -> str | None:
+        placeholders = (
+            context.get("title_placeholders")
+            if isinstance(context.get("title_placeholders"), dict)
+            else {}
+        )
+        for cand in (
+            context.get("host"),
+            context.get("ip_address"),
+            context.get("ip"),
+            placeholders.get("host"),
+            placeholders.get("ip"),
+        ):
+            if isinstance(cand, str) and cand.strip():
+                return cand.strip()[:256]
+        cfg_url = context.get("configuration_url")
+        if isinstance(cfg_url, str) and cfg_url.strip():
+            parsed_host = (urlparse(cfg_url.strip()).hostname or "").strip()
+            if parsed_host:
+                return parsed_host[:256]
+        return None
+
+    async def _fetch_ha_discovered_flows_ws(self) -> list[dict[str, Any]]:
+        try:
+            import websockets
+        except ImportError:
+            return []
+        ws_url = (
+            "wss://" + self.ha_url[len("https://") :]
+            if self.ha_url.startswith("https://")
+            else "ws://" + self.ha_url[len("http://") :]
+        ) + "/api/websocket"
+        proxy_opt = True if self._should_trust_proxy_env() else None
+        try:
+            async with websockets.connect(
+                ws_url,
+                proxy=proxy_opt,
+                open_timeout=min(self._ha_timeout, 4.0),
+                close_timeout=2.0,
+            ) as ws:
+                hello = json.loads(await asyncio.wait_for(ws.recv(), timeout=self._ha_timeout))
+                if not isinstance(hello, dict) or hello.get("type") != "auth_required":
+                    return []
+                await ws.send(json.dumps({"type": "auth", "access_token": self._ha_token}))
+                auth_res = json.loads(await asyncio.wait_for(ws.recv(), timeout=self._ha_timeout))
+                if not isinstance(auth_res, dict) or auth_res.get("type") != "auth_ok":
+                    return []
+                await ws.send(json.dumps({"id": 1, "type": "config_entries/flow/progress"}))
+                progress_res = json.loads(
+                    await asyncio.wait_for(ws.recv(), timeout=self._ha_timeout)
+                )
+                if (
+                    isinstance(progress_res, dict)
+                    and progress_res.get("success") is True
+                    and isinstance(progress_res.get("result"), list)
+                ):
+                    return [item for item in progress_res["result"] if isinstance(item, dict)]
+        except Exception:
+            return []
+        return []
+
+    async def _fetch_ha_discovered_flows(self) -> list[dict[str, Any]]:
+        resp = await self._ha_request("GET", "/api/config/config_entries/flow")
+        if resp.status_code == 405:
+            # HA 2024+ moved in-progress flow listing from REST GET to WebSocket config_entries/flow/progress.
+            if self._ha_transport is None:
+                return await self._fetch_ha_discovered_flows_ws()
+            return []
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Config Flow API returned HTTP {resp.status_code}"
+                ),
+            )
+        try:
+            raw_flows = resp.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Home Assistant Config Flow API returned invalid JSON",
+            ) from exc
+        return [item for item in raw_flows if isinstance(item, dict)] if isinstance(raw_flows, list) else []
+
+    async def _list_ha_onboarding_options(self) -> list[OnboardingOption]:
+        raw_flows = await self._fetch_ha_discovered_flows()
+
+        options: list[OnboardingOption] = []
+        seen_flow_ids: set[str] = set()
+        seen_handlers: set[str] = set()
+
+        for item in raw_flows:
+            flow_id = str(item.get("flow_id") or "").strip()
+            handler = str(item.get("handler") or "").strip()
+            if not flow_id or not handler or flow_id in seen_flow_ids:
+                continue
+            ctx = item.get("context") if isinstance(item.get("context"), dict) else {}
+            source = str(ctx.get("source") or "").strip().lower()
+            if source == "user":
+                continue
+
+            placeholders = (
+                ctx.get("title_placeholders")
+                if isinstance(ctx.get("title_placeholders"), dict)
+                else {}
+            )
+            disc_name = ""
+            for key in ("name", "title", "model", "host"):
+                raw_val = placeholders.get(key)
+                if isinstance(raw_val, str) and raw_val.strip():
+                    disc_name = raw_val.strip()
+                    break
+
+            base_label = _HA_CATALOG_LABELS.get(handler) or handler.replace("_", " ").title()
+            if disc_name and disc_name.casefold() != base_label.casefold():
+                label = f"{base_label} ({disc_name})"[:160]
+            else:
+                label = (disc_name or base_label)[:160]
+
+            host = self._extract_flow_host(ctx)
+            safe_ctx: dict[str, Any] = {"source": source or "discovered"}
+            if item.get("step_id"):
+                safe_ctx["step_id"] = str(item["step_id"]).strip()
+            if host:
+                safe_ctx["host"] = host
+            if placeholders:
+                safe_ctx["title_placeholders"] = {
+                    str(k): self._scrub_secrets(str(v))
+                    for k, v in placeholders.items()
+                    if str(k).lower() not in _REDACTED_EVENT_ATTR_KEYS
+                }
+
+            desc = (
+                f"Thiết bị được Home Assistant tự động phát hiện ({host})."
+                if host
+                else "Thiết bị được Home Assistant tự động phát hiện trong mạng nội bộ."
+            )
+            try:
+                opt = OnboardingOption(
+                    handler=handler,
+                    label=label,
+                    description=desc,
+                    transports=["wifi"],
+                    discovered=True,
+                    flow_id=flow_id,
+                    host=host,
+                    context=safe_ctx,
+                )
+            except ValueError:
+                continue
+            seen_flow_ids.add(flow_id)
+            seen_handlers.add(handler)
+            options.append(opt)
+
+        for handler, label, desc in _HA_ONBOARDING_CATALOG:
+            if handler in seen_handlers:
+                continue
+            options.append(
+                OnboardingOption(
+                    handler=handler,
+                    label=label,
+                    description=desc,
+                    transports=["wifi"],
+                    discovered=False,
+                )
+            )
+        return options
+
+    @staticmethod
+    def _is_secret_field_name(name: str) -> bool:
+        low = name.strip().lower()
+        if any(sub in low for sub in _HA_SECRET_SUBSTRINGS):
+            return True
+        tokens = [t for t in low.split("_") if t]
+        return "pin" in tokens or low == "key" or low.endswith("_key")
+
+    @staticmethod
+    def _normalize_ha_select_options(raw_opts: Any) -> list[dict[str, str]]:
+        out: list[dict[str, str]] = []
+        if isinstance(raw_opts, dict):
+            for val, lbl in raw_opts.items():
+                v_str = str(val).strip()
+                if v_str:
+                    out.append({"value": v_str, "label": str(lbl or v_str).strip() or v_str})
+            return out
+        if not isinstance(raw_opts, (list, tuple)):
+            return out
+        for entry in raw_opts:
+            if isinstance(entry, dict):
+                v_str = str(entry.get("value", "")).strip()
+                lbl = str(entry.get("label", v_str)).strip() or v_str
+                if v_str:
+                    out.append({"value": v_str, "label": lbl})
+            elif isinstance(entry, (list, tuple)) and len(entry) >= 1:
+                v_str = str(entry[0]).strip()
+                lbl = str(entry[1] if len(entry) > 1 else v_str).strip() or v_str
+                if v_str:
+                    out.append({"value": v_str, "label": lbl})
+            else:
+                v_str = str(entry or "").strip()
+                if v_str:
+                    out.append({"value": v_str, "label": v_str})
+        return out
+
+    @classmethod
+    def _normalize_ha_schema_field(
+        cls,
+        item: dict[str, Any],
+        *,
+        host_hint: str | None = None,
+        port_hint: int | None = None,
+    ) -> OnboardingField | None:
+        name = str(item.get("name") or "").strip()
+        if not name:
+            return None
+        name_low = name.lower()
+
+        raw_type = str(item.get("type") or "").strip().lower()
+        selector = item.get("selector") if isinstance(item.get("selector"), dict) else {}
+
+        required = (
+            bool(item["required"])
+            if "required" in item
+            else not bool(item.get("optional", False))
+        )
+
+        default: Any = item.get("default")
+        raw_desc = item.get("description")
+        description = ""
+        if isinstance(raw_desc, dict):
+            if default is None and "suggested_value" in raw_desc:
+                default = raw_desc.get("suggested_value")
+        elif isinstance(raw_desc, str):
+            description = raw_desc.strip()
+
+        min_val = _parse_optional_number(item.get("valueMin") if "valueMin" in item else item.get("min"))
+        max_val = _parse_optional_number(item.get("valueMax") if "valueMax" in item else item.get("max"))
+        options: list[dict[str, str]] = []
+        field_type = "text"
+
+        if "select" in selector and isinstance(selector["select"], dict):
+            field_type = "select"
+            options = cls._normalize_ha_select_options(selector["select"].get("options"))
+        elif "boolean" in selector:
+            field_type = "boolean"
+        elif "number" in selector and isinstance(selector["number"], dict):
+            num_cfg = selector["number"]
+            if min_val is None:
+                min_val = _parse_optional_number(num_cfg.get("min"))
+            if max_val is None:
+                max_val = _parse_optional_number(num_cfg.get("max"))
+            step_v = _parse_optional_number(num_cfg.get("step"))
+            is_float = (
+                isinstance(step_v, float) and not step_v.is_integer()
+            ) or (
+                isinstance(min_val, float) and not min_val.is_integer()
+            ) or (
+                isinstance(max_val, float) and not max_val.is_integer()
+            )
+            field_type = "number" if (is_float or name_low != "port") else "integer"
+        elif "text" in selector and isinstance(selector["text"], dict):
+            txt_type = str(selector["text"].get("type") or "").strip().lower()
+            field_type = "password" if txt_type == "password" else "text"
+        elif "constant" in selector and isinstance(selector["constant"], dict):
+            field_type = "text"
+            if default is None:
+                default = selector["constant"].get("value")
+        elif raw_type in {"select", "multi_select"}:
+            field_type = "select"
+            options = cls._normalize_ha_select_options(item.get("options"))
+        elif raw_type == "boolean":
+            field_type = "boolean"
+        elif raw_type == "integer":
+            field_type = "integer"
+        elif raw_type in {"float", "number"}:
+            field_type = "number"
+        elif raw_type == "constant":
+            field_type = "text"
+            if default is None and "value" in item:
+                default = item.get("value")
+        else:
+            field_type = "text"
+
+        if field_type == "text" and cls._is_secret_field_name(name):
+            field_type = "password"
+
+        has_default = default is not None and not (isinstance(default, str) and not default.strip())
+        if not has_default:
+            if name_low in _HA_HOST_FIELD_NAMES and host_hint:
+                default = host_hint
+            elif name_low == "port" and port_hint is not None:
+                default = port_hint
+
+        label = (
+            str(item.get("label") or "").strip()
+            or _HA_FIELD_LABELS.get(name_low)
+            or name.replace("_", " ").strip().title()
+        )
+        return OnboardingField(
+            name=name,
+            label=label,
+            field_type=field_type,  # type: ignore[arg-type]
+            required=required,
+            default=default,
+            description=description,
+            options=options,
+            min_value=min_val,
+            max_value=max_val,
+        )
+
+    def _normalize_ha_flow_step(
+        self,
+        raw: dict[str, Any],
+        *,
+        fallback_flow_id: str | None = None,
+        fallback_handler: str | None = None,
+        discovery_data: dict[str, Any] | None = None,
+    ) -> OnboardingStep:
+        flow_id = str(raw.get("flow_id") or fallback_flow_id or "").strip()
+        handler = str(raw.get("handler") or fallback_handler or "").strip()
+        if not flow_id:
+            flow_id = f"ha_{handler or 'flow'}"
+        raw_type = str(raw.get("type") or "").strip().lower()
+        step_id = str(raw.get("step_id") or "").strip()
+        handler_label = _HA_CATALOG_LABELS.get(handler) or handler.replace("_", " ").title() or "Home Assistant"
+
+        raw_errors = raw.get("errors")
+        errors: dict[str, str] = {}
+        if isinstance(raw_errors, dict):
+            for k, v in raw_errors.items():
+                ks = str(k).strip()
+                if ks and v is not None:
+                    errors[ks] = self._scrub_secrets(str(v).strip())
+
+        cand = discovery_data if isinstance(discovery_data, dict) else {}
+        host_hint: str | None = None
+        for hk in ("host", "ip", "ip_address", "hostname", "address"):
+            hv = cand.get(hk)
+            if isinstance(hv, str) and hv.strip():
+                host_hint = hv.strip()
+                break
+        port_hint: int | None = None
+        raw_port = _parse_optional_number(cand.get("port"))
+        if raw_port is not None and 1 <= int(raw_port) <= 65535:
+            port_hint = int(raw_port)
+
+        if raw_type == "form":
+            fields: list[OnboardingField] = []
+            schema = raw.get("data_schema")
+            if isinstance(schema, list):
+                for entry in schema:
+                    if isinstance(entry, dict):
+                        f = self._normalize_ha_schema_field(
+                            entry,
+                            host_hint=host_hint,
+                            port_hint=port_hint,
+                        )
+                        if f is not None:
+                            fields.append(f)
+            title = f"Thiết lập {handler_label}"
+            desc = (
+                "Nhập thông tin kết nối cho thiết bị."
+                if fields
+                else "Xác nhận tiếp tục bước thiết lập thiết bị trên Home Assistant."
+            )
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler=handler,
+                step_type="form",
+                step_id=step_id,
+                title=title,
+                description=desc,
+                fields=fields,
+                errors=errors,
+            )
+
+        if raw_type == "menu":
+            menu_opts: list[OnboardingMenuOption] = []
+            raw_menu = raw.get("menu_options")
+            if isinstance(raw_menu, dict):
+                for opt_id, opt_lbl in raw_menu.items():
+                    oid = str(opt_id).strip()
+                    if oid:
+                        menu_opts.append(
+                            OnboardingMenuOption(
+                                id=oid,
+                                label=str(opt_lbl or oid).strip() or oid,
+                            )
+                        )
+            elif isinstance(raw_menu, list):
+                for entry in raw_menu:
+                    if isinstance(entry, dict):
+                        oid = str(entry.get("id") or "").strip()
+                        if oid:
+                            menu_opts.append(
+                                OnboardingMenuOption(
+                                    id=oid,
+                                    label=str(entry.get("label") or oid).strip(),
+                                    description=str(entry.get("description") or "").strip(),
+                                )
+                            )
+                    else:
+                        oid = str(entry or "").strip()
+                        if oid:
+                            menu_opts.append(
+                                OnboardingMenuOption(
+                                    id=oid,
+                                    label=oid.replace("_", " ").strip().title(),
+                                )
+                            )
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler=handler,
+                step_type="menu",
+                step_id=step_id,
+                title=f"Chọn phương thức kết nối {handler_label}",
+                description="Chọn một tùy chọn bên dưới để tiếp tục thiết lập.",
+                menu_options=menu_opts,
+                errors=errors,
+            )
+
+        if raw_type == "external":
+            ext_url = str(raw.get("url") or "").strip() or None
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler=handler,
+                step_type="external",
+                step_id=step_id,
+                title=f"Đăng nhập {handler_label} qua trình duyệt",
+                description=(
+                    f"Tích hợp {handler_label} yêu cầu hoàn tất đăng nhập/xác thực OAuth "
+                    "trên trình duyệt thông qua Home Assistant. Hãy mở liên kết bên dưới để cấp quyền, "
+                    "sau đó quay lại đây tiếp tục."
+                ),
+                external_url=ext_url,
+                errors=errors,
+            )
+
+        if raw_type == "create_entry":
+            res_obj = raw.get("result") if isinstance(raw.get("result"), dict) else {}
+            entry_title = (
+                str(raw.get("title") or res_obj.get("title") or handler_label).strip()
+                or handler_label
+            )
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler=handler,
+                step_type="create_entry",
+                step_id=step_id,
+                title=f"Đã kết nối {entry_title}",
+                description="Thiết bị đã được thêm vào Home Assistant và sẽ tự động đồng bộ vào Aegis.",
+                entry_title=entry_title,
+            )
+
+        reason = str(raw.get("reason") or raw_type or "aborted").strip()
+        desc = _HA_ABORT_DESCRIPTIONS.get(
+            reason,
+            f"Home Assistant đã dừng quá trình thiết lập (lý do: {reason}).",
+        )
+        return OnboardingStep(
+            flow_id=flow_id,
+            handler=handler,
+            step_type="abort",
+            step_id=step_id,
+            title=f"Không thể tiếp tục thiết lập {handler_label}",
+            description=desc,
+            reason=reason,
+            errors=errors,
+        )
+
+    def _decode_ha_flow_response(
+        self,
+        resp: httpx.Response,
+        *,
+        flow_id: str | None = None,
+        not_found_on_404: bool = False,
+    ) -> dict[str, Any]:
+        if resp.status_code == 404 and not_found_on_404:
+            raise OnboardingFlowNotFoundError(
+                f"Home Assistant onboarding flow '{flow_id or ''}' not found"
+            )
+        if resp.status_code in {400, 404, 422}:
+            detail = f"Home Assistant Config Flow rejected request (HTTP {resp.status_code})"
+            try:
+                err_json = resp.json()
+                if isinstance(err_json, dict) and err_json.get("message"):
+                    detail = str(err_json["message"])
+            except ValueError:
+                pass
+            raise BridgeActionError(self._scrub_secrets(detail))
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Config Flow API failed with HTTP {resp.status_code}"
+                ),
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Home Assistant Config Flow API returned invalid JSON",
+            ) from exc
+        if not isinstance(data, dict):
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Home Assistant Config Flow API returned unexpected payload",
+            )
+        return data
+
+    async def _start_ha_onboarding(self, req: OnboardingStartRequest) -> OnboardingStep:
+        if req.flow_id:
+            resp = await self._ha_request(
+                "GET",
+                f"/api/config/config_entries/flow/{req.flow_id}",
+            )
+            data = self._decode_ha_flow_response(
+                resp,
+                flow_id=req.flow_id,
+                not_found_on_404=True,
+            )
+            return self._normalize_ha_flow_step(
+                data,
+                fallback_flow_id=req.flow_id,
+                fallback_handler=req.handler,
+                discovery_data=req.discovery_data,
+            )
+
+        resp = await self._ha_request(
+            "POST",
+            "/api/config/config_entries/flow",
+            json_body={"handler": req.handler, "show_advanced_options": False},
+        )
+        data = self._decode_ha_flow_response(resp, not_found_on_404=False)
+        return self._normalize_ha_flow_step(
+            data,
+            fallback_handler=req.handler,
+            discovery_data=req.discovery_data,
+        )
+
+    async def _submit_ha_onboarding(
+        self,
+        flow_id: str,
+        req: OnboardingSubmitRequest,
+    ) -> OnboardingStep:
+        body: dict[str, Any] = (
+            {"next_step_id": req.next_step_id}
+            if req.next_step_id
+            else dict(req.user_input)
+        )
+        resp = await self._ha_request(
+            "POST",
+            f"/api/config/config_entries/flow/{flow_id}",
+            json_body=body,
+        )
+        data = self._decode_ha_flow_response(
+            resp,
+            flow_id=flow_id,
+            not_found_on_404=True,
+        )
+        return self._normalize_ha_flow_step(data, fallback_flow_id=flow_id)
+
+    async def _cancel_ha_onboarding(self, flow_id: str) -> bool:
+        resp = await self._ha_request(
+            "DELETE",
+            f"/api/config/config_entries/flow/{flow_id}",
+        )
+        if resp.status_code == 404:
+            raise OnboardingFlowNotFoundError(
+                f"Home Assistant onboarding flow '{flow_id}' not found"
+            )
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Config Flow delete failed with HTTP {resp.status_code}"
                 ),
             )
         return True

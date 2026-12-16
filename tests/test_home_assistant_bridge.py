@@ -2178,10 +2178,15 @@ def test_ha_bridge_advertises_onboarding_hints_and_lists_discovered_plus_catalog
         assert options[1]["host"] == "192.168.1.77"
         assert "ESPHome Đèn bàn" in options[1]["label"]
 
-        # Discovered handlers are deduplicated from curated catalog; rest of curated catalog present
+        # Discovered flows and manual catalog are deduplicated separately so manual setup stays searchable
+        discovered_opts = [o for o in options if o["discovered"] is True]
+        manual_opts = [o for o in options if o["discovered"] is False]
+        assert [o["flow_id"] for o in discovered_opts] == ["ha_disc_cast_01", "ha_disc_custom_02"]
+        manual_handlers = [o["handler"] for o in manual_opts]
+        assert manual_handlers.count("cast") == 1
+        assert manual_handlers.count("esphome") == 1
+        assert len(manual_handlers) == len(set(manual_handlers))
         handlers_list = [o["handler"] for o in options]
-        assert handlers_list.count("cast") == 1
-        assert handlers_list.count("esphome") == 1
         assert all(o["flow_id"] != "ha_user_flow_99" for o in options)
 
         expected_catalog = {
@@ -2772,6 +2777,125 @@ def test_ha_bridge_submits_multistep_flow_handles_errors_cancels_and_syncs_new_e
         assert listed.status_code == 200
         listed_ids = {d["device_id"] for d in listed.json()["devices"]}
         assert "home_assistant:light.wled_desk_strip" in listed_ids
+
+
+def test_ha_bridge_prefills_name_preserves_discovery_across_menu_and_maps_integer_number_selector() -> None:
+    ha_server = MockHomeAssistantServer(expected_token="ha_edge_secret_555")
+    stages: dict[str, str] = {}
+
+    def _shelly_menu_then_form(op: str, flow_id: str | None, payload: dict[str, Any]) -> Any:
+        if op == "start":
+            fid = "flow_shelly_menu_01"
+            stages[fid] = "menu"
+            return {
+                "flow_id": fid,
+                "handler": "shelly",
+                "type": "menu",
+                "step_id": "choose",
+                "menu_options": ["manual"],
+            }
+        assert flow_id is not None
+        if stages.get(flow_id) == "menu":
+            stages[flow_id] = "form"
+            return {
+                "flow_id": flow_id,
+                "handler": "shelly",
+                "type": "form",
+                "step_id": "manual",
+                "data_schema": [
+                    {"name": "host", "type": "string", "required": True},
+                    {"name": "port", "type": "integer", "optional": True},
+                    {"name": "name", "type": "string", "optional": True},
+                    {"name": "device_name", "type": "string", "optional": True},
+                    {
+                        "name": "poll_interval",
+                        "optional": True,
+                        "selector": {"number": {"min": 1, "max": 60, "step": 1}},
+                    },
+                    {
+                        "name": "retry_count",
+                        "optional": True,
+                        "selector": {"number": {"min": 0, "max": 10, "step": 2.0}},
+                    },
+                    {
+                        "name": "sensitivity",
+                        "optional": True,
+                        "selector": {"number": {"min": 0.0, "max": 1.0, "step": 0.1}},
+                    },
+                ],
+                "errors": {},
+            }
+        stages.pop(flow_id, None)
+        return {
+            "flow_id": flow_id,
+            "handler": "shelly",
+            "type": "create_entry",
+            "title": payload.get("name") or "Shelly Plug",
+            "result": {"entry_id": "entry_sh_1", "title": payload.get("name") or "Shelly Plug"},
+        }
+
+    ha_server.flow_handlers["shelly"] = _shelly_menu_then_form
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_edge_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_edge_secret_555",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_edge_tok"}
+
+    with TestClient(bridge.app) as client:
+        # Reject path traversal in flow_id at the bridge boundary
+        r_trav = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={"handler": "shelly", "flow_id": "..secret"},
+        )
+        assert r_trav.status_code == 400
+
+        # Step 1 (menu) retains discovery_data keyed by flow_id
+        s1 = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={
+                "handler": "shelly",
+                "discovery_data": {
+                    "host": "192.168.1.64",
+                    "port": 8081,
+                    "name": "Ổ cắm Phòng khách",
+                },
+            },
+        )
+        assert s1.status_code == 200, s1.text
+        fid = s1.json()["step"]["flow_id"]
+        assert s1.json()["step"]["step_type"] == "menu"
+        assert fid in bridge._flow_discovery_data
+
+        # Step 2 (form) receives prefilled host, port, name, device_name + integer number selectors
+        s2 = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"next_step_id": "manual"},
+        )
+        assert s2.status_code == 200, s2.text
+        fields = {f["name"]: f for f in s2.json()["step"]["fields"]}
+        assert fields["host"]["default"] == "192.168.1.64"
+        assert fields["port"]["default"] == 8081
+        assert fields["name"]["default"] == "Ổ cắm Phòng khách"
+        assert fields["device_name"]["default"] == "Ổ cắm Phòng khách"
+        assert fields["poll_interval"]["field_type"] == "integer"
+        assert fields["retry_count"]["field_type"] == "integer"
+        assert fields["sensitivity"]["field_type"] == "number"
+
+        # Terminal create_entry clears retained discovery_data
+        s3 = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"user_input": {"host": "192.168.1.64", "name": "Ổ cắm Phòng khách"}},
+        )
+        assert s3.status_code == 200, s3.text
+        assert s3.json()["step"]["step_type"] == "create_entry"
+        assert fid not in bridge._flow_discovery_data
 
 
 

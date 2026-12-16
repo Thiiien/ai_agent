@@ -196,7 +196,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
     private var isDisposed = false
 
     private var waitingForPermissions = false
-    private var pendingDurationMs: Long? = null
+    private var pendingDurationMs: Long = 0L
     private var scanStartedAtMs = 0L
     private var activeDurationMs = DEFAULT_DURATION_MS
 
@@ -272,7 +272,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
                 return
             } catch (_: Exception) {
                 waitingForPermissions = false
-                pendingDurationMs = null
+                pendingDurationMs = 0L
             }
         }
 
@@ -284,8 +284,8 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
             return false
         }
         waitingForPermissions = false
-        val duration = pendingDurationMs ?: DEFAULT_DURATION_MS
-        pendingDurationMs = null
+        val duration = if (pendingDurationMs > 0L) pendingDurationMs else DEFAULT_DURATION_MS
+        pendingDurationMs = 0L
         if (!isDisposed) {
             beginBoundedScan(duration)
         }
@@ -298,8 +298,6 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
 
     fun dispose() {
         isDisposed = true
-        waitingForPermissions = false
-        pendingDurationMs = null
         eventSink = null
         stopScanInternal(emitDone = false)
         ioExecutor.shutdownNow()
@@ -381,7 +379,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
             return
         }
 
-        emitSnapshot(isScanning = true, isDone = false)
+        emitSnapshot(isScanning = true, isDone = false, expectedGeneration = generation)
         val stopTask = Runnable {
             if (scanGeneration.get() == generation) {
                 stopScanInternal(emitDone = true)
@@ -461,18 +459,19 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
 
             override fun onServiceFound(serviceInfo: NsdServiceInfo) {
                 if (scanGeneration.get() != generation || isDisposed) return
-                recordUnresolvedNsdService(serviceInfo)
+                recordUnresolvedNsdService(serviceInfo, generation)
                 resolveNsdService(nsdManager, serviceInfo, generation)
             }
         }
     }
 
-    private fun recordUnresolvedNsdService(serviceInfo: NsdServiceInfo) {
+    private fun recordUnresolvedNsdService(serviceInfo: NsdServiceInfo, generation: Int) {
         val rawName = serviceInfo.serviceName?.trim().orEmpty()
         val normalizedType = normalizeMdnsServiceType(serviceInfo.serviceType.orEmpty())
         if (rawName.isEmpty() || normalizedType.isEmpty()) return
         val id = "wifi:$normalizedType:${rawName.lowercase(Locale.ROOT)}"
         upsertDevice(
+            generation = generation,
             id = id,
             transport = "wifi",
             displayName = rawName,
@@ -520,7 +519,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
                     ?: addresses.firstOrNull()
                 val host = preferred?.hostAddress?.trim()
                 val port = updated.port.takeIf { it > 0 }
-                recordResolvedNsdService(updated, host, port)
+                recordResolvedNsdService(updated, host, port, generation)
                 if (!host.isNullOrEmpty()) {
                     removeServiceInfoCallback(nsdManager, callback, unregister = true)
                 }
@@ -597,7 +596,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
                             @Suppress("DEPRECATION")
                             val host = resolved.host?.hostAddress?.trim()
                             val port = resolved.port.takeIf { it > 0 }
-                            recordResolvedNsdService(resolved, host, port)
+                            recordResolvedNsdService(resolved, host, port, gen)
                         }
                         mainHandler.post {
                             nsdResolveInFlight = false
@@ -615,7 +614,8 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
     private fun recordResolvedNsdService(
         resolved: NsdServiceInfo,
         host: String?,
-        port: Int?
+        port: Int?,
+        generation: Int
     ) {
         val rawName = resolved.serviceName?.trim().orEmpty()
         val normalizedType = normalizeMdnsServiceType(resolved.serviceType.orEmpty())
@@ -641,6 +641,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         }
         val displayName = rawName.ifBlank { host.orEmpty() }
         upsertDevice(
+            generation = generation,
             id = id,
             transport = "wifi",
             displayName = displayName,
@@ -696,6 +697,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
                     val hit = parseSsdpResponse(payload, sourceIp)
                     if (hit != null && scanGeneration.get() == generation) {
                         upsertDevice(
+                            generation = generation,
                             id = hit.id,
                             transport = "wifi",
                             displayName = hit.displayName,
@@ -783,13 +785,13 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         val callback = object : ScanCallback() {
             override fun onScanResult(callbackType: Int, result: ScanResult?) {
                 if (result == null || scanGeneration.get() != generation || isDisposed) return
-                handleBleScanResult(result)
+                handleBleScanResult(result, generation)
             }
 
             override fun onBatchScanResults(results: MutableList<ScanResult>?) {
                 if (results == null || scanGeneration.get() != generation || isDisposed) return
                 for (result in results) {
-                    handleBleScanResult(result)
+                    handleBleScanResult(result, generation)
                 }
             }
 
@@ -799,7 +801,11 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
                     if (scanGeneration.get() == generation) {
                         bluetoothState = "error"
                         bluetoothMessage = "Lỗi quét Bluetooth LE (mã $errorCode)."
-                        emitSnapshot(isScanning = wifiState == "scanning", isDone = wifiState != "scanning")
+                        emitSnapshot(
+                            isScanning = wifiState == "scanning",
+                            isDone = wifiState != "scanning",
+                            expectedGeneration = generation
+                        )
                     }
                 }
             }
@@ -824,7 +830,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
     }
 
     @SuppressLint("MissingPermission")
-    private fun handleBleScanResult(result: ScanResult) {
+    private fun handleBleScanResult(result: ScanResult, generation: Int) {
         val address = try {
             result.device?.address?.trim().orEmpty()
         } catch (_: SecurityException) {
@@ -868,6 +874,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         }
 
         upsertDevice(
+            generation = generation,
             id = "ble:${address.lowercase(Locale.ROOT)}",
             transport = "bluetooth",
             displayName = displayName,
@@ -882,6 +889,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
     }
 
     private fun upsertDevice(
+        generation: Int,
         id: String,
         transport: String,
         displayName: String,
@@ -894,6 +902,7 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         txtRecords: Map<String, String>
     ) {
         synchronized(discoveredLock) {
+            if (scanGeneration.get() != generation || isDisposed) return
             val existing = discoveredDevices[id]
             if (existing == null) {
                 discoveredDevices[id] = linkedMapOf(
@@ -940,10 +949,17 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
             if (!emitScheduled) {
                 emitScheduled = true
                 val task = Runnable {
-                    synchronized(discoveredLock) {
+                    val stillActive = synchronized(discoveredLock) {
                         emitScheduled = false
+                        scanGeneration.get() == generation && !isDisposed
                     }
-                    emitSnapshot(isScanning = true, isDone = false)
+                    if (stillActive) {
+                        emitSnapshot(
+                            isScanning = true,
+                            isDone = false,
+                            expectedGeneration = generation
+                        )
+                    }
                 }
                 emitThrottleRunnable = task
                 mainHandler.postDelayed(task, EMIT_THROTTLE_MS)
@@ -954,17 +970,18 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
     @SuppressLint("MissingPermission")
     private fun stopScanInternal(emitDone: Boolean) {
         val wasActive = wifiState == "scanning" || bluetoothState == "scanning"
-        scanGeneration.incrementAndGet()
+        waitingForPermissions = false
+        pendingDurationMs = 0L
+        synchronized(discoveredLock) {
+            scanGeneration.incrementAndGet()
+            emitScheduled = false
+        }
 
         stopTimerRunnable?.let { mainHandler.removeCallbacks(it) }
         stopTimerRunnable = null
         emitThrottleRunnable?.let { mainHandler.removeCallbacks(it) }
         emitThrottleRunnable = null
-        synchronized(discoveredLock) {
-            emitScheduled = false
-        }
 
-        // Stop BLE scanning safely
         val bleScanner = activeBleScanner
         val bleCallback = activeBleCallback
         activeBleScanner = null
@@ -978,7 +995,6 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
             }
         }
 
-        // Stop all NSD discovery listeners and API 34+ service info callbacks
         val nsdManager = activity.applicationContext.getSystemService(
             Context.NSD_SERVICE
         ) as? NsdManager
@@ -1015,7 +1031,6 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         nsdResolveQueue.clear()
         nsdResolveInFlight = false
 
-        // Stop SSDP socket, background thread, and release MulticastLock
         try {
             activeSsdpSocket?.close()
         } catch (_: Exception) {
@@ -1044,9 +1059,19 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
         }
     }
 
-    private fun emitSnapshot(isScanning: Boolean, isDone: Boolean) {
+    private fun emitSnapshot(
+        isScanning: Boolean,
+        isDone: Boolean,
+        expectedGeneration: Int? = null
+    ) {
+        if (expectedGeneration != null && (scanGeneration.get() != expectedGeneration || isDisposed)) {
+            return
+        }
         val sink = eventSink ?: return
         val devicesCopy = synchronized(discoveredLock) {
+            if (expectedGeneration != null && (scanGeneration.get() != expectedGeneration || isDisposed)) {
+                return
+            }
             discoveredDevices.values.map { entry ->
                 HashMap<String, Any?>(entry)
             }
@@ -1070,6 +1095,9 @@ class NearbyDeviceScanner(private val activity: Activity) : EventChannel.StreamH
             "devices" to devicesCopy
         )
         mainHandler.post {
+            if (expectedGeneration != null && (scanGeneration.get() != expectedGeneration || isDisposed)) {
+                return@post
+            }
             try {
                 sink.success(payload)
             } catch (_: Exception) {

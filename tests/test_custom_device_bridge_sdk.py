@@ -1997,3 +1997,23 @@ def test_sdk_onboarding_bridge_registers_matches_completes_and_autosyncs_via_ass
         receipts_raw = (tmp_path / "data" / "audit_receipts.jsonl").read_text(encoding="utf-8")
         assert "super_secret_pin_987" not in receipts_raw
         assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True
+
+
+def test_onboarding_flow_id_and_handler_reject_dot_traversal_segments() -> None:
+    from app.bridges.store import validate_onboarding_flow_id, validate_onboarding_handler
+    from bridges.sdk import validate_flow_id, validate_handler_id
+
+    for bad_id in ("..", "..flow", "flow..1", ".hidden", "trailing.", "."):
+        with pytest.raises(ValueError):
+            validate_flow_id(bad_id)
+        with pytest.raises(ValueError):
+            validate_onboarding_flow_id(bad_id)
+        with pytest.raises(ValueError):
+            validate_handler_id(bad_id)
+        with pytest.raises(ValueError):
+            validate_onboarding_handler(bad_id)
+
+    assert validate_flow_id("flow.1:abc_2-3") == "flow.1:abc_2-3"
+    assert validate_onboarding_flow_id("flow.1:abc_2-3") == "flow.1:abc_2-3"
+    assert validate_handler_id("homekit.v2_controller") == "homekit.v2_controller"
+    assert validate_onboarding_handler("homekit.v2_controller") == "homekit.v2_controller"

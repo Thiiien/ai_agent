@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_companion_app.dart';
 import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
@@ -279,9 +281,10 @@ void main() {
         expect(find.textContaining('-68 dBm'), findsOneWidget);
         expect(find.textContaining('BTHome'), findsOneWidget);
         expect(
-          find.textContaining('ESPHome Bluetooth Proxy'),
+          find.textContaining('Bluetooth Proxy'),
           findsOneWidget,
         );
+        expect(find.textContaining('ESPHome Bluetooth Proxy'), findsNothing);
         expect(
           find.byKey(Key('onboarding_connect_candidate_${unmatchedBle.id}')),
           findsNothing,
@@ -548,7 +551,10 @@ void main() {
         expect(find.byKey(const Key('onboarding_field_password')), findsOneWidget);
         expect(find.byKey(const Key('onboarding_field_port')), findsOneWidget);
         expect(find.byKey(const Key('onboarding_field_use_tls')), findsOneWidget);
-        expect(find.byKey(const Key('onboarding_field_profile')), findsOneWidget);
+        expect(
+          find.byKey(const Key('onboarding_field_user_profile')),
+          findsOneWidget,
+        );
 
         // Toggle password visibility and enter wrong password
         await tester.tap(
@@ -792,6 +798,231 @@ void main() {
         );
         await tester.pumpAndSettle();
         expect(find.byKey(const Key('onboarding_search_field')), findsOneWidget);
+      },
+    );
+
+    testWidgets(
+      'rejects NaN/Infinity and out-of-range numeric bounds, and preserves exact spaces in password fields',
+      (WidgetTester tester) async {
+        final FakeAssistantTransport transport = FakeAssistantTransport(
+          validTokensByUser: <String, String>{'owner': 'ag_owner_token_01'},
+        )
+          ..canOnboardDevices = true
+          ..onboardingOptions.add(
+            const OnboardingOption(
+              bridgeId: 'ha_main',
+              bridgeName: 'Cầu nối A',
+              handler: 'custom_sensor',
+              label: 'Cảm biến Tùy chỉnh',
+              discovered: false,
+            ),
+          )
+          ..startOnboardingHandler = ({
+            required String bridgeId,
+            required String handler,
+            String? flowId,
+            required Map<String, Object?> discoveryData,
+          }) async {
+            return OnboardingStep(
+              bridgeId: bridgeId,
+              flowId: 'flow_val_1',
+              handler: handler,
+              stepType: 'form',
+              stepId: 'config',
+              title: 'Cấu hình thông số',
+              fields: const <OnboardingField>[
+                OnboardingField(
+                  name: 'password',
+                  label: 'Mật khẩu',
+                  fieldType: 'password',
+                  required: true,
+                ),
+                OnboardingField(
+                  name: 'port',
+                  label: 'Cổng',
+                  fieldType: 'integer',
+                  required: true,
+                  minValue: 1,
+                  maxValue: 65535,
+                ),
+                OnboardingField(
+                  name: 'gain',
+                  label: 'Độ nhạy',
+                  fieldType: 'number',
+                  required: true,
+                  minValue: 0.5,
+                  maxValue: 10.5,
+                ),
+              ],
+            );
+          };
+
+        final CompanionController controller = createController(
+          creds: ownerCreds(),
+          transport: transport,
+        );
+        addTearDown(controller.dispose);
+
+        await pumpApp(tester, controller);
+        await tester.tap(find.byKey(const Key('home_add_device_button')));
+        await tester.pumpAndSettle();
+
+        await tester.tap(
+          find.byKey(
+            const Key('onboarding_manual_option_ha_main_custom_sensor'),
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Enter password with leading/trailing spaces, out-of-range integer, and NaN number
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_password')),
+          '  s3cr3t pass  ',
+        );
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_port')),
+          '70000',
+        );
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_gain')),
+          'NaN',
+        );
+        await tester.tap(find.byKey(const Key('onboarding_submit_button')));
+        await tester.pumpAndSettle();
+
+        expect(transport.recordedOnboardingSubmissions, isEmpty);
+        expect(
+          find.text('Giá trị phải nhỏ hơn hoặc bằng 65535.'),
+          findsOneWidget,
+        );
+        expect(find.text('Giá trị phải là số hợp lệ.'), findsOneWidget);
+
+        // Also reject Infinity and below-min bounds
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_port')),
+          '0',
+        );
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_gain')),
+          'Infinity',
+        );
+        await tester.tap(find.byKey(const Key('onboarding_submit_button')));
+        await tester.pumpAndSettle();
+
+        expect(transport.recordedOnboardingSubmissions, isEmpty);
+        expect(find.text('Giá trị phải lớn hơn hoặc bằng 1.'), findsOneWidget);
+        expect(find.text('Giá trị phải là số hợp lệ.'), findsOneWidget);
+
+        // Reject below-min number bound
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_port')),
+          '6053',
+        );
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_gain')),
+          '0.1',
+        );
+        await tester.tap(find.byKey(const Key('onboarding_submit_button')));
+        await tester.pumpAndSettle();
+
+        expect(transport.recordedOnboardingSubmissions, isEmpty);
+        expect(
+          find.text('Giá trị phải lớn hơn hoặc bằng 0.5.'),
+          findsOneWidget,
+        );
+
+        // Valid bounds succeed and preserve exact password spaces
+        await tester.enterText(
+          find.byKey(const Key('onboarding_field_gain')),
+          '2.5',
+        );
+        await tester.tap(find.byKey(const Key('onboarding_submit_button')));
+        await tester.pumpAndSettle();
+
+        expect(transport.recordedOnboardingSubmissions, hasLength(1));
+        final Map<String, Object?> submitted =
+            transport.recordedOnboardingSubmissions.single['user_input']!
+                as Map<String, Object?>;
+        expect(submitted['password'], '  s3cr3t pass  ');
+        expect(submitted['port'], 6053);
+        expect(submitted['gain'], 2.5);
+      },
+    );
+
+    testWidgets(
+      'cancels an in-flight startDeviceOnboarding cleanly if the sheet is dismissed before it resolves',
+      (WidgetTester tester) async {
+        final Completer<OnboardingStep> pendingStart =
+            Completer<OnboardingStep>();
+        final FakeAssistantTransport transport = FakeAssistantTransport(
+          validTokensByUser: <String, String>{'owner': 'ag_owner_token_01'},
+        )
+          ..canOnboardDevices = true
+          ..onboardingOptions.add(
+            const OnboardingOption(
+              bridgeId: 'ha_main',
+              bridgeName: 'Cầu nối A',
+              handler: 'shelly',
+              label: 'Shelly',
+              discovered: false,
+            ),
+          )
+          ..startOnboardingHandler = ({
+            required String bridgeId,
+            required String handler,
+            String? flowId,
+            required Map<String, Object?> discoveryData,
+          }) {
+            return pendingStart.future;
+          };
+
+        final CompanionController controller = createController(
+          creds: ownerCreds(),
+          transport: transport,
+        );
+        addTearDown(controller.dispose);
+
+        await pumpApp(tester, controller);
+        await tester.tap(find.byKey(const Key('home_add_device_button')));
+        await tester.pumpAndSettle();
+
+        // Tap manual option to start an in-flight startDeviceOnboarding request
+        await tester.tap(
+          find.byKey(const Key('onboarding_manual_option_ha_main_shelly')),
+        );
+        await tester.pump();
+        expect(controller.isSubmittingOnboarding, isTrue);
+        expect(controller.activeOnboardingStep, isNull);
+
+        // Dismiss sheet BEFORE startOnboardingFlow resolves
+        await tester.tap(find.byKey(const Key('onboarding_close_button')));
+        await tester.pumpAndSettle();
+
+        // Now resolve the delayed backend response
+        pendingStart.complete(
+          const OnboardingStep(
+            bridgeId: 'ha_main',
+            flowId: 'flow_late_orphan_99',
+            handler: 'shelly',
+            stepType: 'form',
+            stepId: 'user',
+            title: 'Shelly',
+          ),
+        );
+        await tester.pumpAndSettle();
+
+        // Stale step must NOT overwrite state, and backend flow must be cancelled!
+        expect(controller.activeOnboardingStep, isNull);
+        expect(controller.isSubmittingOnboarding, isFalse);
+        expect(transport.recordedOnboardingCancellations, hasLength(1));
+        expect(
+          transport.recordedOnboardingCancellations.single['bridge_id'],
+          'ha_main',
+        );
+        expect(
+          transport.recordedOnboardingCancellations.single['flow_id'],
+          'flow_late_orphan_99',
+        );
       },
     );
   });

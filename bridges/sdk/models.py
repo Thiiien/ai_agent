@@ -476,18 +476,28 @@ class DeviceSchedule(DeviceScheduleCreate):
 
 def validate_flow_id(flow_id: str) -> str:
     clean = (flow_id or "").strip()
-    if not ONBOARDING_FLOW_ID_PATTERN.fullmatch(clean):
+    if (
+        not ONBOARDING_FLOW_ID_PATTERN.fullmatch(clean)
+        or ".." in clean
+        or clean.startswith(".")
+        or clean.endswith(".")
+    ):
         raise ValueError(
-            f"Invalid flow_id '{flow_id}': must match ^[a-zA-Z0-9_.:-]{{1,128}}$"
+            f"Invalid flow_id '{flow_id}': must match ^[a-zA-Z0-9_.:-]{{1,128}}$ without path segments"
         )
     return clean
 
 
 def validate_handler_id(handler: str) -> str:
     clean = (handler or "").strip()
-    if not ONBOARDING_HANDLER_PATTERN.fullmatch(clean):
+    if (
+        not ONBOARDING_HANDLER_PATTERN.fullmatch(clean)
+        or ".." in clean
+        or clean.startswith(".")
+        or clean.endswith(".")
+    ):
         raise ValueError(
-            f"Invalid handler '{handler}': must match ^[a-zA-Z0-9_.-]{{1,120}}$"
+            f"Invalid handler '{handler}': must match ^[a-zA-Z0-9_.-]{{1,120}}$ without path segments"
         )
     return clean
 

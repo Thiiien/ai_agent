@@ -86,10 +86,10 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
       if (pending.stepType == 'create_entry' || pending.stepType == 'abort') {
         scheduleMicrotask(widget.controller.clearActiveOnboardingFlow);
       } else {
-        scheduleMicrotask(
-          () => unawaited(widget.controller.cancelDeviceOnboarding()),
-        );
+        unawaited(widget.controller.cancelDeviceOnboarding(notify: false));
       }
+    } else if (widget.controller.isSubmittingOnboarding) {
+      unawaited(widget.controller.cancelDeviceOnboarding(notify: false));
     }
     _searchController.dispose();
     _disposeFieldControllers();
@@ -216,6 +216,13 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
     }
   }
 
+  static String _formatNumericBound(num value) {
+    if (value is int || value == value.truncateToDouble()) {
+      return value.toInt().toString();
+    }
+    return value.toString();
+  }
+
   Future<void> _submitFormStep(OnboardingStep step) async {
     final Map<String, Object?> values = <String, Object?>{};
     final Map<String, String> validationErrors = <String, String>{};
@@ -241,6 +248,12 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
             final int? parsed = int.tryParse(raw);
             if (parsed == null) {
               validationErrors[field.name] = 'Giá trị phải là số nguyên hợp lệ.';
+            } else if (field.minValue != null && parsed < field.minValue!) {
+              validationErrors[field.name] =
+                  'Giá trị phải lớn hơn hoặc bằng ${_formatNumericBound(field.minValue!)}.';
+            } else if (field.maxValue != null && parsed > field.maxValue!) {
+              validationErrors[field.name] =
+                  'Giá trị phải nhỏ hơn hoặc bằng ${_formatNumericBound(field.maxValue!)}.';
             } else {
               values[field.name] = parsed;
             }
@@ -253,13 +266,27 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
             }
           } else {
             final double? parsed = double.tryParse(raw);
-            if (parsed == null) {
+            if (parsed == null || !parsed.isFinite) {
               validationErrors[field.name] = 'Giá trị phải là số hợp lệ.';
+            } else if (field.minValue != null && parsed < field.minValue!) {
+              validationErrors[field.name] =
+                  'Giá trị phải lớn hơn hoặc bằng ${_formatNumericBound(field.minValue!)}.';
+            } else if (field.maxValue != null && parsed > field.maxValue!) {
+              validationErrors[field.name] =
+                  'Giá trị phải nhỏ hơn hoặc bằng ${_formatNumericBound(field.maxValue!)}.';
             } else {
               values[field.name] = parsed;
             }
           }
         case 'password':
+          final String raw = _textControllers[field.name]?.text ?? '';
+          if (raw.isEmpty) {
+            if (field.required) {
+              validationErrors[field.name] = 'Trường này không được để trống.';
+            }
+          } else {
+            values[field.name] = raw;
+          }
         case 'text':
         default:
           final String raw = (_textControllers[field.name]?.text ?? '').trim();
@@ -604,7 +631,7 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
           key: const Key('onboarding_search_field'),
           controller: _searchController,
           decoration: InputDecoration(
-            hintText: 'Tìm tích hợp thủ công (ESPHome, Hue, Shelly, MQTT...)',
+            hintText: 'Tìm tích hợp hoặc thiết bị...',
             prefixIcon: const Icon(Icons.search_rounded),
             suffixIcon: _searchQuery.isNotEmpty
                 ? IconButton(
@@ -914,7 +941,7 @@ class _DeviceOnboardingSheetState extends State<DeviceOnboardingSheet> {
       case 'select':
         final String? current = _selectValues[field.name];
         return DropdownButtonFormField<String>(
-          key: Key('onboarding_field_${field.name}'),
+          key: Key('onboarding_field_${step.stepId}_${field.name}'),
           initialValue: current,
           decoration: InputDecoration(
             labelText: label,
@@ -1482,7 +1509,7 @@ class _NearbyCandidateCard extends StatelessWidget {
                 ),
                 child: Text(
                   isBle
-                      ? 'Cần máy chủ cầu nối có Bluetooth / ESPHome Bluetooth Proxy hoặc thiết lập qua Wi-Fi (hoặc gắn thêm Device Bridge hỗ trợ Bluetooth LE phù hợp).'
+                      ? 'Cần máy chủ cầu nối có Bluetooth / Bluetooth Proxy hoặc thiết lập qua Wi-Fi (hoặc gắn thêm Device Bridge hỗ trợ Bluetooth LE phù hợp).'
                       : 'Chưa khớp tự động với Device Bridge nào — hãy tìm và thêm thủ công ở danh mục bên dưới.',
                   style: Theme.of(context).textTheme.bodySmall?.copyWith(
                     color: semantic.mutedText,

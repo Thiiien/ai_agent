@@ -45,6 +45,7 @@ class CompanionController {
   Timer? _matchDebounceTimer;
   int _scanSessionSeq = 0;
   int _matchRequestSeq = 0;
+  int _onboardingEpoch = 0;
   String _lastMatchedSignature = '';
   CompanionRealtimeSession? _realtimeSession;
   StreamSubscription<Map<String, Object?>>? _realtimeSub;
@@ -1625,6 +1626,23 @@ class CompanionController {
     }
   }
 
+  Future<void> _bestEffortCancelOnboardingFlow(
+    PairedCredentials creds, {
+    required String bridgeId,
+    required String flowId,
+  }) async {
+    try {
+      await transport.cancelOnboardingFlow(
+        creds,
+        bridgeId: bridgeId,
+        flowId: flowId,
+        companionDeviceId: _registeredDeviceId,
+      );
+    } on Object {
+      // Best-effort cancellation so closing the sheet never blocks the user.
+    }
+  }
+
   Future<OnboardingStep?> startDeviceOnboarding({
     required String bridgeId,
     required String handler,
@@ -1639,6 +1657,7 @@ class CompanionController {
     if (_isScanningNearby) {
       unawaited(stopNearbyDeviceScan());
     }
+    final int epoch = _onboardingEpoch;
     _isSubmittingOnboarding = true;
     _onboardingError = null;
     notifyListeners();
@@ -1651,13 +1670,23 @@ class CompanionController {
         discoveryData: discoveryData,
         companionDeviceId: _registeredDeviceId,
       );
-      if (_disposed) {
-        return null;
-      }
-      _isCoreOnline = true;
       final String resolvedBridgeId = step.bridgeId.isNotEmpty
           ? step.bridgeId
           : bridgeId;
+      if (_disposed || epoch != _onboardingEpoch) {
+        if (!_disposed &&
+            step.flowId.isNotEmpty &&
+            step.stepType != 'create_entry' &&
+            step.stepType != 'abort') {
+          await _bestEffortCancelOnboardingFlow(
+            creds,
+            bridgeId: resolvedBridgeId,
+            flowId: step.flowId,
+          );
+        }
+        return null;
+      }
+      _isCoreOnline = true;
       _activeOnboardingBridgeId = resolvedBridgeId;
       _activeOnboardingBridgeName =
           (bridgeName != null && bridgeName.trim().isNotEmpty)
@@ -1671,11 +1700,17 @@ class CompanionController {
       }
       return step;
     } on AssistantOfflineException {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       _isCoreOnline = false;
       _onboardingError =
           'Assistant Core tạm thời ngoại tuyến — không thể khởi tạo kết nối.';
       return null;
     } on AssistantAuthException catch (e) {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       if (e.isDeviceRevoked) {
         await _handleDeviceRevoked(e.message);
         return null;
@@ -1683,10 +1718,13 @@ class CompanionController {
       _onboardingError = e.message;
       return null;
     } on AssistantApiException catch (e) {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       _onboardingError = e.message;
       return null;
     } finally {
-      if (_isSubmittingOnboarding) {
+      if (epoch == _onboardingEpoch && _isSubmittingOnboarding) {
         _isSubmittingOnboarding = false;
         notifyListeners();
       }
@@ -1709,6 +1747,7 @@ class CompanionController {
         _disposed) {
       return null;
     }
+    final int epoch = _onboardingEpoch;
     _isSubmittingOnboarding = true;
     _onboardingError = null;
     notifyListeners();
@@ -1721,7 +1760,17 @@ class CompanionController {
         nextStepId: nextStepId,
         companionDeviceId: _registeredDeviceId,
       );
-      if (_disposed) {
+      if (_disposed || epoch != _onboardingEpoch) {
+        if (!_disposed &&
+            nextStep.flowId.isNotEmpty &&
+            nextStep.stepType != 'create_entry' &&
+            nextStep.stepType != 'abort') {
+          await _bestEffortCancelOnboardingFlow(
+            creds,
+            bridgeId: nextStep.bridgeId.isNotEmpty ? nextStep.bridgeId : bridgeId,
+            flowId: nextStep.flowId,
+          );
+        }
         return null;
       }
       _isCoreOnline = true;
@@ -1733,11 +1782,17 @@ class CompanionController {
       }
       return nextStep;
     } on AssistantOfflineException {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       _isCoreOnline = false;
       _onboardingError =
           'Assistant Core tạm thời ngoại tuyến — vui lòng thử lại.';
       return null;
     } on AssistantAuthException catch (e) {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       if (e.isDeviceRevoked) {
         await _handleDeviceRevoked(e.message);
         return null;
@@ -1745,17 +1800,21 @@ class CompanionController {
       _onboardingError = e.message;
       return null;
     } on AssistantApiException catch (e) {
+      if (_disposed || epoch != _onboardingEpoch) {
+        return null;
+      }
       _onboardingError = e.message;
       return null;
     } finally {
-      if (_isSubmittingOnboarding) {
+      if (epoch == _onboardingEpoch && _isSubmittingOnboarding) {
         _isSubmittingOnboarding = false;
         notifyListeners();
       }
     }
   }
 
-  Future<void> cancelDeviceOnboarding() async {
+  Future<void> cancelDeviceOnboarding({bool notify = true}) async {
+    _onboardingEpoch += 1;
     final PairedCredentials? creds = _credentials;
     final OnboardingStep? step = _activeOnboardingStep;
     final String? bridgeId = _activeOnboardingBridgeId;
@@ -1764,7 +1823,9 @@ class CompanionController {
     _activeOnboardingBridgeName = null;
     _onboardingError = null;
     _isSubmittingOnboarding = false;
-    notifyListeners();
+    if (notify) {
+      notifyListeners();
+    }
 
     if (creds != null &&
         bridgeId != null &&
@@ -1773,16 +1834,11 @@ class CompanionController {
         step.flowId.isNotEmpty &&
         step.stepType != 'create_entry' &&
         step.stepType != 'abort') {
-      try {
-        await transport.cancelOnboardingFlow(
-          creds,
-          bridgeId: bridgeId,
-          flowId: step.flowId,
-          companionDeviceId: _registeredDeviceId,
-        );
-      } on Object {
-        // Best-effort cancellation so closing the sheet never blocks the user.
-      }
+      await _bestEffortCancelOnboardingFlow(
+        creds,
+        bridgeId: bridgeId,
+        flowId: step.flowId,
+      );
     }
   }
 
@@ -2326,6 +2382,7 @@ class CompanionController {
     _nearbyScanError = null;
     _candidateMatchesById = const <String, OnboardingCandidateMatch>{};
     _lastMatchedSignature = '';
+    _onboardingEpoch += 1;
     _onboardingOptions = const <OnboardingOption>[];
     _onboardingBridges = const <OnboardingBridgeInfo>[];
     _isLoadingOnboardingOptions = false;
@@ -2369,6 +2426,7 @@ class CompanionController {
 
   void dispose() {
     _disposed = true;
+    _onboardingEpoch += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     unawaited(_realtimeSub?.cancel());

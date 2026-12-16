@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import Iterable
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 from uuid import uuid4
 
 import httpx
@@ -188,6 +188,8 @@ _HA_ONBOARDING_CATALOG: tuple[tuple[str, str, str], ...] = (
 )
 _HA_CATALOG_LABELS: dict[str, str] = {h: lbl for h, lbl, _ in _HA_ONBOARDING_CATALOG}
 _HA_HOST_FIELD_NAMES: frozenset[str] = frozenset({"host", "ip", "ip_address", "hostname", "address"})
+_HA_NAME_FIELD_NAMES: frozenset[str] = frozenset({"name", "title", "device_name"})
+_MAX_CACHED_FLOW_DISCOVERY = 64
 _HA_SECRET_SUBSTRINGS: tuple[str, ...] = (
     "password",
     "passwd",
@@ -316,6 +318,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
         self._ha_transport = ha_transport
         self._ha_timeout = float(ha_timeout)
         self._last_device_count = 0
+        self._flow_discovery_data: dict[str, dict[str, Any]] = {}
 
         super().__init__(
             bridge_id=bridge_id,
@@ -1301,7 +1304,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
 
         options: list[OnboardingOption] = []
         seen_flow_ids: set[str] = set()
-        seen_handlers: set[str] = set()
+        seen_catalog_handlers: set[str] = set()
 
         for item in raw_flows:
             flow_id = str(item.get("flow_id") or "").strip()
@@ -1363,12 +1366,12 @@ class HomeAssistantBridge(AegisDeviceBridge):
             except ValueError:
                 continue
             seen_flow_ids.add(flow_id)
-            seen_handlers.add(handler)
             options.append(opt)
 
         for handler, label, desc in _HA_ONBOARDING_CATALOG:
-            if handler in seen_handlers:
+            if handler in seen_catalog_handlers:
                 continue
+            seen_catalog_handlers.add(handler)
             options.append(
                 OnboardingOption(
                     handler=handler,
@@ -1423,6 +1426,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
         *,
         host_hint: str | None = None,
         port_hint: int | None = None,
+        name_hint: str | None = None,
     ) -> OnboardingField | None:
         name = str(item.get("name") or "").strip()
         if not name:
@@ -1471,7 +1475,8 @@ class HomeAssistantBridge(AegisDeviceBridge):
             ) or (
                 isinstance(max_val, float) and not max_val.is_integer()
             )
-            field_type = "number" if (is_float or name_low != "port") else "integer"
+            has_int_step = step_v is not None and float(step_v).is_integer()
+            field_type = "integer" if (not is_float and (has_int_step or name_low == "port")) else "number"
         elif "text" in selector and isinstance(selector["text"], dict):
             txt_type = str(selector["text"].get("type") or "").strip().lower()
             field_type = "password" if txt_type == "password" else "text"
@@ -1504,6 +1509,8 @@ class HomeAssistantBridge(AegisDeviceBridge):
                 default = host_hint
             elif name_low == "port" and port_hint is not None:
                 default = port_hint
+            elif name_low in _HA_NAME_FIELD_NAMES and name_hint:
+                default = name_hint
 
         label = (
             str(item.get("label") or "").strip()
@@ -1557,6 +1564,12 @@ class HomeAssistantBridge(AegisDeviceBridge):
         raw_port = _parse_optional_number(cand.get("port"))
         if raw_port is not None and 1 <= int(raw_port) <= 65535:
             port_hint = int(raw_port)
+        name_hint: str | None = None
+        for nk in ("name", "display_name", "title", "device_name"):
+            nv = cand.get(nk)
+            if isinstance(nv, str) and nv.strip():
+                name_hint = nv.strip()
+                break
 
         if raw_type == "form":
             fields: list[OnboardingField] = []
@@ -1568,6 +1581,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
                             entry,
                             host_hint=host_hint,
                             port_hint=port_hint,
+                            name_hint=name_hint,
                         )
                         if f is not None:
                             fields.append(f)
@@ -1723,41 +1737,56 @@ class HomeAssistantBridge(AegisDeviceBridge):
             )
         return data
 
+    def _remember_flow_discovery(self, flow_id: str, discovery_data: dict[str, Any]) -> None:
+        if not flow_id or not discovery_data:
+            return
+        if flow_id not in self._flow_discovery_data and len(self._flow_discovery_data) >= _MAX_CACHED_FLOW_DISCOVERY:
+            self._flow_discovery_data.pop(next(iter(self._flow_discovery_data)), None)
+        self._flow_discovery_data[flow_id] = dict(discovery_data)
+
     async def _start_ha_onboarding(self, req: OnboardingStartRequest) -> OnboardingStep:
         if req.flow_id:
+            fid_seg = quote(req.flow_id, safe="")
             resp = await self._ha_request(
                 "GET",
-                f"/api/config/config_entries/flow/{req.flow_id}",
+                f"/api/config/config_entries/flow/{fid_seg}",
             )
             data = self._decode_ha_flow_response(
                 resp,
                 flow_id=req.flow_id,
                 not_found_on_404=True,
             )
-            return self._normalize_ha_flow_step(
+            step = self._normalize_ha_flow_step(
                 data,
                 fallback_flow_id=req.flow_id,
                 fallback_handler=req.handler,
                 discovery_data=req.discovery_data,
             )
+        else:
+            resp = await self._ha_request(
+                "POST",
+                "/api/config/config_entries/flow",
+                json_body={"handler": req.handler, "show_advanced_options": False},
+            )
+            data = self._decode_ha_flow_response(resp, not_found_on_404=False)
+            step = self._normalize_ha_flow_step(
+                data,
+                fallback_handler=req.handler,
+                discovery_data=req.discovery_data,
+            )
 
-        resp = await self._ha_request(
-            "POST",
-            "/api/config/config_entries/flow",
-            json_body={"handler": req.handler, "show_advanced_options": False},
-        )
-        data = self._decode_ha_flow_response(resp, not_found_on_404=False)
-        return self._normalize_ha_flow_step(
-            data,
-            fallback_handler=req.handler,
-            discovery_data=req.discovery_data,
-        )
+        if step.step_type in {"create_entry", "abort"}:
+            self._flow_discovery_data.pop(step.flow_id, None)
+        elif req.discovery_data:
+            self._remember_flow_discovery(step.flow_id, req.discovery_data)
+        return step
 
     async def _submit_ha_onboarding(
         self,
         flow_id: str,
         req: OnboardingSubmitRequest,
     ) -> OnboardingStep:
+        fid_seg = quote(flow_id, safe="")
         body: dict[str, Any] = (
             {"next_step_id": req.next_step_id}
             if req.next_step_id
@@ -1765,7 +1794,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
         )
         resp = await self._ha_request(
             "POST",
-            f"/api/config/config_entries/flow/{flow_id}",
+            f"/api/config/config_entries/flow/{fid_seg}",
             json_body=body,
         )
         data = self._decode_ha_flow_response(
@@ -1773,12 +1802,23 @@ class HomeAssistantBridge(AegisDeviceBridge):
             flow_id=flow_id,
             not_found_on_404=True,
         )
-        return self._normalize_ha_flow_step(data, fallback_flow_id=flow_id)
+        cached_discovery = self._flow_discovery_data.get(flow_id)
+        step = self._normalize_ha_flow_step(
+            data,
+            fallback_flow_id=flow_id,
+            discovery_data=cached_discovery,
+        )
+        if step.step_type in {"create_entry", "abort"}:
+            self._flow_discovery_data.pop(flow_id, None)
+            self._flow_discovery_data.pop(step.flow_id, None)
+        return step
 
     async def _cancel_ha_onboarding(self, flow_id: str) -> bool:
+        self._flow_discovery_data.pop(flow_id, None)
+        fid_seg = quote(flow_id, safe="")
         resp = await self._ha_request(
             "DELETE",
-            f"/api/config/config_entries/flow/{flow_id}",
+            f"/api/config/config_entries/flow/{fid_seg}",
         )
         if resp.status_code == 404:
             raise OnboardingFlowNotFoundError(

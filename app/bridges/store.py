@@ -90,18 +90,28 @@ def validate_schedule_id(schedule_id: str) -> str:
 
 def validate_onboarding_flow_id(flow_id: str) -> str:
     clean = (flow_id or "").strip()
-    if not ONBOARDING_FLOW_ID_PATTERN.fullmatch(clean):
+    if (
+        not ONBOARDING_FLOW_ID_PATTERN.fullmatch(clean)
+        or ".." in clean
+        or clean.startswith(".")
+        or clean.endswith(".")
+    ):
         raise ValueError(
-            f"Invalid flow_id '{flow_id}': must match ^[a-zA-Z0-9_.:-]{{1,128}}$"
+            f"Invalid flow_id '{flow_id}': must match ^[a-zA-Z0-9_.:-]{{1,128}}$ without path segments"
         )
     return clean
 
 
 def validate_onboarding_handler(handler: str) -> str:
     clean = (handler or "").strip()
-    if not ONBOARDING_HANDLER_PATTERN.fullmatch(clean):
+    if (
+        not ONBOARDING_HANDLER_PATTERN.fullmatch(clean)
+        or ".." in clean
+        or clean.startswith(".")
+        or clean.endswith(".")
+    ):
         raise ValueError(
-            f"Invalid handler '{handler}': must match ^[a-zA-Z0-9_.-]{{1,120}}$"
+            f"Invalid handler '{handler}': must match ^[a-zA-Z0-9_.-]{{1,120}}$ without path segments"
         )
     return clean
 
@@ -1282,8 +1292,8 @@ class BridgeStore:
                     trust_env=should_trust_proxy_env(base_url),
                 ) as client:
                     resp = await client.get(f"{base_url}/onboarding/options", headers=headers)
-                    self._raise_for_bridge_schedule_status(bid, "list onboarding options", resp)
-                    body = self._decode_schedule_json(bid, resp)
+                    self._raise_for_bridge_status(bid, "list onboarding options", resp)
+                    body = self._decode_bridge_json(bid, resp)
                 raw_opts = body.get("options", []) if isinstance(body, dict) else []
                 if isinstance(body, dict) and isinstance(body.get("discovery_hints"), list):
                     try:
@@ -1483,8 +1493,8 @@ class BridgeStore:
             raise RuntimeError(
                 f"Device Bridge '{bridge_id}' failed to start onboarding flow: {exc}"
             ) from exc
-        self._raise_for_bridge_schedule_status(bridge_id, "start onboarding flow", resp)
-        body = self._decode_schedule_json(bridge_id, resp)
+        self._raise_for_bridge_status(bridge_id, "start onboarding flow", resp)
+        body = self._decode_bridge_json(bridge_id, resp)
         raw_step = body.get("step") if isinstance(body, dict) and isinstance(body.get("step"), dict) else body
         if not isinstance(raw_step, dict) or not raw_step.get("step_type"):
             raise RuntimeError(f"Device Bridge '{bridge_id}' returned an invalid onboarding step")
@@ -1501,7 +1511,7 @@ class BridgeStore:
     ) -> dict[str, Any]:
         clean_fid = validate_onboarding_flow_id(flow_id)
         base_url, headers = await self._require_onboarding_bridge(bridge_id)
-        fid_seg = quote(clean_fid, safe=".:_-")
+        fid_seg = quote(clean_fid, safe="")
         payload: dict[str, Any] = {"user_input": dict(user_input or {})}
         if next_step_id is not None and next_step_id.strip():
             payload["next_step_id"] = next_step_id.strip()
@@ -1520,8 +1530,8 @@ class BridgeStore:
             raise RuntimeError(
                 f"Device Bridge '{bridge_id}' failed to submit onboarding step: {exc}"
             ) from exc
-        self._raise_for_bridge_schedule_status(bridge_id, "submit onboarding step", resp)
-        body = self._decode_schedule_json(bridge_id, resp)
+        self._raise_for_bridge_status(bridge_id, "submit onboarding step", resp)
+        body = self._decode_bridge_json(bridge_id, resp)
         raw_step = body.get("step") if isinstance(body, dict) and isinstance(body.get("step"), dict) else body
         if not isinstance(raw_step, dict) or not raw_step.get("step_type"):
             raise RuntimeError(f"Device Bridge '{bridge_id}' returned an invalid onboarding step")
@@ -1536,7 +1546,7 @@ class BridgeStore:
     ) -> dict[str, Any]:
         clean_fid = validate_onboarding_flow_id(flow_id)
         base_url, headers = await self._require_onboarding_bridge(bridge_id)
-        fid_seg = quote(clean_fid, safe=".:_-")
+        fid_seg = quote(clean_fid, safe="")
         try:
             async with httpx.AsyncClient(
                 transport=transport,
@@ -1551,7 +1561,7 @@ class BridgeStore:
             raise RuntimeError(
                 f"Device Bridge '{bridge_id}' failed to cancel onboarding flow: {exc}"
             ) from exc
-        self._raise_for_bridge_schedule_status(bridge_id, "cancel onboarding flow", resp)
+        self._raise_for_bridge_status(bridge_id, "cancel onboarding flow", resp)
         return {
             "status": "ok",
             "bridge_id": bridge_id,
@@ -1671,7 +1681,7 @@ class BridgeStore:
         return f"HTTP {resp.status_code}"
 
     @classmethod
-    def _raise_for_bridge_schedule_status(
+    def _raise_for_bridge_status(
         cls,
         bridge_id: str,
         operation: str,
@@ -1727,12 +1737,12 @@ class BridgeStore:
             ) from exc
 
     @staticmethod
-    def _decode_schedule_json(bridge_id: str, resp: httpx.Response) -> Any:
+    def _decode_bridge_json(bridge_id: str, resp: httpx.Response) -> Any:
         try:
             return resp.json() if resp.content else {}
         except ValueError as exc:
             raise RuntimeError(
-                f"Device Bridge '{bridge_id}' returned malformed schedule JSON"
+                f"Device Bridge '{bridge_id}' returned malformed JSON"
             ) from exc
 
     async def list_device_schedules(
@@ -1754,8 +1764,8 @@ class BridgeStore:
         )
         if resp.status_code == 501:
             return False, []
-        self._raise_for_bridge_schedule_status(device.bridge_id, "list schedules", resp)
-        body = self._decode_schedule_json(device.bridge_id, resp)
+        self._raise_for_bridge_status(device.bridge_id, "list schedules", resp)
+        body = self._decode_bridge_json(device.bridge_id, resp)
 
         raw_items = (
             body.get("schedules", [])
@@ -1787,8 +1797,8 @@ class BridgeStore:
             json_body=payload,
             transport=transport,
         )
-        self._raise_for_bridge_schedule_status(device.bridge_id, "create schedule", resp)
-        body = self._decode_schedule_json(device.bridge_id, resp)
+        self._raise_for_bridge_status(device.bridge_id, "create schedule", resp)
+        body = self._decode_bridge_json(device.bridge_id, resp)
         raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
         return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
 
@@ -1813,8 +1823,8 @@ class BridgeStore:
             json_body=payload,
             transport=transport,
         )
-        self._raise_for_bridge_schedule_status(device.bridge_id, "update schedule", resp)
-        body = self._decode_schedule_json(device.bridge_id, resp)
+        self._raise_for_bridge_status(device.bridge_id, "update schedule", resp)
+        body = self._decode_bridge_json(device.bridge_id, resp)
         raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
         return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
 
@@ -1837,7 +1847,7 @@ class BridgeStore:
             schedule_id=clean_sid,
             transport=transport,
         )
-        self._raise_for_bridge_schedule_status(device.bridge_id, "delete schedule", resp)
+        self._raise_for_bridge_status(device.bridge_id, "delete schedule", resp)
         return {
             "status": "ok",
             "deleted": True,

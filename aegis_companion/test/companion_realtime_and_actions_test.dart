@@ -221,11 +221,11 @@ void main() {
                         'contacts': <Map<String, Object?>>[
                           <String, Object?>{
                             'display_name': 'Nguyễn Văn An',
-                            'phones': <String>['0901112233'],
+                            'phones': <String>['0901 112 233'],
                           },
                           <String, Object?>{
-                            'display_name': 'Trần Thị Bình',
-                            'phones': <String>['0909998877'],
+                            'display_name': 'Trần Đức Bình',
+                            'phones': <String>['+84 909-998-877'],
                           },
                           <String, Object?>{
                             'display_name': 'Phạm Hoàng Anh',
@@ -334,6 +334,40 @@ void main() {
             .map((Object? c) => (c as Map<String, Object?>)['display_name'])
             .toList(),
         equals(<String>['Nguyễn Văn An', 'Phạm Hoàng Anh']),
+      );
+
+      // Vietnamese accented case-insensitive match (ĐỨC -> Trần Đức Bình)
+      final Map<String, Object?> vietnameseNameMatch = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_vn_case',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{'query': 'ĐỨC', 'limit': 5},
+          );
+      expect(vietnameseNameMatch['ok'], isTrue);
+      final List<Object?> vnItems =
+          (vietnameseNameMatch['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(vnItems, hasLength(1));
+      expect(
+        (vnItems.single as Map<String, Object?>)['display_name'],
+        'Trần Đức Bình',
+      );
+
+      // Phone number segment match ignores formatting spaces/dashes and respects limit
+      final Map<String, Object?> phoneSegmentMatch = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_phone',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{'query': '112233', 'limit': 1},
+          );
+      expect(phoneSegmentMatch['ok'], isTrue);
+      final List<Object?> phoneItems =
+          (phoneSegmentMatch['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(phoneItems, hasLength(1));
+      expect(
+        (phoneItems.single as Map<String, Object?>)['display_name'],
+        'Nguyễn Văn An',
       );
 
       // 3. alarms.set (alarm & timer) and apps.launch (app & map)

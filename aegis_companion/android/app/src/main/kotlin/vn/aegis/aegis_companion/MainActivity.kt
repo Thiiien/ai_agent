@@ -153,14 +153,21 @@ class MainActivity : FlutterActivity() {
                             Manifest.permission.RECORD_AUDIO
                         ) == PackageManager.PERMISSION_GRANTED
                         if (granted) {
+                            completePendingMicPermission("granted")
                             result.success("granted")
                         } else {
+                            completePendingMicPermission("denied")
                             pendingMicPermissionResult = result
-                            ActivityCompat.requestPermissions(
-                                this,
-                                arrayOf(Manifest.permission.RECORD_AUDIO),
-                                REQ_RECORD_AUDIO
-                            )
+                            try {
+                                ActivityCompat.requestPermissions(
+                                    this,
+                                    arrayOf(Manifest.permission.RECORD_AUDIO),
+                                    REQ_RECORD_AUDIO
+                                )
+                            } catch (e: Exception) {
+                                pendingMicPermissionResult = null
+                                result.error("MIC_PERMISSION_ERROR", e.message, null)
+                            }
                         }
                     }
                     "startListening" -> {
@@ -429,6 +436,18 @@ class MainActivity : FlutterActivity() {
         recognizer.startListening(recognizeIntent)
     }
 
+    private fun completePendingMicPermission(status: String) {
+        val pending = pendingMicPermissionResult
+        pendingMicPermissionResult = null
+        if (pending != null) {
+            try {
+                pending.success(status)
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached during activity teardown.
+            }
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -438,8 +457,7 @@ class MainActivity : FlutterActivity() {
         if (requestCode == REQ_RECORD_AUDIO) {
             val granted =
                 grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
-            pendingMicPermissionResult?.success(if (granted) "granted" else "denied")
-            pendingMicPermissionResult = null
+            completePendingMicPermission(if (granted) "granted" else "denied")
             return
         }
         if (::capabilityHandler.isInitialized) {
@@ -499,6 +517,10 @@ class MainActivity : FlutterActivity() {
         pendingBiometricResult = null
         pendingQrScanResult?.success(null)
         pendingQrScanResult = null
+        completePendingMicPermission("denied")
+        if (::capabilityHandler.isInitialized) {
+            capabilityHandler.disposePendingPermissions()
+        }
         speechRecognizer?.destroy()
         tts?.stop()
         tts?.shutdown()

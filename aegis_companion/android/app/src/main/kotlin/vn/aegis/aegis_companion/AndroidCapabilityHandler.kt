@@ -2,6 +2,7 @@ package vn.aegis.aegis_companion
 
 import android.Manifest
 import android.app.Activity
+import android.content.ActivityNotFoundException
 import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
@@ -139,19 +140,27 @@ class AndroidCapabilityHandler(private val activity: Activity) {
 
     fun onRequestPermissionsResult(requestCode: Int): Boolean {
         if (requestCode != REQ_CAPABILITY_PERMISSION) return false
+        disposePendingPermissions()
+        return true
+    }
+
+    fun disposePendingPermissions() {
         val capId = pendingPermissionCapabilityId
         val pending = pendingPermissionResult
         pendingPermissionCapabilityId = null
         pendingPermissionResult = null
         if (pending != null && capId != null) {
             val spec = specs.firstOrNull { it.id == capId }
-            if (spec != null) {
-                pending.success(buildDescriptorMap(spec))
-            } else {
-                pending.error("UNKNOWN_CAPABILITY", "Không tìm thấy năng lực $capId", null)
+            try {
+                if (spec != null) {
+                    pending.success(buildDescriptorMap(spec))
+                } else {
+                    pending.error("UNKNOWN_CAPABILITY", "Không tìm thấy năng lực $capId", null)
+                }
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached during activity teardown.
             }
         }
-        return true
     }
 
     private fun prefs() =
@@ -260,9 +269,16 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         permissions: Array<String>,
         result: MethodChannel.Result
     ) {
+        disposePendingPermissions()
         pendingPermissionCapabilityId = capId
         pendingPermissionResult = result
-        ActivityCompat.requestPermissions(activity, permissions, REQ_CAPABILITY_PERMISSION)
+        try {
+            ActivityCompat.requestPermissions(activity, permissions, REQ_CAPABILITY_PERMISSION)
+        } catch (e: Exception) {
+            pendingPermissionCapabilityId = null
+            pendingPermissionResult = null
+            throw e
+        }
     }
 
     private fun executeDeviceAction(
@@ -438,14 +454,18 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         val limit = ((arguments["limit"] as? Number)?.toInt() ?: 5).coerceIn(1, 20)
         val contacts = mutableListOf<Map<String, Any?>>()
 
+        val filterUri = Uri.withAppendedPath(
+            ContactsContract.Contacts.CONTENT_FILTER_URI,
+            Uri.encode(query)
+        )
         activity.contentResolver.query(
-            ContactsContract.Contacts.CONTENT_URI,
+            filterUri,
             arrayOf(
                 ContactsContract.Contacts._ID,
                 ContactsContract.Contacts.DISPLAY_NAME_PRIMARY
             ),
-            "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} LIKE ?",
-            arrayOf("%$query%"),
+            null,
+            null,
             "${ContactsContract.Contacts.DISPLAY_NAME_PRIMARY} ASC"
         )?.use { cursor ->
             while (cursor.moveToNext() && contacts.size < limit) {
@@ -499,6 +519,14 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         return values
     }
 
+    private fun startActivityOrThrow(intent: Intent, unavailableMessage: String) {
+        try {
+            activity.startActivity(intent)
+        } catch (_: ActivityNotFoundException) {
+            throw IllegalStateException(unavailableMessage)
+        }
+    }
+
     private fun setAlarmOrTimer(arguments: Map<String, Any?>): Map<String, Any?> {
         val kind = ((arguments["kind"] as? String) ?: "alarm").trim().lowercase(Locale.ROOT)
         val label = ((arguments["label"] as? String) ?: "").trim()
@@ -511,7 +539,10 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                 putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            activity.startActivity(intent)
+            startActivityOrThrow(
+                intent,
+                "Thiết bị không có ứng dụng đồng hồ hỗ trợ đặt hẹn giờ."
+            )
             return mapOf(
                 "scheduled" to true,
                 "kind" to "timer",
@@ -531,7 +562,10 @@ class AndroidCapabilityHandler(private val activity: Activity) {
             putExtra(AlarmClock.EXTRA_SKIP_UI, true)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
-        activity.startActivity(intent)
+        startActivityOrThrow(
+            intent,
+            "Thiết bị không có ứng dụng đồng hồ hỗ trợ đặt báo thức."
+        )
         return mapOf(
             "scheduled" to true,
             "kind" to "alarm",
@@ -555,19 +589,26 @@ class AndroidCapabilityHandler(private val activity: Activity) {
             val mapIntent = Intent(Intent.ACTION_VIEW, geoUri).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            if (mapIntent.resolveActivity(activity.packageManager) != null) {
+            val resolvedTarget = try {
                 activity.startActivity(mapIntent)
-            } else {
-                val webFallback = Intent(
-                    Intent.ACTION_VIEW,
-                    Uri.parse("https://www.google.com/maps/search/?api=1&query=${Uri.encode(destination)}")
-                ).apply { addFlags(Intent.FLAG_ACTIVITY_NEW_TASK) }
-                activity.startActivity(webFallback)
+                geoUri.toString()
+            } catch (_: ActivityNotFoundException) {
+                val webUri = Uri.parse(
+                    "https://www.google.com/maps/search/?api=1&query=${Uri.encode(destination)}"
+                )
+                val webFallback = Intent(Intent.ACTION_VIEW, webUri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivityOrThrow(
+                    webFallback,
+                    "Thiết bị không có ứng dụng bản đồ hoặc trình duyệt để mở chỉ đường."
+                )
+                webUri.toString()
             }
             return mapOf(
                 "launched" to true,
                 "target_type" to "map",
-                "resolved_target" to geoUri.toString()
+                "resolved_target" to resolvedTarget
             )
         }
 
@@ -581,7 +622,10 @@ class AndroidCapabilityHandler(private val activity: Activity) {
             val viewIntent = Intent(Intent.ACTION_VIEW, parsed).apply {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
-            activity.startActivity(viewIntent)
+            startActivityOrThrow(
+                viewIntent,
+                "Thiết bị không có ứng dụng hoặc trình duyệt hỗ trợ mở liên kết này."
+            )
             return mapOf(
                 "launched" to true,
                 "target_type" to "app",
@@ -597,7 +641,10 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         val directIntent = pm.getLaunchIntentForPackage(appQuery)
         if (directIntent != null) {
             directIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            activity.startActivity(directIntent)
+            startActivityOrThrow(
+                directIntent,
+                "Không thể khởi chạy ứng dụng '$appQuery' trên thiết bị."
+            )
             return mapOf(
                 "launched" to true,
                 "target_type" to "app",
@@ -618,7 +665,10 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         val launchIntent = pm.getLaunchIntentForPackage(resolvedPkg)
             ?: throw IllegalStateException("Không thể khởi chạy ứng dụng '$resolvedPkg'.")
         launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        activity.startActivity(launchIntent)
+        startActivityOrThrow(
+            launchIntent,
+            "Không thể khởi chạy ứng dụng '$resolvedPkg' trên thiết bị."
+        )
         return mapOf(
             "launched" to true,
             "target_type" to "app",

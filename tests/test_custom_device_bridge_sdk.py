@@ -192,6 +192,8 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
             "online": True,
             "device_count": 4,
             "supports_schedules": False,
+            "supports_onboarding": False,
+            "discovery_hints": [],
         }
         assert "br_tok_ultra_secret_901" not in health.text
         assert "wh_sec_ultra_secret_902" not in health.text
@@ -1528,4 +1530,470 @@ def test_core_to_sdk_bridge_end_to_end_device_schedule_flow(tmp_path: Path) -> N
         assert sync_only.json()["bridge"]["supports_schedules"] is True
         assert all(d["supports_schedules"] is True for d in sync_only.json()["devices"])
 
+        assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True
+
+
+def test_sdk_onboarding_models_routes_discovery_hints_and_error_handling() -> None:
+    from bridges.sdk import (
+        DiscoveryHint,
+        OnboardingField,
+        OnboardingFlowNotFoundError,
+        OnboardingMenuOption,
+        OnboardingOption,
+        OnboardingStartRequest,
+        OnboardingStep,
+        OnboardingSubmitRequest,
+    )
+
+    # Model validation checks
+    with pytest.raises(ValueError, match="matcher"):
+        DiscoveryHint(transport="wifi", handler="cast", label="Cast")
+
+    with pytest.raises(ValueError, match="transport"):
+        DiscoveryHint(
+            transport="zigbee",  # type: ignore[arg-type]
+            handler="z2m",
+            label="Zigbee",
+            mdns_services=["_zigbee._tcp."],
+        )
+
+    wifi_hint = DiscoveryHint(
+        transport="wifi",
+        handler="cast",
+        label="Google Cast",
+        mdns_services=["_googlecast._tcp."],
+        ssdp_terms=["urn:dial-multiscreen-org:service:dial"],
+    )
+    ble_hint = DiscoveryHint(
+        transport="bluetooth",
+        handler="ble_lamp",
+        label="BLE Smart Lamp",
+        ble_service_uuids=["0000fcd2-0000-1000-8000-00805f9b34fb"],
+        ble_name_prefixes=["AegisLamp_"],
+    )
+    assert wifi_hint.handler == "cast"
+    assert ble_hint.ble_name_prefixes == ["AegisLamp_"]
+
+    # 1. Default bridge without onboarding handlers reports supports_onboarding=False and returns 501
+    plain_bridge = AegisDeviceBridge(
+        bridge_id="plain_no_onb",
+        bridge_token="tok_plain_onb_1",
+    )
+    plain_hdr = {"Authorization": "Bearer tok_plain_onb_1"}
+    with TestClient(plain_bridge.app) as client:
+        h = client.get("/health", headers=plain_hdr)
+        assert h.status_code == 200
+        assert h.json()["supports_onboarding"] is False
+        assert h.json()["discovery_hints"] == []
+
+        d = client.get("/devices", headers=plain_hdr)
+        assert d.status_code == 200
+        assert d.json()["supports_onboarding"] is False
+        assert d.json()["discovery_hints"] == []
+
+        assert client.get("/onboarding/options", headers=plain_hdr).status_code == 501
+        assert (
+            client.post(
+                "/onboarding/flows",
+                headers=plain_hdr,
+                json={"handler": "cast"},
+            ).status_code
+            == 501
+        )
+        assert (
+            client.post(
+                "/onboarding/flows/flow_1",
+                headers=plain_hdr,
+                json={"user_input": {}},
+            ).status_code
+            == 501
+        )
+        assert client.delete("/onboarding/flows/flow_1", headers=plain_hdr).status_code == 501
+
+    # 2. Onboarding-capable bridge with multi-step flow, menu, validation error, completion & cancel
+    active_flows: dict[str, dict[str, object]] = {}
+    flow_seq = 0
+
+    async def _list_options() -> list[OnboardingOption]:
+        return [
+            OnboardingOption(
+                handler="cast",
+                label="Google Cast",
+                description="Kết nối loa/TV hỗ trợ Cast qua Wi-Fi",
+                transports=["wifi"],
+                discovered=True,
+                flow_id="disc_flow_01",
+                host="192.168.1.50",
+            ),
+            OnboardingOption(
+                handler="ble_lamp",
+                label="BLE Smart Lamp",
+                description="Đèn BLE cục bộ",
+                transports=["bluetooth"],
+            ),
+        ]
+
+    async def _start_flow(req: OnboardingStartRequest) -> OnboardingStep:
+        nonlocal flow_seq
+        if req.handler not in {"cast", "ble_lamp"}:
+            raise ValueError(f"Unsupported onboarding handler '{req.handler}'")
+        flow_seq += 1
+        fid = req.flow_id or f"flow_{flow_seq}"
+        active_flows[fid] = {"handler": req.handler, "stage": "menu", "discovery": req.discovery_data}
+        return OnboardingStep(
+            flow_id=fid,
+            handler=req.handler,
+            step_type="menu",
+            step_id="choose_mode",
+            title="Chọn phương thức kết nối",
+            menu_options=[
+                OnboardingMenuOption(id="local_ip", label="Nhập địa chỉ cục bộ"),
+                OnboardingMenuOption(id="cloud_oauth", label="Đăng nhập tài khoản"),
+            ],
+        )
+
+    async def _submit_flow(flow_id: str, req: OnboardingSubmitRequest) -> OnboardingStep:
+        state = active_flows.get(flow_id)
+        if state is None:
+            raise OnboardingFlowNotFoundError(f"Onboarding flow '{flow_id}' not found")
+        handler = str(state["handler"])
+        if state["stage"] == "menu":
+            choice = req.next_step_id or str(req.user_input.get("next_step_id") or "")
+            if choice == "local_ip":
+                state["stage"] = "form"
+                return OnboardingStep(
+                    flow_id=flow_id,
+                    handler=handler,
+                    step_type="form",
+                    step_id="configure_host",
+                    title="Cấu hình thiết bị",
+                    fields=[
+                        OnboardingField(
+                            name="host",
+                            label="Địa chỉ IP",
+                            field_type="text",
+                            required=True,
+                            default="192.168.1.50",
+                        ),
+                        OnboardingField(
+                            name="pin",
+                            label="Mã PIN",
+                            field_type="password",
+                            required=True,
+                        ),
+                    ],
+                )
+            raise ValueError(f"Invalid menu option '{choice}'")
+
+        pin = str(req.user_input.get("pin") or "")
+        if pin != "1234":
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler=handler,
+                step_type="form",
+                step_id="configure_host",
+                title="Cấu hình thiết bị",
+                fields=[
+                    OnboardingField(name="host", label="Địa chỉ IP", field_type="text", required=True),
+                    OnboardingField(name="pin", label="Mã PIN", field_type="password", required=True),
+                ],
+                errors={"pin": "invalid_pin"},
+            )
+        del active_flows[flow_id]
+        return OnboardingStep(
+            flow_id=flow_id,
+            handler=handler,
+            step_type="create_entry",
+            title="Hoàn tất kết nối",
+            entry_title="Living Room Lamp",
+            created_device_ids=[f"{handler}_01"],
+        )
+
+    async def _cancel_flow(flow_id: str) -> bool:
+        if flow_id not in active_flows:
+            return False
+        del active_flows[flow_id]
+        return True
+
+    onb_bridge = AegisDeviceBridge(
+        bridge_id="onb_sdk_bridge",
+        display_name="Onboarding SDK Bridge",
+        bridge_token="tok_onb_sdk_2",
+        discovery_hints=[wifi_hint, ble_hint],
+        list_onboarding_options_handler=_list_options,
+        start_onboarding_handler=_start_flow,
+        submit_onboarding_handler=_submit_flow,
+        cancel_onboarding_handler=_cancel_flow,
+    )
+    assert onb_bridge.supports_onboarding is True
+    assert len(onb_bridge.discovery_hints) == 2
+
+    hdr = {"Authorization": "Bearer tok_onb_sdk_2"}
+    with TestClient(onb_bridge.app) as client:
+        # Unauthenticated onboarding calls rejected with 401
+        assert client.get("/onboarding/options").status_code == 401
+        assert client.post("/onboarding/flows", json={"handler": "cast"}).status_code == 401
+
+        # /health and /devices advertise supports_onboarding=True and discovery_hints
+        h_ok = client.get("/health", headers=hdr)
+        assert h_ok.status_code == 200
+        assert h_ok.json()["supports_onboarding"] is True
+        assert len(h_ok.json()["discovery_hints"]) == 2
+
+        d_ok = client.get("/devices", headers=hdr)
+        assert d_ok.status_code == 200
+        assert d_ok.json()["supports_onboarding"] is True
+        assert [x["handler"] for x in d_ok.json()["discovery_hints"]] == ["cast", "ble_lamp"]
+
+        # GET /onboarding/options
+        opts = client.get("/onboarding/options", headers=hdr)
+        assert opts.status_code == 200
+        assert opts.json()["bridge_id"] == "onb_sdk_bridge"
+        assert [o["handler"] for o in opts.json()["options"]] == ["cast", "ble_lamp"]
+        assert opts.json()["options"][0]["discovered"] is True
+
+        # Start flow -> menu step
+        started = client.post(
+            "/onboarding/flows",
+            headers=hdr,
+            json={"handler": "cast", "discovery_data": {"host": "192.168.1.50"}},
+        )
+        assert started.status_code == 200
+        step1 = started.json()["step"]
+        assert step1["step_type"] == "menu"
+        fid = step1["flow_id"]
+        assert [m["id"] for m in step1["menu_options"]] == ["local_ip", "cloud_oauth"]
+
+        # Advance menu -> form step
+        step2_resp = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"next_step_id": "local_ip"},
+        )
+        assert step2_resp.status_code == 200
+        step2 = step2_resp.json()["step"]
+        assert step2["step_type"] == "form"
+        assert [f["name"] for f in step2["fields"]] == ["host", "pin"]
+
+        # Wrong PIN -> form step with inline field error
+        err_resp = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"user_input": {"host": "192.168.1.50", "pin": "0000"}},
+        )
+        assert err_resp.status_code == 200
+        assert err_resp.json()["step"]["errors"] == {"pin": "invalid_pin"}
+
+        # Valid PIN -> create_entry
+        done_resp = client.post(
+            f"/onboarding/flows/{fid}",
+            headers=hdr,
+            json={"user_input": {"host": "192.168.1.50", "pin": "1234"}},
+        )
+        assert done_resp.status_code == 200
+        assert done_resp.json()["step"]["step_type"] == "create_entry"
+        assert done_resp.json()["step"]["entry_title"] == "Living Room Lamp"
+
+        # Unknown flow_id -> 404
+        assert (
+            client.post(
+                "/onboarding/flows/missing_flow",
+                headers=hdr,
+                json={"user_input": {}},
+            ).status_code
+            == 404
+        )
+        assert client.delete("/onboarding/flows/missing_flow", headers=hdr).status_code == 404
+
+        # Start another flow and cancel it -> 200 cancelled=True
+        started2 = client.post("/onboarding/flows", headers=hdr, json={"handler": "ble_lamp"})
+        assert started2.status_code == 200
+        fid2 = started2.json()["step"]["flow_id"]
+        cancelled = client.delete(f"/onboarding/flows/{fid2}", headers=hdr)
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"status": "ok", "cancelled": True, "flow_id": fid2}
+
+        # Offline bridge -> 503 on onboarding routes
+        onb_bridge.set_online(False)
+        assert client.get("/onboarding/options", headers=hdr).status_code == 503
+        onb_bridge.set_online(True)
+
+
+def test_sdk_onboarding_bridge_registers_matches_completes_and_autosyncs_via_assistant_core(
+    tmp_path: Path,
+) -> None:
+    import functools
+    import httpx
+
+    from bridges.sdk import (
+        DiscoveryHint,
+        OnboardingField,
+        OnboardingFlowNotFoundError,
+        OnboardingOption,
+        OnboardingStartRequest,
+        OnboardingStep,
+        OnboardingSubmitRequest,
+    )
+
+    assert_zero_core_imports_in_bridges(Path(__file__).resolve().parents[1])
+
+    paired_devices: list[DeviceDefinition] = []
+    flows: dict[str, str] = {}
+
+    def _catalog() -> list[DeviceDefinition]:
+        return list(paired_devices)
+
+    def _list_opts() -> list[OnboardingOption]:
+        return [
+            OnboardingOption(
+                handler="custom_ble_lamp",
+                label="Custom BLE Lamp",
+                description="Đèn BLE điều khiển trực tiếp qua host Bluetooth",
+                transports=["bluetooth"],
+            )
+        ]
+
+    def _start(req: OnboardingStartRequest) -> OnboardingStep:
+        fid = "sdk_ble_flow_1"
+        flows[fid] = str(req.discovery_data.get("name") or "BLE Lamp")
+        return OnboardingStep(
+            flow_id=fid,
+            handler=req.handler,
+            step_type="form",
+            step_id="pair",
+            title="Ghép nối đèn BLE",
+            fields=[
+                OnboardingField(name="pin", label="Mã ghép nối", field_type="password", required=True),
+            ],
+        )
+
+    def _submit(flow_id: str, req: OnboardingSubmitRequest) -> OnboardingStep:
+        if flow_id not in flows:
+            raise OnboardingFlowNotFoundError(f"Unknown flow '{flow_id}'")
+        if req.user_input.get("pin") != "super_secret_pin_987":
+            return OnboardingStep(
+                flow_id=flow_id,
+                handler="custom_ble_lamp",
+                step_type="form",
+                step_id="pair",
+                title="Ghép nối đèn BLE",
+                fields=[
+                    OnboardingField(name="pin", label="Mã ghép nối", field_type="password", required=True),
+                ],
+                errors={"pin": "invalid_pin"},
+            )
+        name = flows.pop(flow_id)
+        paired_devices.append(
+            DeviceDefinition(
+                external_id="ble_desk_lamp",
+                name=name,
+                area="Bàn làm việc",
+                control_type="toggle",
+                risk_tier="low",
+                state="off",
+                attributes={"value": False},
+            )
+        )
+        return OnboardingStep(
+            flow_id=flow_id,
+            handler="custom_ble_lamp",
+            step_type="create_entry",
+            title="Hoàn tất",
+            entry_title=name,
+            created_device_ids=["custom_ble:ble_desk_lamp"],
+        )
+
+    def _cancel(flow_id: str) -> bool:
+        return flows.pop(flow_id, None) is not None
+
+    ble_bridge = AegisDeviceBridge(
+        bridge_id="custom_ble",
+        display_name="Windows BLE Custom Bridge",
+        bridge_token="tok_sdk_ble_e2e",
+        base_url="http://custom-ble.local",
+        catalog_provider=_catalog,
+        discovery_hints=[
+            DiscoveryHint(
+                transport="bluetooth",
+                handler="custom_ble_lamp",
+                label="Custom BLE Lamp",
+                ble_service_uuids=["0000ffe0-0000-1000-8000-00805f9b34fb"],
+                ble_name_prefixes=["AegisBLE_"],
+            )
+        ],
+        list_onboarding_options_handler=_list_opts,
+        start_onboarding_handler=_start,
+        submit_onboarding_handler=_submit,
+        cancel_onboarding_handler=_cancel,
+    )
+
+    core_app = build_test_core_app(
+        tmp_path,
+        bridge_transport=httpx.ASGITransport(app=ble_bridge.app),
+    )
+    core_asgi_transport = httpx.ASGITransport(app=core_app)
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+
+    with TestClient(core_app) as client:
+        assert client.portal is not None
+        reg = client.portal.call(
+            functools.partial(
+                ble_bridge.register_with_core,
+                owner_token="tok_owner",
+                core_url="http://core.local",
+                transport=core_asgi_transport,
+            )
+        )
+        assert reg["bridge"]["supports_onboarding"] is True
+        assert len(reg["bridge"]["discovery_hints"]) == 1
+
+        # Match scanned BLE candidate against the SDK bridge's advertised discovery_hints
+        matched = client.post(
+            "/api/v1/devices/onboarding/match",
+            headers=owner_hdr,
+            json={
+                "candidates": [
+                    {
+                        "candidate_id": "ble_1",
+                        "transport": "bluetooth",
+                        "name": "AegisBLE_DeskLamp",
+                        "ble_service_uuids": ["ffe0"],
+                    }
+                ]
+            },
+        )
+        assert matched.status_code == 200
+        res = matched.json()["results"][0]
+        assert res["matched"] is True
+        assert res["bridge_id"] == "custom_ble"
+        assert res["handler"] == "custom_ble_lamp"
+
+        # Start & finish onboarding through Core -> SDK bridge -> auto-sync
+        start_r = client.post(
+            "/api/v1/devices/onboarding/bridges/custom_ble/flows",
+            headers=owner_hdr,
+            json={
+                "handler": "custom_ble_lamp",
+                "discovery_data": {"name": "Đèn bàn BLE"},
+            },
+        )
+        assert start_r.status_code == 200
+        fid = start_r.json()["step"]["flow_id"]
+
+        done_r = client.post(
+            f"/api/v1/devices/onboarding/bridges/custom_ble/flows/{fid}",
+            headers=owner_hdr,
+            json={"user_input": {"pin": "super_secret_pin_987"}},
+        )
+        assert done_r.status_code == 200
+        assert done_r.json()["step"]["step_type"] == "create_entry"
+        assert done_r.json()["synced_devices_count"] == 1
+
+        connected = client.get("/api/v1/devices/connected", headers=owner_hdr).json()
+        assert connected["can_onboard_devices"] is True
+        assert [d["device_id"] for d in connected["devices"]] == ["custom_ble:ble_desk_lamp"]
+
+        # Verify audit chain integrity and ensure submitted PIN secret is never written into receipts
+        receipts_raw = (tmp_path / "data" / "audit_receipts.jsonl").read_text(encoding="utf-8")
+        assert "super_secret_pin_987" not in receipts_raw
         assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True

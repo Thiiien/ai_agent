@@ -27,13 +27,20 @@ from bridges.sdk.models import (
     DeviceScheduleCreate,
     DeviceScheduleUpdate,
     DeviceState,
+    DiscoveryHint,
     ExecuteCommand,
     ExecuteRequest,
+    OnboardingFlowNotFoundError,
+    OnboardingOption,
+    OnboardingStartRequest,
+    OnboardingStep,
+    OnboardingSubmitRequest,
     RiskTier,
     ScheduleNotFoundError,
     validate_bridge_id,
     validate_device_command,
     validate_external_id,
+    validate_flow_id,
     validate_schedule_id,
 )
 
@@ -83,6 +90,23 @@ DeleteScheduleHandler = Callable[
     [str, str],
     bool | dict[str, Any] | None | Awaitable[bool | dict[str, Any] | None],
 ]
+ListOnboardingOptionsHandler = Callable[
+    [],
+    Sequence[OnboardingOption | dict[str, Any]]
+    | Awaitable[Sequence[OnboardingOption | dict[str, Any]]],
+]
+StartOnboardingHandler = Callable[
+    [OnboardingStartRequest],
+    OnboardingStep | dict[str, Any] | Awaitable[OnboardingStep | dict[str, Any]],
+]
+SubmitOnboardingHandler = Callable[
+    [str, OnboardingSubmitRequest],
+    OnboardingStep | dict[str, Any] | Awaitable[OnboardingStep | dict[str, Any]],
+]
+CancelOnboardingHandler = Callable[
+    [str],
+    bool | dict[str, Any] | None | Awaitable[bool | dict[str, Any] | None],
+]
 
 
 def verify_secret(candidate: str | None, expected: str) -> bool:
@@ -124,6 +148,33 @@ def _coerce_device_schedule(
     raise ValueError("Schedule handler must return a DeviceSchedule or compatible dict")
 
 
+def _coerce_discovery_hints(
+    raw_hints: Sequence[DiscoveryHint | dict[str, Any]] | None,
+) -> list[DiscoveryHint]:
+    if not raw_hints:
+        return []
+    return [
+        h if isinstance(h, DiscoveryHint) else DiscoveryHint.model_validate(h)
+        for h in raw_hints
+    ]
+
+
+def _coerce_onboarding_option(raw: OnboardingOption | dict[str, Any]) -> OnboardingOption:
+    if isinstance(raw, OnboardingOption):
+        return raw
+    if isinstance(raw, dict):
+        return OnboardingOption.model_validate(raw)
+    raise ValueError("Onboarding options handler must return OnboardingOption or compatible dict")
+
+
+def _coerce_onboarding_step(raw: OnboardingStep | dict[str, Any]) -> OnboardingStep:
+    if isinstance(raw, OnboardingStep):
+        return raw
+    if isinstance(raw, dict):
+        return OnboardingStep.model_validate(raw)
+    raise ValueError("Onboarding handler must return OnboardingStep or compatible dict")
+
+
 @dataclass
 class _RegisteredDevice:
     definition: DeviceDefinition
@@ -156,6 +207,12 @@ class AegisDeviceBridge:
         create_schedule_handler: CreateScheduleHandler | None = None,
         update_schedule_handler: UpdateScheduleHandler | None = None,
         delete_schedule_handler: DeleteScheduleHandler | None = None,
+        supports_onboarding: bool | None = None,
+        discovery_hints: Sequence[DiscoveryHint | dict[str, Any]] | None = None,
+        list_onboarding_options_handler: ListOnboardingOptionsHandler | None = None,
+        start_onboarding_handler: StartOnboardingHandler | None = None,
+        submit_onboarding_handler: SubmitOnboardingHandler | None = None,
+        cancel_onboarding_handler: CancelOnboardingHandler | None = None,
     ) -> None:
         self.bridge_id = validate_bridge_id(bridge_id)
         clean_token = (bridge_token or "").strip()
@@ -190,6 +247,23 @@ class AegisDeviceBridge:
         self._supports_schedules = (
             bool(supports_schedules) if supports_schedules is not None else has_any_sched_handler
         )
+        self._discovery_hints = _coerce_discovery_hints(discovery_hints)
+        self._list_onboarding_options_handler = list_onboarding_options_handler
+        self._start_onboarding_handler = start_onboarding_handler
+        self._submit_onboarding_handler = submit_onboarding_handler
+        self._cancel_onboarding_handler = cancel_onboarding_handler
+        has_any_onb_handler = any(
+            h is not None
+            for h in (
+                list_onboarding_options_handler,
+                start_onboarding_handler,
+                submit_onboarding_handler,
+                cancel_onboarding_handler,
+            )
+        )
+        self._supports_onboarding = (
+            bool(supports_onboarding) if supports_onboarding is not None else has_any_onb_handler
+        )
         self.app = self._build_app()
 
     def __repr__(self) -> str:
@@ -208,6 +282,17 @@ class AegisDeviceBridge:
     @property
     def supports_schedules(self) -> bool:
         return self._supports_schedules
+
+    @property
+    def supports_onboarding(self) -> bool:
+        return self._supports_onboarding
+
+    @property
+    def discovery_hints(self) -> list[DiscoveryHint]:
+        return list(self._discovery_hints)
+
+    def _serialized_discovery_hints(self) -> list[dict[str, Any]]:
+        return [h.model_dump() for h in self._discovery_hints]
 
     def set_online(self, is_online: bool) -> None:
         self._online = bool(is_online)
@@ -510,6 +595,60 @@ class AegisDeviceBridge:
             "device_id": f"{self.bridge_id}:{clean_ext}",
         }
 
+    async def list_onboarding_options(self) -> list[dict[str, Any]]:
+        if not self._supports_onboarding or self._list_onboarding_options_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Onboarding"
+            )
+        raw = self._list_onboarding_options_handler()
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return [_coerce_onboarding_option(item).model_dump() for item in raw]
+
+    async def start_onboarding(self, payload: OnboardingStartRequest) -> dict[str, Any]:
+        if not self._supports_onboarding or self._start_onboarding_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Onboarding"
+            )
+        raw = self._start_onboarding_handler(payload)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return _coerce_onboarding_step(raw).model_dump()
+
+    async def submit_onboarding(
+        self,
+        flow_id: str,
+        payload: OnboardingSubmitRequest,
+    ) -> dict[str, Any]:
+        if not self._supports_onboarding or self._submit_onboarding_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Onboarding"
+            )
+        clean_fid = validate_flow_id(str(flow_id or ""))
+        raw = self._submit_onboarding_handler(clean_fid, payload)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return _coerce_onboarding_step(raw).model_dump()
+
+    async def cancel_onboarding(self, flow_id: str) -> dict[str, Any]:
+        if not self._supports_onboarding or self._cancel_onboarding_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Onboarding"
+            )
+        clean_fid = validate_flow_id(str(flow_id or ""))
+        raw = self._cancel_onboarding_handler(clean_fid)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if raw is False:
+            raise OnboardingFlowNotFoundError(
+                f"Onboarding flow '{clean_fid}' not found on bridge '{self.bridge_id}'"
+            )
+        return {
+            "status": "ok",
+            "cancelled": True,
+            "flow_id": clean_fid,
+        }
+
     def _resolve_core_url(self, core_url: str | None) -> str:
         clean = (core_url if core_url is not None else self.core_url).strip().rstrip("/")
         if not clean.startswith(("http://", "https://")):
@@ -542,6 +681,8 @@ class AegisDeviceBridge:
             "webhook_secret": self._webhook_secret or None,
             "is_enabled": True,
             "supports_schedules": self.supports_schedules,
+            "supports_onboarding": self.supports_onboarding,
+            "discovery_hints": self._serialized_discovery_hints(),
             "devices": await self.list_devices(),
         }
 
@@ -733,6 +874,8 @@ class AegisDeviceBridge:
             online = self._online
             count = len(self._devices)
             supports_sched = self._supports_schedules
+            supports_onb = self._supports_onboarding
+            hints = self._serialized_discovery_hints()
             if online and self._health_provider is not None:
                 raw_h = self._health_provider()
                 if inspect.isawaitable(raw_h):
@@ -743,6 +886,10 @@ class AegisDeviceBridge:
                         count = int(raw_h["device_count"])
                     if "supports_schedules" in raw_h:
                         supports_sched = bool(raw_h["supports_schedules"])
+                    if "supports_onboarding" in raw_h:
+                        supports_onb = bool(raw_h["supports_onboarding"])
+                    if "discovery_hints" in raw_h and isinstance(raw_h["discovery_hints"], list):
+                        hints = [h.model_dump() for h in _coerce_discovery_hints(raw_h["discovery_hints"])]
                 else:
                     online = bool(raw_h)
             elif online and self._catalog_provider is not None:
@@ -760,6 +907,8 @@ class AegisDeviceBridge:
                         "online": False,
                         "device_count": count,
                         "supports_schedules": supports_sched,
+                        "supports_onboarding": supports_onb,
+                        "discovery_hints": hints,
                     },
                 )
             return {
@@ -768,6 +917,8 @@ class AegisDeviceBridge:
                 "online": True,
                 "device_count": count,
                 "supports_schedules": supports_sched,
+                "supports_onboarding": supports_onb,
+                "discovery_hints": hints,
             }
 
         @app.get("/devices", dependencies=[auth_dep])
@@ -776,6 +927,8 @@ class AegisDeviceBridge:
             return {
                 "devices": await self.list_devices(),
                 "supports_schedules": self.supports_schedules,
+                "supports_onboarding": self.supports_onboarding,
+                "discovery_hints": self._serialized_discovery_hints(),
             }
 
         @app.post("/execute", dependencies=[auth_dep])
@@ -841,5 +994,48 @@ class AegisDeviceBridge:
         @app.delete("/devices/{external_id}/schedules/{schedule_id}", dependencies=[auth_dep])
         async def _delete_schedule(external_id: str, schedule_id: str) -> dict[str, Any]:
             return await _run_schedule_op(lambda: self.delete_schedule(external_id, schedule_id))
+
+        async def _run_onboarding_op(op: Callable[[], Awaitable[Any]]) -> Any:
+            self._require_online()
+            try:
+                return await op()
+            except NotImplementedError as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_501_NOT_IMPLEMENTED,
+                    detail=str(exc),
+                ) from exc
+            except (OnboardingFlowNotFoundError, LookupError) as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+            except (BridgeActionError, ValueError) as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        @app.get("/onboarding/options", dependencies=[auth_dep])
+        async def _list_onboarding_options() -> dict[str, Any]:
+            options = await _run_onboarding_op(self.list_onboarding_options)
+            return {
+                "bridge_id": self.bridge_id,
+                "supports_onboarding": self.supports_onboarding,
+                "discovery_hints": self._serialized_discovery_hints(),
+                "options": options,
+            }
+
+        @app.post("/onboarding/flows", dependencies=[auth_dep])
+        async def _start_onboarding(payload: OnboardingStartRequest) -> dict[str, Any]:
+            step = await _run_onboarding_op(lambda: self.start_onboarding(payload))
+            return {"status": "ok", "step": step}
+
+        @app.post("/onboarding/flows/{flow_id}", dependencies=[auth_dep])
+        async def _submit_onboarding(
+            flow_id: str,
+            payload: OnboardingSubmitRequest,
+        ) -> dict[str, Any]:
+            step = await _run_onboarding_op(lambda: self.submit_onboarding(flow_id, payload))
+            return {"status": "ok", "step": step}
+
+        @app.delete("/onboarding/flows/{flow_id}", dependencies=[auth_dep])
+        async def _cancel_onboarding(flow_id: str) -> dict[str, Any]:
+            return await _run_onboarding_op(lambda: self.cancel_onboarding(flow_id))
 
         return app

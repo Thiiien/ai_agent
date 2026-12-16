@@ -1937,6 +1937,594 @@ def test_core_schedule_routes_audit_delete_invalid_id_and_bridge_400_404_rejecti
         ]
 
 
+def test_sqlite_init_db_idempotently_migrates_legacy_device_bridges_onboarding_columns(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from app.memory.db import connect_db, init_db
+
+    db_path = tmp_path / "legacy_onboarding.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE device_bridges (
+                bridge_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                bridge_token TEXT NOT NULL DEFAULT '',
+                webhook_secret_hash TEXT NOT NULL DEFAULT '',
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                supports_schedules INTEGER NOT NULL DEFAULT 0,
+                last_sync_at TEXT NOT NULL DEFAULT '',
+                last_health_status TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO device_bridges (
+                bridge_id, display_name, base_url, created_at, updated_at
+            ) VALUES ('legacy_hub', 'Legacy Hub', 'http://legacy.local', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+            """
+        )
+        conn.commit()
+
+    # Running init_db twice must add supports_onboarding & discovery_hints_json idempotently
+    init_db(db_path)
+    init_db(db_path)
+
+    with connect_db(db_path) as conn:
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(device_bridges)").fetchall()}
+        assert "supports_onboarding" in cols
+        assert "discovery_hints_json" in cols
+        row = conn.execute(
+            "SELECT supports_onboarding, discovery_hints_json FROM device_bridges WHERE bridge_id = 'legacy_hub'"
+        ).fetchone()
+        assert row is not None
+        assert int(row["supports_onboarding"]) == 0
+        assert str(row["discovery_hints_json"]) == "[]"
+
+
+def test_owner_only_onboarding_gateway_matching_multi_bridge_flows_autosync_and_receipts(
+    tmp_path: Path,
+) -> None:
+    wifi_devices: list[dict[str, Any]] = []
+    ble_devices: list[dict[str, Any]] = []
+    active_flows: dict[str, dict[str, Any]] = {}
+    flow_counter = 0
+
+    wifi_hints = [
+        {
+            "transport": "wifi",
+            "handler": "cast",
+            "label": "Google Cast",
+            "mdns_services": ["_googlecast._tcp."],
+            "ssdp_terms": ["urn:schemas-upnp-org:device:MediaRenderer"],
+            "ble_service_uuids": [],
+            "ble_name_prefixes": [],
+        },
+        {
+            "transport": "wifi",
+            "handler": "esphome",
+            "label": "ESPHome",
+            "mdns_services": ["_esphomelib._tcp."],
+            "ssdp_terms": [],
+            "ble_service_uuids": [],
+            "ble_name_prefixes": [],
+        },
+    ]
+    ble_hints = [
+        {
+            "transport": "bluetooth",
+            "handler": "bthome",
+            "label": "BTHome BLE Sensor",
+            "mdns_services": [],
+            "ssdp_terms": [],
+            "ble_service_uuids": ["0000fcd2-0000-1000-8000-00805f9b34fb"],
+            "ble_name_prefixes": ["SwitchBot_"],
+        }
+    ]
+
+    def _mock_bridges(request: httpx.Request) -> httpx.Response:
+        nonlocal flow_counter
+        host = request.url.host or ""
+        path = request.url.path
+
+        if host == "legacy-hub.local":
+            if request.method == "GET" and path == "/devices":
+                return httpx.Response(
+                    200,
+                    json={"supports_onboarding": False, "discovery_hints": [], "devices": []},
+                )
+            return httpx.Response(501, json={"detail": "Onboarding not supported"})
+
+        if host == "wifi-hub.local":
+            if request.method == "GET" and path == "/devices":
+                return httpx.Response(
+                    200,
+                    json={
+                        "supports_onboarding": True,
+                        "discovery_hints": wifi_hints,
+                        "devices": wifi_devices,
+                    },
+                )
+            if request.method == "GET" and path == "/onboarding/options":
+                return httpx.Response(
+                    200,
+                    json={
+                        "bridge_id": "wifi_hub",
+                        "supports_onboarding": True,
+                        "discovery_hints": wifi_hints,
+                        "options": [
+                            {
+                                "handler": "cast",
+                                "label": "Google Cast",
+                                "description": "Loa và TV hỗ trợ Cast",
+                                "transports": ["wifi"],
+                                "discovered": True,
+                                "flow_id": "ha_disc_1",
+                                "host": "192.168.1.44",
+                            },
+                            {
+                                "handler": "esphome",
+                                "label": "ESPHome",
+                                "description": "Thiết bị ESPHome cục bộ",
+                                "transports": ["wifi"],
+                                "discovered": False,
+                            },
+                        ],
+                    },
+                )
+            if request.method == "POST" and path == "/onboarding/flows":
+                body = json.loads(request.content.decode("utf-8"))
+                flow_counter += 1
+                fid = f"wf_{flow_counter}"
+                active_flows[fid] = {"handler": body["handler"], "bridge": "wifi_hub"}
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "step": {
+                            "flow_id": fid,
+                            "handler": body["handler"],
+                            "step_type": "form",
+                            "step_id": "user",
+                            "title": "Nhập thông tin thiết bị Wi-Fi",
+                            "fields": [
+                                {"name": "host", "label": "IP", "field_type": "text", "required": True},
+                                {"name": "api_key", "label": "Key", "field_type": "password", "required": True},
+                            ],
+                        },
+                    },
+                )
+            if request.method == "POST" and path.startswith("/onboarding/flows/"):
+                fid = path.rsplit("/", 1)[-1]
+                if fid not in active_flows:
+                    return httpx.Response(404, json={"detail": f"Flow '{fid}' not found"})
+                body = json.loads(request.content.decode("utf-8"))
+                user_input = body.get("user_input") or {}
+                if user_input.get("api_key") != "valid-key":
+                    return httpx.Response(
+                        200,
+                        json={
+                            "status": "ok",
+                            "step": {
+                                "flow_id": fid,
+                                "handler": active_flows[fid]["handler"],
+                                "step_type": "form",
+                                "step_id": "user",
+                                "title": "Nhập thông tin thiết bị Wi-Fi",
+                                "fields": [
+                                    {"name": "host", "label": "IP", "field_type": "text", "required": True},
+                                    {"name": "api_key", "label": "Key", "field_type": "password", "required": True},
+                                ],
+                                "errors": {"api_key": "invalid_auth"},
+                            },
+                        },
+                    )
+                handler = active_flows.pop(fid)["handler"]
+                wifi_devices.append(
+                    {
+                        "external_id": "living_room_speaker",
+                        "name": "Loa phòng khách",
+                        "area": "Phòng khách",
+                        "control_type": "toggle",
+                        "state": "off",
+                        "risk_tier": "low",
+                    }
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "step": {
+                            "flow_id": fid,
+                            "handler": handler,
+                            "step_type": "create_entry",
+                            "title": "Đã thêm thiết bị",
+                            "entry_title": "Loa phòng khách",
+                            "created_device_ids": ["wifi_hub:living_room_speaker"],
+                        },
+                    },
+                )
+            if request.method == "DELETE" and path.startswith("/onboarding/flows/"):
+                fid = path.rsplit("/", 1)[-1]
+                if fid not in active_flows:
+                    return httpx.Response(404, json={"detail": f"Flow '{fid}' not found"})
+                active_flows.pop(fid)
+                return httpx.Response(
+                    200,
+                    json={"status": "ok", "cancelled": True, "flow_id": fid},
+                )
+
+        if host == "ble-hub.local":
+            if request.method == "GET" and path == "/devices":
+                return httpx.Response(
+                    200,
+                    json={
+                        "supports_onboarding": True,
+                        "discovery_hints": ble_hints,
+                        "devices": ble_devices,
+                    },
+                )
+            if request.method == "GET" and path == "/onboarding/options":
+                return httpx.Response(
+                    200,
+                    json={
+                        "bridge_id": "ble_hub",
+                        "supports_onboarding": True,
+                        "discovery_hints": ble_hints,
+                        "options": [
+                            {
+                                "handler": "bthome",
+                                "label": "BTHome BLE Sensor",
+                                "description": "Cảm biến BLE cục bộ qua Bluetooth Host",
+                                "transports": ["bluetooth"],
+                                "discovered": False,
+                            }
+                        ],
+                    },
+                )
+            if request.method == "POST" and path == "/onboarding/flows":
+                body = json.loads(request.content.decode("utf-8"))
+                ble_devices.append(
+                    {
+                        "external_id": "ble_temp_01",
+                        "name": "Cảm biến nhiệt BLE",
+                        "area": "Phòng ngủ",
+                        "control_type": "sensor",
+                        "state": "24.8",
+                        "attributes": {"unit": "°C"},
+                        "risk_tier": "low",
+                    }
+                )
+                return httpx.Response(
+                    200,
+                    json={
+                        "status": "ok",
+                        "step": {
+                            "flow_id": "ble_instant_1",
+                            "handler": body["handler"],
+                            "step_type": "create_entry",
+                            "title": "Đã ghép nối cảm biến BLE",
+                            "entry_title": "Cảm biến nhiệt BLE",
+                            "created_device_ids": ["ble_hub:ble_temp_01"],
+                        },
+                    },
+                )
+
+        return httpx.Response(404, json={"detail": "Not found"})
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+    )
+    app = create_app(
+        settings=settings,
+        embed_fn=_const_embed,
+        bridge_transport=httpx.MockTransport(_mock_bridges),
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(app) as client:
+        # 1. With no onboarding-capable bridge, can_onboard_devices is False for both Owner and User
+        conn_empty = client.get("/api/v1/devices/connected", headers=owner_hdr)
+        assert conn_empty.status_code == 200
+        assert conn_empty.json()["can_onboard_devices"] is False
+
+        # Register legacy_hub (no onboarding)
+        assert (
+            client.post(
+                "/api/v1/owner/bridges",
+                headers=owner_hdr,
+                json={
+                    "bridge_id": "legacy_hub",
+                    "display_name": "Legacy Hub",
+                    "base_url": "http://legacy-hub.local",
+                    "bridge_token": "tok_leg",
+                },
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/v1/devices/connected", headers=owner_hdr).json()["can_onboard_devices"] is False
+
+        # Register wifi_hub & ble_hub and sync them to pick up supports_onboarding & discovery_hints
+        for bid, name, url in (
+            ("wifi_hub", "Wi-Fi Smart Hub", "http://wifi-hub.local"),
+            ("ble_hub", "Windows BLE Bridge", "http://ble-hub.local"),
+        ):
+            assert (
+                client.post(
+                    "/api/v1/owner/bridges",
+                    headers=owner_hdr,
+                    json={
+                        "bridge_id": bid,
+                        "display_name": name,
+                        "base_url": url,
+                        "bridge_token": f"tok_{bid}",
+                    },
+                ).status_code
+                == 200
+            )
+            sync_r = client.post(f"/api/v1/owner/bridges/{bid}/sync", headers=owner_hdr)
+            assert sync_r.status_code == 200
+            assert sync_r.json()["bridge"]["supports_onboarding"] is True
+            assert len(sync_r.json()["bridge"]["discovery_hints"]) >= 1
+
+        # Grant Alice access to wifi_hub -> Alice STILL gets can_onboard_devices=False
+        assert (
+            client.put(
+                "/api/v1/owner/bridges/access-policy/alice",
+                headers=owner_hdr,
+                json={"bridge_ids": ["wifi_hub"]},
+            ).status_code
+            == 200
+        )
+        assert client.get("/api/v1/devices/connected", headers=owner_hdr).json()["can_onboard_devices"] is True
+        assert client.get("/api/v1/devices/connected", headers=alice_hdr).json()["can_onboard_devices"] is False
+        assert (
+            client.get(
+                "/api/v1/devices/connected",
+                headers={**owner_hdr, "X-Act-As-User": "alice"},
+            ).json()["can_onboard_devices"]
+            is False
+        )
+
+        # 2. Non-Owner User rejected with HTTP 403 + denied Receipt on EVERY onboarding endpoint
+        assert client.get("/api/v1/devices/onboarding/options", headers=alice_hdr).status_code == 403
+        assert (
+            client.post(
+                "/api/v1/devices/onboarding/match",
+                headers=alice_hdr,
+                json={"candidates": []},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/devices/onboarding/bridges/wifi_hub/flows",
+                headers=alice_hdr,
+                json={"handler": "cast"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/devices/onboarding/bridges/wifi_hub/flows/wf_1",
+                headers=alice_hdr,
+                json={"user_input": {}},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.delete(
+                "/api/v1/devices/onboarding/bridges/wifi_hub/flows/wf_1",
+                headers=alice_hdr,
+            ).status_code
+            == 403
+        )
+
+        # 3. Owner lists aggregated onboarding options + discovery_hints across onboarding-capable bridges
+        opts_resp = client.get("/api/v1/devices/onboarding/options", headers=owner_hdr)
+        assert opts_resp.status_code == 200
+        opts_body = opts_resp.json()
+        assert {b["bridge_id"] for b in opts_body["bridges"]} == {"wifi_hub", "ble_hub"}
+        assert {(o["bridge_id"], o["handler"]) for o in opts_body["options"]} == {
+            ("wifi_hub", "cast"),
+            ("wifi_hub", "esphome"),
+            ("ble_hub", "bthome"),
+        }
+        assert len(opts_body["discovery_hints"]) == 3
+
+        # 4. Multi-bridge discovery matching (Wi-Fi mDNS, Wi-Fi SSDP, BLE Service UUID short/full, BLE prefix, unmatched)
+        match_resp = client.post(
+            "/api/v1/devices/onboarding/match",
+            headers=owner_hdr,
+            json={
+                "candidates": [
+                    {
+                        "candidate_id": "cand_cast",
+                        "transport": "wifi",
+                        "name": "Nest Hub",
+                        "host": "192.168.1.44",
+                        "port": 8009,
+                        "mdns_service": "_GOOGLECAST._TCP",
+                    },
+                    {
+                        "candidate_id": "cand_ssdp",
+                        "transport": "wifi",
+                        "name": "Living Room TV",
+                        "host": "192.168.1.60",
+                        "ssdp_st": "urn:schemas-upnp-org:device:mediarenderer:1",
+                    },
+                    {
+                        "candidate_id": "cand_ble_uuid",
+                        "transport": "bluetooth",
+                        "name": "Sensor-99",
+                        "ble_address": "AA:BB:CC:DD:EE:01",
+                        "ble_service_uuids": ["FCD2"],
+                    },
+                    {
+                        "candidate_id": "cand_ble_prefix",
+                        "transport": "bluetooth",
+                        "name": "switchbot_curtain_01",
+                        "ble_address": "AA:BB:CC:DD:EE:02",
+                        "ble_service_uuids": [],
+                    },
+                    {
+                        "candidate_id": "cand_unknown_ble",
+                        "transport": "bluetooth",
+                        "name": "Generic Earbuds",
+                        "ble_address": "AA:BB:CC:DD:EE:99",
+                        "ble_service_uuids": ["180a"],
+                    },
+                ]
+            },
+        )
+        assert match_resp.status_code == 200
+        m_body = match_resp.json()
+        assert m_body["total_count"] == 5
+        assert m_body["matched_count"] == 4
+        by_cid = {item["candidate_id"]: item for item in m_body["results"]}
+
+        assert by_cid["cand_cast"]["matched"] is True
+        assert by_cid["cand_cast"]["bridge_id"] == "wifi_hub"
+        assert by_cid["cand_cast"]["bridge_name"] == "Wi-Fi Smart Hub"
+        assert by_cid["cand_cast"]["handler"] == "cast"
+        assert by_cid["cand_cast"]["label"] == "Google Cast"
+        assert by_cid["cand_cast"]["reason"]
+
+        assert by_cid["cand_ssdp"]["matched"] is True
+        assert by_cid["cand_ssdp"]["bridge_id"] == "wifi_hub"
+        assert by_cid["cand_ssdp"]["handler"] == "cast"
+
+        assert by_cid["cand_ble_uuid"]["matched"] is True
+        assert by_cid["cand_ble_uuid"]["bridge_id"] == "ble_hub"
+        assert by_cid["cand_ble_uuid"]["handler"] == "bthome"
+
+        assert by_cid["cand_ble_prefix"]["matched"] is True
+        assert by_cid["cand_ble_prefix"]["bridge_id"] == "ble_hub"
+        assert by_cid["cand_ble_prefix"]["handler"] == "bthome"
+
+        assert by_cid["cand_unknown_ble"]["matched"] is False
+        assert by_cid["cand_unknown_ble"]["bridge_id"] is None
+        assert by_cid["cand_unknown_ble"]["reason"]
+
+        # 5. Multi-step Wi-Fi onboarding flow -> inline error -> create_entry + auto-sync
+        s1 = client.post(
+            "/api/v1/devices/onboarding/bridges/wifi_hub/flows",
+            headers=owner_hdr,
+            json={"handler": "cast", "discovery_data": {"host": "192.168.1.44"}},
+        )
+        assert s1.status_code == 200
+        fid = s1.json()["step"]["flow_id"]
+        assert s1.json()["step"]["step_type"] == "form"
+
+        s_err = client.post(
+            f"/api/v1/devices/onboarding/bridges/wifi_hub/flows/{fid}",
+            headers=owner_hdr,
+            json={"user_input": {"host": "192.168.1.44", "api_key": "wrong"}},
+        )
+        assert s_err.status_code == 200
+        assert s_err.json()["step"]["errors"] == {"api_key": "invalid_auth"}
+
+        s_done = client.post(
+            f"/api/v1/devices/onboarding/bridges/wifi_hub/flows/{fid}",
+            headers=owner_hdr,
+            json={"user_input": {"host": "192.168.1.44", "api_key": "valid-key"}},
+        )
+        assert s_done.status_code == 200
+        assert s_done.json()["step"]["step_type"] == "create_entry"
+        assert s_done.json()["synced_devices_count"] == 1
+
+        owner_devs = {
+            d["device_id"]
+            for d in client.get("/api/v1/devices/connected", headers=owner_hdr).json()["devices"]
+        }
+        assert "wifi_hub:living_room_speaker" in owner_devs
+
+        # 6. Single-step create_entry on POST .../flows (custom BLE bridge) auto-syncs immediately
+        ble_done = client.post(
+            "/api/v1/devices/onboarding/bridges/ble_hub/flows",
+            headers=owner_hdr,
+            json={"handler": "bthome", "discovery_data": {"ble_address": "AA:BB:CC:DD:EE:01"}},
+        )
+        assert ble_done.status_code == 200
+        assert ble_done.json()["step"]["step_type"] == "create_entry"
+        assert ble_done.json()["synced_devices_count"] == 1
+
+        owner_devs2 = {
+            d["device_id"]
+            for d in client.get("/api/v1/devices/connected", headers=owner_hdr).json()["devices"]
+        }
+        assert "ble_hub:ble_temp_01" in owner_devs2
+
+        # 7. Cancellation flow & unsupported bridge 501
+        s_cancel = client.post(
+            "/api/v1/devices/onboarding/bridges/wifi_hub/flows",
+            headers=owner_hdr,
+            json={"handler": "esphome"},
+        )
+        fid_c = s_cancel.json()["step"]["flow_id"]
+        c_ok = client.delete(
+            f"/api/v1/devices/onboarding/bridges/wifi_hub/flows/{fid_c}",
+            headers=owner_hdr,
+        )
+        assert c_ok.status_code == 200
+        assert c_ok.json()["cancelled"] is True
+        assert (
+            client.delete(
+                f"/api/v1/devices/onboarding/bridges/wifi_hub/flows/{fid_c}",
+                headers=owner_hdr,
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/v1/devices/onboarding/bridges/legacy_hub/flows",
+                headers=owner_hdr,
+                json={"handler": "cast"},
+            ).status_code
+            == 501
+        )
+
+        # 8. Receipt chain integrity & audit coverage for denials and onboarding actions
+        receipts_data = client.get("/api/v1/owner/receipts?limit=200", headers=owner_hdr).json()
+        assert receipts_data["verification"]["valid"] is True
+        all_receipts = receipts_data["receipts"]
+
+        alice_denied = [
+            r["tool_name"]
+            for r in all_receipts
+            if r["user_id"] == "alice" and r["outcome"] == "denied"
+        ]
+        assert set(alice_denied) >= {
+            "list_onboarding_options",
+            "match_onboarding_candidates",
+            "start_device_onboarding",
+            "submit_device_onboarding",
+            "cancel_device_onboarding",
+        }
+        owner_executed = {
+            r["tool_name"]
+            for r in all_receipts
+            if r["user_id"] == "owner" and r["outcome"] == "executed"
+        }
+        assert owner_executed >= {
+            "list_onboarding_options",
+            "match_onboarding_candidates",
+            "start_device_onboarding",
+            "submit_device_onboarding",
+            "cancel_device_onboarding",
+        }
+
+
 
 
 

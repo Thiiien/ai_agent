@@ -21,6 +21,8 @@ from app.api.schemas import (
     ConnectedDeviceDTO,
     CreateDeviceScheduleRequest,
     DeviceScheduleDTO,
+    DiscoveryHintDTO,
+    OnboardingScanCandidateInput,
     UpdateDeviceScheduleRequest,
 )
 from app.core.config import validate_user_id
@@ -32,6 +34,9 @@ BRIDGE_TIMEOUT_SECONDS = 6.0
 EXTERNAL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
 SCHEDULE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]{1,120}$")
 SCHEDULE_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+ONBOARDING_FLOW_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]{1,128}$")
+ONBOARDING_HANDLER_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+_BLE_BASE_UUID_PATTERN = re.compile(r"^0000([0-9a-f]{4})-0000-1000-8000-00805f9b34fb$")
 VALID_CONTROL_TYPES: frozenset[str] = frozenset({"toggle", "slider", "sensor", "button"})
 VALID_RISK_TIERS: frozenset[str] = frozenset({"low", "medium", "high"})
 VALID_DEVICE_ACTIONS: frozenset[str] = frozenset({"turn_on", "turn_off", "set_value", "trigger"})
@@ -80,6 +85,100 @@ def validate_schedule_id(schedule_id: str) -> str:
         raise ValueError(
             f"Invalid schedule_id '{schedule_id}': must match ^[a-zA-Z0-9_.:-]{{1,120}}$"
         )
+    return clean
+
+
+def validate_onboarding_flow_id(flow_id: str) -> str:
+    clean = (flow_id or "").strip()
+    if not ONBOARDING_FLOW_ID_PATTERN.fullmatch(clean):
+        raise ValueError(
+            f"Invalid flow_id '{flow_id}': must match ^[a-zA-Z0-9_.:-]{{1,128}}$"
+        )
+    return clean
+
+
+def validate_onboarding_handler(handler: str) -> str:
+    clean = (handler or "").strip()
+    if not ONBOARDING_HANDLER_PATTERN.fullmatch(clean):
+        raise ValueError(
+            f"Invalid handler '{handler}': must match ^[a-zA-Z0-9_.-]{{1,120}}$"
+        )
+    return clean
+
+
+def _dedupe_clean_strings(items: Sequence[Any]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items:
+        text = str(raw or "").strip()
+        if not text:
+            continue
+        key = text.casefold()
+        if key not in seen:
+            seen.add(key)
+            out.append(text)
+    return out
+
+
+def normalize_discovery_hints(
+    raw_hints: Sequence[DiscoveryHintDTO | dict[str, Any]] | None,
+) -> list[dict[str, Any]]:
+    if not raw_hints:
+        return []
+    out: list[dict[str, Any]] = []
+    for raw in raw_hints:
+        dto = (
+            raw
+            if isinstance(raw, DiscoveryHintDTO)
+            else DiscoveryHintDTO.model_validate(raw)
+        )
+        out.append(
+            {
+                "transport": dto.transport,
+                "handler": validate_onboarding_handler(dto.handler),
+                "label": dto.label.strip()[:160],
+                "mdns_services": _dedupe_clean_strings(dto.mdns_services),
+                "ssdp_terms": _dedupe_clean_strings(dto.ssdp_terms),
+                "ble_service_uuids": _dedupe_clean_strings(dto.ble_service_uuids),
+                "ble_name_prefixes": _dedupe_clean_strings(dto.ble_name_prefixes),
+            }
+        )
+    return out
+
+
+def _parse_discovery_hints_json(raw: Any) -> list[dict[str, Any]]:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(str(raw))
+    except ValueError:
+        return []
+    if not isinstance(parsed, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for item in parsed:
+        if isinstance(item, dict):
+            try:
+                out.extend(normalize_discovery_hints([item]))
+            except Exception:
+                continue
+    return out
+
+
+def _normalize_mdns_service(raw: str) -> str:
+    clean = (raw or "").strip().casefold().rstrip(".")
+    if clean.endswith(".local"):
+        clean = clean[:-6].rstrip(".")
+    return clean
+
+
+def _normalize_ble_uuid(raw: str) -> str:
+    clean = (raw or "").strip().casefold()
+    if clean.startswith("0x"):
+        clean = clean[2:]
+    m = _BLE_BASE_UUID_PATTERN.fullmatch(clean)
+    if m:
+        return m.group(1)
     return clean
 
 
@@ -330,12 +429,20 @@ def _format_bridge_summary(row: Any, devices: list[ConnectedDeviceDTO]) -> dict[
     has_secret = bool(str(row["webhook_secret_hash"] or ""))
     row_keys = row.keys() if hasattr(row, "keys") else ()
     supports_sched = bool(row["supports_schedules"]) if "supports_schedules" in row_keys else False
+    supports_onb = bool(row["supports_onboarding"]) if "supports_onboarding" in row_keys else False
+    hints = (
+        _parse_discovery_hints_json(row["discovery_hints_json"])
+        if "discovery_hints_json" in row_keys
+        else []
+    )
     return {
         "bridge_id": str(row["bridge_id"]),
         "display_name": str(row["display_name"]),
         "base_url": str(row["base_url"]),
         "is_enabled": bool(row["is_enabled"]),
         "supports_schedules": supports_sched,
+        "supports_onboarding": supports_onb,
+        "discovery_hints": hints,
         "has_bridge_token": has_token,
         "bridge_token_masked": "***REDACTED***" if has_token else "",
         "has_webhook_secret": has_secret,
@@ -368,6 +475,8 @@ class BridgeStore:
         webhook_secret: str | None = None,
         is_enabled: bool = True,
         supports_schedules: bool | None = None,
+        supports_onboarding: bool | None = None,
+        discovery_hints: Sequence[DiscoveryHintDTO | dict[str, Any]] | None = None,
         devices: Sequence[ConnectedDeviceCatalogInput | dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         clean_id = validate_bridge_id(bridge_id)
@@ -376,6 +485,11 @@ class BridgeStore:
         normalized_devices = (
             [normalize_catalog_item(clean_id, d) for d in devices]
             if devices is not None
+            else None
+        )
+        normalized_hints = (
+            normalize_discovery_hints(discovery_hints)
+            if discovery_hints is not None
             else None
         )
         now = _utc_now_iso()
@@ -396,13 +510,16 @@ class BridgeStore:
                     )
                     last_sync = now if normalized_devices is not None else ""
                     sched_int = 1 if supports_schedules else 0
+                    onb_int = 1 if supports_onboarding else 0
+                    hints_json = json.dumps(normalized_hints or [], ensure_ascii=False)
                     conn.execute(
                         """
                         INSERT INTO device_bridges (
                             bridge_id, display_name, base_url, bridge_token,
                             webhook_secret_hash, is_enabled, supports_schedules,
+                            supports_onboarding, discovery_hints_json,
                             last_sync_at, last_health_status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
                         """,
                         (
                             clean_id,
@@ -412,6 +529,8 @@ class BridgeStore:
                             wh_hash,
                             1 if is_enabled else 0,
                             sched_int,
+                            onb_int,
+                            hints_json,
                             last_sync,
                             now,
                             now,
@@ -438,12 +557,23 @@ class BridgeStore:
                         if supports_schedules is not None
                         else int(existing["supports_schedules"] or 0)
                     )
+                    onb_int = (
+                        (1 if supports_onboarding else 0)
+                        if supports_onboarding is not None
+                        else int(existing["supports_onboarding"] or 0)
+                    )
+                    hints_json = (
+                        json.dumps(normalized_hints, ensure_ascii=False)
+                        if normalized_hints is not None
+                        else str(existing["discovery_hints_json"] or "[]")
+                    )
                     conn.execute(
                         """
                         UPDATE device_bridges
                         SET display_name = ?, base_url = ?, bridge_token = ?,
                             webhook_secret_hash = ?, is_enabled = ?,
-                            supports_schedules = ?, last_sync_at = ?, updated_at = ?
+                            supports_schedules = ?, supports_onboarding = ?,
+                            discovery_hints_json = ?, last_sync_at = ?, updated_at = ?
                         WHERE bridge_id = ?
                         """,
                         (
@@ -453,6 +583,8 @@ class BridgeStore:
                             wh_hash,
                             1 if is_enabled else 0,
                             sched_int,
+                            onb_int,
+                            hints_json,
                             last_sync,
                             now,
                             clean_id,
@@ -635,31 +767,53 @@ class BridgeStore:
 
         status_label = "ok" if reachable else "unreachable"
         reported_supports: bool | None = None
-        if reachable and isinstance(detail, dict) and "supports_schedules" in detail:
-            reported_supports = bool(detail["supports_schedules"])
+        reported_onboarding: bool | None = None
+        reported_hints: list[dict[str, Any]] | None = None
+        if reachable and isinstance(detail, dict):
+            if "supports_schedules" in detail:
+                reported_supports = bool(detail["supports_schedules"])
+            if "supports_onboarding" in detail:
+                reported_onboarding = bool(detail["supports_onboarding"])
+            if "discovery_hints" in detail and isinstance(detail["discovery_hints"], list):
+                try:
+                    reported_hints = normalize_discovery_hints(detail["discovery_hints"])
+                except Exception:
+                    reported_hints = None
         effective_supports = (
             reported_supports
             if reported_supports is not None
             else bool(bridge.get("supports_schedules", 0))
         )
+        effective_onboarding = (
+            reported_onboarding
+            if reported_onboarding is not None
+            else bool(bridge.get("supports_onboarding", 0))
+        )
+        effective_hints = (
+            reported_hints
+            if reported_hints is not None
+            else _parse_discovery_hints_json(bridge.get("discovery_hints_json", "[]"))
+        )
         now = _utc_now_iso()
 
         def _update_health() -> None:
             with connect_db(self.db_path) as conn:
-                if reported_supports is not None:
-                    conn.execute(
-                        """
-                        UPDATE device_bridges
-                        SET last_health_status = ?, supports_schedules = ?, updated_at = ?
-                        WHERE bridge_id = ?
-                        """,
-                        (status_label, 1 if reported_supports else 0, now, bridge["bridge_id"]),
-                    )
-                else:
-                    conn.execute(
-                        "UPDATE device_bridges SET last_health_status = ?, updated_at = ? WHERE bridge_id = ?",
-                        (status_label, now, bridge["bridge_id"]),
-                    )
+                conn.execute(
+                    """
+                    UPDATE device_bridges
+                    SET last_health_status = ?, supports_schedules = ?,
+                        supports_onboarding = ?, discovery_hints_json = ?, updated_at = ?
+                    WHERE bridge_id = ?
+                    """,
+                    (
+                        status_label,
+                        1 if effective_supports else 0,
+                        1 if effective_onboarding else 0,
+                        json.dumps(effective_hints, ensure_ascii=False),
+                        now,
+                        bridge["bridge_id"],
+                    ),
+                )
                 conn.commit()
 
         await run_db(_update_health)
@@ -668,6 +822,8 @@ class BridgeStore:
             "reachable": reachable,
             "status": status_label,
             "supports_schedules": effective_supports,
+            "supports_onboarding": effective_onboarding,
+            "discovery_hints": effective_hints,
             "detail": detail,
         }
 
@@ -684,6 +840,8 @@ class BridgeStore:
         clean_id = str(bridge["bridge_id"])
 
         reported_supports: bool | None = None
+        reported_onboarding: bool | None = None
+        reported_hints: list[dict[str, Any]] | None = None
         if inline_devices is not None:
             raw_list: Sequence[Any] = inline_devices
         else:
@@ -705,35 +863,55 @@ class BridgeStore:
                 raw_list = payload["devices"]
                 if "supports_schedules" in payload:
                     reported_supports = bool(payload["supports_schedules"])
+                if "supports_onboarding" in payload:
+                    reported_onboarding = bool(payload["supports_onboarding"])
+                if "discovery_hints" in payload and isinstance(payload["discovery_hints"], list):
+                    try:
+                        reported_hints = normalize_discovery_hints(payload["discovery_hints"])
+                    except Exception:
+                        reported_hints = None
             elif isinstance(payload, list):
                 raw_list = payload
             else:
                 raise ValueError("Bridge /devices endpoint must return {'devices': [...]} or [...]")
 
         normalized = [normalize_catalog_item(clean_id, item) for item in raw_list]
+        effective_supports = (
+            reported_supports
+            if reported_supports is not None
+            else bool(bridge.get("supports_schedules", 0))
+        )
+        effective_onboarding = (
+            reported_onboarding
+            if reported_onboarding is not None
+            else bool(bridge.get("supports_onboarding", 0))
+        )
+        effective_hints = (
+            reported_hints
+            if reported_hints is not None
+            else _parse_discovery_hints_json(bridge.get("discovery_hints_json", "[]"))
+        )
         now = _utc_now_iso()
 
         def _save_catalog() -> tuple[dict[str, Any], list[ConnectedDeviceDTO]]:
             with connect_db(self.db_path) as conn:
-                if reported_supports is not None:
-                    conn.execute(
-                        """
-                        UPDATE device_bridges
-                        SET last_sync_at = ?, last_health_status = 'ok',
-                            supports_schedules = ?, updated_at = ?
-                        WHERE bridge_id = ?
-                        """,
-                        (now, 1 if reported_supports else 0, now, clean_id),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE device_bridges
-                        SET last_sync_at = ?, last_health_status = 'ok', updated_at = ?
-                        WHERE bridge_id = ?
-                        """,
-                        (now, now, clean_id),
-                    )
+                conn.execute(
+                    """
+                    UPDATE device_bridges
+                    SET last_sync_at = ?, last_health_status = 'ok',
+                        supports_schedules = ?, supports_onboarding = ?,
+                        discovery_hints_json = ?, updated_at = ?
+                    WHERE bridge_id = ?
+                    """,
+                    (
+                        now,
+                        1 if effective_supports else 0,
+                        1 if effective_onboarding else 0,
+                        json.dumps(effective_hints, ensure_ascii=False),
+                        now,
+                        clean_id,
+                    ),
+                )
                 dtos = self._replace_bridge_catalog_sync(conn, clean_id, normalized, now)
                 conn.commit()
                 b_row = conn.execute(
@@ -1025,6 +1203,361 @@ class BridgeStore:
     async def has_authorized_devices(self, user: Principal) -> bool:
         devices = await self.list_connected_devices_for_user(user)
         return len(devices) > 0
+
+    async def can_user_onboard_devices(self, user: Principal) -> bool:
+        if not user.is_owner:
+            return False
+
+        def _check() -> bool:
+            if not self.db_path.is_file():
+                return False
+            self._ensure_schema()
+            with connect_db(self.db_path) as conn:
+                row = conn.execute(
+                    """
+                    SELECT 1 FROM device_bridges
+                    WHERE is_enabled = 1 AND supports_onboarding = 1
+                    LIMIT 1
+                    """
+                ).fetchone()
+                return row is not None
+
+        return await run_db(_check)
+
+    async def _list_onboarding_bridge_records(self) -> list[dict[str, Any]]:
+        def _query() -> list[dict[str, Any]]:
+            if not self.db_path.is_file():
+                return []
+            self._ensure_schema()
+            with connect_db(self.db_path) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM device_bridges
+                    WHERE is_enabled = 1 AND supports_onboarding = 1
+                    ORDER BY bridge_id
+                    """
+                ).fetchall()
+                return [dict(r) for r in rows]
+
+        return await run_db(_query)
+
+    async def _require_onboarding_bridge(self, bridge_id: str) -> tuple[str, dict[str, str]]:
+        clean_id = validate_bridge_id(bridge_id)
+        bridge = await self._get_bridge_record(clean_id)
+        if bridge is None or not bool(bridge.get("is_enabled", 1)):
+            raise LookupError(f"Device Bridge '{clean_id}' is unavailable")
+        if not bool(bridge.get("supports_onboarding", 0)):
+            raise NotImplementedError(
+                f"Device Bridge '{clean_id}' does not support Device Onboarding"
+            )
+        base_url = str(bridge["base_url"]).rstrip("/")
+        headers = self._build_bridge_headers(str(bridge["bridge_token"] or ""))
+        return base_url, headers
+
+    async def list_onboarding_options(
+        self,
+        *,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        bridges = await self._list_onboarding_bridge_records()
+        bridge_summaries: list[dict[str, Any]] = []
+        all_options: list[dict[str, Any]] = []
+        all_hints: list[dict[str, Any]] = []
+
+        for b in bridges:
+            bid = str(b["bridge_id"])
+            bname = str(b["display_name"] or bid)
+            base_url = str(b["base_url"]).rstrip("/")
+            headers = self._build_bridge_headers(str(b["bridge_token"] or ""))
+            stored_hints = _parse_discovery_hints_json(b.get("discovery_hints_json", "[]"))
+            reachable = True
+            error_msg = ""
+            b_options: list[dict[str, Any]] = []
+            b_hints = list(stored_hints)
+
+            try:
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    timeout=BRIDGE_TIMEOUT_SECONDS,
+                    trust_env=should_trust_proxy_env(base_url),
+                ) as client:
+                    resp = await client.get(f"{base_url}/onboarding/options", headers=headers)
+                    self._raise_for_bridge_schedule_status(bid, "list onboarding options", resp)
+                    body = self._decode_schedule_json(bid, resp)
+                raw_opts = body.get("options", []) if isinstance(body, dict) else []
+                if isinstance(body, dict) and isinstance(body.get("discovery_hints"), list):
+                    try:
+                        b_hints = normalize_discovery_hints(body["discovery_hints"])
+                    except Exception:
+                        pass
+                if isinstance(raw_opts, list):
+                    for item in raw_opts:
+                        if isinstance(item, dict):
+                            enriched = dict(item)
+                            enriched["bridge_id"] = bid
+                            enriched["bridge_name"] = bname
+                            b_options.append(enriched)
+            except Exception as exc:
+                reachable = False
+                error_msg = str(exc)
+
+            enriched_hints = [{**h, "bridge_id": bid, "bridge_name": bname} for h in b_hints]
+            all_hints.extend(enriched_hints)
+            all_options.extend(b_options)
+            summary: dict[str, Any] = {
+                "bridge_id": bid,
+                "bridge_name": bname,
+                "reachable": reachable,
+                "discovery_hints": b_hints,
+                "options": b_options,
+            }
+            if error_msg:
+                summary["error"] = error_msg
+            bridge_summaries.append(summary)
+
+        return {
+            "bridges": bridge_summaries,
+            "options": all_options,
+            "discovery_hints": all_hints,
+        }
+
+    @staticmethod
+    def _match_single_hint(
+        candidate: OnboardingScanCandidateInput,
+        hint: dict[str, Any],
+    ) -> str | None:
+        if hint.get("transport") != candidate.transport:
+            return None
+
+        if candidate.transport == "wifi":
+            cand_mdns = _normalize_mdns_service(candidate.mdns_service or "")
+            if cand_mdns:
+                for svc in hint.get("mdns_services") or []:
+                    if _normalize_mdns_service(str(svc)) == cand_mdns:
+                        return f"Matched mDNS service '{svc}'"
+            ssdp_haystacks = [
+                (candidate.ssdp_st or "").casefold(),
+                (candidate.ssdp_server or "").casefold(),
+                (candidate.ssdp_usn or "").casefold(),
+                (candidate.name or "").casefold(),
+            ]
+            for term in hint.get("ssdp_terms") or []:
+                term_cf = str(term).strip().casefold()
+                if term_cf and any(term_cf in hay for hay in ssdp_haystacks if hay):
+                    return f"Matched SSDP term '{term}'"
+            return None
+
+        if candidate.transport == "bluetooth":
+            cand_uuids = {
+                _normalize_ble_uuid(str(u))
+                for u in (candidate.ble_service_uuids or [])
+                if str(u or "").strip()
+            }
+            if cand_uuids:
+                for hu in hint.get("ble_service_uuids") or []:
+                    if _normalize_ble_uuid(str(hu)) in cand_uuids:
+                        return f"Matched BLE service UUID '{hu}'"
+            cand_name_cf = (candidate.name or "").strip().casefold()
+            if cand_name_cf:
+                for prefix in hint.get("ble_name_prefixes") or []:
+                    pref_cf = str(prefix).strip().casefold()
+                    if pref_cf and cand_name_cf.startswith(pref_cf):
+                        return f"Matched BLE name prefix '{prefix}'"
+            return None
+
+        return None
+
+    async def match_onboarding_candidates(
+        self,
+        candidates: Sequence[OnboardingScanCandidateInput | dict[str, Any]],
+    ) -> dict[str, Any]:
+        bridges = await self._list_onboarding_bridge_records()
+        bridge_hints: list[tuple[str, str, list[dict[str, Any]]]] = [
+            (
+                str(b["bridge_id"]),
+                str(b["display_name"] or b["bridge_id"]),
+                _parse_discovery_hints_json(b.get("discovery_hints_json", "[]")),
+            )
+            for b in bridges
+        ]
+
+        results: list[dict[str, Any]] = []
+        matched_count = 0
+        for idx, raw_cand in enumerate(candidates):
+            cand = (
+                raw_cand
+                if isinstance(raw_cand, OnboardingScanCandidateInput)
+                else OnboardingScanCandidateInput.model_validate(raw_cand)
+            )
+            cand_id = cand.candidate_id.strip() or f"cand_{idx + 1}"
+            matches: list[dict[str, Any]] = []
+            for bid, bname, hints in bridge_hints:
+                for hint in hints:
+                    reason = self._match_single_hint(cand, hint)
+                    if reason is not None:
+                        matches.append(
+                            {
+                                "bridge_id": bid,
+                                "bridge_name": bname,
+                                "handler": str(hint["handler"]),
+                                "label": str(hint["label"]),
+                                "reason": reason,
+                            }
+                        )
+                        break
+
+            if matches:
+                matched_count += 1
+                best = matches[0]
+                results.append(
+                    {
+                        "candidate_id": cand_id,
+                        "transport": cand.transport,
+                        "name": cand.name,
+                        "matched": True,
+                        "bridge_id": best["bridge_id"],
+                        "bridge_name": best["bridge_name"],
+                        "handler": best["handler"],
+                        "label": best["label"],
+                        "reason": best["reason"],
+                        "matches": matches,
+                    }
+                )
+            else:
+                no_match_reason = (
+                    "No registered Bluetooth-capable Device Bridge matches this BLE advertisement"
+                    if cand.transport == "bluetooth"
+                    else "No registered onboarding-capable Device Bridge matches this Wi-Fi candidate"
+                )
+                results.append(
+                    {
+                        "candidate_id": cand_id,
+                        "transport": cand.transport,
+                        "name": cand.name,
+                        "matched": False,
+                        "bridge_id": None,
+                        "bridge_name": None,
+                        "handler": None,
+                        "label": None,
+                        "reason": no_match_reason,
+                        "matches": [],
+                    }
+                )
+
+        return {
+            "results": results,
+            "matched_count": matched_count,
+            "total_count": len(results),
+        }
+
+    async def start_onboarding_flow(
+        self,
+        bridge_id: str,
+        *,
+        handler: str,
+        flow_id: str | None = None,
+        discovery_data: dict[str, Any] | None = None,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        clean_handler = validate_onboarding_handler(handler)
+        clean_fid = validate_onboarding_flow_id(flow_id) if flow_id else None
+        base_url, headers = await self._require_onboarding_bridge(bridge_id)
+        payload: dict[str, Any] = {
+            "handler": clean_handler,
+            "discovery_data": dict(discovery_data or {}),
+        }
+        if clean_fid is not None:
+            payload["flow_id"] = clean_fid
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.post(
+                    f"{base_url}/onboarding/flows",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{bridge_id}' failed to start onboarding flow: {exc}"
+            ) from exc
+        self._raise_for_bridge_schedule_status(bridge_id, "start onboarding flow", resp)
+        body = self._decode_schedule_json(bridge_id, resp)
+        raw_step = body.get("step") if isinstance(body, dict) and isinstance(body.get("step"), dict) else body
+        if not isinstance(raw_step, dict) or not raw_step.get("step_type"):
+            raise RuntimeError(f"Device Bridge '{bridge_id}' returned an invalid onboarding step")
+        return dict(raw_step)
+
+    async def submit_onboarding_step(
+        self,
+        bridge_id: str,
+        flow_id: str,
+        *,
+        user_input: dict[str, Any] | None = None,
+        next_step_id: str | None = None,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        clean_fid = validate_onboarding_flow_id(flow_id)
+        base_url, headers = await self._require_onboarding_bridge(bridge_id)
+        fid_seg = quote(clean_fid, safe=".:_-")
+        payload: dict[str, Any] = {"user_input": dict(user_input or {})}
+        if next_step_id is not None and next_step_id.strip():
+            payload["next_step_id"] = next_step_id.strip()
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.post(
+                    f"{base_url}/onboarding/flows/{fid_seg}",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{bridge_id}' failed to submit onboarding step: {exc}"
+            ) from exc
+        self._raise_for_bridge_schedule_status(bridge_id, "submit onboarding step", resp)
+        body = self._decode_schedule_json(bridge_id, resp)
+        raw_step = body.get("step") if isinstance(body, dict) and isinstance(body.get("step"), dict) else body
+        if not isinstance(raw_step, dict) or not raw_step.get("step_type"):
+            raise RuntimeError(f"Device Bridge '{bridge_id}' returned an invalid onboarding step")
+        return dict(raw_step)
+
+    async def cancel_onboarding_flow(
+        self,
+        bridge_id: str,
+        flow_id: str,
+        *,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        clean_fid = validate_onboarding_flow_id(flow_id)
+        base_url, headers = await self._require_onboarding_bridge(bridge_id)
+        fid_seg = quote(clean_fid, safe=".:_-")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.delete(
+                    f"{base_url}/onboarding/flows/{fid_seg}",
+                    headers=headers,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{bridge_id}' failed to cancel onboarding flow: {exc}"
+            ) from exc
+        self._raise_for_bridge_schedule_status(bridge_id, "cancel onboarding flow", resp)
+        return {
+            "status": "ok",
+            "bridge_id": bridge_id,
+            "flow_id": clean_fid,
+            "cancelled": True,
+        }
 
     async def execute_device_action(
         self,

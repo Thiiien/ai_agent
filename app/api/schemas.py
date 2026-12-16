@@ -248,6 +248,60 @@ BridgeRiskTier = Literal["low", "medium", "high"]
 ConnectedDeviceActionName = Literal["turn_on", "turn_off", "set_value", "trigger"]
 ScheduleRepeatMode = Literal["once", "weekly"]
 ScheduleWeekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
+OnboardingTransport = Literal["wifi", "bluetooth"]
+OnboardingFieldType = Literal["text", "password", "integer", "number", "boolean", "select"]
+OnboardingStepType = Literal["form", "menu", "external", "create_entry", "abort"]
+
+
+class DiscoveryHintDTO(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    transport: OnboardingTransport
+    handler: str = Field(min_length=1, max_length=120)
+    label: str = Field(min_length=1, max_length=160)
+    mdns_services: list[str] = Field(default_factory=list)
+    ssdp_terms: list[str] = Field(default_factory=list)
+    ble_service_uuids: list[str] = Field(default_factory=list)
+    ble_name_prefixes: list[str] = Field(default_factory=list)
+
+
+class OnboardingScanCandidateInput(BaseModel):
+    model_config = ConfigDict(extra="ignore")
+
+    candidate_id: str = Field(default="", max_length=160)
+    transport: OnboardingTransport
+    name: str = Field(default="", max_length=160)
+    host: str | None = Field(default=None, max_length=256)
+    port: int | None = None
+    mdns_service: str | None = Field(default=None, max_length=256)
+    ssdp_server: str | None = Field(default=None, max_length=256)
+    ssdp_st: str | None = Field(default=None, max_length=256)
+    ssdp_usn: str | None = Field(default=None, max_length=256)
+    ble_address: str | None = Field(default=None, max_length=128)
+    ble_service_uuids: list[str] = Field(default_factory=list)
+    rssi: int | None = None
+    protocol_hint: str | None = Field(default=None, max_length=120)
+
+
+class OnboardingMatchRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    candidates: list[OnboardingScanCandidateInput] = Field(default_factory=list, max_length=200)
+
+
+class OnboardingStartFlowRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    handler: str = Field(min_length=1, max_length=120)
+    flow_id: str | None = Field(default=None, max_length=128)
+    discovery_data: dict[str, Any] = Field(default_factory=dict)
+
+
+class OnboardingSubmitStepRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    user_input: dict[str, Any] = Field(default_factory=dict)
+    next_step_id: str | None = Field(default=None, max_length=120)
 
 
 class ConnectedDeviceCatalogInput(BaseModel):
@@ -323,6 +377,8 @@ class OwnerRegisterBridgeRequest(BaseModel):
     webhook_secret: str | None = Field(default=None, max_length=512)
     is_enabled: bool = True
     supports_schedules: bool | None = None
+    supports_onboarding: bool | None = None
+    discovery_hints: list[DiscoveryHintDTO] | None = None
     devices: list[ConnectedDeviceCatalogInput] | None = None
 
 

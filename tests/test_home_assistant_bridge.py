@@ -421,6 +421,8 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
             "online": True,
             "device_count": 0,
             "supports_schedules": True,
+            "supports_onboarding": False,
+            "discovery_hints": [],
         }
         assert ha_server.requests == [("GET", "/api/")]
 

@@ -24,6 +24,9 @@ from app.api.schemas import (
     BridgeWebhookAlertRequest,
     ConnectedDeviceActionRequest,
     CreateDeviceScheduleRequest,
+    OnboardingMatchRequest,
+    OnboardingStartFlowRequest,
+    OnboardingSubmitStepRequest,
     OwnerBridgeAccessPolicyRequest,
     OwnerDeviceRiskTierRequest,
     OwnerRegisterBridgeRequest,
@@ -213,6 +216,8 @@ async def owner_register_or_update_bridge(
             webhook_secret=req.webhook_secret,
             is_enabled=req.is_enabled,
             supports_schedules=req.supports_schedules,
+            supports_onboarding=req.supports_onboarding,
+            discovery_hints=req.discovery_hints,
             devices=req.devices,
         )
     except ValueError as exc:
@@ -335,7 +340,11 @@ async def list_connected_devices(
     bridge_store: BridgeStore = Depends(get_bridge_store),
 ) -> dict[str, Any]:
     devices = await bridge_store.list_connected_devices_for_user(user)
-    return {"devices": [d.model_dump() for d in devices]}
+    can_onboard = await bridge_store.can_user_onboard_devices(user)
+    return {
+        "devices": [d.model_dump() for d in devices],
+        "can_onboard_devices": can_onboard,
+    }
 
 
 @router.patch("/owner/bridges/devices/{device_id}")
@@ -1151,3 +1160,509 @@ async def owner_list_bridge_alerts(
 ) -> dict[str, Any]:
     alerts = await bridge_store.list_alerts_for_user(owner, limit=limit)
     return {"alerts": alerts}
+
+
+async def _append_onboarding_receipt(
+    ledger: ReceiptLedger,
+    *,
+    user: Principal,
+    session_id: str,
+    tool_name: str,
+    risk_tier: str,
+    outcome: Literal["executed", "denied", "error"],
+    args_obj: dict[str, Any],
+    result_obj: Any,
+    companion_device_id: str | None,
+) -> None:
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=user.user_id,
+        session_id=session_id,
+        tool_name=tool_name,
+        risk_tier=risk_tier,
+        outcome=outcome,
+        args_obj=args_obj,
+        result_obj=result_obj,
+        impersonated_by=user.impersonated_by,
+        device_id=companion_device_id,
+    )
+
+
+async def _require_owner_for_onboarding(
+    user: Principal,
+    *,
+    ledger: ReceiptLedger,
+    session_id: str,
+    tool_name: str,
+    args_obj: dict[str, Any],
+    companion_device_id: str | None,
+) -> Principal:
+    if not user.is_owner:
+        detail = "Owner privilege required for Device Onboarding"
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="denied",
+            args_obj=args_obj,
+            result_obj=detail,
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=detail)
+    return user
+
+
+async def _call_onboarding_bridge_op(
+    coro: Awaitable[Any],
+    *,
+    ledger: ReceiptLedger,
+    user: Principal,
+    session_id: str,
+    tool_name: str,
+    args_obj: dict[str, Any],
+    companion_device_id: str | None,
+) -> Any:
+    try:
+        return await coro
+    except NotImplementedError as exc:
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="denied",
+            args_obj=args_obj,
+            result_obj=str(exc),
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except PermissionError as exc:
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="denied",
+            args_obj=args_obj,
+            result_obj=str(exc),
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="medium",
+            outcome="error",
+            args_obj=args_obj,
+            result_obj=str(exc),
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="medium",
+            outcome="denied",
+            args_obj=args_obj,
+            result_obj=str(exc),
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        await _append_onboarding_receipt(
+            ledger,
+            user=user,
+            session_id=session_id,
+            tool_name=tool_name,
+            risk_tier="high",
+            outcome="error",
+            args_obj=args_obj,
+            result_obj=str(exc),
+            companion_device_id=companion_device_id,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+
+async def _auto_sync_after_onboarding_entry(
+    bridge_id: str,
+    *,
+    bridge_store: BridgeStore,
+    settings: Settings,
+) -> dict[str, Any]:
+    # Owner inherently holds full access to all bridges and devices after sync.
+    return await bridge_store.sync_bridge_devices(
+        bridge_id,
+        transport=settings._bridge_transport,
+    )
+
+
+@router.get("/devices/onboarding/options")
+async def list_device_onboarding_options(
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"onb_{uuid4().hex[:8]}"
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="list_onboarding_options",
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="owner.admin.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj={},
+    )
+    owner = await _require_owner_for_onboarding(
+        user,
+        ledger=ledger,
+        session_id=session_ref,
+        tool_name="list_onboarding_options",
+        args_obj={},
+        companion_device_id=companion_did,
+    )
+    result = await bridge_store.list_onboarding_options(transport=settings._bridge_transport)
+    await _append_onboarding_receipt(
+        ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="list_onboarding_options",
+        risk_tier="low",
+        outcome="executed",
+        args_obj={},
+        result_obj={
+            "bridge_count": len(result["bridges"]),
+            "option_count": len(result["options"]),
+        },
+        companion_device_id=companion_did,
+    )
+    return result
+
+
+@router.post("/devices/onboarding/match")
+async def match_device_onboarding_candidates(
+    req: OnboardingMatchRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"onb_{uuid4().hex[:8]}"
+    audit_args = {"candidate_count": len(req.candidates)}
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="match_onboarding_candidates",
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="owner.admin.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=audit_args,
+    )
+    owner = await _require_owner_for_onboarding(
+        user,
+        ledger=ledger,
+        session_id=session_ref,
+        tool_name="match_onboarding_candidates",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+    result = await bridge_store.match_onboarding_candidates(req.candidates)
+    await _append_onboarding_receipt(
+        ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="match_onboarding_candidates",
+        risk_tier="low",
+        outcome="executed",
+        args_obj=audit_args,
+        result_obj={
+            "total_count": result["total_count"],
+            "matched_count": result["matched_count"],
+        },
+        companion_device_id=companion_did,
+    )
+    return result
+
+
+@router.post("/devices/onboarding/bridges/{bridge_id}/flows")
+async def start_device_onboarding_flow(
+    bridge_id: str,
+    req: OnboardingStartFlowRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"onb_{uuid4().hex[:8]}"
+    audit_args: dict[str, Any] = {
+        "bridge_id": bridge_id,
+        "handler": req.handler,
+        "has_flow_id": bool(req.flow_id),
+        "discovery_keys": sorted(req.discovery_data.keys()),
+    }
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="start_device_onboarding",
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="owner.admin.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=audit_args,
+    )
+    owner = await _require_owner_for_onboarding(
+        user,
+        ledger=ledger,
+        session_id=session_ref,
+        tool_name="start_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+    step = await _call_onboarding_bridge_op(
+        bridge_store.start_onboarding_flow(
+            bridge_id,
+            handler=req.handler,
+            flow_id=req.flow_id,
+            discovery_data=req.discovery_data,
+            transport=settings._bridge_transport,
+        ),
+        ledger=ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="start_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+
+    response: dict[str, Any] = {
+        "status": "ok",
+        "bridge_id": bridge_id,
+        "step": step,
+    }
+    receipt_result: dict[str, Any] = {
+        "bridge_id": bridge_id,
+        "flow_id": step.get("flow_id"),
+        "step_type": step.get("step_type"),
+    }
+    if step.get("step_type") == "create_entry":
+        synced = await _call_onboarding_bridge_op(
+            _auto_sync_after_onboarding_entry(
+                bridge_id,
+                bridge_store=bridge_store,
+                settings=settings,
+            ),
+            ledger=ledger,
+            user=owner,
+            session_id=session_ref,
+            tool_name="start_device_onboarding",
+            args_obj=audit_args,
+            companion_device_id=companion_did,
+        )
+        response["synced_devices_count"] = synced["synced_count"]
+        response["synced_devices"] = synced["devices"]
+        receipt_result["synced_devices_count"] = synced["synced_count"]
+
+    await _append_onboarding_receipt(
+        ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="start_device_onboarding",
+        risk_tier="high",
+        outcome="executed",
+        args_obj=audit_args,
+        result_obj=receipt_result,
+        companion_device_id=companion_did,
+    )
+    return response
+
+
+@router.post("/devices/onboarding/bridges/{bridge_id}/flows/{flow_id}")
+async def submit_device_onboarding_step(
+    bridge_id: str,
+    flow_id: str,
+    req: OnboardingSubmitStepRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"onb_{uuid4().hex[:8]}"
+    # Log field names only so device credentials (passwords/PINs/API keys) never enter audit receipts.
+    audit_args: dict[str, Any] = {
+        "bridge_id": bridge_id,
+        "flow_id": flow_id,
+        "submitted_fields": sorted(req.user_input.keys()),
+        "next_step_id": req.next_step_id,
+    }
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="submit_device_onboarding",
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="owner.admin.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=audit_args,
+    )
+    owner = await _require_owner_for_onboarding(
+        user,
+        ledger=ledger,
+        session_id=session_ref,
+        tool_name="submit_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+    step = await _call_onboarding_bridge_op(
+        bridge_store.submit_onboarding_step(
+            bridge_id,
+            flow_id,
+            user_input=req.user_input,
+            next_step_id=req.next_step_id,
+            transport=settings._bridge_transport,
+        ),
+        ledger=ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="submit_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+
+    response: dict[str, Any] = {
+        "status": "ok",
+        "bridge_id": bridge_id,
+        "step": step,
+    }
+    receipt_result: dict[str, Any] = {
+        "bridge_id": bridge_id,
+        "flow_id": step.get("flow_id", flow_id),
+        "step_type": step.get("step_type"),
+        "has_errors": bool(step.get("errors")),
+    }
+    if step.get("step_type") == "create_entry":
+        synced = await _call_onboarding_bridge_op(
+            _auto_sync_after_onboarding_entry(
+                bridge_id,
+                bridge_store=bridge_store,
+                settings=settings,
+            ),
+            ledger=ledger,
+            user=owner,
+            session_id=session_ref,
+            tool_name="submit_device_onboarding",
+            args_obj=audit_args,
+            companion_device_id=companion_did,
+        )
+        response["synced_devices_count"] = synced["synced_count"]
+        response["synced_devices"] = synced["devices"]
+        receipt_result["synced_devices_count"] = synced["synced_count"]
+
+    await _append_onboarding_receipt(
+        ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="submit_device_onboarding",
+        risk_tier="high",
+        outcome="executed",
+        args_obj=audit_args,
+        result_obj=receipt_result,
+        companion_device_id=companion_did,
+    )
+    return response
+
+
+@router.delete("/devices/onboarding/bridges/{bridge_id}/flows/{flow_id}")
+async def cancel_device_onboarding_flow(
+    bridge_id: str,
+    flow_id: str,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"onb_{uuid4().hex[:8]}"
+    audit_args = {"bridge_id": bridge_id, "flow_id": flow_id}
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="cancel_device_onboarding",
+        companion_store=companion_store,
+        ledger=ledger,
+        receipt_type="owner.admin.v1",
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=audit_args,
+    )
+    owner = await _require_owner_for_onboarding(
+        user,
+        ledger=ledger,
+        session_id=session_ref,
+        tool_name="cancel_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+    res = await _call_onboarding_bridge_op(
+        bridge_store.cancel_onboarding_flow(
+            bridge_id,
+            flow_id,
+            transport=settings._bridge_transport,
+        ),
+        ledger=ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="cancel_device_onboarding",
+        args_obj=audit_args,
+        companion_device_id=companion_did,
+    )
+    await _append_onboarding_receipt(
+        ledger,
+        user=owner,
+        session_id=session_ref,
+        tool_name="cancel_device_onboarding",
+        risk_tier="medium",
+        outcome="executed",
+        args_obj=audit_args,
+        result_obj=res,
+        companion_device_id=companion_did,
+    )
+    return res

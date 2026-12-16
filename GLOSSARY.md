@@ -96,6 +96,10 @@ _Avoid_: Home Entity, Raw topic, Unprotected actuator
 Lịch hẹn tự động thực thi một thao tác điều khiển theo khung giờ và chu kỳ lặp trên một **Connected Device** có **Risk Tier** mức `LOW` hoặc `MEDIUM`, do **Device Bridge** quản lý bền vững ở hệ sinh thái đích dưới sự kiểm định **Access Policy** và ghi sổ cái **Receipt** của **Assistant Core**.
 _Avoid_: Task reminder, Raw YAML automation, Unaudited cron job
 
+**Device Onboarding**:
+Quy trình phát hiện và kết nối thiết bị mới (qua mạng Wi-Fi cục bộ hoặc Bluetooth LE) do **Owner** khởi xướng và ủy thác thực thi theo từng bước sang một **Device Bridge** phù hợp qua `discovery_hints`, được **Assistant Core** kiểm soát quyền dành riêng cho **Owner**, ghi sổ cái **Receipt** và tự động đồng bộ danh mục **Connected Device** (cùng phạm vi **Access Policy**) ngay khi hoàn tất.
+_Avoid_: Auto-pairing daemon, Raw Config Flow proxy, Hardcoded vendor wizard
+
 ### Governance & Trust
 
 **Risk Tier**:

@@ -170,6 +170,8 @@ CREATE TABLE IF NOT EXISTS device_bridges (
     webhook_secret_hash TEXT NOT NULL DEFAULT '',
     is_enabled INTEGER NOT NULL DEFAULT 1,
     supports_schedules INTEGER NOT NULL DEFAULT 0,
+    supports_onboarding INTEGER NOT NULL DEFAULT 0,
+    discovery_hints_json TEXT NOT NULL DEFAULT '[]',
     last_sync_at TEXT NOT NULL DEFAULT '',
     last_health_status TEXT NOT NULL DEFAULT 'unknown',
     created_at TEXT NOT NULL,
@@ -281,6 +283,14 @@ def init_db(db_path: Path) -> None:
         if "supports_schedules" not in bridge_cols:
             conn.execute(
                 "ALTER TABLE device_bridges ADD COLUMN supports_schedules INTEGER NOT NULL DEFAULT 0"
+            )
+        if "supports_onboarding" not in bridge_cols:
+            conn.execute(
+                "ALTER TABLE device_bridges ADD COLUMN supports_onboarding INTEGER NOT NULL DEFAULT 0"
+            )
+        if "discovery_hints_json" not in bridge_cols:
+            conn.execute(
+                "ALTER TABLE device_bridges ADD COLUMN discovery_hints_json TEXT NOT NULL DEFAULT '[]'"
             )
         conn.commit()
 

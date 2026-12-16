@@ -57,6 +57,14 @@ def should_trust_proxy_env(raw_url: str) -> bool:
         return True
 
 
+def _effective_connect_timeout(raw_url: str, configured_seconds: float) -> float:
+    # Windows resolves localhost to ::1 before 127.0.0.1; anyio happy-eyeballs staggers IPv4 by 0.25s.
+    host = (urlparse(raw_url).hostname or "").strip().lower()
+    if host == "localhost":
+        return max(configured_seconds, 0.75)
+    return configured_seconds
+
+
 def is_tool_calling_unsupported_error(exc: BaseException) -> bool:
     """Detect HTTP 400 inference errors indicating the active model rejects tool/function schemas."""
     queue: list[BaseException] = [exc]
@@ -246,10 +254,13 @@ async def check_local_llm_health(
     url = f"{settings.local_llm_base_url.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
     started = time.perf_counter()
-    probe_timeout = httpx.Timeout(5.0, connect=settings.embedding_connect_timeout_seconds)
+    chat_timeout = httpx.Timeout(
+        5.0,
+        connect=_effective_connect_timeout(url, settings.embedding_connect_timeout_seconds),
+    )
     try:
         async with httpx.AsyncClient(
-            timeout=probe_timeout,
+            timeout=chat_timeout,
             transport=transport,
             trust_env=should_trust_proxy_env(url),
         ) as client:
@@ -264,7 +275,7 @@ async def check_local_llm_health(
             "available_models": [],
             "chat_model_ready": False,
             "embedding_model_ready": False,
-            "error": str(exc),
+            "error": str(exc) or exc.__class__.__name__,
         }
 
     latency_ms = round((time.perf_counter() - started) * 1000, 1)
@@ -274,8 +285,15 @@ async def check_local_llm_health(
     if emb_base != settings.local_llm_base_url.rstrip("/"):
         try:
             emb_headers = {"Authorization": f"Bearer {settings.effective_embedding_api_key}"}
+            emb_timeout = httpx.Timeout(
+                5.0,
+                connect=_effective_connect_timeout(
+                    emb_base,
+                    settings.embedding_connect_timeout_seconds,
+                ),
+            )
             async with httpx.AsyncClient(
-                timeout=probe_timeout,
+                timeout=emb_timeout,
                 transport=transport,
                 trust_env=should_trust_proxy_env(emb_base),
             ) as client:
@@ -339,7 +357,7 @@ async def embed_texts(
         req_timeout = httpx.Timeout(
             settings.local_llm_timeout_seconds,
             connect=min(
-                settings.embedding_connect_timeout_seconds,
+                _effective_connect_timeout(url, settings.embedding_connect_timeout_seconds),
                 settings.local_llm_timeout_seconds,
             ),
         )

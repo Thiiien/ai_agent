@@ -10,7 +10,7 @@ import 'test_helpers/fake_assistant_transport.dart';
 
 void main() {
   testWidgets(
-    'pairs via camera QR aegis.pair.v1 JSON, stores credentials in SecureVaultPort, renders 3 Personal Assistant spaces, and unpairs cleanly',
+    'pairs via camera QR aegis.pair.v1 JSON, stores credentials in SecureVaultPort, renders 4-tab + center Assistant FAB shell, and unpairs cleanly',
     (WidgetTester tester) async {
       final InMemorySecureVault vault = InMemorySecureVault();
       final String qrJson = jsonEncode(<String, String>{
@@ -48,15 +48,17 @@ void main() {
       expect(stored.userId, 'alice');
       expect(stored.token, 'ag_alice_token_01');
 
-      // Renders 3-space Personal Assistant shell with zero Smart Home tab
-      expect(find.text('Trợ lý'), findsWidgets);
-      expect(find.text('Không gian Cá nhân'), findsOneWidget);
-      expect(find.text('Kết nối & Tiện ích'), findsOneWidget);
+      // Renders 4-tab + center Assistant FAB shell with zero Smart Home tab
+      expect(find.byKey(const Key('nav_tab_home')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_workspace')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_alerts')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_profile')), findsOneWidget);
+      expect(find.byKey(const Key('nav_assistant_fab')), findsOneWidget);
       expect(find.text('Nhà thông minh'), findsNothing);
       expect(find.text('Smart Home'), findsNothing);
 
-      // Navigate to Kết nối & Tiện ích and unpair
-      await tester.tap(find.text('Kết nối & Tiện ích'));
+      // Navigate to Cá nhân & Thiết bị and unpair
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
 
       expect(find.textContaining('http://192.168.1.10:8001'), findsOneWidget);
@@ -128,7 +130,8 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('pairing_scan_qr_button')), findsNothing);
-      expect(find.text('Không gian Cá nhân'), findsOneWidget);
+      expect(find.byKey(const Key('home_briefing_card')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_workspace')), findsOneWidget);
     },
   );
 

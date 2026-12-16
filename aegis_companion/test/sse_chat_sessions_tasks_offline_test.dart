@@ -36,6 +36,9 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+
       await tester.enterText(
         find.byKey(const Key('chat_input_field')),
         'Chính sách nghỉ phép năm nay thế nào?',
@@ -146,8 +149,8 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // Open Không gian Cá nhân tab
-      await tester.tap(find.text('Không gian Cá nhân'));
+      // Open Công việc & Phiên tab
+      await tester.tap(find.byKey(const Key('nav_tab_workspace')));
       await tester.pumpAndSettle();
 
       expect(find.text('Kế hoạch quý 4'), findsOneWidget);
@@ -194,8 +197,8 @@ void main() {
         findsNothing,
       );
 
-      // Delete saved Session from Không gian Cá nhân
-      await tester.tap(find.text('Không gian Cá nhân'));
+      // Delete saved Session from Công việc & Phiên
+      await tester.tap(find.byKey(const Key('nav_tab_workspace')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('session_delete_sess_saved_1')));
       await tester.pumpAndSettle();

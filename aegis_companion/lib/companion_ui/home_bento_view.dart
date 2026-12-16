@@ -1,0 +1,1401 @@
+import 'dart:async';
+import 'dart:math' as math;
+
+import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/companion_ui/aegis_theme.dart';
+import 'package:flutter/material.dart';
+
+class HomeBentoView extends StatefulWidget {
+  const HomeBentoView({
+    super.key,
+    required this.controller,
+    this.clock,
+    this.onOpenDeviceDetail,
+  });
+
+  final CompanionController controller;
+  final DateTime Function()? clock;
+  final void Function(ConnectedDevice device)? onOpenDeviceDetail;
+
+  @override
+  State<HomeBentoView> createState() => _HomeBentoViewState();
+}
+
+class _HomeFilterTab {
+  const _HomeFilterTab({
+    required this.id,
+    required this.label,
+    required this.widgetKey,
+  });
+
+  final String id;
+  final String label;
+  final Key widgetKey;
+}
+
+class _HomeBentoViewState extends State<HomeBentoView> {
+  static const String _filterFavorites = '__favorites__';
+  static const String _filterAll = '__all__';
+  static const String _areaPrefix = 'area:';
+  static const String _categoryPrefix = 'cat:';
+
+  String _selectedFilterId = _filterAll;
+
+  DateTime _now() => widget.clock?.call() ?? DateTime.now();
+
+  String _greetingForHour(int hour) {
+    if (hour >= 5 && hour < 12) {
+      return 'Chào buổi sáng!';
+    }
+    if (hour >= 12 && hour < 18) {
+      return 'Chào buổi chiều!';
+    }
+    return 'Chào buổi tối!';
+  }
+
+  static String inferDeviceCategory(ConnectedDevice device) {
+    final String domain = ((device.attributes['domain'] as String?) ?? '')
+        .trim()
+        .toLowerCase();
+    final String sig =
+        '$domain ${device.deviceId} ${device.externalId} ${device.name}'
+            .toLowerCase();
+    if (device.controlType == 'sensor' ||
+        domain == 'sensor' ||
+        domain == 'binary_sensor') {
+      return 'Cảm biến';
+    }
+    if (domain == 'light' ||
+        sig.contains('light.') ||
+        sig.contains('lamp') ||
+        sig.contains('đèn')) {
+      return 'Đèn';
+    }
+    if (domain == 'climate' ||
+        domain == 'fan' ||
+        sig.contains('climate.') ||
+        sig.contains('thermostat') ||
+        sig.contains('fan.') ||
+        sig.contains('ac_') ||
+        sig.contains('điều hòa') ||
+        sig.contains('quạt')) {
+      return 'Điều hòa & Quạt';
+    }
+    if (domain == 'cover' ||
+        sig.contains('cover.') ||
+        sig.contains('curtain') ||
+        sig.contains('blind') ||
+        sig.contains('garage') ||
+        sig.contains('gate') ||
+        sig.contains('rèm') ||
+        sig.contains('cổng')) {
+      return 'Rèm & Cổng';
+    }
+    if (domain == 'lock' ||
+        domain == 'alarm_control_panel' ||
+        domain == 'camera' ||
+        sig.contains('lock.') ||
+        sig.contains('alarm') ||
+        sig.contains('security') ||
+        sig.contains('khóa') ||
+        sig.contains('báo động')) {
+      return 'An ninh';
+    }
+    return 'Công tắc';
+  }
+
+  static bool _isTemperatureSensor(ConnectedDevice device) {
+    if (device.controlType != 'sensor') {
+      return false;
+    }
+    final String unit = device.unit.toLowerCase();
+    if (unit == '°c' || unit == '°f' || unit == 'c' || unit == 'f') {
+      return true;
+    }
+    final String sig = '${device.deviceId} ${device.externalId} ${device.name}'
+        .toLowerCase();
+    return sig.contains('temp') ||
+        sig.contains('nhiệt') ||
+        sig.contains('nhiet');
+  }
+
+  static bool _isDeviceActive(ConnectedDevice device) {
+    if (device.controlType == 'toggle') {
+      return device.isToggleOn;
+    }
+    final String state = device.state.trim().toLowerCase();
+    return state == 'on' ||
+        state == 'open' ||
+        state == 'active' ||
+        state == 'unlocked';
+  }
+
+  static DateTime? _parseIsoDateOnly(String raw) {
+    final String trimmed = raw.trim();
+    if (trimmed.length < 10) {
+      return null;
+    }
+    final DateTime? parsed = DateTime.tryParse(trimmed.substring(0, 10));
+    if (parsed == null) {
+      return null;
+    }
+    return DateTime(parsed.year, parsed.month, parsed.day);
+  }
+
+  List<_HomeFilterTab> _buildFilterTabs(List<ConnectedDevice> devices) {
+    final List<_HomeFilterTab> tabs = <_HomeFilterTab>[
+      const _HomeFilterTab(
+        id: _filterFavorites,
+        label: 'Yêu thích',
+        widgetKey: Key('home_filter_favorites'),
+      ),
+      const _HomeFilterTab(
+        id: _filterAll,
+        label: 'Tất cả',
+        widgetKey: Key('home_filter_all'),
+      ),
+    ];
+
+    final Set<String> seenAreas = <String>{};
+    final Set<String> unareaCategories = <String>{};
+    for (final ConnectedDevice device in devices) {
+      final String area = device.area.trim();
+      if (area.isNotEmpty) {
+        if (seenAreas.add(area)) {
+          tabs.add(
+            _HomeFilterTab(
+              id: '$_areaPrefix$area',
+              label: area,
+              widgetKey: Key('home_filter_area_$area'),
+            ),
+          );
+        }
+      } else {
+        unareaCategories.add(inferDeviceCategory(device));
+      }
+    }
+
+    const List<String> categoryOrder = <String>[
+      'Đèn',
+      'Điều hòa & Quạt',
+      'Rèm & Cổng',
+      'Công tắc',
+      'An ninh',
+      'Cảm biến',
+    ];
+    for (final String category in categoryOrder) {
+      if (unareaCategories.contains(category)) {
+        tabs.add(
+          _HomeFilterTab(
+            id: '$_categoryPrefix$category',
+            label: category,
+            widgetKey: Key('home_filter_category_$category'),
+          ),
+        );
+      }
+    }
+    return tabs;
+  }
+
+  List<ConnectedDevice> _applyFilter(
+    List<ConnectedDevice> devices,
+    String filterId,
+    CompanionController controller,
+  ) {
+    if (filterId == _filterAll) {
+      return devices;
+    }
+    if (filterId == _filterFavorites) {
+      return devices
+          .where((ConnectedDevice d) => controller.isFavoriteDevice(d.deviceId))
+          .toList(growable: false);
+    }
+    if (filterId.startsWith(_areaPrefix)) {
+      final String area = filterId.substring(_areaPrefix.length);
+      return devices
+          .where((ConnectedDevice d) => d.area.trim() == area)
+          .toList(growable: false);
+    }
+    if (filterId.startsWith(_categoryPrefix)) {
+      final String category = filterId.substring(_categoryPrefix.length);
+      return devices
+          .where(
+            (ConnectedDevice d) =>
+                d.area.trim().isEmpty && inferDeviceCategory(d) == category,
+          )
+          .toList(growable: false);
+    }
+    return devices;
+  }
+
+  Future<void> _executeDeviceAction(
+    ConnectedDevice device, {
+    required String action,
+    Object? value,
+  }) async {
+    final ConnectedDeviceActionResult? result = await widget.controller
+        .controlConnectedDevice(device, action: action, value: value);
+    if (result != null && result.isPendingApproval) {
+      widget.controller.selectTab(CompanionController.tabAlerts);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final CompanionController controller = widget.controller;
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final DateTime now = _now();
+    final DateTime today = DateTime(now.year, now.month, now.day);
+    final String userId = controller.credentials?.userId.trim() ?? '';
+    final String avatarInitial = userId.isNotEmpty
+        ? userId.substring(0, 1).toUpperCase()
+        : 'A';
+
+    final List<TaskItem> pendingTasks = controller.tasks
+        .where((TaskItem t) => !t.isCompleted)
+        .toList(growable: false);
+    final List<TaskItem> overdueTasks = <TaskItem>[];
+    final List<TaskItem> dueTodayTasks = <TaskItem>[];
+    for (final TaskItem task in pendingTasks) {
+      final DateTime? due = _parseIsoDateOnly(task.dueDate);
+      if (due == null) {
+        continue;
+      }
+      if (due.isBefore(today)) {
+        overdueTasks.add(task);
+      } else if (due.isAtSameMomentAs(today)) {
+        dueTodayTasks.add(task);
+      }
+    }
+    final int todayOrOverdueCount = overdueTasks.length + dueTodayTasks.length;
+
+    final List<ConnectedDevice> allDevices = controller.connectedDevices;
+    final int activeDeviceCount = allDevices.where(_isDeviceActive).length;
+    ConnectedDevice? tempSensor;
+    for (final ConnectedDevice device in allDevices) {
+      if (_isTemperatureSensor(device)) {
+        tempSensor = device;
+        break;
+      }
+    }
+
+    final List<_HomeFilterTab> filterTabs = _buildFilterTabs(allDevices);
+    final String activeFilterId = filterTabs.any((t) => t.id == _selectedFilterId)
+        ? _selectedFilterId
+        : _filterAll;
+    final List<ConnectedDevice> visibleDevices = _applyFilter(
+      allDevices,
+      activeFilterId,
+      controller,
+    );
+
+    return RefreshIndicator(
+      onRefresh: () => controller.refreshWorkspace(),
+      child: SingleChildScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        padding: const EdgeInsets.fromLTRB(
+          AegisSpacing.lg,
+          AegisSpacing.lg,
+          AegisSpacing.lg,
+          AegisSpacing.xxl + 48,
+        ),
+        child: AegisResponsiveBody(
+          maxWidth: 880,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: <Widget>[
+              _HomeGreetingHeader(
+                greeting: _greetingForHour(now.hour),
+                userId: userId,
+                avatarInitial: avatarInitial,
+              ),
+              const SizedBox(height: AegisSpacing.lg),
+              _HomeBriefingCard(
+                controller: controller,
+                todayOrOverdueTaskCount: todayOrOverdueCount,
+                overdueTasks: overdueTasks,
+                dueTodayTasks: dueTodayTasks,
+                openTaskCount: pendingTasks.length,
+                activeDeviceCount: activeDeviceCount,
+                temperatureSensor: tempSensor,
+              ),
+              if (allDevices.isEmpty) ...<Widget>[
+                const SizedBox(height: AegisSpacing.lg),
+                _EmptyDevicesQuickActionsCard(controller: controller),
+              ] else ...<Widget>[
+                const SizedBox(height: AegisSpacing.xl),
+                SingleChildScrollView(
+                  key: const Key('home_device_filter_bar'),
+                  scrollDirection: Axis.horizontal,
+                  child: Row(
+                    children: <Widget>[
+                      for (int i = 0; i < filterTabs.length; i++) ...<Widget>[
+                        if (i > 0) const SizedBox(width: AegisSpacing.xs),
+                        _FilterTabButton(
+                          tab: filterTabs[i],
+                          selected: filterTabs[i].id == activeFilterId,
+                          onTap: () {
+                            setState(() {
+                              _selectedFilterId = filterTabs[i].id;
+                            });
+                          },
+                        ),
+                      ],
+                    ],
+                  ),
+                ),
+                const SizedBox(height: AegisSpacing.md),
+                Container(
+                  key: const Key('connected_devices_section'),
+                  child: visibleDevices.isEmpty
+                      ? Card(
+                          child: Padding(
+                            padding: const EdgeInsets.all(AegisSpacing.lg),
+                            child: Row(
+                              children: <Widget>[
+                                Icon(
+                                  Icons.star_outline_rounded,
+                                  color: scheme.primary,
+                                  size: 22,
+                                ),
+                                const SizedBox(width: AegisSpacing.md),
+                                Expanded(
+                                  child: Text(
+                                    activeFilterId == _filterFavorites
+                                        ? 'Chưa có thiết bị Yêu thích. Nhấn giữ thẻ thiết bị hoặc chạm biểu tượng sao để ghim.'
+                                        : 'Không có thiết bị nào trong mục này.',
+                                    style: Theme.of(context)
+                                        .textTheme
+                                        .bodyMedium
+                                        ?.copyWith(color: semantic.mutedText),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                        )
+                      : LayoutBuilder(
+                          builder: (
+                            BuildContext context,
+                            BoxConstraints constraints,
+                          ) {
+                            final double width = constraints.maxWidth;
+                            final int columns = width >= 900
+                                ? 4
+                                : (width >= 600 ? 3 : 2);
+                            final double textScale =
+                                MediaQuery.textScalerOf(context).scale(14) / 14;
+                            final double mainAxisExtent =
+                                178 + (textScale - 1.0).clamp(0.0, 1.0) * 64;
+                            return GridView.builder(
+                              shrinkWrap: true,
+                              physics: const NeverScrollableScrollPhysics(),
+                              itemCount: visibleDevices.length,
+                              gridDelegate:
+                                  SliverGridDelegateWithFixedCrossAxisCount(
+                                    crossAxisCount: columns,
+                                    crossAxisSpacing: AegisSpacing.md,
+                                    mainAxisSpacing: AegisSpacing.md,
+                                    mainAxisExtent: mainAxisExtent,
+                                  ),
+                              itemBuilder: (BuildContext context, int index) {
+                                final ConnectedDevice device =
+                                    visibleDevices[index];
+                                return _BentoDeviceCard(
+                                  device: device,
+                                  subtitle: device.area.trim().isNotEmpty
+                                      ? device.area.trim()
+                                      : inferDeviceCategory(device),
+                                  isFavorite: controller.isFavoriteDevice(
+                                    device.deviceId,
+                                  ),
+                                  onToggleFavorite: () => unawaited(
+                                    controller.toggleFavoriteDevice(
+                                      device.deviceId,
+                                    ),
+                                  ),
+                                  onExecuteAction: (String action, Object? val) =>
+                                      unawaited(
+                                        _executeDeviceAction(
+                                          device,
+                                          action: action,
+                                          value: val,
+                                        ),
+                                      ),
+                                  onTapBody: widget.onOpenDeviceDetail != null
+                                      ? () => widget.onOpenDeviceDetail!(device)
+                                      : null,
+                                );
+                              },
+                            );
+                          },
+                        ),
+                ),
+              ],
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _HomeGreetingHeader extends StatelessWidget {
+  const _HomeGreetingHeader({
+    required this.greeting,
+    required this.userId,
+    required this.avatarInitial,
+  });
+
+  final String greeting;
+  final String userId;
+  final String avatarInitial;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    return Row(
+      children: <Widget>[
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Text(
+                greeting,
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+              const SizedBox(height: 2),
+              Text(
+                userId.isNotEmpty ? userId : 'Người dùng Aegis',
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                  color: semantic.mutedText,
+                  fontWeight: FontWeight.w500,
+                ),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(width: AegisSpacing.md),
+        Container(
+          width: 44,
+          height: 44,
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            gradient: LinearGradient(
+              begin: Alignment.topLeft,
+              end: Alignment.bottomRight,
+              colors: <Color>[
+                scheme.primaryContainer,
+                scheme.secondaryContainer,
+              ],
+            ),
+            border: Border.all(
+              color: scheme.primary.withValues(alpha: 0.45),
+              width: 1.4,
+            ),
+          ),
+          alignment: Alignment.center,
+          child: Text(
+            avatarInitial,
+            style: Theme.of(context).textTheme.titleMedium?.copyWith(
+              color: scheme.onPrimaryContainer,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}
+
+class _HomeBriefingCard extends StatelessWidget {
+  const _HomeBriefingCard({
+    required this.controller,
+    required this.todayOrOverdueTaskCount,
+    required this.overdueTasks,
+    required this.dueTodayTasks,
+    required this.openTaskCount,
+    required this.activeDeviceCount,
+    required this.temperatureSensor,
+  });
+
+  final CompanionController controller;
+  final int todayOrOverdueTaskCount;
+  final List<TaskItem> overdueTasks;
+  final List<TaskItem> dueTodayTasks;
+  final int openTaskCount;
+  final int activeDeviceCount;
+  final ConnectedDevice? temperatureSensor;
+
+  ({
+    IconData icon,
+    String title,
+    String subtitle,
+    Color bg,
+    Color fg,
+    VoidCallback onTap,
+  })
+  _resolvePriorityReminder(
+    BuildContext context,
+    ColorScheme scheme,
+    AegisSemanticColors semantic,
+  ) {
+    if (controller.pendingApprovals.isNotEmpty) {
+      final ApprovalRequestInfo first = controller.pendingApprovals.first;
+      final String target = controller.resolveApprovalTargetLabel(first);
+      return (
+        icon: Icons.verified_user_outlined,
+        title:
+            'Có ${controller.pendingApprovals.length} yêu cầu phê duyệt đang chờ xác thực',
+        subtitle: target.isNotEmpty
+            ? '${first.toolName} • $target'
+            : first.toolName,
+        bg: semantic.dangerContainer,
+        fg: semantic.onDangerContainer,
+        onTap: () => controller.selectTab(CompanionController.tabAlerts),
+      );
+    }
+    if (overdueTasks.isNotEmpty) {
+      final TaskItem first = overdueTasks.first;
+      return (
+        icon: Icons.schedule_rounded,
+        title: 'Có ${overdueTasks.length} công việc quá hạn: ${first.title}',
+        subtitle: 'Hạn: ${first.dueDate} • Chạm để xử lý',
+        bg: semantic.warningContainer,
+        fg: semantic.onWarningContainer,
+        onTap: () => controller.selectTab(CompanionController.tabWorkspace),
+      );
+    }
+    if (dueTodayTasks.isNotEmpty) {
+      final TaskItem first = dueTodayTasks.first;
+      return (
+        icon: Icons.event_available_rounded,
+        title: 'Hôm nay cần làm: ${first.title}',
+        subtitle: dueTodayTasks.length > 1
+            ? 'Và ${dueTodayTasks.length - 1} công việc khác đến hạn hôm nay'
+            : 'Chạm để mở Công việc & Phiên',
+        bg: semantic.warningContainer,
+        fg: semantic.onWarningContainer,
+        onTap: () => controller.selectTab(CompanionController.tabWorkspace),
+      );
+    }
+    if (controller.bridgeAlerts.isNotEmpty) {
+      final BridgeAlertEvent alert = controller.bridgeAlerts.first;
+      final bool isCritical = alert.severity.toLowerCase() == 'critical';
+      return (
+        icon: Icons.notifications_active_outlined,
+        title: 'Cảnh báo mới: ${alert.title}',
+        subtitle: alert.message.isNotEmpty
+            ? alert.message
+            : 'Chạm để xem chi tiết cảnh báo',
+        bg: isCritical ? semantic.dangerContainer : semantic.warningContainer,
+        fg: isCritical
+            ? semantic.onDangerContainer
+            : semantic.onWarningContainer,
+        onTap: () => controller.selectTab(CompanionController.tabAlerts),
+      );
+    }
+    if (!controller.isCoreOnline) {
+      return (
+        icon: Icons.cloud_off_rounded,
+        title: 'Assistant Core tạm thời ngoại tuyến',
+        subtitle: 'Chạm để kiểm tra kết nối và thử đồng bộ lại',
+        bg: semantic.warningContainer,
+        fg: semantic.onWarningContainer,
+        onTap: () => controller.selectTab(CompanionController.tabProfile),
+      );
+    }
+    if (openTaskCount > 0) {
+      return (
+        icon: Icons.task_alt_rounded,
+        title: 'Bạn còn $openTaskCount công việc đang mở',
+        subtitle: 'Chạm để quản lý danh sách công việc và phiên',
+        bg: scheme.primaryContainer,
+        fg: scheme.onPrimaryContainer,
+        onTap: () => controller.selectTab(CompanionController.tabWorkspace),
+      );
+    }
+    return (
+      icon: Icons.auto_awesome_rounded,
+      title: 'Mọi hệ thống đang ổn định',
+      subtitle: 'Chạm để bắt đầu trao đổi cùng Trợ lý Aegis',
+      bg: scheme.primaryContainer,
+      fg: scheme.onPrimaryContainer,
+      onTap: controller.openAssistant,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final reminder = _resolvePriorityReminder(context, scheme, semantic);
+
+    final Widget metricTasks = _BriefingMetricTile(
+      tileKey: const Key('briefing_metric_tasks'),
+      icon: Icons.checklist_rounded,
+      label: 'Task hôm nay',
+      value: '$todayOrOverdueTaskCount',
+      accentColor: scheme.primary,
+      onTap: () => controller.selectTab(CompanionController.tabWorkspace),
+    );
+    final Widget metricApprovals = _BriefingMetricTile(
+      tileKey: const Key('briefing_metric_approvals'),
+      icon: Icons.verified_user_outlined,
+      label: 'Chờ duyệt',
+      value: '${controller.pendingApprovals.length}',
+      accentColor: controller.pendingApprovals.isNotEmpty
+          ? semantic.danger
+          : scheme.secondary,
+      onTap: () => controller.selectTab(CompanionController.tabAlerts),
+    );
+    final Widget metricDevices = _BriefingMetricTile(
+      tileKey: const Key('briefing_metric_active_devices'),
+      icon: Icons.power_settings_new_rounded,
+      label: 'Thiết bị bật',
+      value: '$activeDeviceCount',
+      accentColor: semantic.success,
+    );
+    final Widget metricEnvironment = temperatureSensor != null
+        ? _BriefingMetricTile(
+            tileKey: const Key('briefing_metric_environment'),
+            icon: Icons.thermostat_rounded,
+            label: 'Nhiệt độ',
+            value: temperatureSensor!.displayValue,
+            accentColor: scheme.secondary,
+          )
+        : (controller.bridgeAlerts.isNotEmpty
+              ? _BriefingMetricTile(
+                  tileKey: const Key('briefing_metric_environment'),
+                  icon: Icons.notifications_active_outlined,
+                  label: 'Cảnh báo',
+                  value: '${controller.bridgeAlerts.length}',
+                  accentColor: semantic.warning,
+                  onTap: () =>
+                      controller.selectTab(CompanionController.tabAlerts),
+                )
+              : _BriefingMetricTile(
+                  tileKey: const Key('briefing_metric_environment'),
+                  icon: controller.isCoreOnline
+                      ? Icons.bolt_rounded
+                      : Icons.cloud_off_rounded,
+                  label: 'Trạng thái',
+                  value: controller.isCoreOnline ? 'Trực tuyến' : 'Ngoại tuyến',
+                  accentColor: controller.isCoreOnline
+                      ? semantic.success
+                      : semantic.warning,
+                  onTap: () =>
+                      controller.selectTab(CompanionController.tabProfile),
+                ));
+
+    return Container(
+      key: const Key('home_briefing_card'),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            scheme.surfaceContainer,
+            scheme.surfaceContainerHigh.withValues(alpha: 0.72),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(AegisRadius.lg),
+        border: Border.all(
+          color: scheme.primary.withValues(alpha: 0.35),
+          width: 1.2,
+        ),
+      ),
+      padding: const EdgeInsets.all(AegisSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              Icon(
+                Icons.auto_awesome_rounded,
+                size: 18,
+                color: scheme.secondary,
+              ),
+              const SizedBox(width: AegisSpacing.sm),
+              Expanded(
+                child: Text(
+                  'Home Briefing',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+              const SizedBox(width: AegisSpacing.sm),
+              Flexible(
+                child: Text(
+                  controller.isCoreOnline ? 'Trực tiếp' : 'Ngoại tuyến',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.end,
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AegisSpacing.md),
+          Material(
+            color: reminder.bg,
+            borderRadius: BorderRadius.circular(AegisRadius.md),
+            child: InkWell(
+              key: const Key('home_briefing_action_tile'),
+              onTap: reminder.onTap,
+              borderRadius: BorderRadius.circular(AegisRadius.md),
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(minHeight: 52),
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: AegisSpacing.md,
+                    vertical: AegisSpacing.md,
+                  ),
+                  child: Row(
+                    children: <Widget>[
+                      Icon(reminder.icon, size: 22, color: reminder.fg),
+                      const SizedBox(width: AegisSpacing.md),
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: <Widget>[
+                            Text(
+                              reminder.title,
+                              maxLines: 2,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleSmall
+                                  ?.copyWith(
+                                    color: reminder.fg,
+                                    fontWeight: FontWeight.w700,
+                                  ),
+                            ),
+                            if (reminder.subtitle.isNotEmpty) ...<Widget>[
+                              const SizedBox(height: 2),
+                              Text(
+                                reminder.subtitle,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: Theme.of(context).textTheme.bodySmall
+                                    ?.copyWith(
+                                      color: reminder.fg.withValues(
+                                        alpha: 0.9,
+                                      ),
+                                    ),
+                              ),
+                            ],
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: AegisSpacing.xs),
+                      Icon(
+                        Icons.chevron_right_rounded,
+                        size: 20,
+                        color: reminder.fg,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: AegisSpacing.md),
+          LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              if (constraints.maxWidth >= 560) {
+                return Row(
+                  children: <Widget>[
+                    Expanded(child: metricTasks),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: metricApprovals),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: metricDevices),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: metricEnvironment),
+                  ],
+                );
+              }
+              return Column(
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Expanded(child: metricTasks),
+                      const SizedBox(width: AegisSpacing.sm),
+                      Expanded(child: metricApprovals),
+                    ],
+                  ),
+                  const SizedBox(height: AegisSpacing.sm),
+                  Row(
+                    children: <Widget>[
+                      Expanded(child: metricDevices),
+                      const SizedBox(width: AegisSpacing.sm),
+                      Expanded(child: metricEnvironment),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _BriefingMetricTile extends StatelessWidget {
+  const _BriefingMetricTile({
+    required this.tileKey,
+    required this.icon,
+    required this.label,
+    required this.value,
+    required this.accentColor,
+    this.onTap,
+  });
+
+  final Key tileKey;
+  final IconData icon;
+  final String label;
+  final String value;
+  final Color accentColor;
+  final VoidCallback? onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    return Material(
+      key: tileKey,
+      color: scheme.surfaceContainerLow,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AegisRadius.md),
+        side: BorderSide(color: semantic.cardBorder),
+      ),
+      child: InkWell(
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AegisRadius.md),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 56),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AegisSpacing.md,
+              vertical: AegisSpacing.sm + 2,
+            ),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Row(
+                  children: <Widget>[
+                    Icon(icon, size: 15, color: accentColor),
+                    const SizedBox(width: AegisSpacing.xs),
+                    Expanded(
+                      child: Text(
+                        label,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.labelSmall,
+                      ),
+                    ),
+                  ],
+                ),
+                const SizedBox(height: AegisSpacing.xs),
+                Text(
+                  value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _EmptyDevicesQuickActionsCard extends StatelessWidget {
+  const _EmptyDevicesQuickActionsCard({required this.controller});
+
+  final CompanionController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    return Card(
+      child: Padding(
+        padding: const EdgeInsets.all(AegisSpacing.lg),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: <Widget>[
+            Text(
+              'Lối tắt nhanh',
+              style: Theme.of(context).textTheme.titleSmall,
+            ),
+            const SizedBox(height: AegisSpacing.md),
+            Wrap(
+              spacing: AegisSpacing.sm,
+              runSpacing: AegisSpacing.sm,
+              children: <Widget>[
+                ActionChip(
+                  avatar: Icon(
+                    Icons.chat_bubble_outline_rounded,
+                    size: 16,
+                    color: scheme.primary,
+                  ),
+                  label: const Text('Hỏi Trợ lý'),
+                  onPressed: controller.openAssistant,
+                ),
+                ActionChip(
+                  avatar: Icon(
+                    Icons.task_alt_rounded,
+                    size: 16,
+                    color: scheme.primary,
+                  ),
+                  label: const Text('Công việc & Phiên'),
+                  onPressed: () =>
+                      controller.selectTab(CompanionController.tabWorkspace),
+                ),
+                ActionChip(
+                  avatar: Icon(
+                    Icons.notifications_none_rounded,
+                    size: 16,
+                    color: scheme.primary,
+                  ),
+                  label: const Text('Thông báo & Phê duyệt'),
+                  onPressed: () =>
+                      controller.selectTab(CompanionController.tabAlerts),
+                ),
+              ],
+            ),
+            const SizedBox(height: AegisSpacing.md),
+            Text(
+              'Các Connected Device được cấp quyền qua Device Bridge sẽ tự động xuất hiện tại đây.',
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: semantic.mutedText,
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _FilterTabButton extends StatelessWidget {
+  const _FilterTabButton({
+    required this.tab,
+    required this.selected,
+    required this.onTap,
+  });
+
+  final _HomeFilterTab tab;
+  final bool selected;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: tab.label,
+      child: InkWell(
+        key: tab.widgetKey,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AegisRadius.md),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: AegisSpacing.md,
+              vertical: AegisSpacing.sm,
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                Text(
+                  tab.label,
+                  style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                    color: selected ? scheme.onSurface : semantic.mutedText,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                  ),
+                ),
+                const SizedBox(height: 5),
+                if (selected)
+                  Transform.rotate(
+                    angle: math.pi / 4,
+                    child: Container(
+                      key: const Key('home_filter_active_diamond'),
+                      width: 6,
+                      height: 6,
+                      decoration: BoxDecoration(
+                        color: scheme.primary,
+                        borderRadius: BorderRadius.circular(1.5),
+                      ),
+                    ),
+                  )
+                else
+                  const SizedBox(height: 6, width: 6),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BentoDeviceCard extends StatelessWidget {
+  const _BentoDeviceCard({
+    required this.device,
+    required this.subtitle,
+    required this.isFavorite,
+    required this.onToggleFavorite,
+    required this.onExecuteAction,
+    this.onTapBody,
+  });
+
+  final ConnectedDevice device;
+  final String subtitle;
+  final bool isFavorite;
+  final VoidCallback onToggleFavorite;
+  final void Function(String action, Object? value) onExecuteAction;
+  final VoidCallback? onTapBody;
+
+  IconData _deviceIcon() {
+    final String id = '${device.deviceId} ${device.externalId}'.toLowerCase();
+    if (id.contains('lock.')) {
+      return Icons.lock_outline_rounded;
+    }
+    if (id.contains('alarm_control_panel')) {
+      return Icons.security_rounded;
+    }
+    if (id.contains('garage') || id.contains('gate')) {
+      return Icons.garage_outlined;
+    }
+    if (id.contains('light.') || id.contains('lamp')) {
+      return Icons.lightbulb_outline_rounded;
+    }
+    if (id.contains('climate.') || id.contains('thermostat') || id.contains('ac_')) {
+      return Icons.thermostat_outlined;
+    }
+    if (id.contains('fan.')) {
+      return Icons.wind_power_rounded;
+    }
+    if (id.contains('cover.') || id.contains('curtain') || id.contains('blind')) {
+      return Icons.blinds_outlined;
+    }
+    if (device.controlType == 'sensor') {
+      return Icons.sensors_rounded;
+    }
+    if (device.controlType == 'button') {
+      return Icons.smart_button_rounded;
+    }
+    return Icons.power_settings_new_rounded;
+  }
+
+  String _friendlyStateLabel() {
+    if (device.controlType == 'toggle') {
+      final String s = device.state.trim().toLowerCase();
+      if (s == 'locked') {
+        return 'Đã khóa';
+      }
+      if (s == 'unlocked') {
+        return 'Đã mở khóa';
+      }
+      return device.isToggleOn ? 'Đang bật' : 'Đang tắt';
+    }
+    return device.displayValue;
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final bool isHighRisk = device.riskTier == 'high';
+    final bool isActive =
+        device.controlType == 'toggle' && device.isToggleOn;
+
+    final Color borderColor = isHighRisk
+        ? semantic.danger.withValues(alpha: 0.55)
+        : (isActive
+              ? scheme.primary.withValues(alpha: 0.5)
+              : semantic.cardBorder);
+    final Color cardSurface = isActive
+        ? scheme.surfaceContainerHigh
+        : scheme.surfaceContainer;
+
+    final Widget favoriteButton = InkResponse(
+      key: Key('connected_device_favorite_${device.deviceId}'),
+      onTap: onToggleFavorite,
+      radius: 20,
+      child: Padding(
+        padding: const EdgeInsets.all(6),
+        child: Icon(
+          isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
+          size: 18,
+          color: isFavorite ? semantic.warning : semantic.mutedText,
+        ),
+      ),
+    );
+
+    return Material(
+      key: Key('connected_device_card_${device.deviceId}'),
+      color: cardSurface,
+      shape: RoundedRectangleBorder(
+        borderRadius: BorderRadius.circular(AegisRadius.lg),
+        side: BorderSide(color: borderColor, width: isActive || isHighRisk ? 1.3 : 1),
+      ),
+      child: InkWell(
+        onTap: onTapBody,
+        onLongPress: onToggleFavorite,
+        borderRadius: BorderRadius.circular(AegisRadius.lg),
+        child: Padding(
+          padding: const EdgeInsets.all(AegisSpacing.md),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Row(
+                children: <Widget>[
+                  Container(
+                    width: 40,
+                    height: 40,
+                    decoration: BoxDecoration(
+                      shape: BoxShape.circle,
+                      color: isHighRisk
+                          ? semantic.dangerContainer
+                          : (isActive
+                                ? scheme.primaryContainer
+                                : scheme.surfaceContainerLow),
+                    ),
+                    child: Icon(
+                      _deviceIcon(),
+                      size: 20,
+                      color: isHighRisk
+                          ? semantic.onDangerContainer
+                          : (isActive
+                                ? scheme.onPrimaryContainer
+                                : semantic.mutedText),
+                    ),
+                  ),
+                  const Spacer(),
+                  if (device.controlType == 'toggle')
+                    Switch(
+                      key: Key('connected_device_toggle_${device.deviceId}'),
+                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      value: device.isToggleOn,
+                      onChanged: (bool next) => onExecuteAction(
+                        next ? 'turn_on' : 'turn_off',
+                        null,
+                      ),
+                    )
+                  else
+                    favoriteButton,
+                ],
+              ),
+              const SizedBox(height: AegisSpacing.sm),
+              Text(
+                device.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 2),
+              Text(
+                isHighRisk ? '$subtitle • HIGH' : subtitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  color: isHighRisk ? semantic.danger : semantic.mutedText,
+                  fontWeight: isHighRisk ? FontWeight.w700 : null,
+                ),
+              ),
+              const Spacer(),
+              _buildBottomControl(context, favoriteButton),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _buildBottomControl(BuildContext context, Widget favoriteButton) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    switch (device.controlType) {
+      case 'toggle':
+        return Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                _friendlyStateLabel(),
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.labelLarge?.copyWith(
+                  color: device.isToggleOn
+                      ? scheme.primary
+                      : semantic.mutedText,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            favoriteButton,
+          ],
+        );
+      case 'slider':
+        return _BentoSliderControl(
+          device: device,
+          onCommit: (Object value) => onExecuteAction('set_value', value),
+        );
+      case 'button':
+        final String rawLabel =
+            ((device.attributes['action_label'] as String?) ?? '').trim();
+        final String label = rawLabel.isNotEmpty ? rawLabel : 'Kích hoạt';
+        return SizedBox(
+          width: double.infinity,
+          height: 36,
+          child: FilledButton.tonal(
+            key: Key('connected_device_button_${device.deviceId}'),
+            style: FilledButton.styleFrom(
+              minimumSize: const Size(0, 36),
+              padding: const EdgeInsets.symmetric(horizontal: AegisSpacing.sm),
+              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+            ),
+            onPressed: () => onExecuteAction('trigger', null),
+            child: Text(
+              label,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+        );
+      case 'sensor':
+      default:
+        return Container(
+          key: Key('connected_device_sensor_${device.deviceId}'),
+          padding: const EdgeInsets.symmetric(
+            horizontal: AegisSpacing.sm + 2,
+            vertical: AegisSpacing.xs,
+          ),
+          decoration: BoxDecoration(
+            color: scheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(AegisRadius.pill),
+            border: Border.all(color: semantic.cardBorder),
+          ),
+          child: Text(
+            device.displayValue,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        );
+    }
+  }
+}
+
+class _BentoSliderControl extends StatefulWidget {
+  const _BentoSliderControl({
+    required this.device,
+    required this.onCommit,
+  });
+
+  final ConnectedDevice device;
+  final void Function(Object value) onCommit;
+
+  @override
+  State<_BentoSliderControl> createState() => _BentoSliderControlState();
+}
+
+class _BentoSliderControlState extends State<_BentoSliderControl> {
+  double? _draftValue;
+
+  @override
+  void didUpdateWidget(covariant _BentoSliderControl oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.device.state != widget.device.state ||
+        oldWidget.device.sliderValue != widget.device.sliderValue) {
+      _draftValue = null;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ConnectedDevice device = widget.device;
+    final double min = device.sliderMin;
+    final double max = device.sliderMax;
+    final double current = (_draftValue ?? device.sliderValue).clamp(min, max);
+    final int? divisions =
+        (device.sliderUsesIntegerSteps && (max - min).round() <= 200)
+        ? (max - min).round()
+        : null;
+    final String valueLabel = device.unit.isNotEmpty
+        ? '${device.sliderUsesIntegerSteps ? current.round() : current.toStringAsFixed(1)} ${device.unit}'
+        : (device.sliderUsesIntegerSteps
+              ? '${current.round()}'
+              : current.toStringAsFixed(1));
+
+    return Row(
+      children: <Widget>[
+        Text(
+          valueLabel,
+          style: Theme.of(context).textTheme.labelMedium?.copyWith(
+            color: Theme.of(context).colorScheme.primary,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(width: 4),
+        Expanded(
+          child: SliderTheme(
+            data: SliderTheme.of(context).copyWith(
+              trackHeight: 4,
+              thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 7),
+              overlayShape: const RoundSliderOverlayShape(overlayRadius: 14),
+            ),
+            child: Slider(
+              key: Key('connected_device_slider_${device.deviceId}'),
+              min: min,
+              max: max,
+              divisions: divisions,
+              value: current,
+              onChanged: (double next) {
+                setState(() {
+                  _draftValue = next;
+                });
+              },
+              onChangeEnd: (double committed) {
+                final Object formatted = device.sliderUsesIntegerSteps
+                    ? committed.round()
+                    : double.parse(committed.toStringAsFixed(1));
+                setState(() {
+                  _draftValue = null;
+                });
+                widget.onCommit(formatted);
+              },
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+}

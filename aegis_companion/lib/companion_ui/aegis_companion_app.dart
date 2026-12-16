@@ -4,6 +4,8 @@ import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
 import 'package:aegis_companion/companion_ui/assistant_chat_view.dart';
 import 'package:aegis_companion/companion_ui/connections_extensions_view.dart';
+import 'package:aegis_companion/companion_ui/home_bento_view.dart';
+import 'package:aegis_companion/companion_ui/notifications_approvals_view.dart';
 import 'package:aegis_companion/companion_ui/pairing_screen.dart';
 import 'package:aegis_companion/companion_ui/personal_workspace_view.dart';
 import 'package:flutter/material.dart';
@@ -13,10 +15,14 @@ class AegisCompanionApp extends StatefulWidget {
     super.key,
     required this.controller,
     this.initialLink,
+    this.clock,
+    this.onOpenDeviceDetail,
   });
 
   final CompanionController controller;
   final String? initialLink;
+  final DateTime Function()? clock;
+  final void Function(ConnectedDevice device)? onOpenDeviceDetail;
 
   @override
   State<AegisCompanionApp> createState() => _AegisCompanionAppState();
@@ -80,15 +86,44 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
       theme: AegisTheme.light(),
       darkTheme: AegisTheme.dark(),
       themeMode: ThemeMode.system,
-      home: _AegisHomeShell(controller: widget.controller),
+      home: _AegisHomeShell(
+        controller: widget.controller,
+        clock: widget.clock,
+        onOpenDeviceDetail: widget.onOpenDeviceDetail,
+      ),
     );
   }
 }
 
 class _AegisHomeShell extends StatelessWidget {
-  const _AegisHomeShell({required this.controller});
+  const _AegisHomeShell({
+    required this.controller,
+    this.clock,
+    this.onOpenDeviceDetail,
+  });
 
   final CompanionController controller;
+  final DateTime Function()? clock;
+  final void Function(ConnectedDevice device)? onOpenDeviceDetail;
+
+  String _subtitleForTab(int tab) {
+    switch (tab) {
+      case CompanionController.tabWorkspace:
+        return 'Công việc & Phiên';
+      case CompanionController.tabAlerts:
+        return 'Thông báo & Phê duyệt';
+      case CompanionController.tabProfile:
+        return 'Cá nhân & Thiết bị';
+      case CompanionController.tabAssistant:
+        return 'Trợ lý Aegis';
+      case CompanionController.tabHome:
+      default:
+        final String userId = controller.credentials?.userId ?? '';
+        return userId.isNotEmpty
+            ? 'Trợ lý Cá nhân • $userId'
+            : 'Trợ lý Cá nhân';
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -131,29 +166,43 @@ class _AegisHomeShell extends StatelessWidget {
     }
 
     final int tab = controller.selectedTabIndex;
+    final bool isAssistantOpen = controller.isAssistantOpen;
     final bool online = controller.isCoreOnline;
     final bool liveWs = controller.isRealtimeConnected;
+    final int alertsBadgeCount =
+        controller.pendingApprovals.length + controller.bridgeAlerts.length;
 
     return Scaffold(
+      extendBody: !isAssistantOpen,
       appBar: AppBar(
+        leading: isAssistantOpen
+            ? IconButton(
+                key: const Key('assistant_back_button'),
+                tooltip: 'Quay lại',
+                onPressed: controller.closeAssistant,
+                icon: const Icon(Icons.arrow_back_rounded),
+              )
+            : null,
         title: Row(
           children: <Widget>[
-            ExcludeSemantics(
-              child: Container(
-                width: 34,
-                height: 34,
-                decoration: BoxDecoration(
-                  color: scheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(AegisRadius.sm),
-                ),
-                child: Icon(
-                  Icons.shield_outlined,
-                  size: 20,
-                  color: scheme.onPrimaryContainer,
+            if (!isAssistantOpen) ...<Widget>[
+              ExcludeSemantics(
+                child: Container(
+                  width: 34,
+                  height: 34,
+                  decoration: BoxDecoration(
+                    color: scheme.primaryContainer,
+                    borderRadius: BorderRadius.circular(AegisRadius.sm),
+                  ),
+                  child: Icon(
+                    Icons.shield_outlined,
+                    size: 20,
+                    color: scheme.onPrimaryContainer,
+                  ),
                 ),
               ),
-            ),
-            const SizedBox(width: AegisSpacing.md),
+              const SizedBox(width: AegisSpacing.md),
+            ],
             Expanded(
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -168,9 +217,7 @@ class _AegisHomeShell extends StatelessWidget {
                     ),
                   ),
                   Text(
-                    controller.credentials?.userId.isNotEmpty == true
-                        ? 'Trợ lý Cá nhân • ${controller.credentials!.userId}'
-                        : 'Trợ lý Cá nhân',
+                    _subtitleForTab(tab),
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: Theme.of(context).textTheme.labelSmall,
@@ -258,13 +305,53 @@ class _AegisHomeShell extends StatelessWidget {
             child: IndexedStack(
               index: tab,
               children: <Widget>[
-                AssistantChatView(controller: controller),
+                HomeBentoView(
+                  controller: controller,
+                  clock: clock,
+                  onOpenDeviceDetail: onOpenDeviceDetail,
+                ),
                 PersonalWorkspaceView(controller: controller),
+                NotificationsApprovalsView(controller: controller),
                 ConnectionsExtensionsView(controller: controller),
+                AssistantChatView(controller: controller),
               ],
             ),
           ),
         ],
+      ),
+      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
+      floatingActionButton: Semantics(
+        button: true,
+        selected: isAssistantOpen,
+        label: 'Trợ lý Aegis. Nhấn giữ để nói nhanh.',
+        child: GestureDetector(
+          onLongPress: () => unawaited(controller.triggerQuickAssistVoice()),
+          child: Container(
+            padding: const EdgeInsets.all(2),
+            decoration: isAssistantOpen
+                ? BoxDecoration(
+                    shape: BoxShape.circle,
+                    border: Border.all(
+                      color: scheme.secondary,
+                      width: 2.5,
+                    ),
+                  )
+                : null,
+            child: FloatingActionButton(
+              key: const Key('nav_assistant_fab'),
+              onPressed: controller.openAssistant,
+              elevation: isAssistantOpen ? 6 : 3,
+              backgroundColor: isAssistantOpen
+                  ? scheme.secondary
+                  : scheme.primary,
+              foregroundColor: isAssistantOpen
+                  ? scheme.onSecondary
+                  : scheme.onPrimary,
+              shape: const CircleBorder(),
+              child: const Icon(Icons.add_rounded, size: 28),
+            ),
+          ),
+        ),
       ),
       bottomNavigationBar: MediaQuery(
         data: MediaQuery.of(context).copyWith(
@@ -272,48 +359,150 @@ class _AegisHomeShell extends StatelessWidget {
             context,
           ).clamp(minScaleFactor: 0.9, maxScaleFactor: 1.05),
         ),
-        child: Container(
-          decoration: BoxDecoration(
-            border: Border(
-              top: BorderSide(color: semantic.cardBorder, width: 1),
+        child: BottomAppBar(
+          shape: const CircularNotchedRectangle(),
+          notchMargin: 8,
+          color: scheme.surfaceContainer,
+          surfaceTintColor: Colors.transparent,
+          elevation: 0,
+          height: 68,
+          padding: const EdgeInsets.symmetric(horizontal: AegisSpacing.xs),
+          child: SafeArea(
+            top: false,
+            child: Row(
+              children: <Widget>[
+                Expanded(
+                  child: _NotchedNavItem(
+                    itemKey: const Key('nav_tab_home'),
+                    icon: Icons.home_outlined,
+                    selectedIcon: Icons.home_rounded,
+                    label: 'Trang chủ',
+                    selected: tab == CompanionController.tabHome,
+                    onTap: () => controller.selectTab(
+                      CompanionController.tabHome,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: _NotchedNavItem(
+                    itemKey: const Key('nav_tab_workspace'),
+                    icon: Icons.checklist_outlined,
+                    selectedIcon: Icons.checklist_rounded,
+                    label: 'Công việc & Phiên',
+                    selected: tab == CompanionController.tabWorkspace,
+                    onTap: () => controller.selectTab(
+                      CompanionController.tabWorkspace,
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 68),
+                Expanded(
+                  child: _NotchedNavItem(
+                    itemKey: const Key('nav_tab_alerts'),
+                    icon: Icons.notifications_outlined,
+                    selectedIcon: Icons.notifications_rounded,
+                    label: 'Thông báo & Phê duyệt',
+                    selected: tab == CompanionController.tabAlerts,
+                    badgeCount: alertsBadgeCount,
+                    onTap: () => controller.selectTab(
+                      CompanionController.tabAlerts,
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: _NotchedNavItem(
+                    itemKey: const Key('nav_tab_profile'),
+                    icon: Icons.person_outline_rounded,
+                    selectedIcon: Icons.person_rounded,
+                    label: 'Cá nhân & Thiết bị',
+                    selected: tab == CompanionController.tabProfile,
+                    onTap: () => controller.selectTab(
+                      CompanionController.tabProfile,
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
-          child: NavigationBar(
-            selectedIndex: tab,
-            onDestinationSelected: controller.selectTab,
-            destinations: <NavigationDestination>[
-              const NavigationDestination(
-                icon: Icon(Icons.chat_bubble_outline_rounded),
-                selectedIcon: Icon(Icons.chat_bubble_rounded),
-                label: 'Trợ lý',
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: controller.pendingApprovals.isNotEmpty,
-                  label: Text('${controller.pendingApprovals.length}'),
-                  child: const Icon(Icons.checklist_rounded),
+        ),
+      ),
+    );
+  }
+}
+
+class _NotchedNavItem extends StatelessWidget {
+  const _NotchedNavItem({
+    required this.itemKey,
+    required this.icon,
+    required this.selectedIcon,
+    required this.label,
+    required this.selected,
+    required this.onTap,
+    this.badgeCount = 0,
+  });
+
+  final Key itemKey;
+  final IconData icon;
+  final IconData selectedIcon;
+  final String label;
+  final bool selected;
+  final VoidCallback onTap;
+  final int badgeCount;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final Color iconColor = selected ? scheme.primary : semantic.mutedText;
+    final Color labelColor = selected ? scheme.onSurface : semantic.mutedText;
+
+    Widget iconWidget = Icon(
+      selected ? selectedIcon : icon,
+      size: 22,
+      color: iconColor,
+    );
+    if (badgeCount > 0) {
+      iconWidget = Badge(
+        label: Text('$badgeCount'),
+        child: iconWidget,
+      );
+    }
+
+    return Semantics(
+      button: true,
+      selected: selected,
+      label: label,
+      child: InkWell(
+        key: itemKey,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(AegisRadius.md),
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: 2,
+              vertical: 4,
+            ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                iconWidget,
+                const SizedBox(height: 2),
+                Text(
+                  label,
+                  maxLines: 2,
+                  overflow: TextOverflow.ellipsis,
+                  textAlign: TextAlign.center,
+                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                    fontSize: 10,
+                    height: 1.1,
+                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
+                    color: labelColor,
+                  ),
                 ),
-                selectedIcon: Badge(
-                  isLabelVisible: controller.pendingApprovals.isNotEmpty,
-                  label: Text('${controller.pendingApprovals.length}'),
-                  child: const Icon(Icons.checklist_rounded),
-                ),
-                label: 'Không gian Cá nhân',
-              ),
-              NavigationDestination(
-                icon: Badge(
-                  isLabelVisible: controller.bridgeAlerts.isNotEmpty,
-                  smallSize: 8,
-                  child: const Icon(Icons.hub_outlined),
-                ),
-                selectedIcon: Badge(
-                  isLabelVisible: controller.bridgeAlerts.isNotEmpty,
-                  smallSize: 8,
-                  child: const Icon(Icons.hub_rounded),
-                ),
-                label: 'Kết nối & Tiện ích',
-              ),
-            ],
+              ],
+            ),
           ),
         ),
       ),

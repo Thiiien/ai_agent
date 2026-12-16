@@ -21,6 +21,7 @@ Future<void> main() async {
     biometric: MethodChannelBiometricAdapter(),
     capabilities: capabilityAdapter,
     qrScanner: MethodChannelQrScanner(),
+    preferences: MethodChannelPreferencesAdapter(),
   );
 
   final MethodChannelDeepLinkBridge deepLinkBridge =

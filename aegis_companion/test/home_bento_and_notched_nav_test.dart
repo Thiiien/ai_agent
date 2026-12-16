@@ -1,0 +1,521 @@
+import 'package:aegis_companion/companion_core/companion_core.dart';
+import 'package:aegis_companion/companion_ui/aegis_companion_app.dart';
+import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+
+import 'test_helpers/fake_assistant_transport.dart';
+
+void main() {
+  PairedCredentials aliceCreds() => const PairedCredentials(
+    baseUrl: 'http://192.168.1.10:8001',
+    userId: 'alice',
+    token: 'ag_alice_token_01',
+  );
+
+  test(
+    'CompanionController defaults to Home tab, supports 4 tabs + Assistant mode preserving session, and persists favoriteDeviceIds via PreferencesPort',
+    () async {
+      final InMemoryPreferencesAdapter prefs = InMemoryPreferencesAdapter();
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      final InMemoryVoiceAdapter voice = InMemoryVoiceAdapter();
+
+      final CompanionController controller1 = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: voice,
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+        preferences: prefs,
+      );
+      addTearDown(controller1.dispose);
+
+      await controller1.initialize();
+
+      // Default landing tab after pairing is Home (0)
+      expect(controller1.selectedTabIndex, CompanionController.tabHome);
+      expect(controller1.isAssistantOpen, isFalse);
+
+      // Navigate across all 4 tabs
+      controller1.selectTab(CompanionController.tabWorkspace);
+      expect(controller1.selectedTabIndex, CompanionController.tabWorkspace);
+      controller1.selectTab(CompanionController.tabAlerts);
+      expect(controller1.selectedTabIndex, CompanionController.tabAlerts);
+      controller1.selectTab(CompanionController.tabProfile);
+      expect(controller1.selectedTabIndex, CompanionController.tabProfile);
+
+      // Open Assistant full-screen & return to previous tab
+      controller1.openAssistant();
+      expect(controller1.isAssistantOpen, isTrue);
+      expect(controller1.selectedTabIndex, CompanionController.tabAssistant);
+
+      controller1.closeAssistant();
+      expect(controller1.isAssistantOpen, isFalse);
+      expect(controller1.selectedTabIndex, CompanionController.tabProfile);
+
+      // Trigger Quick-Assist voice directly
+      await controller1.triggerQuickAssistVoice();
+      expect(controller1.isAssistantOpen, isTrue);
+      expect(voice.isListening, isTrue);
+      await controller1.stopVoiceListening();
+
+      // Pin & unpin favorite Connected Devices -> persisted to PreferencesPort
+      await controller1.toggleFavoriteDevice('bridge_a:lamp_1');
+      await controller1.toggleFavoriteDevice('bridge_a:fan_2');
+      expect(controller1.isFavoriteDevice('bridge_a:lamp_1'), isTrue);
+      expect(controller1.isFavoriteDevice('bridge_a:fan_2'), isTrue);
+      expect(
+        await prefs.readFavoriteDeviceIds(),
+        containsAll(<String>['bridge_a:lamp_1', 'bridge_a:fan_2']),
+      );
+
+      await controller1.toggleFavoriteDevice('bridge_a:fan_2');
+      expect(controller1.isFavoriteDevice('bridge_a:fan_2'), isFalse);
+
+      // Restart controller with same PreferencesPort -> restores favorites
+      final CompanionController controller2 = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+        preferences: prefs,
+      );
+      addTearDown(controller2.dispose);
+      await controller2.initialize();
+
+      expect(controller2.favoriteDeviceIds, equals(<String>{'bridge_a:lamp_1'}));
+    },
+  );
+
+  testWidgets(
+    'renders notched 4-tab BottomAppBar + center + Assistant FAB (tap preserves Session, long-press triggers Quick-Assist voice) with alerts badge and split Tab 2/3 views',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      transport.pendingApprovals.add(
+        const ApprovalRequestInfo(
+          approvalId: 'appr_nav_1',
+          sessionId: 'sess_nav_1',
+          toolName: 'control_connected_device',
+          arguments: <String, Object?>{
+            'device_id': 'home_bridge:front_lock',
+            'action': 'turn_on',
+          },
+          riskTier: 'high',
+          expiresAt: '2026-12-16T12:00:00Z',
+        ),
+      );
+      transport.deviceAlerts.add(
+        const BridgeAlertEvent(
+          alertId: 'alrt_nav_1',
+          bridgeId: 'home_bridge',
+          deviceId: 'home_bridge:smoke_1',
+          severity: 'critical',
+          title: 'Cảnh báo khói bếp',
+          message: 'Nồng độ khói tăng bất thường',
+          timestamp: '2026-12-16T10:00:00Z',
+        ),
+      );
+      final InMemoryVoiceAdapter voice = InMemoryVoiceAdapter();
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: voice,
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // Notched BottomAppBar + 4 tabs + center + FAB
+      final BottomAppBar bar = tester.widget<BottomAppBar>(
+        find.byType(BottomAppBar),
+      );
+      expect(bar.shape, isA<CircularNotchedRectangle>());
+      expect(find.byKey(const Key('nav_tab_home')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_workspace')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_alerts')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_profile')), findsOneWidget);
+      expect(find.byKey(const Key('nav_assistant_fab')), findsOneWidget);
+
+      // No Smart Home hardcoded tab labels
+      expect(find.text('Nhà thông minh'), findsNothing);
+      expect(find.text('Smart Home'), findsNothing);
+
+      // Alerts badge displays pendingApprovals (1) + bridgeAlerts (1) = 2
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('nav_tab_alerts')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+
+      // Verify >= 48dp touch targets on all 4 tabs and center FAB
+      for (final String keyName in const <String>[
+        'nav_tab_home',
+        'nav_tab_workspace',
+        'nav_tab_alerts',
+        'nav_tab_profile',
+        'nav_assistant_fab',
+      ]) {
+        final Size size = tester.getSize(find.byKey(Key(keyName)));
+        expect(size.width, greaterThanOrEqualTo(48));
+        expect(size.height, greaterThanOrEqualTo(48));
+      }
+
+      // Tap center + FAB -> opens Assistant chat full-screen
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+
+      // Send a message, switch away to Tab 2 (Alerts), then return via + FAB -> Session preserved!
+      await tester.enterText(
+        find.byKey(const Key('chat_input_field')),
+        'Kiểm tra trạng thái hôm nay',
+      );
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      final String? activeSession = controller.activeSessionId;
+      expect(activeSession, isNotNull);
+
+      await tester.tap(find.byKey(const Key('nav_tab_alerts')));
+      await tester.pumpAndSettle();
+      expect(controller.selectedTabIndex, CompanionController.tabAlerts);
+      expect(find.byKey(const Key('approval_card_appr_nav_1')), findsOneWidget);
+      expect(find.byKey(const Key('bridge_alerts_section')), findsOneWidget);
+      expect(find.text('Cảnh báo khói bếp'), findsOneWidget);
+
+      // Tab 3 (Cá nhân & Thiết bị) hosts connection card + unpair_button, not alerts
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
+      await tester.pumpAndSettle();
+      expect(controller.selectedTabIndex, CompanionController.tabProfile);
+      expect(find.byKey(const Key('unpair_button')), findsOneWidget);
+
+      // Tap + FAB again -> returns to Assistant with exact same Session intact
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+      expect(controller.activeSessionId, activeSession);
+      expect(find.text('Chào bạn: Kiểm tra trạng thái hôm nay'), findsOneWidget);
+
+      // Go back to Home and long-press + FAB -> opens Assistant + starts Quick-Assist voice!
+      await tester.tap(find.byKey(const Key('nav_tab_home')));
+      await tester.pumpAndSettle();
+      expect(voice.isListening, isFalse);
+
+      await tester.longPress(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(voice.isListening, isTrue);
+      expect(find.byKey(const Key('voice_listening_banner')), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'Home Briefing renders time-of-day greeting, prioritized real reminders with direct tap navigation, and real temperature vs fallback metric with zero fake weather',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(412, 915));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      transport.tasks.add(
+        const TaskItem(
+          id: 1,
+          title: 'Gửi báo cáo tuần',
+          status: 'pending',
+          dueDate: '2026-12-16',
+        ),
+      );
+      transport.pendingApprovals.add(
+        const ApprovalRequestInfo(
+          approvalId: 'appr_brief_1',
+          sessionId: 'sess_b1',
+          toolName: 'control_connected_device',
+          arguments: <String, Object?>{
+            'device_id': 'home_bridge:front_lock',
+            'action': 'turn_on',
+          },
+          riskTier: 'high',
+          expiresAt: '2026-12-16T18:00:00Z',
+        ),
+      );
+
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+
+      // Morning clock (08:30) with 0 devices -> no temp sensor, fallback metric is real status
+      DateTime currentClock = DateTime(2026, 12, 16, 8, 30);
+      await tester.pumpWidget(
+        AegisCompanionApp(
+          controller: controller,
+          clock: () => currentClock,
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('Chào buổi sáng!'), findsOneWidget);
+      expect(find.textContaining('alice'), findsWidgets);
+      expect(find.byKey(const Key('home_briefing_card')), findsOneWidget);
+
+      // Sleek 0-device state: no empty smart-home grid
+      expect(find.byKey(const Key('connected_devices_section')), findsNothing);
+      expect(find.byKey(const Key('home_device_filter_bar')), findsNothing);
+
+      // No temperature sensor -> metric tile shows real status (Trực tuyến), never fake weather
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('briefing_metric_environment')),
+          matching: find.text('Trực tuyến'),
+        ),
+        findsOneWidget,
+      );
+
+      // Priority 1: Pending Approval beats due-today Task; tapping navigates to Tab 2 (Alerts)
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('home_briefing_action_tile')),
+          matching: find.textContaining('phê duyệt'),
+        ),
+        findsOneWidget,
+      );
+      await tester.tap(find.byKey(const Key('home_briefing_action_tile')));
+      await tester.pumpAndSettle();
+      expect(controller.selectedTabIndex, CompanionController.tabAlerts);
+
+      // Clear pending approvals, add real temperature sensor + evening clock -> Priority 2: due-today Task!
+      transport.pendingApprovals.clear();
+      transport.connectedDevices.add(
+        const ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:living_temp',
+          externalId: 'sensor.living_temp',
+          name: 'Cảm biến phòng khách',
+          area: 'Phòng khách',
+          controlType: 'sensor',
+          state: '24.5',
+          attributes: <String, Object?>{'value': 24.5, 'unit': '°C'},
+          riskTier: 'low',
+        ),
+      );
+      currentClock = DateTime(2026, 12, 16, 20, 15);
+      await controller.refreshWorkspace();
+      controller.selectTab(CompanionController.tabHome);
+      await tester.pumpAndSettle();
+
+      expect(find.text('Chào buổi tối!'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('briefing_metric_environment')),
+          matching: find.text('24.5 °C'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('home_briefing_action_tile')),
+          matching: find.textContaining('Gửi báo cáo tuần'),
+        ),
+        findsOneWidget,
+      );
+
+      await tester.tap(find.byKey(const Key('home_briefing_action_tile')));
+      await tester.pumpAndSettle();
+      expect(controller.selectedTabIndex, CompanionController.tabWorkspace);
+    },
+  );
+
+  testWidgets(
+    'Home Bento filter bar groups by Favorites, All, non-empty area, and auto-categories for empty area; Bento cards support quick toggle, HIGH approval redirect, favorite persistence, detail hook, and large font scale safety',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(360, 740));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final InMemoryPreferencesAdapter prefs = InMemoryPreferencesAdapter();
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      transport.connectedDevices.addAll(const <ConnectedDevice>[
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:light.living_ceiling',
+          externalId: 'light.living_ceiling',
+          name: 'Đèn trần phòng khách',
+          area: 'Phòng khách',
+          controlType: 'toggle',
+          state: 'on',
+          attributes: <String, Object?>{'value': true},
+          riskTier: 'low',
+        ),
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:light.hallway',
+          externalId: 'light.hallway',
+          name: 'Đèn hành lang',
+          area: '',
+          controlType: 'toggle',
+          state: 'off',
+          attributes: <String, Object?>{'value': false},
+          riskTier: 'low',
+        ),
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:fan.bedroom',
+          externalId: 'fan.bedroom',
+          name: 'Quạt đứng',
+          area: '',
+          controlType: 'toggle',
+          state: 'off',
+          attributes: <String, Object?>{'value': false},
+          riskTier: 'low',
+        ),
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:lock.front_door',
+          externalId: 'lock.front_door',
+          name: 'Khóa cửa chính',
+          area: '',
+          controlType: 'toggle',
+          state: 'locked',
+          attributes: <String, Object?>{'locked': true},
+          riskTier: 'high',
+        ),
+      ]);
+
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+        preferences: prefs,
+      );
+      addTearDown(controller.dispose);
+
+      ConnectedDevice? openedDetail;
+      await tester.pumpWidget(
+        MediaQuery(
+          data: const MediaQueryData(
+            size: Size(360, 740),
+            textScaler: TextScaler.linear(1.4),
+          ),
+          child: AegisCompanionApp(
+            controller: controller,
+            clock: () => DateTime(2026, 12, 16, 14, 0),
+            onOpenDeviceDetail: (ConnectedDevice d) {
+              openedDetail = d;
+            },
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Afternoon greeting + zero overflow at 360px & 1.4x font scale
+      expect(find.text('Chào buổi chiều!'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+
+      // Horizontal filter bar has Yêu thích, Tất cả, non-empty area (Phòng khách), and auto-categories for empty area (Đèn, Điều hòa & Quạt, An ninh)
+      expect(find.byKey(const Key('home_device_filter_bar')), findsOneWidget);
+      expect(find.byKey(const Key('home_filter_favorites')), findsOneWidget);
+      expect(find.byKey(const Key('home_filter_all')), findsOneWidget);
+      expect(find.byKey(const Key('home_filter_active_diamond')), findsOneWidget);
+      expect(
+        find.byKey(const Key('home_filter_area_Phòng khách')),
+        findsOneWidget,
+      );
+      expect(find.byKey(const Key('home_filter_category_Đèn')), findsOneWidget);
+      expect(
+        find.byKey(const Key('home_filter_category_Điều hòa & Quạt')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('home_filter_category_An ninh')),
+        findsOneWidget,
+      );
+
+      // Filter by area 'Phòng khách' -> shows only Đèn trần phòng khách
+      final Finder areaFilter = find.byKey(
+        const Key('home_filter_area_Phòng khách'),
+      );
+      await tester.ensureVisible(areaFilter);
+      await tester.tap(areaFilter);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('connected_device_card_b1:light.living_ceiling')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('connected_device_card_b1:fan.bedroom')),
+        findsNothing,
+      );
+
+      // Tap card body -> invokes onOpenDeviceDetail hook (Ticket 04 contract)
+      final Finder ceilingText = find.text('Đèn trần phòng khách');
+      await tester.ensureVisible(ceilingText);
+      await tester.tap(ceilingText);
+      await tester.pumpAndSettle();
+      expect(openedDetail?.deviceId, 'b1:light.living_ceiling');
+
+      // Pin Đèn trần phòng khách as Favorite -> persisted and visible in Yêu thích filter
+      final Finder favButton = find.byKey(
+        const Key('connected_device_favorite_b1:light.living_ceiling'),
+      );
+      await tester.ensureVisible(favButton);
+      await tester.tap(favButton);
+      await tester.pumpAndSettle();
+      expect(
+        await prefs.readFavoriteDeviceIds(),
+        contains('b1:light.living_ceiling'),
+      );
+
+      final Finder favFilter = find.byKey(const Key('home_filter_favorites'));
+      await tester.ensureVisible(favFilter);
+      await tester.tap(favFilter);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('connected_device_card_b1:light.living_ceiling')),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('connected_device_card_b1:light.hallway')),
+        findsNothing,
+      );
+
+      // Filter by auto-category 'An ninh' -> shows HIGH-risk lock; toggling opens Approval Request in Tab 2!
+      final Finder securityFilter = find.byKey(
+        const Key('home_filter_category_An ninh'),
+      );
+      await tester.ensureVisible(securityFilter);
+      await tester.tap(securityFilter);
+      await tester.pumpAndSettle();
+      final Finder lockToggle = find.byKey(
+        const Key('connected_device_toggle_b1:lock.front_door'),
+      );
+      await tester.ensureVisible(lockToggle);
+      expect(lockToggle, findsOneWidget);
+      await tester.tap(lockToggle);
+      await tester.pumpAndSettle();
+
+      expect(controller.pendingApprovals, hasLength(1));
+      expect(controller.selectedTabIndex, CompanionController.tabAlerts);
+      expect(
+        find.byKey(Key('approval_card_${controller.pendingApprovals.single.approvalId}')),
+        findsOneWidget,
+      );
+    },
+  );
+}

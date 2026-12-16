@@ -40,6 +40,9 @@ class MainActivity : FlutterActivity() {
         private const val BIOMETRIC_CHANNEL = "vn.aegis.companion/biometric"
         private const val CAPABILITIES_CHANNEL = "vn.aegis.companion/capabilities"
         private const val DEEPLINK_CHANNEL = "vn.aegis.companion/deeplink"
+        private const val PREFERENCES_CHANNEL = "vn.aegis.companion/preferences"
+        private const val UI_PREFS_NAME = "aegis_companion_prefs"
+        private const val PREF_FAVORITE_DEVICES = "favorite_device_ids"
 
         private const val KEYSTORE_ALIAS = "aegis_companion_vault_aes"
         private const val PREFS_NAME = "aegis_secure_vault"
@@ -130,6 +133,22 @@ class MainActivity : FlutterActivity() {
                 }
             } catch (e: Exception) {
                 result.error("VAULT_ERROR", e.message, null)
+            }
+        }
+
+        MethodChannel(messenger, PREFERENCES_CHANNEL).setMethodCallHandler { call, result ->
+            val prefs = getSharedPreferences(UI_PREFS_NAME, Context.MODE_PRIVATE)
+            when (call.method) {
+                "readFavoriteDeviceIds" -> {
+                    val saved = prefs.getStringSet(PREF_FAVORITE_DEVICES, emptySet()) ?: emptySet()
+                    result.success(saved.toList())
+                }
+                "writeFavoriteDeviceIds" -> {
+                    val list = (call.arguments as? List<*>)?.filterIsInstance<String>() ?: emptyList()
+                    prefs.edit().putStringSet(PREF_FAVORITE_DEVICES, list.toSet()).apply()
+                    result.success(null)
+                }
+                else -> result.notImplemented()
             }
         }
 

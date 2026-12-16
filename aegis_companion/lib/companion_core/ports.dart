@@ -8,6 +8,11 @@ abstract class SecureVaultPort {
   Future<void> clearCredentials();
 }
 
+abstract class PreferencesPort {
+  Future<Set<String>> readFavoriteDeviceIds();
+  Future<void> writeFavoriteDeviceIds(Set<String> deviceIds);
+}
+
 abstract class BiometricPort {
   Future<bool> isAvailable();
   Future<bool> authenticate({required String reason});

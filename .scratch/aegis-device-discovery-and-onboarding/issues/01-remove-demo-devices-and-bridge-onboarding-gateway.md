@@ -4,11 +4,11 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The virtual demo integration is removed from the local Docker Home Assistant environment and re-synced with `Assistant Core`, leaving zero virtual demo `Connected Device` entries.
-- [ ] Domain glossary defines `Device Onboarding` (aligned with `Device Bridge`, `Connected Device`, `Owner`, `Access Policy`, and `Receipt`) and a new Architecture Decision Record documents Companion-assisted Wi-Fi/BLE discovery, bridge-delegated onboarding, and how to extend with custom Wi-Fi/BLE `Device Bridge` services without forking Home Assistant.
-- [ ] The `Device Bridge` SDK supports declaring onboarding support, advertising `discovery_hints` (Wi-Fi mDNS/SSDP and BLE Service UUID / name prefixes), listing available onboarding options/discoveries, and starting, advancing, and canceling multi-step onboarding flows.
-- [ ] `Assistant Core` exposes Owner-only `Device Onboarding` endpoints (list onboarding-capable bridges & options, match scanned Wi-Fi/BLE candidates across registered bridges via `discovery_hints`, start/submit/cancel onboarding steps), rejects non-Owner callers with HTTP 403, records immutable `Receipt` audit entries for onboarding actions and denials, and automatically re-syncs the target bridge and grants `Owner` access when an onboarding flow creates a new entry.
-- [ ] Connected-device listing indicates whether the authenticated actor is allowed to onboard new devices so the `Companion Device` UI hides onboarding actions from non-Owner `User`s without an extra round-trip.
-- [ ] Automated backend and SDK tests verify Owner-only enforcement, multi-bridge discovery matching (including custom BLE/Wi-Fi bridges), step-by-step onboarding flow completion with auto-sync, cancellation, and `Receipt` audit integrity.
+- [x] The virtual demo integration is removed from the local Docker Home Assistant environment and re-synced with `Assistant Core`, leaving zero virtual demo `Connected Device` entries.
+- [x] Domain glossary defines `Device Onboarding` (aligned with `Device Bridge`, `Connected Device`, `Owner`, `Access Policy`, and `Receipt`) and a new Architecture Decision Record documents Companion-assisted Wi-Fi/BLE discovery, bridge-delegated onboarding, and how to extend with custom Wi-Fi/BLE `Device Bridge` services without forking Home Assistant.
+- [x] The `Device Bridge` SDK supports declaring onboarding support, advertising `discovery_hints` (Wi-Fi mDNS/SSDP and BLE Service UUID / name prefixes), listing available onboarding options/discoveries, and starting, advancing, and canceling multi-step onboarding flows.
+- [x] `Assistant Core` exposes Owner-only `Device Onboarding` endpoints (list onboarding-capable bridges & options, match scanned Wi-Fi/BLE candidates across registered bridges via `discovery_hints`, start/submit/cancel onboarding steps), rejects non-Owner callers with HTTP 403, records immutable `Receipt` audit entries for onboarding actions and denials, and automatically re-syncs the target bridge and grants `Owner` access when an onboarding flow creates a new entry.
+- [x] Connected-device listing indicates whether the authenticated actor is allowed to onboard new devices so the `Companion Device` UI hides onboarding actions from non-Owner `User`s without an extra round-trip.
+- [x] Automated backend and SDK tests verify Owner-only enforcement, multi-bridge discovery matching (including custom BLE/Wi-Fi bridges), step-by-step onboarding flow completion with auto-sync, cancellation, and `Receipt` audit integrity.

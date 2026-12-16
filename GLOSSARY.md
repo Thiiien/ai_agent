@@ -44,6 +44,10 @@ _Avoid_: Knowledge, RAG data, Chat history
 Đầu việc cần thực hiện của một **User** (có trạng thái hoàn thành và hạn dự kiến), được lưu trữ thụ động để tra cứu hoặc cập nhật khi tương tác mà không tự phát thông báo đẩy chạy nền.
 _Avoid_: Reminder, Todo, Alarm, Cron job
 
+**Home Briefing**:
+Bản tổng hợp nhắc nhở chủ động hiển thị trên trang chủ **Companion Device** cho một **User**, kết hợp các **Task** sắp đến hạn, **Approval Request** đang chờ, cảnh báo **Device Bridge** và thông số **Connected Device** mà không chạy bộ lập lịch thông báo đẩy nền cho **Task**.
+_Avoid_: Push reminder, Cron digest, Static widget
+
 ### Files & Knowledge
 
 **Sandbox**:
@@ -87,6 +91,10 @@ _Avoid_: Smart Home Hub, Hardcoded IoT driver, Monolithic plugin
 **Connected Device**:
 Một thiết bị vật lý, cảm biến hoặc cơ cấu chức năng bên ngoài được công bố thông qua một **Device Bridge**, được phân quyền truy cập theo **Access Policy** và phân loại mức độ nhạy cảm theo **Risk Tier**.
 _Avoid_: Home Entity, Raw topic, Unprotected actuator
+
+**Device Schedule**:
+Lịch hẹn tự động thực thi một thao tác điều khiển theo khung giờ và chu kỳ lặp trên một **Connected Device** có **Risk Tier** mức `LOW` hoặc `MEDIUM`, do **Device Bridge** quản lý bền vững ở hệ sinh thái đích dưới sự kiểm định **Access Policy** và ghi sổ cái **Receipt** của **Assistant Core**.
+_Avoid_: Task reminder, Raw YAML automation, Unaudited cron job
 
 ### Governance & Trust
 

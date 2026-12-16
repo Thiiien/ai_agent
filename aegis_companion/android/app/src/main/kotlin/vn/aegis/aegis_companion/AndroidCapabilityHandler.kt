@@ -171,6 +171,17 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                 // Ignore if the Flutter reply channel already detached during activity teardown.
             }
         }
+        val collectorPending = pendingCollectorResult
+        pendingCollectorResult = null
+        if (collectorPending != null) {
+            try {
+                collectorPending.success(
+                    AegisNotificationCollectorService.isCollectorEnabled(activity)
+                )
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached during activity teardown.
+            }
+        }
     }
 
     private fun setBackgroundNotificationCollectorEnabled(

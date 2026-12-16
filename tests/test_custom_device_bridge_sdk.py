@@ -191,6 +191,7 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
             "bridge_id": "lab_node",
             "online": True,
             "device_count": 4,
+            "supports_schedules": False,
         }
         assert "br_tok_ultra_secret_901" not in health.text
         assert "wh_sec_ultra_secret_902" not in health.text
@@ -1054,3 +1055,454 @@ def test_end_to_end_reference_bridge_with_assistant_core_chat_approvals_and_comp
         audit_verify = client.get("/api/v1/audit/verify", headers=owner_hdr)
         assert audit_verify.status_code == 200
         assert audit_verify.json()["valid"] is True
+
+
+def test_sdk_device_schedule_protocol_capability_auth_validation_and_crud() -> None:
+    from bridges.sdk import (
+        DeviceSchedule,
+        DeviceScheduleCreate,
+        DeviceScheduleUpdate,
+        ScheduleNotFoundError,
+    )
+
+    # 1. Default bridge without schedule handlers reports supports_schedules=False and returns 501
+    plain_bridge = AegisDeviceBridge(
+        bridge_id="plain_node",
+        bridge_token="tok_plain_sched_111",
+    )
+
+    @plain_bridge.device(
+        external_id="desk_lamp",
+        name="Đèn bàn",
+        control_type="toggle",
+        risk_tier="low",
+        state="off",
+    )
+    def _exec_plain(action: str, _val: object) -> DeviceState:
+        return DeviceState(state="on" if action == "turn_on" else "off")
+
+    plain_hdr = {"Authorization": "Bearer tok_plain_sched_111"}
+    with TestClient(plain_bridge.app) as client:
+        h = client.get("/health", headers=plain_hdr)
+        assert h.status_code == 200
+        assert h.json()["supports_schedules"] is False
+        assert client.get("/devices/desk_lamp/schedules").status_code == 401
+        assert client.get("/devices/desk_lamp/schedules", headers=plain_hdr).status_code == 501
+        assert (
+            client.post(
+                "/devices/desk_lamp/schedules",
+                headers=plain_hdr,
+                json={"time": "18:30", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 501
+        )
+        assert (
+            client.patch(
+                "/devices/desk_lamp/schedules/sched_1",
+                headers=plain_hdr,
+                json={"enabled": False},
+            ).status_code
+            == 501
+        )
+        assert (
+            client.delete("/devices/desk_lamp/schedules/sched_1", headers=plain_hdr).status_code
+            == 501
+        )
+
+    # 2. Schedule-capable bridge validates auth, online state, schema, control bounds, and executes CRUD
+    stored: dict[str, dict[str, DeviceSchedule]] = {}
+    seq = 0
+
+    async def _list_schedules(external_id: str) -> list[DeviceSchedule]:
+        return list(stored.get(external_id, {}).values())
+
+    async def _create_schedule(external_id: str, payload: DeviceScheduleCreate) -> DeviceSchedule:
+        nonlocal seq
+        seq += 1
+        sid = f"sched_{seq}"
+        item = DeviceSchedule(
+            schedule_id=sid,
+            device_id=f"sched_node:{external_id}",
+            label=payload.label,
+            enabled=payload.enabled,
+            time=payload.time,
+            repeat_mode=payload.repeat_mode,
+            weekdays=list(payload.weekdays),
+            action=payload.action,
+            value=payload.value,
+            next_run_hint=f"next:{payload.time}",
+        )
+        stored.setdefault(external_id, {})[sid] = item
+        return item
+
+    async def _update_schedule(
+        external_id: str,
+        schedule_id: str,
+        payload: DeviceScheduleUpdate,
+    ) -> DeviceSchedule:
+        bucket = stored.get(external_id, {})
+        existing = bucket.get(schedule_id)
+        if existing is None:
+            raise ScheduleNotFoundError(f"Schedule '{schedule_id}' not found")
+        merged = existing.model_dump()
+        patch = payload.model_dump(exclude_unset=True)
+        merged.update(patch)
+        updated = DeviceSchedule.model_validate(merged)
+        bucket[schedule_id] = updated
+        return updated
+
+    async def _delete_schedule(external_id: str, schedule_id: str) -> bool:
+        bucket = stored.get(external_id, {})
+        if schedule_id not in bucket:
+            raise ScheduleNotFoundError(f"Schedule '{schedule_id}' not found")
+        del bucket[schedule_id]
+        return True
+
+    sched_bridge = AegisDeviceBridge(
+        bridge_id="sched_node",
+        bridge_token="tok_sched_secret_222",
+        list_schedules_handler=_list_schedules,
+        create_schedule_handler=_create_schedule,
+        update_schedule_handler=_update_schedule,
+        delete_schedule_handler=_delete_schedule,
+    )
+
+    @sched_bridge.device(
+        external_id="lamp",
+        name="Đèn phòng khách",
+        control_type="toggle",
+        risk_tier="low",
+        state="off",
+    )
+    def _exec_lamp(action: str, _val: object) -> DeviceState:
+        return DeviceState(state="on" if action == "turn_on" else "off")
+
+    @sched_bridge.device(
+        external_id="ac_temp",
+        name="Điều hòa",
+        control_type="slider",
+        risk_tier="medium",
+        state="25",
+        min_value=16,
+        max_value=30,
+        step=1,
+        unit="°C",
+    )
+    def _exec_ac(_action: str, val: object) -> DeviceState:
+        return DeviceState(state=str(val), attributes={"value": val})
+
+    @sched_bridge.device(
+        external_id="temp_sensor",
+        name="Cảm biến nhiệt độ",
+        control_type="sensor",
+        risk_tier="low",
+    )
+    def _read_temp() -> DeviceState:
+        return DeviceState(state="26")
+
+    hdr = {"Authorization": "Bearer tok_sched_secret_222"}
+    with TestClient(sched_bridge.app) as client:
+        health = client.get("/health", headers=hdr)
+        assert health.status_code == 200
+        assert health.json()["supports_schedules"] is True
+
+        # Auth check on all 4 schedule routes
+        for method, path, body in (
+            ("GET", "/devices/lamp/schedules", None),
+            ("POST", "/devices/lamp/schedules", {"time": "18:30", "repeat_mode": "once", "action": "turn_on"}),
+            ("PATCH", "/devices/lamp/schedules/sched_1", {"enabled": False}),
+            ("DELETE", "/devices/lamp/schedules/sched_1", None),
+        ):
+            unauth = client.request(method, path, json=body)
+            assert unauth.status_code == 401
+            assert "tok_sched_secret_222" not in unauth.text
+
+        # Strict validation failures -> 400
+        bad_payloads = [
+            {"time": "25:00", "repeat_mode": "once", "action": "turn_on"},
+            {"time": "7:30", "repeat_mode": "once", "action": "turn_on"},
+            {"time": "18:30", "repeat_mode": "daily", "action": "turn_on"},
+            {"time": "18:30", "repeat_mode": "weekly", "weekdays": [], "action": "turn_on"},
+            {"time": "18:30", "repeat_mode": "weekly", "weekdays": ["funday"], "action": "turn_on"},
+            {"time": "18:30", "repeat_mode": "once", "action": "set_value"},
+            {"time": "18:30", "repeat_mode": "once", "action": "fly"},
+        ]
+        for bad in bad_payloads:
+            resp = client.post("/devices/lamp/schedules", headers=hdr, json=bad)
+            assert resp.status_code == 400, f"Expected 400 for {bad}, got {resp.status_code}: {resp.text}"
+
+        # Sensor rejected with 400; out-of-bounds slider value rejected with 400; unknown device -> 404
+        assert (
+            client.post(
+                "/devices/temp_sensor/schedules",
+                headers=hdr,
+                json={"time": "08:00", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/devices/ac_temp/schedules",
+                headers=hdr,
+                json={"time": "22:00", "repeat_mode": "once", "action": "set_value", "value": 40},
+            ).status_code
+            == 400
+        )
+        assert (
+            client.post(
+                "/devices/missing_dev/schedules",
+                headers=hdr,
+                json={"time": "08:00", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 404
+        )
+
+        # Create weekly schedule on toggle + once schedule on slider
+        created = client.post(
+            "/devices/lamp/schedules",
+            headers=hdr,
+            json={
+                "label": "Bật đèn tối",
+                "enabled": True,
+                "time": "18:30",
+                "repeat_mode": "weekly",
+                "weekdays": ["fri", "mon", "mon"],
+                "action": "turn_on",
+            },
+        )
+        assert created.status_code == 201
+        sched = created.json()["schedule"]
+        assert sched["schedule_id"] == "sched_1"
+        assert sched["device_id"] == "sched_node:lamp"
+        assert sched["weekdays"] == ["mon", "fri"]
+        assert sched["enabled"] is True
+
+        ac_created = client.post(
+            "/devices/ac_temp/schedules",
+            headers=hdr,
+            json={
+                "label": "Ngủ đêm",
+                "time": "22:15",
+                "repeat_mode": "once",
+                "action": "set_value",
+                "value": 26,
+            },
+        )
+        assert ac_created.status_code == 201
+        assert ac_created.json()["schedule"]["value"] == 26
+        assert ac_created.json()["schedule"]["weekdays"] == []
+
+        # List schedules
+        listed = client.get("/devices/lamp/schedules", headers=hdr)
+        assert listed.status_code == 200
+        assert len(listed.json()["schedules"]) == 1
+        assert listed.json()["schedules"][0]["schedule_id"] == "sched_1"
+
+        # Patch schedule (toggle enabled + change time)
+        patched = client.patch(
+            "/devices/lamp/schedules/sched_1",
+            headers=hdr,
+            json={"enabled": False, "time": "19:00"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["schedule"]["enabled"] is False
+        assert patched.json()["schedule"]["time"] == "19:00"
+
+        # Patch unknown schedule -> 404; empty patch -> 400
+        assert (
+            client.patch(
+                "/devices/lamp/schedules/missing_sched",
+                headers=hdr,
+                json={"enabled": True},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.patch("/devices/lamp/schedules/sched_1", headers=hdr, json={}).status_code
+            == 400
+        )
+
+        # Delete schedule -> 200, second delete -> 404
+        deleted = client.delete("/devices/lamp/schedules/sched_1", headers=hdr)
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+        assert (
+            client.delete("/devices/lamp/schedules/sched_1", headers=hdr).status_code == 404
+        )
+        assert client.get("/devices/lamp/schedules", headers=hdr).json()["schedules"] == []
+
+        # Offline bridge -> 503 on schedule endpoints too
+        sched_bridge.set_online(False)
+        assert client.get("/devices/lamp/schedules", headers=hdr).status_code == 503
+        sched_bridge.set_online(True)
+
+
+def test_core_to_sdk_bridge_end_to_end_device_schedule_flow(tmp_path: Path) -> None:
+    import functools
+    import httpx
+    from bridges.sdk import (
+        DeviceSchedule,
+        DeviceScheduleCreate,
+        DeviceScheduleUpdate,
+        ScheduleNotFoundError,
+    )
+
+    assert_zero_core_imports_in_bridges(Path(__file__).resolve().parents[1])
+
+    schedules_map: dict[str, dict[str, DeviceSchedule]] = {}
+    counter = 0
+
+    def _list_s(ext: str) -> list[DeviceSchedule]:
+        return list(schedules_map.get(ext, {}).values())
+
+    def _create_s(ext: str, payload: DeviceScheduleCreate) -> DeviceSchedule:
+        nonlocal counter
+        counter += 1
+        sid = f"sdk_sched_{counter}"
+        item = DeviceSchedule(
+            schedule_id=sid,
+            device_id=f"sdk_sched_bridge:{ext}",
+            label=payload.label,
+            enabled=payload.enabled,
+            time=payload.time,
+            repeat_mode=payload.repeat_mode,
+            weekdays=list(payload.weekdays),
+            action=payload.action,
+            value=payload.value,
+        )
+        schedules_map.setdefault(ext, {})[sid] = item
+        return item
+
+    def _update_s(ext: str, sid: str, payload: DeviceScheduleUpdate) -> DeviceSchedule:
+        bucket = schedules_map.get(ext, {})
+        if sid not in bucket:
+            raise ScheduleNotFoundError(f"Schedule '{sid}' not found")
+        merged = bucket[sid].model_dump()
+        merged.update(payload.model_dump(exclude_unset=True))
+        updated = DeviceSchedule.model_validate(merged)
+        bucket[sid] = updated
+        return updated
+
+    def _delete_s(ext: str, sid: str) -> bool:
+        bucket = schedules_map.get(ext, {})
+        if sid not in bucket:
+            raise ScheduleNotFoundError(f"Schedule '{sid}' not found")
+        del bucket[sid]
+        return True
+
+    bridge = AegisDeviceBridge(
+        bridge_id="sdk_sched_bridge",
+        display_name="SDK Schedule Bridge",
+        bridge_token="tok_sdk_sched_e2e",
+        base_url="http://sdk-sched.local",
+        list_schedules_handler=_list_s,
+        create_schedule_handler=_create_s,
+        update_schedule_handler=_update_s,
+        delete_schedule_handler=_delete_s,
+    )
+
+    @bridge.device(
+        external_id="desk_lamp",
+        name="Đèn bàn",
+        area="Phòng làm việc",
+        control_type="toggle",
+        risk_tier="low",
+        state="off",
+    )
+    def _lamp(action: str, _v: object) -> DeviceState:
+        return DeviceState(state="on" if action == "turn_on" else "off")
+
+    @bridge.device(
+        external_id="door_lock",
+        name="Khóa cửa",
+        area="Phòng làm việc",
+        control_type="toggle",
+        risk_tier="high",
+        state="locked",
+    )
+    def _lock(action: str, _v: object) -> DeviceState:
+        return DeviceState(state="unlocked" if action == "turn_on" else "locked")
+
+    core_app = build_test_core_app(
+        tmp_path,
+        bridge_transport=httpx.ASGITransport(app=bridge.app),
+    )
+    core_asgi_transport = httpx.ASGITransport(app=core_app)
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(core_app) as client:
+        reg = client.portal.call(
+            functools.partial(
+                bridge.register_with_core,
+                owner_token="tok_owner",
+                core_url="http://core.local",
+                transport=core_asgi_transport,
+            )
+        )
+        assert reg["bridge"]["supports_schedules"] is True
+
+        assert (
+            client.put(
+                "/api/v1/owner/bridges/access-policy/alice",
+                headers=owner_hdr,
+                json={"bridge_ids": ["sdk_sched_bridge"]},
+            ).status_code
+            == 200
+        )
+
+        # ConnectedDeviceDTO exposes supports_schedules=True immediately after register_with_core
+        devs = {
+            d["device_id"]: d
+            for d in client.get("/api/v1/devices/connected", headers=alice_hdr).json()["devices"]
+        }
+        assert devs["sdk_sched_bridge:desk_lamp"]["supports_schedules"] is True
+
+        # Create -> List -> Patch -> Delete end-to-end across Core -> SDK Bridge
+        c = client.post(
+            "/api/v1/devices/connected/sdk_sched_bridge:desk_lamp/schedules",
+            headers=alice_hdr,
+            json={
+                "label": "Sáng đi làm",
+                "time": "07:00",
+                "repeat_mode": "weekly",
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "action": "turn_on",
+            },
+        )
+        assert c.status_code == 201
+        sid = c.json()["schedule"]["schedule_id"]
+
+        ls = client.get(
+            "/api/v1/devices/connected/sdk_sched_bridge:desk_lamp/schedules",
+            headers=alice_hdr,
+        )
+        assert ls.status_code == 200
+        assert ls.json()["supports_schedules"] is True
+        assert [s["schedule_id"] for s in ls.json()["schedules"]] == [sid]
+
+        up = client.patch(
+            f"/api/v1/devices/connected/sdk_sched_bridge:desk_lamp/schedules/{sid}",
+            headers=alice_hdr,
+            json={"enabled": False},
+        )
+        assert up.status_code == 200
+        assert up.json()["schedule"]["enabled"] is False
+
+        dl = client.delete(
+            f"/api/v1/devices/connected/sdk_sched_bridge:desk_lamp/schedules/{sid}",
+            headers=alice_hdr,
+        )
+        assert dl.status_code == 200
+        assert dl.json()["deleted"] is True
+
+        # HIGH risk door_lock blocked deterministically at Core before reaching SDK bridge
+        blocked = client.post(
+            "/api/v1/devices/connected/sdk_sched_bridge:door_lock/schedules",
+            headers=alice_hdr,
+            json={"time": "08:00", "repeat_mode": "once", "action": "turn_on"},
+        )
+        assert blocked.status_code == 403
+        assert schedules_map.get("door_lock") is None
+
+        assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True

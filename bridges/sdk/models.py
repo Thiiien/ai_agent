@@ -9,11 +9,15 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 BRIDGE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
 EXTERNAL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+SCHEDULE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]{1,120}$")
+SCHEDULE_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 ControlType = Literal["toggle", "slider", "sensor", "button"]
 RiskTier = Literal["low", "medium", "high"]
 ConnectedDeviceAction = Literal["turn_on", "turn_off", "set_value", "trigger"]
 AlertSeverity = Literal["info", "warning", "critical"]
+ScheduleRepeatMode = Literal["once", "weekly"]
+ScheduleWeekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 VALID_CONTROL_TYPES: frozenset[str] = frozenset({"toggle", "slider", "sensor", "button"})
 VALID_RISK_TIERS: frozenset[str] = frozenset({"low", "medium", "high"})
@@ -21,6 +25,17 @@ VALID_CONNECTED_DEVICE_ACTIONS: frozenset[str] = frozenset(
     {"turn_on", "turn_off", "set_value", "trigger"}
 )
 VALID_ALERT_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "critical"})
+VALID_SCHEDULE_REPEAT_MODES: frozenset[str] = frozenset({"once", "weekly"})
+SCHEDULE_WEEKDAYS_ORDER: tuple[ScheduleWeekday, ...] = (
+    "mon",
+    "tue",
+    "wed",
+    "thu",
+    "fri",
+    "sat",
+    "sun",
+)
+VALID_SCHEDULE_WEEKDAYS: frozenset[str] = frozenset(SCHEDULE_WEEKDAYS_ORDER)
 ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
     "sensor": frozenset(),
     "toggle": frozenset({"turn_on", "turn_off"}),
@@ -31,6 +46,10 @@ ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
 
 class DeviceNotFoundError(LookupError):
     """Raised when an external_id does not exist on the Device Bridge."""
+
+
+class ScheduleNotFoundError(LookupError):
+    """Raised when a schedule_id does not exist on the Device Bridge."""
 
 
 class BridgeActionError(ValueError):
@@ -241,3 +260,199 @@ def validate_device_command(
             )
         return num_val
     return value
+
+
+def validate_schedule_id(schedule_id: str) -> str:
+    clean = (schedule_id or "").strip()
+    if not SCHEDULE_ID_PATTERN.fullmatch(clean):
+        raise ValueError(
+            f"Invalid schedule_id '{schedule_id}': must match ^[a-zA-Z0-9_.:-]{{1,120}}$"
+        )
+    return clean
+
+
+def validate_schedule_time(raw_time: Any) -> str:
+    if not isinstance(raw_time, str):
+        raise ValueError("Schedule time must be a string in 24-hour 'HH:MM' format")
+    clean = raw_time.strip()
+    if not SCHEDULE_TIME_PATTERN.fullmatch(clean):
+        raise ValueError(f"Invalid schedule time '{raw_time}': expected 24-hour 'HH:MM'")
+    return clean
+
+
+def validate_schedule_weekdays(raw_weekdays: Any) -> list[ScheduleWeekday]:
+    if raw_weekdays is None:
+        return []
+    if not isinstance(raw_weekdays, (list, tuple, set)):
+        raise ValueError("weekdays must be a list of weekday codes ('mon'..'sun')")
+    seen: set[str] = set()
+    for item in raw_weekdays:
+        if not isinstance(item, str):
+            raise ValueError(f"Invalid weekday '{item}': expected one of {list(SCHEDULE_WEEKDAYS_ORDER)}")
+        code = item.strip().lower()
+        if code not in VALID_SCHEDULE_WEEKDAYS:
+            raise ValueError(f"Invalid weekday '{item}': expected one of {list(SCHEDULE_WEEKDAYS_ORDER)}")
+        seen.add(code)
+    return [day for day in SCHEDULE_WEEKDAYS_ORDER if day in seen]
+
+
+class DeviceScheduleCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = ""
+    enabled: bool = True
+    time: str
+    repeat_mode: ScheduleRepeatMode = "once"
+    weekdays: list[ScheduleWeekday] = Field(default_factory=list)
+    action: ConnectedDeviceAction
+    value: Any = None
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, raw: Any) -> str:
+        text = str(raw or "").strip()
+        if len(text) > 160:
+            raise ValueError("Schedule label must be at most 160 characters")
+        return text
+
+    @field_validator("time", mode="before")
+    @classmethod
+    def _clean_time(cls, raw: Any) -> str:
+        return validate_schedule_time(raw)
+
+    @field_validator("repeat_mode", mode="before")
+    @classmethod
+    def _clean_repeat_mode(cls, raw: Any) -> str:
+        val = str(raw or "").strip().lower()
+        if val not in VALID_SCHEDULE_REPEAT_MODES:
+            raise ValueError(
+                f"Invalid repeat_mode '{raw}': expected one of {sorted(VALID_SCHEDULE_REPEAT_MODES)}"
+            )
+        return val
+
+    @field_validator("weekdays", mode="before")
+    @classmethod
+    def _clean_weekdays(cls, raw: Any) -> list[ScheduleWeekday]:
+        return validate_schedule_weekdays(raw)
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _clean_action(cls, raw: Any) -> str:
+        val = str(raw or "").strip()
+        if val not in VALID_CONNECTED_DEVICE_ACTIONS:
+            raise ValueError(
+                f"Invalid schedule action '{raw}': expected one of {sorted(VALID_CONNECTED_DEVICE_ACTIONS)}"
+            )
+        return val
+
+    @model_validator(mode="after")
+    def _check_consistency(self) -> DeviceScheduleCreate:
+        if self.repeat_mode == "weekly" and not self.weekdays:
+            raise ValueError("Weekly schedule requires at least one weekday ('mon'..'sun')")
+        if self.repeat_mode == "once":
+            self.weekdays = []
+        if self.action == "set_value" and (self.value is None or isinstance(self.value, bool)):
+            raise ValueError("Action 'set_value' requires a non-null non-boolean 'value'")
+        return self
+
+
+class DeviceScheduleUpdate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = None
+    enabled: bool | None = None
+    time: str | None = None
+    repeat_mode: ScheduleRepeatMode | None = None
+    weekdays: list[ScheduleWeekday] | None = None
+    action: ConnectedDeviceAction | None = None
+    value: Any = None
+
+    @field_validator("label", mode="before")
+    @classmethod
+    def _clean_label(cls, raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        if len(text) > 160:
+            raise ValueError("Schedule label must be at most 160 characters")
+        return text
+
+    @field_validator("time", mode="before")
+    @classmethod
+    def _clean_time(cls, raw: Any) -> str | None:
+        if raw is None:
+            return None
+        return validate_schedule_time(raw)
+
+    @field_validator("repeat_mode", mode="before")
+    @classmethod
+    def _clean_repeat_mode(cls, raw: Any) -> str | None:
+        if raw is None:
+            return None
+        val = str(raw).strip().lower()
+        if val not in VALID_SCHEDULE_REPEAT_MODES:
+            raise ValueError(
+                f"Invalid repeat_mode '{raw}': expected one of {sorted(VALID_SCHEDULE_REPEAT_MODES)}"
+            )
+        return val
+
+    @field_validator("weekdays", mode="before")
+    @classmethod
+    def _clean_weekdays(cls, raw: Any) -> list[ScheduleWeekday] | None:
+        if raw is None:
+            return None
+        return validate_schedule_weekdays(raw)
+
+    @field_validator("action", mode="before")
+    @classmethod
+    def _clean_action(cls, raw: Any) -> str | None:
+        if raw is None:
+            return None
+        val = str(raw).strip()
+        if val not in VALID_CONNECTED_DEVICE_ACTIONS:
+            raise ValueError(
+                f"Invalid schedule action '{raw}': expected one of {sorted(VALID_CONNECTED_DEVICE_ACTIONS)}"
+            )
+        return val
+
+    @model_validator(mode="after")
+    def _check_patch(self) -> DeviceScheduleUpdate:
+        if not self.model_fields_set:
+            raise ValueError("Schedule update must specify at least one field")
+        if self.repeat_mode == "weekly" and not self.weekdays:
+            raise ValueError("Weekly schedule requires at least one weekday ('mon'..'sun')")
+        if self.repeat_mode == "once":
+            self.weekdays = []
+        if self.action == "set_value" and (
+            "value" not in self.model_fields_set
+            or self.value is None
+            or isinstance(self.value, bool)
+        ):
+            raise ValueError("Action 'set_value' requires a non-null non-boolean 'value'")
+        return self
+
+
+class DeviceSchedule(DeviceScheduleCreate):
+    schedule_id: str
+    device_id: str = ""
+    next_run_hint: str | None = None
+
+    @field_validator("schedule_id", mode="before")
+    @classmethod
+    def _clean_schedule_id(cls, raw: Any) -> str:
+        if not isinstance(raw, str):
+            raise ValueError("schedule_id must be a string")
+        return validate_schedule_id(raw)
+
+    @field_validator("device_id", mode="before")
+    @classmethod
+    def _clean_device_id(cls, raw: Any) -> str:
+        return str(raw or "").strip()
+
+    @field_validator("next_run_hint", mode="before")
+    @classmethod
+    def _clean_next_run_hint(cls, raw: Any) -> str | None:
+        if raw is None:
+            return None
+        text = str(raw).strip()
+        return text or None

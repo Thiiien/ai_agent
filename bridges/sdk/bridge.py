@@ -23,13 +23,18 @@ from bridges.sdk.models import (
     ControlType,
     DeviceDefinition,
     DeviceNotFoundError,
+    DeviceSchedule,
+    DeviceScheduleCreate,
+    DeviceScheduleUpdate,
     DeviceState,
     ExecuteCommand,
     ExecuteRequest,
     RiskTier,
+    ScheduleNotFoundError,
     validate_bridge_id,
     validate_device_command,
     validate_external_id,
+    validate_schedule_id,
 )
 
 StateReader = Callable[[], DeviceState | dict[str, Any] | Awaitable[DeviceState | dict[str, Any]]]
@@ -61,6 +66,23 @@ HealthProvider = Callable[
     [],
     bool | dict[str, Any] | Awaitable[bool | dict[str, Any]],
 ]
+ListSchedulesHandler = Callable[
+    [str],
+    Sequence[DeviceSchedule | dict[str, Any]]
+    | Awaitable[Sequence[DeviceSchedule | dict[str, Any]]],
+]
+CreateScheduleHandler = Callable[
+    [str, DeviceScheduleCreate],
+    DeviceSchedule | dict[str, Any] | Awaitable[DeviceSchedule | dict[str, Any]],
+]
+UpdateScheduleHandler = Callable[
+    [str, str, DeviceScheduleUpdate],
+    DeviceSchedule | dict[str, Any] | Awaitable[DeviceSchedule | dict[str, Any]],
+]
+DeleteScheduleHandler = Callable[
+    [str, str],
+    bool | dict[str, Any] | None | Awaitable[bool | dict[str, Any] | None],
+]
 
 
 def verify_secret(candidate: str | None, expected: str) -> bool:
@@ -80,6 +102,26 @@ def _coerce_device_state(raw: DeviceState | dict[str, Any]) -> DeviceState:
     if isinstance(raw, dict):
         return DeviceState.model_validate(raw)
     raise ValueError("Device callback must return a DeviceState or {'state': ..., 'attributes': ...}")
+
+
+def _coerce_device_schedule(
+    raw: DeviceSchedule | dict[str, Any],
+    *,
+    bridge_id: str,
+    external_id: str,
+) -> DeviceSchedule:
+    canonical_did = f"{bridge_id}:{external_id}"
+    if isinstance(raw, DeviceSchedule):
+        if not raw.device_id or raw.device_id == external_id:
+            return raw.model_copy(update={"device_id": canonical_did})
+        return raw
+    if isinstance(raw, dict):
+        data = dict(raw)
+        raw_did = str(data.get("device_id") or "").strip()
+        if not raw_did or raw_did == external_id:
+            data["device_id"] = canonical_did
+        return DeviceSchedule.model_validate(data)
+    raise ValueError("Schedule handler must return a DeviceSchedule or compatible dict")
 
 
 @dataclass
@@ -109,6 +151,11 @@ class AegisDeviceBridge:
         catalog_provider: CatalogProvider | None = None,
         execute_handler: DynamicExecuteHandler | None = None,
         health_provider: HealthProvider | None = None,
+        supports_schedules: bool | None = None,
+        list_schedules_handler: ListSchedulesHandler | None = None,
+        create_schedule_handler: CreateScheduleHandler | None = None,
+        update_schedule_handler: UpdateScheduleHandler | None = None,
+        delete_schedule_handler: DeleteScheduleHandler | None = None,
     ) -> None:
         self.bridge_id = validate_bridge_id(bridge_id)
         clean_token = (bridge_token or "").strip()
@@ -127,6 +174,22 @@ class AegisDeviceBridge:
         self._catalog_provider = catalog_provider
         self._execute_handler = execute_handler
         self._health_provider = health_provider
+        self._list_schedules_handler = list_schedules_handler
+        self._create_schedule_handler = create_schedule_handler
+        self._update_schedule_handler = update_schedule_handler
+        self._delete_schedule_handler = delete_schedule_handler
+        has_any_sched_handler = any(
+            h is not None
+            for h in (
+                list_schedules_handler,
+                create_schedule_handler,
+                update_schedule_handler,
+                delete_schedule_handler,
+            )
+        )
+        self._supports_schedules = (
+            bool(supports_schedules) if supports_schedules is not None else has_any_sched_handler
+        )
         self.app = self._build_app()
 
     def __repr__(self) -> str:
@@ -141,6 +204,10 @@ class AegisDeviceBridge:
     @property
     def online(self) -> bool:
         return self._online
+
+    @property
+    def supports_schedules(self) -> bool:
+        return self._supports_schedules
 
     def set_online(self, is_online: bool) -> None:
         self._online = bool(is_online)
@@ -328,6 +395,121 @@ class AegisDeviceBridge:
 
         raise DeviceNotFoundError(f"Connected Device '{clean_ext}' not found on bridge '{self.bridge_id}'")
 
+    def _check_static_device_for_schedule(self, clean_ext: str) -> _RegisteredDevice | None:
+        if clean_ext in self._devices:
+            return self._devices[clean_ext]
+        if self._catalog_provider is None:
+            raise DeviceNotFoundError(
+                f"Connected Device '{clean_ext}' not found on bridge '{self.bridge_id}'"
+            )
+        return None
+
+    async def list_schedules(self, external_id: str) -> list[dict[str, Any]]:
+        if not self._supports_schedules or self._list_schedules_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Schedules"
+            )
+        clean_ext = validate_external_id(str(external_id or ""))
+        self._check_static_device_for_schedule(clean_ext)
+        raw = self._list_schedules_handler(clean_ext)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return [
+            _coerce_device_schedule(
+                item,
+                bridge_id=self.bridge_id,
+                external_id=clean_ext,
+            ).model_dump()
+            for item in raw
+        ]
+
+    async def create_schedule(
+        self,
+        external_id: str,
+        payload: DeviceScheduleCreate,
+    ) -> dict[str, Any]:
+        if not self._supports_schedules or self._create_schedule_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Schedules"
+            )
+        clean_ext = validate_external_id(str(external_id or ""))
+        entry = self._check_static_device_for_schedule(clean_ext)
+        effective_payload = payload
+        if entry is not None:
+            validated_val = validate_device_command(
+                entry.definition,
+                payload.action,
+                payload.value,
+            )
+            if payload.action == "set_value":
+                effective_payload = payload.model_copy(update={"value": validated_val})
+        raw = self._create_schedule_handler(clean_ext, effective_payload)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return _coerce_device_schedule(
+            raw,
+            bridge_id=self.bridge_id,
+            external_id=clean_ext,
+        ).model_dump()
+
+    async def update_schedule(
+        self,
+        external_id: str,
+        schedule_id: str,
+        payload: DeviceScheduleUpdate,
+    ) -> dict[str, Any]:
+        if not self._supports_schedules or self._update_schedule_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Schedules"
+            )
+        clean_ext = validate_external_id(str(external_id or ""))
+        clean_sid = validate_schedule_id(str(schedule_id or ""))
+        entry = self._check_static_device_for_schedule(clean_ext)
+        effective_payload = payload
+        if entry is not None:
+            if entry.definition.control_type == "sensor":
+                raise BridgeActionError(
+                    f"Read-only sensor '{clean_ext}' does not accept Device Schedules"
+                )
+            if payload.action is not None:
+                validated_val = validate_device_command(
+                    entry.definition,
+                    payload.action,
+                    payload.value,
+                )
+                if payload.action == "set_value":
+                    effective_payload = payload.model_copy(update={"value": validated_val})
+        raw = self._update_schedule_handler(clean_ext, clean_sid, effective_payload)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        return _coerce_device_schedule(
+            raw,
+            bridge_id=self.bridge_id,
+            external_id=clean_ext,
+        ).model_dump()
+
+    async def delete_schedule(self, external_id: str, schedule_id: str) -> dict[str, Any]:
+        if not self._supports_schedules or self._delete_schedule_handler is None:
+            raise NotImplementedError(
+                f"Device Bridge '{self.bridge_id}' does not support Device Schedules"
+            )
+        clean_ext = validate_external_id(str(external_id or ""))
+        clean_sid = validate_schedule_id(str(schedule_id or ""))
+        self._check_static_device_for_schedule(clean_ext)
+        raw = self._delete_schedule_handler(clean_ext, clean_sid)
+        if inspect.isawaitable(raw):
+            raw = await raw
+        if raw is False:
+            raise ScheduleNotFoundError(
+                f"Device Schedule '{clean_sid}' not found on '{clean_ext}'"
+            )
+        return {
+            "status": "ok",
+            "deleted": True,
+            "schedule_id": clean_sid,
+            "device_id": f"{self.bridge_id}:{clean_ext}",
+        }
+
     def _resolve_core_url(self, core_url: str | None) -> str:
         clean = (core_url if core_url is not None else self.core_url).strip().rstrip("/")
         if not clean.startswith(("http://", "https://")):
@@ -359,6 +541,7 @@ class AegisDeviceBridge:
             "bridge_token": self._bridge_token,
             "webhook_secret": self._webhook_secret or None,
             "is_enabled": True,
+            "supports_schedules": self.supports_schedules,
             "devices": await self.list_devices(),
         }
 
@@ -549,6 +732,7 @@ class AegisDeviceBridge:
         async def _health() -> Any:
             online = self._online
             count = len(self._devices)
+            supports_sched = self._supports_schedules
             if online and self._health_provider is not None:
                 raw_h = self._health_provider()
                 if inspect.isawaitable(raw_h):
@@ -557,6 +741,8 @@ class AegisDeviceBridge:
                     online = bool(raw_h.get("online", True))
                     if "device_count" in raw_h:
                         count = int(raw_h["device_count"])
+                    if "supports_schedules" in raw_h:
+                        supports_sched = bool(raw_h["supports_schedules"])
                 else:
                     online = bool(raw_h)
             elif online and self._catalog_provider is not None:
@@ -573,6 +759,7 @@ class AegisDeviceBridge:
                         "bridge_id": self.bridge_id,
                         "online": False,
                         "device_count": count,
+                        "supports_schedules": supports_sched,
                     },
                 )
             return {
@@ -580,6 +767,7 @@ class AegisDeviceBridge:
                 "bridge_id": self.bridge_id,
                 "online": True,
                 "device_count": count,
+                "supports_schedules": supports_sched,
             }
 
         @app.get("/devices", dependencies=[auth_dep])
@@ -603,5 +791,77 @@ class AegisDeviceBridge:
             except (BridgeActionError, ValueError) as exc:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
             return {"status": "ok", "device": device_result}
+
+        @app.get("/devices/{external_id}/schedules", dependencies=[auth_dep])
+        async def _list_schedules(external_id: str) -> dict[str, Any]:
+            self._require_online()
+            try:
+                clean_ext = validate_external_id(external_id)
+                items = await self.list_schedules(clean_ext)
+            except NotImplementedError as exc:
+                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+            except (BridgeActionError, ValueError) as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            return {
+                "device_id": f"{self.bridge_id}:{clean_ext}",
+                "external_id": clean_ext,
+                "schedules": items,
+            }
+
+        @app.post(
+            "/devices/{external_id}/schedules",
+            status_code=status.HTTP_201_CREATED,
+            dependencies=[auth_dep],
+        )
+        async def _create_schedule(external_id: str, payload: DeviceScheduleCreate) -> dict[str, Any]:
+            self._require_online()
+            try:
+                created = await self.create_schedule(external_id, payload)
+            except NotImplementedError as exc:
+                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+            except (BridgeActionError, ValueError) as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            return {"status": "ok", "schedule": created}
+
+        @app.patch("/devices/{external_id}/schedules/{schedule_id}", dependencies=[auth_dep])
+        async def _update_schedule(
+            external_id: str,
+            schedule_id: str,
+            payload: DeviceScheduleUpdate,
+        ) -> dict[str, Any]:
+            self._require_online()
+            try:
+                updated = await self.update_schedule(external_id, schedule_id, payload)
+            except NotImplementedError as exc:
+                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+            except (BridgeActionError, ValueError) as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            return {"status": "ok", "schedule": updated}
+
+        @app.delete("/devices/{external_id}/schedules/{schedule_id}", dependencies=[auth_dep])
+        async def _delete_schedule(external_id: str, schedule_id: str) -> dict[str, Any]:
+            self._require_online()
+            try:
+                return await self.delete_schedule(external_id, schedule_id)
+            except NotImplementedError as exc:
+                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
+                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+            except PermissionError as exc:
+                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+            except (BridgeActionError, ValueError) as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         return app

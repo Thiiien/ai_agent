@@ -169,6 +169,7 @@ CREATE TABLE IF NOT EXISTS device_bridges (
     bridge_token TEXT NOT NULL DEFAULT '',
     webhook_secret_hash TEXT NOT NULL DEFAULT '',
     is_enabled INTEGER NOT NULL DEFAULT 1,
+    supports_schedules INTEGER NOT NULL DEFAULT 0,
     last_sync_at TEXT NOT NULL DEFAULT '',
     last_health_status TEXT NOT NULL DEFAULT 'unknown',
     created_at TEXT NOT NULL,
@@ -272,6 +273,14 @@ def init_db(db_path: Path) -> None:
         if "companion_device_id" not in appr_cols:
             conn.execute(
                 "ALTER TABLE pending_approvals ADD COLUMN companion_device_id TEXT NOT NULL DEFAULT ''"
+            )
+        bridge_cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(device_bridges)").fetchall()
+        }
+        if "supports_schedules" not in bridge_cols:
+            conn.execute(
+                "ALTER TABLE device_bridges ADD COLUMN supports_schedules INTEGER NOT NULL DEFAULT 0"
             )
         conn.commit()
 

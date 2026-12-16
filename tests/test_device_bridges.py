@@ -1192,6 +1192,626 @@ def test_owner_console_serves_device_bridges_and_access_policy_ui(tmp_path: Path
         assert "/api/v1/owner/bridges/devices/" in js
 
 
+def test_sqlite_init_db_idempotently_migrates_legacy_device_bridges_supports_schedules(
+    tmp_path: Path,
+) -> None:
+    import sqlite3
+
+    from app.memory.db import init_db
+
+    db_path = tmp_path / "legacy_aegis.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE device_bridges (
+                bridge_id TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                base_url TEXT NOT NULL,
+                bridge_token TEXT NOT NULL DEFAULT '',
+                webhook_secret_hash TEXT NOT NULL DEFAULT '',
+                is_enabled INTEGER NOT NULL DEFAULT 1,
+                last_sync_at TEXT NOT NULL DEFAULT '',
+                last_health_status TEXT NOT NULL DEFAULT 'unknown',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO device_bridges (
+                bridge_id, display_name, base_url, created_at, updated_at
+            ) VALUES ('legacy_bridge', 'Legacy', 'http://legacy.local', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+            """
+        )
+        conn.commit()
+
+    # Running init_db twice must add supports_schedules=0 idempotently
+    init_db(db_path)
+    init_db(db_path)
+
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.row_factory = sqlite3.Row
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(device_bridges)").fetchall()}
+        assert "supports_schedules" in cols
+        row = conn.execute(
+            "SELECT supports_schedules FROM device_bridges WHERE bridge_id = 'legacy_bridge'"
+        ).fetchone()
+        assert row is not None and int(row["supports_schedules"]) == 0
+
+
+def test_bridge_health_persists_supports_schedules_and_exposes_on_connected_device_dto(
+    tmp_path: Path,
+) -> None:
+    supports_flag = {"value": True}
+
+    def _mock_bridge(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/health":
+            return httpx.Response(
+                200,
+                json={
+                    "status": "ok",
+                    "online": True,
+                    "supports_schedules": supports_flag["value"],
+                },
+            )
+        if request.method == "GET" and request.url.path == "/devices":
+            return httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {
+                            "external_id": "lamp_1",
+                            "name": "Đèn 1",
+                            "area": "Phòng khách",
+                            "control_type": "toggle",
+                            "state": "off",
+                            "risk_tier": "low",
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+    )
+    app = create_app(
+        settings=settings,
+        embed_fn=_const_embed,
+        bridge_transport=httpx.MockTransport(_mock_bridge),
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(app) as client:
+        reg = client.post(
+            "/api/v1/owner/bridges",
+            headers=owner_hdr,
+            json={
+                "bridge_id": "sched_bridge",
+                "display_name": "Schedule Bridge",
+                "base_url": "http://sched-bridge.local",
+                "bridge_token": "tok_sched_1",
+            },
+        )
+        assert reg.status_code == 200
+        assert reg.json()["bridge"]["supports_schedules"] is False
+
+        assert client.post("/api/v1/owner/bridges/sched_bridge/sync", headers=owner_hdr).status_code == 200
+        assert (
+            client.put(
+                "/api/v1/owner/bridges/access-policy/alice",
+                headers=owner_hdr,
+                json={"bridge_ids": ["sched_bridge"]},
+            ).status_code
+            == 200
+        )
+
+        # Before health check, supports_schedules defaults to False
+        before = client.get("/api/v1/devices/connected", headers=alice_hdr).json()["devices"]
+        assert before[0]["supports_schedules"] is False
+
+        # Health check discovers supports_schedules=True and persists it
+        h = client.post("/api/v1/owner/bridges/sched_bridge/health", headers=owner_hdr)
+        assert h.status_code == 200
+        assert h.json()["supports_schedules"] is True
+
+        after = client.get("/api/v1/devices/connected", headers=alice_hdr).json()["devices"]
+        assert after[0]["supports_schedules"] is True
+        single = client.get(
+            "/api/v1/devices/connected/sched_bridge:lamp_1", headers=alice_hdr
+        ).json()["device"]
+        assert single["supports_schedules"] is True
+
+        # If bridge later disables schedule capability, /health updates it back to False
+        supports_flag["value"] = False
+        h2 = client.post("/api/v1/owner/bridges/sched_bridge/health", headers=owner_hdr)
+        assert h2.status_code == 200
+        assert h2.json()["supports_schedules"] is False
+        after2 = client.get("/api/v1/devices/connected", headers=alice_hdr).json()["devices"]
+        assert after2[0]["supports_schedules"] is False
+
+
+def test_core_device_schedule_gateway_enforces_policy_high_risk_guard_validation_and_receipts(
+    tmp_path: Path,
+) -> None:
+    bridge_calls: list[tuple[str, str, dict[str, Any] | None]] = []
+    schedules_db: dict[str, dict[str, dict[str, Any]]] = {
+        "front_lock": {
+            "legacy_sched_high": {
+                "schedule_id": "legacy_sched_high",
+                "device_id": "sched_bridge:front_lock",
+                "label": "Lịch cũ trước khi nâng HIGH",
+                "enabled": True,
+                "time": "22:00",
+                "repeat_mode": "weekly",
+                "weekdays": ["mon", "fri"],
+                "action": "turn_on",
+                "value": None,
+                "next_run_hint": None,
+            }
+        }
+    }
+    seq = 0
+
+    def _mock_bridge(request: httpx.Request) -> httpx.Response:
+        nonlocal seq
+        body = json.loads(request.content.decode("utf-8")) if request.content else None
+        bridge_calls.append((request.method, request.url.path, body))
+
+        if request.url.host == "legacy-bridge.local":
+            if request.method == "GET" and request.url.path == "/health":
+                return httpx.Response(200, json={"status": "ok", "supports_schedules": False})
+            if request.method == "GET" and request.url.path == "/devices":
+                return httpx.Response(
+                    200,
+                    json={
+                        "devices": [
+                            {
+                                "external_id": "old_switch",
+                                "name": "Công tắc cũ",
+                                "area": "Phòng khách",
+                                "control_type": "toggle",
+                                "state": "off",
+                                "risk_tier": "low",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(501, json={"detail": "Schedules not supported"})
+
+        if request.method == "GET" and request.url.path == "/health":
+            return httpx.Response(200, json={"status": "ok", "supports_schedules": True})
+        if request.method == "GET" and request.url.path == "/devices":
+            return httpx.Response(
+                200,
+                json={
+                    "devices": [
+                        {
+                            "external_id": "living_lamp",
+                            "name": "Đèn phòng khách",
+                            "area": "Phòng khách",
+                            "control_type": "toggle",
+                            "state": "off",
+                            "risk_tier": "low",
+                        },
+                        {
+                            "external_id": "ac_unit",
+                            "name": "Điều hòa phòng khách",
+                            "area": "Phòng khách",
+                            "control_type": "slider",
+                            "state": "25",
+                            "attributes": {"min": 16, "max": 30, "step": 1, "unit": "°C", "value": 25},
+                            "risk_tier": "medium",
+                        },
+                        {
+                            "external_id": "movie_scene",
+                            "name": "Kịch bản xem phim",
+                            "area": "Phòng khách",
+                            "control_type": "button",
+                            "state": "idle",
+                            "risk_tier": "low",
+                        },
+                        {
+                            "external_id": "temp_sensor",
+                            "name": "Cảm biến nhiệt độ",
+                            "area": "Phòng khách",
+                            "control_type": "sensor",
+                            "state": "26.5",
+                            "attributes": {"unit": "°C", "value": 26.5},
+                            "risk_tier": "low",
+                        },
+                        {
+                            "external_id": "front_lock",
+                            "name": "Khóa cửa chính",
+                            "area": "Sảnh chính",
+                            "control_type": "toggle",
+                            "state": "locked",
+                            "risk_tier": "high",
+                        },
+                        {
+                            "external_id": "heater",
+                            "name": "Máy sưởi",
+                            "area": "Phòng khách",
+                            "control_type": "toggle",
+                            "state": "off",
+                            "risk_tier": "low",
+                        },
+                    ]
+                },
+            )
+
+        path = request.url.path
+        if path.startswith("/devices/") and path.endswith("/schedules"):
+            ext_id = path[len("/devices/") : -len("/schedules")]
+            if request.method == "GET":
+                return httpx.Response(
+                    200,
+                    json={
+                        "device_id": f"sched_bridge:{ext_id}",
+                        "schedules": list(schedules_db.get(ext_id, {}).values()),
+                    },
+                )
+            if request.method == "POST":
+                assert isinstance(body, dict)
+                seq += 1
+                sid = f"aegis_sched_{seq}"
+                created = {
+                    "schedule_id": sid,
+                    "device_id": f"sched_bridge:{ext_id}",
+                    "label": body.get("label", ""),
+                    "enabled": bool(body.get("enabled", True)),
+                    "time": body["time"],
+                    "repeat_mode": body["repeat_mode"],
+                    "weekdays": list(body.get("weekdays") or []),
+                    "action": body["action"],
+                    "value": body.get("value"),
+                    "next_run_hint": None,
+                }
+                schedules_db.setdefault(ext_id, {})[sid] = created
+                return httpx.Response(201, json={"status": "ok", "schedule": created})
+
+        if path.startswith("/devices/") and "/schedules/" in path:
+            rest = path[len("/devices/") :]
+            ext_id, sid = rest.split("/schedules/", 1)
+            bucket = schedules_db.get(ext_id, {})
+            if request.method == "PATCH":
+                if sid not in bucket:
+                    return httpx.Response(404, json={"detail": "Schedule not found"})
+                assert isinstance(body, dict)
+                bucket[sid].update(body)
+                return httpx.Response(200, json={"status": "ok", "schedule": bucket[sid]})
+            if request.method == "DELETE":
+                if sid not in bucket:
+                    return httpx.Response(404, json={"detail": "Schedule not found"})
+                del bucket[sid]
+                return httpx.Response(200, json={"status": "ok", "deleted": True, "schedule_id": sid})
+
+        return httpx.Response(404)
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice,tok_bob:bob",
+    )
+    app = create_app(
+        settings=settings,
+        embed_fn=_const_embed,
+        bridge_transport=httpx.MockTransport(_mock_bridge),
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+    bob_hdr = {"Authorization": "Bearer tok_bob"}
+
+    with TestClient(app) as client:
+        # Register schedule-capable bridge + legacy non-schedule bridge
+        assert (
+            client.post(
+                "/api/v1/owner/bridges",
+                headers=owner_hdr,
+                json={
+                    "bridge_id": "sched_bridge",
+                    "display_name": "Schedule Bridge",
+                    "base_url": "http://sched-bridge.local",
+                    "bridge_token": "tok_sched",
+                },
+            ).status_code
+            == 200
+        )
+        assert client.post("/api/v1/owner/bridges/sched_bridge/health", headers=owner_hdr).status_code == 200
+        assert client.post("/api/v1/owner/bridges/sched_bridge/sync", headers=owner_hdr).status_code == 200
+
+        assert (
+            client.post(
+                "/api/v1/owner/bridges",
+                headers=owner_hdr,
+                json={
+                    "bridge_id": "legacy_bridge",
+                    "display_name": "Legacy Bridge",
+                    "base_url": "http://legacy-bridge.local",
+                    "bridge_token": "tok_legacy",
+                },
+            ).status_code
+            == 200
+        )
+        assert client.post("/api/v1/owner/bridges/legacy_bridge/health", headers=owner_hdr).status_code == 200
+        assert client.post("/api/v1/owner/bridges/legacy_bridge/sync", headers=owner_hdr).status_code == 200
+
+        # Grant alice Phòng khách + front_lock, with per-user risk_tier override raising heater -> high!
+        # Bob gets ZERO grants.
+        assert (
+            client.put(
+                "/api/v1/owner/bridges/access-policy/alice",
+                headers=owner_hdr,
+                json={
+                    "areas": ["Phòng khách"],
+                    "device_ids": ["sched_bridge:front_lock"],
+                    "risk_tier_overrides": {"sched_bridge:heater": "high"},
+                },
+            ).status_code
+            == 200
+        )
+
+        # 1. Access Policy: Bob gets 403 + denied Receipt on all 4 schedule endpoints, zero bridge calls!
+        bridge_calls.clear()
+        assert (
+            client.get(
+                "/api/v1/devices/connected/sched_bridge:living_lamp/schedules",
+                headers=bob_hdr,
+            ).status_code
+            == 403
+        )
+        assert (
+            client.post(
+                "/api/v1/devices/connected/sched_bridge:living_lamp/schedules",
+                headers=bob_hdr,
+                json={"time": "18:30", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.patch(
+                "/api/v1/devices/connected/sched_bridge:living_lamp/schedules/aegis_sched_1",
+                headers=bob_hdr,
+                json={"enabled": False},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.delete(
+                "/api/v1/devices/connected/sched_bridge:living_lamp/schedules/aegis_sched_1",
+                headers=bob_hdr,
+            ).status_code
+            == 403
+        )
+        assert bridge_calls == []
+
+        # 2. Unsupported bridge: GET returns graceful 200 empty + supports_schedules=False; mutations -> 501
+        legacy_get = client.get(
+            "/api/v1/devices/connected/legacy_bridge:old_switch/schedules",
+            headers=alice_hdr,
+        )
+        assert legacy_get.status_code == 200
+        assert legacy_get.json() == {
+            "device_id": "legacy_bridge:old_switch",
+            "supports_schedules": False,
+            "schedules": [],
+        }
+        assert (
+            client.post(
+                "/api/v1/devices/connected/legacy_bridge:old_switch/schedules",
+                headers=alice_hdr,
+                json={"time": "18:30", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 501
+        )
+        assert (
+            client.patch(
+                "/api/v1/devices/connected/legacy_bridge:old_switch/schedules/s1",
+                headers=alice_hdr,
+                json={"enabled": False},
+            ).status_code
+            == 501
+        )
+        assert (
+            client.delete(
+                "/api/v1/devices/connected/legacy_bridge:old_switch/schedules/s1",
+                headers=alice_hdr,
+            ).status_code
+            == 501
+        )
+        assert bridge_calls == []
+
+        # 3. Sensor rejected with 400; invalid payloads rejected with 400 before hitting bridge
+        assert (
+            client.post(
+                "/api/v1/devices/connected/sched_bridge:temp_sensor/schedules",
+                headers=alice_hdr,
+                json={"time": "08:00", "repeat_mode": "once", "action": "turn_on"},
+            ).status_code
+            == 400
+        )
+        for bad_dev, bad_payload in (
+            ("sched_bridge:living_lamp", {"time": "25:99", "repeat_mode": "once", "action": "turn_on"}),
+            ("sched_bridge:living_lamp", {"time": "18:30", "repeat_mode": "weekly", "weekdays": [], "action": "turn_on"}),
+            ("sched_bridge:living_lamp", {"time": "18:30", "repeat_mode": "weekly", "weekdays": ["xyz"], "action": "turn_on"}),
+            ("sched_bridge:living_lamp", {"time": "18:30", "repeat_mode": "once", "action": "set_value", "value": 50}),
+            ("sched_bridge:ac_unit", {"time": "22:00", "repeat_mode": "once", "action": "set_value"}),
+            ("sched_bridge:ac_unit", {"time": "22:00", "repeat_mode": "once", "action": "set_value", "value": 99}),
+            ("sched_bridge:movie_scene", {"time": "20:00", "repeat_mode": "once", "action": "turn_off"}),
+        ):
+            r_bad = client.post(
+                f"/api/v1/devices/connected/{bad_dev}/schedules",
+                headers=alice_hdr,
+                json=bad_payload,
+            )
+            assert r_bad.status_code == 400, f"Expected 400 for {bad_dev} {bad_payload}, got {r_bad.status_code}"
+        assert bridge_calls == []
+
+        # 4. HIGH effective Risk Tier guard: blocks POST & PATCH enable/modify with 403 + Vietnamese msg
+        #    Applies to BOTH default HIGH (front_lock) AND per-user override HIGH (heater for alice)!
+        for high_dev in ("sched_bridge:front_lock", "sched_bridge:heater"):
+            r_high_post = client.post(
+                f"/api/v1/devices/connected/{high_dev}/schedules",
+                headers=alice_hdr,
+                json={"time": "06:00", "repeat_mode": "once", "action": "turn_on"},
+            )
+            assert r_high_post.status_code == 403
+            assert "HIGH" in r_high_post.json()["detail"]
+
+        r_high_patch_enable = client.patch(
+            "/api/v1/devices/connected/sched_bridge:front_lock/schedules/legacy_sched_high",
+            headers=alice_hdr,
+            json={"enabled": True},
+        )
+        assert r_high_patch_enable.status_code == 403
+        assert "HIGH" in r_high_patch_enable.json()["detail"]
+
+        r_high_patch_time = client.patch(
+            "/api/v1/devices/connected/sched_bridge:front_lock/schedules/legacy_sched_high",
+            headers=alice_hdr,
+            json={"time": "23:00"},
+        )
+        assert r_high_patch_time.status_code == 403
+        assert bridge_calls == []
+
+        # HIGH device STILL allows GET, PATCH {"enabled": False}, and DELETE of legacy schedules!
+        high_get = client.get(
+            "/api/v1/devices/connected/sched_bridge:front_lock/schedules",
+            headers=alice_hdr,
+        )
+        assert high_get.status_code == 200
+        assert len(high_get.json()["schedules"]) == 1
+        assert high_get.json()["schedules"][0]["schedule_id"] == "legacy_sched_high"
+
+        high_disable = client.patch(
+            "/api/v1/devices/connected/sched_bridge:front_lock/schedules/legacy_sched_high",
+            headers=alice_hdr,
+            json={"enabled": False},
+        )
+        assert high_disable.status_code == 200
+        assert high_disable.json()["schedule"]["enabled"] is False
+
+        high_del = client.delete(
+            "/api/v1/devices/connected/sched_bridge:front_lock/schedules/legacy_sched_high",
+            headers=alice_hdr,
+        )
+        assert high_del.status_code == 200
+        assert high_del.json()["deleted"] is True
+
+        # 5. Full happy-path CRUD on LOW/MEDIUM devices (toggle + slider + button)
+        c1 = client.post(
+            "/api/v1/devices/connected/sched_bridge:living_lamp/schedules",
+            headers=alice_hdr,
+            json={
+                "label": "Bật đèn tối",
+                "enabled": True,
+                "time": "18:30",
+                "repeat_mode": "weekly",
+                "weekdays": ["wed", "mon"],
+                "action": "turn_on",
+            },
+        )
+        assert c1.status_code == 201
+        s1 = c1.json()["schedule"]
+        assert s1["schedule_id"] == "aegis_sched_1"
+        assert s1["device_id"] == "sched_bridge:living_lamp"
+        assert s1["weekdays"] == ["mon", "wed"]
+
+        c2 = client.post(
+            "/api/v1/devices/connected/sched_bridge:ac_unit/schedules",
+            headers=alice_hdr,
+            json={
+                "label": "Mát trước khi ngủ",
+                "time": "22:00",
+                "repeat_mode": "once",
+                "action": "set_value",
+                "value": 24,
+            },
+        )
+        assert c2.status_code == 201
+        assert c2.json()["schedule"]["value"] == 24
+
+        c3 = client.post(
+            "/api/v1/devices/connected/sched_bridge:movie_scene/schedules",
+            headers=alice_hdr,
+            json={
+                "label": "Xem phim cuối tuần",
+                "time": "20:00",
+                "repeat_mode": "weekly",
+                "weekdays": ["sat", "sun"],
+                "action": "trigger",
+            },
+        )
+        assert c3.status_code == 201
+
+        listed = client.get(
+            "/api/v1/devices/connected/sched_bridge:living_lamp/schedules",
+            headers=alice_hdr,
+        )
+        assert listed.status_code == 200
+        assert listed.json()["supports_schedules"] is True
+        assert len(listed.json()["schedules"]) == 1
+
+        patched = client.patch(
+            "/api/v1/devices/connected/sched_bridge:living_lamp/schedules/aegis_sched_1",
+            headers=alice_hdr,
+            json={"enabled": False, "time": "19:15"},
+        )
+        assert patched.status_code == 200
+        assert patched.json()["schedule"]["enabled"] is False
+        assert patched.json()["schedule"]["time"] == "19:15"
+
+        deleted = client.delete(
+            "/api/v1/devices/connected/sched_bridge:living_lamp/schedules/aegis_sched_1",
+            headers=alice_hdr,
+        )
+        assert deleted.status_code == 200
+        assert deleted.json()["deleted"] is True
+
+        # 6. Immutable Receipt Ledger verifies cleanly and contains both denied + executed schedule receipts
+        receipts_data = client.get("/api/v1/owner/receipts?limit=200", headers=owner_hdr).json()
+        assert receipts_data["verification"]["valid"] is True
+        sched_tools = {
+            "list_device_schedules",
+            "create_device_schedule",
+            "update_device_schedule",
+            "delete_device_schedule",
+        }
+        sched_receipts = [
+            r for r in receipts_data["receipts"] if r["tool_name"] in sched_tools
+        ]
+        assert {r["outcome"] for r in sched_receipts} >= {"denied", "executed"}
+        assert any(
+            r["user_id"] == "bob" and r["outcome"] == "denied"
+            for r in sched_receipts
+        )
+        assert any(
+            r["user_id"] == "alice"
+            and r["tool_name"] == "create_device_schedule"
+            and r["outcome"] == "denied"
+            and r["risk_tier"] == "high"
+            for r in sched_receipts
+        )
+        assert any(
+            r["user_id"] == "alice"
+            and r["tool_name"] == "create_device_schedule"
+            and r["outcome"] == "executed"
+            for r in sched_receipts
+        )
+        assert any(
+            r["user_id"] == "alice"
+            and r["tool_name"] == "delete_device_schedule"
+            and r["outcome"] == "executed"
+            for r in sched_receipts
+        )
+
+
 
 
 

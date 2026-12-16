@@ -33,23 +33,28 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // 1. Sleek Personal-Assistant-centric navigation: 3 tabs, zero hardcoded Smart Home tab
-      expect(find.byType(NavigationDestination), findsNWidgets(3));
+      // 1. Sleek Personal-Assistant-centric navigation: 4 tabs + center + Assistant FAB, zero hardcoded Smart Home tab
+      expect(find.byKey(const Key('nav_tab_home')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_workspace')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_alerts')), findsOneWidget);
+      expect(find.byKey(const Key('nav_tab_profile')), findsOneWidget);
+      expect(find.byKey(const Key('nav_assistant_fab')), findsOneWidget);
       expect(find.text('Nhà thông minh'), findsNothing);
       expect(find.text('Smart Home'), findsNothing);
 
-      await tester.tap(find.text('Kết nối & Tiện ích'));
-      await tester.pumpAndSettle();
-
-      // Zero Connected Devices -> NO empty smart-home grid or connected_devices_section
+      // Zero Connected Devices -> NO empty smart-home grid or connected_devices_section on Home
       expect(
         find.byKey(const Key('connected_devices_section')),
         findsNothing,
       );
+      await tester.tap(find.byKey(const Key('nav_tab_alerts')));
+      await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('bridge_alerts_section')),
         findsNothing,
       );
+      await tester.tap(find.byKey(const Key('nav_tab_home')));
+      await tester.pumpAndSettle();
 
       // 2. Owner grants Alice 4 Connected Devices covering toggle, slider, sensor, and button
       transport.connectedDevices.addAll(const <ConnectedDevice>[
@@ -114,8 +119,8 @@ void main() {
         find.byKey(const Key('connected_devices_section')),
         findsOneWidget,
       );
-      expect(find.text('Phòng làm việc'), findsOneWidget);
-      expect(find.text('Cổng chính'), findsOneWidget);
+      expect(find.text('Phòng làm việc'), findsWidgets);
+      expect(find.text('Cổng chính'), findsWidgets);
 
       // Verify all 4 schema-driven widget types rendered accurately
       final Finder lampSwitchFinder = find.byKey(
@@ -143,7 +148,7 @@ void main() {
 
       // Sensor is strictly read-only (no toggle, slider, or button rendered for sensor)
       expect(tempSensorFinder, findsOneWidget);
-      expect(find.textContaining('24.5 °C'), findsOneWidget);
+      expect(find.textContaining('24.5 °C'), findsWidgets);
       expect(
         find.byKey(
           const Key('connected_device_toggle_office_bridge:temp_sensor'),
@@ -195,7 +200,7 @@ void main() {
         'triggered',
       );
 
-      // 4. Real-time push alert over WebSocket (bridge.alert.v1) renders immediately
+      // 4. Real-time push alert over WebSocket (bridge.alert.v1) renders immediately in Thông báo & Phê duyệt
       transport.simulateServerFrame(const <String, Object?>{
         'type': 'bridge.alert.v1',
         'alert_id': 'alrt_live_01',
@@ -206,6 +211,9 @@ void main() {
         'message': 'Cảm biến khói vượt ngưỡng an toàn tại tầng 2',
         'timestamp': '2026-12-15T11:45:00Z',
       });
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_tab_alerts')));
       await tester.pumpAndSettle();
 
       expect(find.byKey(const Key('bridge_alerts_section')), findsOneWidget);
@@ -262,10 +270,7 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Kết nối & Tiện ích'));
-      await tester.pumpAndSettle();
-
-      // Tap HIGH-risk front_lock switch -> does NOT unlock directly; opens Approval Request card
+      // Tap HIGH-risk front_lock switch on Home Bento -> does NOT unlock directly; routes to Approval Request card in Tab 2
       final Finder lockSwitchFinder = find.byKey(
         const Key('connected_device_toggle_home_bridge:front_lock'),
       );
@@ -273,6 +278,8 @@ void main() {
 
       await tester.tap(lockSwitchFinder);
       await tester.pumpAndSettle();
+
+      expect(controller.selectedTabIndex, CompanionController.tabAlerts);
 
       expect(transport.executedDeviceActions, isEmpty);
       expect(controller.connectedDevices.single.state, 'locked');
@@ -314,6 +321,8 @@ void main() {
       );
       expect(controller.pendingApprovals, isEmpty);
       expect(controller.connectedDevices.single.state, 'unlocked');
+      await tester.tap(find.byKey(const Key('nav_tab_home')));
+      await tester.pumpAndSettle();
       expect(tester.widget<Switch>(lockSwitchFinder).value, isTrue);
     },
   );
@@ -364,6 +373,10 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
+      // Open Assistant via center + FAB
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+
       // Turn 1: Prompt-injected external content triggers Taint Lock escalation in Trợ lý chat
       await tester.enterText(
         find.byKey(const Key('chat_input_field')),
@@ -388,8 +401,8 @@ void main() {
       expect(find.textContaining('home_bridge:desk_lamp'), findsWidgets);
       expect(find.textContaining('2026-12-15T13:00:00Z'), findsOneWidget);
 
-      // Also visible in Không gian Cá nhân tab
-      await tester.tap(find.text('Không gian Cá nhân'));
+      // Also visible in Thông báo & Phê duyệt tab
+      await tester.tap(find.byKey(const Key('nav_tab_alerts')));
       await tester.pumpAndSettle();
       expect(
         find.byKey(const Key('approval_card_appr_taint_1')),
@@ -412,8 +425,8 @@ void main() {
       );
       expect(controller.pendingApprovals, isEmpty);
 
-      // Return to Trợ lý: inline card shows rejected status and Assistant rejection confirmation
-      await tester.tap(find.text('Trợ lý'));
+      // Return to Trợ lý via center + FAB: inline card shows rejected status and Assistant rejection confirmation
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
       await tester.pumpAndSettle();
       expect(find.textContaining('Đã từ chối'), findsWidgets);
 
@@ -483,10 +496,7 @@ void main() {
       await tester.pumpAndSettle();
       transport.taintedSessionIds.add(controller.activeSessionId!);
 
-      // Switch to Kết nối & Tiện ích and tap LOW-risk desk_lamp -> escalated by Taint Lock!
-      await tester.tap(find.text('Kết nối & Tiện ích'));
-      await tester.pumpAndSettle();
-
+      // On Home Bento, tap LOW-risk desk_lamp -> escalated by Taint Lock to Tab 2!
       await tester.tap(
         find.byKey(const Key('connected_device_toggle_office_bridge:desk_lamp')),
       );

@@ -757,6 +757,24 @@ final class AegisIosCapabilityHandler {
       }
     }
 
+    let preferencesChannel = FlutterMethodChannel(
+      name: "vn.aegis.companion/preferences",
+      binaryMessenger: messenger
+    )
+    preferencesChannel.setMethodCallHandler { call, result in
+      let key = "vn.aegis.companion.favorite_device_ids"
+      switch call.method {
+      case "readFavoriteDeviceIds":
+        result(UserDefaults.standard.stringArray(forKey: key) ?? [])
+      case "writeFavoriteDeviceIds":
+        let ids = (call.arguments as? [String]) ?? []
+        UserDefaults.standard.set(ids, forKey: key)
+        result(nil)
+      default:
+        result(FlutterMethodNotImplemented)
+      }
+    }
+
     // 2. Native iOS Speech & AVSpeechSynthesizer (vn.aegis.companion/voice)
     let vChannel = FlutterMethodChannel(
       name: "vn.aegis.companion/voice",

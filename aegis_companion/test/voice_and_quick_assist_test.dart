@@ -29,6 +29,9 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+
       // Default locale is vi-VN; start listening via mic button
       await tester.tap(find.byKey(const Key('voice_mic_button')));
       await tester.pump();
@@ -95,6 +98,9 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+
       await tester.tap(find.byKey(const Key('voice_mic_button')));
       await tester.pumpAndSettle();
 
@@ -125,19 +131,19 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(controller.selectedTabIndex, 0);
+      expect(controller.selectedTabIndex, CompanionController.tabAssistant);
       expect(voice.isListening, isTrue);
       expect(voice.activeListeningLocale, 'vi-VN');
       expect(find.byKey(const Key('voice_listening_banner')), findsOneWidget);
 
-      // Stop listening and navigate away to Kết nối & Tiện ích tab
+      // Stop listening and navigate away to Cá nhân & Thiết bị tab
       await tester.tap(find.byKey(const Key('voice_mic_button')));
       await tester.pumpAndSettle();
       expect(voice.isListening, isFalse);
 
-      await tester.tap(find.text('Kết nối & Tiện ích'));
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
-      expect(controller.selectedTabIndex, 2);
+      expect(controller.selectedTabIndex, CompanionController.tabProfile);
 
       // Warm deep link arrival from Android ACTION_ASSIST / Quick Settings Tile or iOS App Intent / Action Button
       await controller.handleIncomingLink(
@@ -145,7 +151,7 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(controller.selectedTabIndex, 0);
+      expect(controller.selectedTabIndex, CompanionController.tabAssistant);
       expect(voice.isListening, isTrue);
       expect(voice.activeListeningLocale, 'en-US');
       expect(find.byKey(const Key('voice_listening_banner')), findsOneWidget);

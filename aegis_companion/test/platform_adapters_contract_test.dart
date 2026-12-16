@@ -107,6 +107,38 @@ void main() {
       await vault.clearCredentials();
       expect(await vault.readCredentials(), isNull);
 
+      List<String> nativeFavorites = <String>[];
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.preferences,
+        (MethodCall call) async {
+          switch (call.method) {
+            case 'readFavoriteDeviceIds':
+              return nativeFavorites;
+            case 'writeFavoriteDeviceIds':
+              nativeFavorites = (call.arguments as List<Object?>)
+                  .whereType<String>()
+                  .toList();
+              return null;
+            default:
+              return null;
+          }
+        },
+      );
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(
+          PlatformChannelNames.preferences,
+          null,
+        );
+      });
+      final MethodChannelPreferencesAdapter prefs =
+          MethodChannelPreferencesAdapter();
+      expect(await prefs.readFavoriteDeviceIds(), isEmpty);
+      await prefs.writeFavoriteDeviceIds(<String>{'b1:lamp_1', 'b1:fan_2'});
+      expect(
+        await prefs.readFavoriteDeviceIds(),
+        equals(<String>{'b1:lamp_1', 'b1:fan_2'}),
+      );
+
       final MethodChannelQrScanner qr = MethodChannelQrScanner();
       final String? scanned = await qr.scanQrCode();
       expect(QrPairingPayload.parse(scanned!).userId, 'alice');

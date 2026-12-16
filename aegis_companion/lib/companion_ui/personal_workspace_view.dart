@@ -2,7 +2,6 @@ import 'dart:async';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
-import 'package:aegis_companion/companion_ui/approval_request_card.dart';
 import 'package:flutter/material.dart';
 
 class PersonalWorkspaceView extends StatefulWidget {
@@ -44,39 +43,24 @@ class _PersonalWorkspaceViewState extends State<PersonalWorkspaceView> {
     final CompanionController controller = widget.controller;
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final AegisSemanticColors semantic = AegisSemanticColors.of(context);
-    final List<ApprovalRequestInfo> pendingApprovals =
-        controller.pendingApprovals;
     final List<TaskItem> tasks = controller.tasks;
     final List<SessionSummary> sessions = controller.sessions;
 
     return RefreshIndicator(
       onRefresh: () => controller.refreshWorkspace(),
       child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
         padding: const EdgeInsets.fromLTRB(
           AegisSpacing.lg,
           AegisSpacing.lg,
           AegisSpacing.lg,
-          AegisSpacing.xxl,
+          AegisSpacing.xxl + 32,
         ),
         children: <Widget>[
           AegisResponsiveBody(
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: <Widget>[
-                if (pendingApprovals.isNotEmpty) ...<Widget>[
-                  AegisSectionHeader(
-                    title: 'Phê duyệt Bảo mật (Approval Request)',
-                    icon: Icons.verified_user_outlined,
-                    count: pendingApprovals.length,
-                  ),
-                  const SizedBox(height: AegisSpacing.md),
-                  for (final ApprovalRequestInfo approval in pendingApprovals)
-                    ApprovalRequestCard(
-                      approval: approval,
-                      controller: controller,
-                    ),
-                  const SizedBox(height: AegisSpacing.xl),
-                ],
                 AegisSectionHeader(
                   title: 'Công việc (Task)',
                   icon: Icons.task_alt_rounded,

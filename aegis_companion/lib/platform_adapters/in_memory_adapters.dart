@@ -225,3 +225,21 @@ class InMemoryQrScanner implements QrScannerPort {
   @override
   Future<String?> scanQrCode() async => nextCode;
 }
+
+class InMemoryPreferencesAdapter implements PreferencesPort {
+  InMemoryPreferencesAdapter({Set<String>? initialFavoriteDeviceIds})
+    : _favoriteDeviceIds = Set<String>.from(
+        initialFavoriteDeviceIds ?? const <String>{},
+      );
+
+  Set<String> _favoriteDeviceIds;
+
+  @override
+  Future<Set<String>> readFavoriteDeviceIds() async =>
+      Set<String>.unmodifiable(_favoriteDeviceIds);
+
+  @override
+  Future<void> writeFavoriteDeviceIds(Set<String> deviceIds) async {
+    _favoriteDeviceIds = Set<String>.from(deviceIds);
+  }
+}

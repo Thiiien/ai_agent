@@ -5,6 +5,12 @@ import 'package:aegis_companion/companion_core/otp_redactor.dart';
 import 'package:aegis_companion/companion_core/ports.dart';
 
 class CompanionController {
+  static const int tabHome = 0;
+  static const int tabWorkspace = 1;
+  static const int tabAlerts = 2;
+  static const int tabProfile = 3;
+  static const int tabAssistant = 4;
+
   CompanionController({
     required this.vault,
     required this.transport,
@@ -12,6 +18,7 @@ class CompanionController {
     required this.biometric,
     required this.capabilities,
     required this.qrScanner,
+    this.preferences,
     this.reconnectBaseDelay = const Duration(seconds: 1),
     this.maxReconnectDelay = const Duration(seconds: 30),
   });
@@ -24,6 +31,7 @@ class CompanionController {
   final BiometricPort biometric;
   final DeviceCapabilityPort capabilities;
   final QrScannerPort qrScanner;
+  final PreferencesPort? preferences;
   final Duration reconnectBaseDelay;
   final Duration maxReconnectDelay;
 
@@ -45,7 +53,9 @@ class CompanionController {
   QrPairingPayload? _pendingPairingDraft;
   String? _pendingPairingRawPayload;
   String? _pairingError;
-  int _selectedTabIndex = 0;
+  int _selectedTabIndex = tabHome;
+  int _lastNonAssistantTabIndex = tabHome;
+  final Set<String> _favoriteDeviceIds = <String>{};
   bool _isCoreOnline = true;
   bool _isRealtimeConnected = false;
   String? _registeredDeviceId;
@@ -90,6 +100,11 @@ class CompanionController {
   String? get pendingPairingRawPayload => _pendingPairingRawPayload;
   String? get pairingError => _pairingError;
   int get selectedTabIndex => _selectedTabIndex;
+  bool get isAssistantOpen => _selectedTabIndex == tabAssistant;
+  Set<String> get favoriteDeviceIds =>
+      Set<String>.unmodifiable(_favoriteDeviceIds);
+  bool isFavoriteDevice(String deviceId) =>
+      _favoriteDeviceIds.contains(deviceId);
   bool get isCoreOnline => _isCoreOnline;
   bool get isRealtimeConnected => _isRealtimeConnected;
   String? get registeredDeviceId => _registeredDeviceId;
@@ -182,6 +197,13 @@ class CompanionController {
     notifyListeners();
     try {
       _credentials = await vault.readCredentials();
+      if (preferences != null) {
+        final Set<String> savedFavorites = await preferences!
+            .readFavoriteDeviceIds();
+        _favoriteDeviceIds
+          ..clear()
+          ..addAll(savedFavorites);
+      }
       _deviceProfile = await capabilities.getDeviceProfile();
       _supportedCapabilities = await capabilities.getSupportedCapabilities();
       if (_credentials != null) {
@@ -550,7 +572,7 @@ class CompanionController {
           VoicePort.supportedLocales.contains(requestedLocale)) {
         _voiceLocale = requestedLocale;
       }
-      _selectedTabIndex = 0;
+      _selectedTabIndex = tabAssistant;
       if (!isPaired) {
         _pendingQuickAssist = assistRoute;
         notifyListeners();
@@ -689,11 +711,55 @@ class CompanionController {
   }
 
   void selectTab(int index) {
-    if (index < 0 || index > 2 || _selectedTabIndex == index) {
+    if (index < tabHome || index > tabAssistant || _selectedTabIndex == index) {
       return;
+    }
+    if (index != tabAssistant) {
+      _lastNonAssistantTabIndex = index;
     }
     _selectedTabIndex = index;
     notifyListeners();
+  }
+
+  void openAssistant() {
+    if (_selectedTabIndex == tabAssistant) {
+      return;
+    }
+    _lastNonAssistantTabIndex = _selectedTabIndex;
+    _selectedTabIndex = tabAssistant;
+    notifyListeners();
+  }
+
+  void closeAssistant() {
+    if (_selectedTabIndex != tabAssistant) {
+      return;
+    }
+    _selectedTabIndex = _lastNonAssistantTabIndex;
+    notifyListeners();
+  }
+
+  Future<void> triggerQuickAssistVoice() async {
+    openAssistant();
+    if (_isVoiceListening) {
+      await stopVoiceListening();
+    }
+    await startVoiceListening();
+  }
+
+  Future<void> toggleFavoriteDevice(String deviceId) async {
+    final String cleanId = deviceId.trim();
+    if (cleanId.isEmpty) {
+      return;
+    }
+    if (!_favoriteDeviceIds.remove(cleanId)) {
+      _favoriteDeviceIds.add(cleanId);
+    }
+    notifyListeners();
+    if (preferences != null) {
+      await preferences!.writeFavoriteDeviceIds(
+        Set<String>.unmodifiable(_favoriteDeviceIds),
+      );
+    }
   }
 
   List<BridgeAlertEvent> _mergeBridgeAlerts(
@@ -1009,7 +1075,8 @@ class CompanionController {
       _pendingPairingDraft = null;
       _pendingPairingRawPayload = null;
       _isCoreOnline = true;
-      _selectedTabIndex = 0;
+      _selectedTabIndex = tabHome;
+      _lastNonAssistantTabIndex = tabHome;
       _deviceProfile = await capabilities.getDeviceProfile();
       _supportedCapabilities = await capabilities.getSupportedCapabilities();
       await refreshWorkspace();
@@ -1028,6 +1095,8 @@ class CompanionController {
     if (pairedOk && _pendingQuickAssist != null) {
       final QuickAssistRoute pending = _pendingQuickAssist!;
       _pendingQuickAssist = null;
+      _selectedTabIndex = tabAssistant;
+      notifyListeners();
       if (pending.autoStartVoice) {
         await startVoiceListening();
       }
@@ -1239,7 +1308,7 @@ class CompanionController {
       _activeSessionTitle = detail.summary.title;
       _messages = detail.messages;
       _isCoreOnline = true;
-      _selectedTabIndex = 0;
+      _selectedTabIndex = tabAssistant;
       notifyListeners();
     } on AssistantOfflineException {
       _isCoreOnline = false;
@@ -1337,7 +1406,12 @@ class CompanionController {
     _pendingPairingRawPayload = null;
     _registeredDeviceId = null;
     _pairingError = null;
-    _selectedTabIndex = 0;
+    _selectedTabIndex = tabHome;
+    _lastNonAssistantTabIndex = tabHome;
+    _favoriteDeviceIds.clear();
+    if (preferences != null) {
+      await preferences!.writeFavoriteDeviceIds(const <String>{});
+    }
     _isCoreOnline = true;
     _activeSessionId = null;
     _activeSessionTitle = '';

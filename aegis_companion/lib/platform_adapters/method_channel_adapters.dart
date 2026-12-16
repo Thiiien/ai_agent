@@ -17,6 +17,9 @@ class PlatformChannelNames {
   static const MethodChannel deepLink = MethodChannel(
     'vn.aegis.companion/deeplink',
   );
+  static const MethodChannel preferences = MethodChannel(
+    'vn.aegis.companion/preferences',
+  );
 }
 
 Map<String, Object?> normalizePlatformMap(Map<Object?, Object?> raw) {
@@ -418,6 +421,47 @@ class MethodChannelDeepLinkBridge {
       return await _channel.invokeMethod<String>('getInitialLink');
     } on MissingPluginException {
       return null;
+    }
+  }
+}
+
+class MethodChannelPreferencesAdapter implements PreferencesPort {
+  MethodChannelPreferencesAdapter({MethodChannel? channel})
+    : _channel = channel ?? PlatformChannelNames.preferences;
+
+  final MethodChannel _channel;
+  Set<String> _fallbackFavorites = <String>{};
+
+  @override
+  Future<Set<String>> readFavoriteDeviceIds() async {
+    try {
+      final List<Object?>? raw = await _channel.invokeMethod<List<Object?>>(
+        'readFavoriteDeviceIds',
+      );
+      if (raw == null) {
+        return Set<String>.unmodifiable(_fallbackFavorites);
+      }
+      _fallbackFavorites = raw.whereType<String>().toSet();
+      return Set<String>.unmodifiable(_fallbackFavorites);
+    } on MissingPluginException {
+      return Set<String>.unmodifiable(_fallbackFavorites);
+    } on PlatformException {
+      return Set<String>.unmodifiable(_fallbackFavorites);
+    }
+  }
+
+  @override
+  Future<void> writeFavoriteDeviceIds(Set<String> deviceIds) async {
+    _fallbackFavorites = Set<String>.from(deviceIds);
+    try {
+      await _channel.invokeMethod<void>(
+        'writeFavoriteDeviceIds',
+        deviceIds.toList(growable: false),
+      );
+    } on MissingPluginException {
+      // Fall back to in-memory cache when native channel is unavailable.
+    } on PlatformException {
+      // Keep local cache updated without blocking UI.
     }
   }
 }

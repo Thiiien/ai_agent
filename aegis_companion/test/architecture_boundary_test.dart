@@ -82,6 +82,8 @@ void main() {
         RegExp(r'import\s+"dart:io"'),
         RegExp(r'platform_adapters/'),
         RegExp(r'Home Assistant', caseSensitive: false),
+        RegExp(r'Nhà thông minh', caseSensitive: false),
+        RegExp(r'Smart Home', caseSensitive: false),
       ];
 
       for (final File file in uiFiles) {

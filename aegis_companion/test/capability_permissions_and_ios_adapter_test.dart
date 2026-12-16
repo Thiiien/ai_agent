@@ -105,7 +105,7 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
-      await tester.tap(find.text('Kết nối & Tiện ích'));
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
 
       // Android-only background notification collector toggle is rendered via profile descriptor
@@ -334,8 +334,8 @@ void main() {
         ]),
       );
 
-      // Open Kết nối & Tiện ích tab: notifications.read & background collector are automatically hidden!
-      await tester.tap(find.text('Kết nối & Tiện ích'));
+      // Open Cá nhân & Thiết bị tab: notifications.read & background collector are automatically hidden!
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
 
       expect(find.text('Chạy nền gom thông báo'), findsNothing);

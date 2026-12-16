@@ -52,6 +52,7 @@ void main() {
         (MethodCall call) async => call.method == 'isAvailable' || call.method == 'authenticate',
       );
 
+      bool allowBackgroundCollector = true;
       messenger.setMockMethodCallHandler(
         PlatformChannelNames.capabilities,
         (MethodCall call) async {
@@ -76,6 +77,12 @@ void main() {
                 'riskTier': 'low',
               },
             ];
+          }
+          if (call.method == 'setBackgroundNotificationCollectorEnabled') {
+            final Map<Object?, Object?> args =
+                call.arguments as Map<Object?, Object?>;
+            final bool requested = (args['enabled'] as bool?) ?? false;
+            return requested && allowBackgroundCollector;
           }
           return null;
         },
@@ -128,6 +135,16 @@ void main() {
       expect(list, hasLength(2));
       expect(list.first.supportedOnPlatform, isTrue);
       expect(list.last.supportedOnPlatform, isFalse);
+      expect(await caps.setBackgroundNotificationCollectorEnabled(true), isTrue);
+      allowBackgroundCollector = false;
+      expect(
+        await caps.setBackgroundNotificationCollectorEnabled(true),
+        isFalse,
+      );
+      expect(
+        await caps.setBackgroundNotificationCollectorEnabled(false),
+        isFalse,
+      );
     },
   );
 
@@ -326,6 +343,7 @@ void main() {
       expect(mainActivityKt, contains('isForegroundActive'));
 
       // Background notification buffering is gated by foreground state OR explicit collector toggle
+      // and isolates malformed third-party notifications so they never crash the listener process.
       final String notifListenerKt = File(
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisNotificationListenerService.kt',
       ).readAsStringSync();
@@ -334,21 +352,53 @@ void main() {
         notifListenerKt,
         contains('AegisNotificationCollectorService.isCollectorEnabled'),
       );
+      expect(notifListenerKt, contains('Log.w('));
+      expect(
+        RegExp(r'onNotificationPosted[\s\S]*?try\s*\{[\s\S]*?catch\s*\(').hasMatch(notifListenerKt),
+        isTrue,
+      );
+      expect(
+        RegExp(r'extractRedactedEntry[\s\S]*?try\s*\{[\s\S]*?catch\s*\(').hasMatch(notifListenerKt),
+        isTrue,
+      );
 
       // 3. Android Kotlin capability handler & OTP redactor implement all 5 Device Action groups and aegis://assist?mode=voice
       final String otpKt = File(
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/OtpRedactor.kt',
       ).readAsStringSync();
       expect(otpKt, contains('[REDACTED-OTP]'));
+      // Android ICU regex rejects inline (?U); must use Android-safe Pattern flags instead.
+      expect(otpKt, isNot(contains('(?U')));
+      expect(otpKt, contains('Pattern.CASE_INSENSITIVE'));
 
       final String tileKt = File(
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisQuickAssistTileService.kt',
       ).readAsStringSync();
       expect(tileKt, contains('aegis://assist?mode=voice'));
 
+      final String collectorKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisNotificationCollectorService.kt',
+      ).readAsStringSync();
+      expect(
+        collectorKt,
+        contains('fun setCollectorRunning(context: Context, enabled: Boolean): Boolean'),
+      );
+      expect(
+        RegExp(r'setCollectorRunning[\s\S]*?try\s*\{[\s\S]*?catch\s*\(').hasMatch(collectorKt),
+        isTrue,
+      );
+      expect(
+        RegExp(r'onStartCommand[\s\S]*?try\s*\{[\s\S]*?startForeground[\s\S]*?catch\s*\([\s\S]*?stopSelf\(').hasMatch(collectorKt),
+        isTrue,
+      );
+      expect(collectorKt, contains('START_NOT_STICKY'));
+
       final String capKt = File(
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/AndroidCapabilityHandler.kt',
       ).readAsStringSync();
+      expect(capKt, contains('Manifest.permission.POST_NOTIFICATIONS'));
+      expect(capKt, contains('Build.VERSION_CODES.TIRAMISU'));
+      expect(capKt, contains('REQ_POST_NOTIFICATIONS'));
       for (final String actionId in const <String>[
         'notifications.read',
         'calendar.read',

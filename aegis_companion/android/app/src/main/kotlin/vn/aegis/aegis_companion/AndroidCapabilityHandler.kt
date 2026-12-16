@@ -26,6 +26,7 @@ import java.util.UUID
 class AndroidCapabilityHandler(private val activity: Activity) {
     companion object {
         const val REQ_CAPABILITY_PERMISSION = 4201
+        const val REQ_POST_NOTIFICATIONS = 4202
         private const val PREFS_CAPABILITIES = "aegis_companion_capabilities"
         private const val KEY_DEVICE_ID = "companion_device_id"
         private const val KEY_BG_COLLECTOR = "bg_notification_collector_enabled"
@@ -86,6 +87,7 @@ class AndroidCapabilityHandler(private val activity: Activity) {
 
     private var pendingPermissionCapabilityId: String? = null
     private var pendingPermissionResult: MethodChannel.Result? = null
+    private var pendingCollectorResult: MethodChannel.Result? = null
 
     fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         try {
@@ -115,8 +117,7 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                     @Suppress("UNCHECKED_CAST")
                     val args = call.arguments as? Map<String, Any?>
                     val enabled = (args?.get("enabled") as? Boolean) ?: false
-                    AegisNotificationCollectorService.setCollectorRunning(activity, enabled)
-                    result.success(enabled)
+                    setBackgroundNotificationCollectorEnabled(enabled, result)
                 }
                 "executeAction" -> {
                     @Suppress("UNCHECKED_CAST")
@@ -138,6 +139,15 @@ class AndroidCapabilityHandler(private val activity: Activity) {
     }
 
     fun onRequestPermissionsResult(requestCode: Int): Boolean {
+        if (requestCode == REQ_POST_NOTIFICATIONS) {
+            val pending = pendingCollectorResult
+            pendingCollectorResult = null
+            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                hasRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
+            val running = AegisNotificationCollectorService.setCollectorRunning(activity, granted)
+            pending?.success(running)
+            return true
+        }
         if (requestCode != REQ_CAPABILITY_PERMISSION) return false
         val capId = pendingPermissionCapabilityId
         val pending = pendingPermissionResult
@@ -152,6 +162,38 @@ class AndroidCapabilityHandler(private val activity: Activity) {
             }
         }
         return true
+    }
+
+    private fun setBackgroundNotificationCollectorEnabled(
+        enabled: Boolean,
+        result: MethodChannel.Result
+    ) {
+        if (!enabled) {
+            pendingCollectorResult?.success(false)
+            pendingCollectorResult = null
+            result.success(AegisNotificationCollectorService.setCollectorRunning(activity, false))
+            return
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !hasRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
+        ) {
+            pendingCollectorResult?.success(
+                AegisNotificationCollectorService.isCollectorEnabled(activity)
+            )
+            pendingCollectorResult = result
+            try {
+                ActivityCompat.requestPermissions(
+                    activity,
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    REQ_POST_NOTIFICATIONS
+                )
+            } catch (_: Exception) {
+                pendingCollectorResult = null
+                result.success(AegisNotificationCollectorService.setCollectorRunning(activity, false))
+            }
+            return
+        }
+        result.success(AegisNotificationCollectorService.setCollectorRunning(activity, true))
     }
 
     private fun prefs() =

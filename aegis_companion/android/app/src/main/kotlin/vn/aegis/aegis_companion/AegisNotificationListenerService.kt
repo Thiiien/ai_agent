@@ -2,8 +2,10 @@ package vn.aegis.aegis_companion
 
 import android.app.Notification
 import android.content.Context
+import android.os.Bundle
 import android.service.notification.NotificationListenerService
 import android.service.notification.StatusBarNotification
+import android.util.Log
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -11,6 +13,7 @@ import java.util.TimeZone
 
 class AegisNotificationListenerService : NotificationListenerService() {
     companion object {
+        private const val TAG = "AegisNotifListener"
         private const val MAX_BUFFER_SIZE = 50
         private val lock = Any()
         private val recentBuffer = ArrayDeque<Map<String, Any?>>()
@@ -24,38 +27,52 @@ class AegisNotificationListenerService : NotificationListenerService() {
             return sdf.format(Date(epochMillis))
         }
 
+        private fun safeExtraText(extras: Bundle?, key: String): String {
+            return try {
+                extras?.getCharSequence(key)?.toString()?.trim() ?: ""
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
         private fun extractRedactedEntry(
             context: Context,
             sbn: StatusBarNotification
         ): Map<String, Any?>? {
-            if (sbn.packageName == context.packageName) return null
-            val notification = sbn.notification ?: return null
-            if ((notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) {
-                return null
-            }
-            val extras = notification.extras
-            val rawTitle = extras?.getCharSequence(Notification.EXTRA_TITLE)?.toString()?.trim() ?: ""
-            val rawBigText = extras?.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString()?.trim() ?: ""
-            val rawText = extras?.getCharSequence(Notification.EXTRA_TEXT)?.toString()?.trim() ?: ""
-            val body = if (rawBigText.isNotEmpty()) rawBigText else rawText
-            if (rawTitle.isEmpty() && body.isEmpty()) return null
+            return try {
+                val pkg = sbn.packageName ?: return null
+                if (pkg == context.packageName) return null
+                val notification = sbn.notification ?: return null
+                if ((notification.flags and Notification.FLAG_FOREGROUND_SERVICE) != 0) {
+                    return null
+                }
+                val extras = notification.extras
+                val rawTitle = safeExtraText(extras, Notification.EXTRA_TITLE)
+                val rawBigText = safeExtraText(extras, Notification.EXTRA_BIG_TEXT)
+                val rawText = safeExtraText(extras, Notification.EXTRA_TEXT)
+                val body = if (rawBigText.isNotEmpty()) rawBigText else rawText
+                if (rawTitle.isEmpty() && body.isEmpty()) return null
 
-            val pm = context.packageManager
-            val appName = try {
-                val appInfo = pm.getApplicationInfo(sbn.packageName, 0)
-                pm.getApplicationLabel(appInfo).toString()
-            } catch (_: Exception) {
-                sbn.packageName
-            }
+                val pm = context.packageManager
+                val appName = try {
+                    val appInfo = pm.getApplicationInfo(pkg, 0)
+                    pm.getApplicationLabel(appInfo).toString()
+                } catch (_: Exception) {
+                    pkg
+                }
 
-            return mapOf(
-                "notification_key" to sbn.key,
-                "package_name" to sbn.packageName,
-                "app_name" to appName,
-                "title" to OtpRedactor.redact(rawTitle),
-                "text" to OtpRedactor.redact(body),
-                "posted_at" to formatUtcIso(sbn.postTime)
-            )
+                mapOf(
+                    "notification_key" to sbn.key,
+                    "package_name" to pkg,
+                    "app_name" to appName,
+                    "title" to OtpRedactor.redact(rawTitle),
+                    "text" to OtpRedactor.redact(body),
+                    "posted_at" to formatUtcIso(sbn.postTime)
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Skipping malformed notification", e)
+                null
+            }
         }
 
         private fun pushEntry(entry: Map<String, Any?>) {
@@ -86,8 +103,8 @@ class AegisNotificationListenerService : NotificationListenerService() {
                             pushEntry(parsed)
                         }
                     }
-                } catch (_: SecurityException) {
-                    // Listener permission not active.
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to refresh active notifications", e)
                 }
             }
 
@@ -136,14 +153,18 @@ class AegisNotificationListenerService : NotificationListenerService() {
 
     override fun onNotificationPosted(sbn: StatusBarNotification?) {
         if (sbn == null) return
-        if (!MainActivity.isForegroundActive &&
-            !AegisNotificationCollectorService.isCollectorEnabled(this)
-        ) {
-            return
-        }
-        val entry = extractRedactedEntry(applicationContext, sbn)
-        if (entry != null) {
-            pushEntry(entry)
+        try {
+            if (!MainActivity.isForegroundActive &&
+                !AegisNotificationCollectorService.isCollectorEnabled(this)
+            ) {
+                return
+            }
+            val entry = extractRedactedEntry(applicationContext, sbn)
+            if (entry != null) {
+                pushEntry(entry)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Ignoring malformed posted notification", e)
         }
     }
 }

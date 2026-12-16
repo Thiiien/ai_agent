@@ -10,9 +10,11 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 
 class AegisNotificationCollectorService : Service() {
     companion object {
+        private const val TAG = "AegisNotifCollector"
         const val PREFS_CAPABILITIES = "aegis_companion_capabilities"
         const val KEY_BG_COLLECTOR = "bg_notification_collector_enabled"
         private const val CHANNEL_ID = "aegis_bg_notification_collector"
@@ -24,21 +26,38 @@ class AegisNotificationCollectorService : Service() {
                 .getBoolean(KEY_BG_COLLECTOR, false)
         }
 
-        fun setCollectorRunning(context: Context, enabled: Boolean) {
+        private fun persistCollectorEnabled(context: Context, enabled: Boolean) {
             context
                 .getSharedPreferences(PREFS_CAPABILITIES, Context.MODE_PRIVATE)
                 .edit()
                 .putBoolean(KEY_BG_COLLECTOR, enabled)
                 .apply()
+        }
+
+        fun setCollectorRunning(context: Context, enabled: Boolean): Boolean {
             val intent = Intent(context, AegisNotificationCollectorService::class.java)
-            if (enabled) {
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    context.startForegroundService(intent)
-                } else {
-                    context.startService(intent)
+            return if (enabled) {
+                persistCollectorEnabled(context, true)
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    } else {
+                        context.startService(intent)
+                    }
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to start foreground notification collector", e)
+                    persistCollectorEnabled(context, false)
+                    false
                 }
             } else {
-                context.stopService(intent)
+                persistCollectorEnabled(context, false)
+                try {
+                    context.stopService(intent)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Unable to stop foreground notification collector", e)
+                }
+                false
             }
         }
     }
@@ -69,19 +88,41 @@ class AegisNotificationCollectorService : Service() {
             .setContentIntent(pendingIntent)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                statusNotification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, statusNotification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    statusNotification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, statusNotification)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Foreground start rejected by OS; stopping collector", e)
+            persistCollectorEnabled(this, false)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        if (!isCollectorEnabled(this)) {
+            stopForegroundCompat()
+            stopSelf()
+            return START_NOT_STICKY
         }
         return START_STICKY
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    private fun stopForegroundCompat() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+        } else {
+            @Suppress("DEPRECATION")
+            stopForeground(true)
+        }
+    }
 
     private fun ensureNotificationChannel() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {

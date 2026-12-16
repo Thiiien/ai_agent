@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Scrolling the Home screen with 50+ `Connected Device` items only builds cards near the visible viewport rather than mounting every card at once, while preserving the greeting header, `Home Briefing`, horizontal room/category filter bar, pull-to-refresh, and empty states.
-- [ ] Light and dark theme definitions are reused statically instead of reallocated on controller updates.
-- [ ] State updates occurring while one tab is active (such as streaming chat replies or toggling a device) do not trigger rebuilds of hidden tabs or recreate the top-level app container.
-- [ ] Existing companion architecture boundaries (pure Dart core, UI decoupled from platform adapters and bridge vendor terms) and all existing widget tests continue to pass.
-- [ ] Automated widget regression tests verify both viewport virtualization (with 50+ devices) and hidden-tab rebuild isolation.
+- [x] Scrolling the Home screen with 50+ `Connected Device` items only builds cards near the visible viewport rather than mounting every card at once, while preserving the greeting header, `Home Briefing`, horizontal room/category filter bar, pull-to-refresh, and empty states.
+- [x] Light and dark theme definitions are reused statically instead of reallocated on controller updates.
+- [x] State updates occurring while one tab is active (such as streaming chat replies or toggling a device) do not trigger rebuilds of hidden tabs or recreate the top-level app container.
+- [x] Existing companion architecture boundaries (pure Dart core, UI decoupled from platform adapters and bridge vendor terms) and all existing widget tests continue to pass.
+- [x] Automated widget regression tests verify both viewport virtualization (with 50+ devices) and hidden-tab rebuild isolation.

@@ -7,7 +7,9 @@ from app.core.config import Settings
 from app.core.llm_client import (
     build_local_chat_client,
     check_local_llm_health,
+    close_chat_client,
     embed_texts,
+    should_trust_proxy_env,
     warmup_ollama_models,
 )
 
@@ -362,6 +364,31 @@ def test_owner_select_model_persists_knowledge_cutoff_signs_receipt_and_restores
         ov_leg = c_leg.get("/api/v1/owner/overview").json()
         assert ov_leg["active_chat_model"] == "legacy-qwen:7b"
         assert ov_leg["model_knowledge_cutoff"] == "10/2023"
+
+
+def test_should_trust_proxy_env_bypasses_local_and_lan_hosts() -> None:
+    assert should_trust_proxy_env("http://localhost:11434/v1") is False
+    assert should_trust_proxy_env("http://127.0.0.1:11435/v1") is False
+    assert should_trust_proxy_env("http://[::1]:11434/v1") is False
+    assert should_trust_proxy_env("http://ollama.local:11434/v1") is False
+    assert should_trust_proxy_env("http://192.168.1.25:11434/v1") is False
+    assert should_trust_proxy_env("http://10.0.0.12:8001") is False
+    assert should_trust_proxy_env("https://api.openai.com/v1") is True
+
+
+async def test_build_local_chat_client_sets_trust_env_by_host() -> None:
+    local_client = build_local_chat_client(
+        Settings(_env_file=None, LOCAL_LLM_BASE_URL="http://localhost:11434/v1")
+    )
+    remote_client = build_local_chat_client(
+        Settings(_env_file=None, LOCAL_LLM_BASE_URL="https://api.openai.com/v1")
+    )
+    try:
+        assert local_client.client._client._trust_env is False
+        assert remote_client.client._client._trust_env is True
+    finally:
+        await close_chat_client(local_client)
+        await close_chat_client(remote_client)
 
 
 

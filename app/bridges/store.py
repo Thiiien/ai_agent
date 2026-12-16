@@ -19,6 +19,7 @@ from app.api.schemas import (
     ConnectedDeviceDTO,
 )
 from app.core.config import validate_user_id
+from app.core.llm_client import should_trust_proxy_env
 from app.memory.db import connect_db, init_db, run_db
 from app.security.access_policy import OWNER_USER_ID, Principal
 
@@ -397,6 +398,7 @@ class BridgeStore:
             async with httpx.AsyncClient(
                 transport=transport,
                 timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
             ) as client:
                 resp = await client.get(f"{base_url}/health", headers=headers)
                 if resp.status_code == 404:
@@ -449,6 +451,7 @@ class BridgeStore:
                 async with httpx.AsyncClient(
                     transport=transport,
                     timeout=BRIDGE_TIMEOUT_SECONDS,
+                    trust_env=should_trust_proxy_env(base_url),
                 ) as client:
                     resp = await client.get(f"{base_url}/devices", headers=headers)
                     resp.raise_for_status()
@@ -798,6 +801,7 @@ class BridgeStore:
             async with httpx.AsyncClient(
                 transport=transport,
                 timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
             ) as client:
                 resp = await client.post(
                     f"{base_url}/execute",

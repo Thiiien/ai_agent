@@ -8,6 +8,7 @@ from typing import Any, Literal
 
 import httpx
 
+from app.core.llm_client import should_trust_proxy_env
 from app.core.reasoning import extract_first_json_value, strip_reasoning_thoughts
 
 logger = logging.getLogger(__name__)
@@ -181,6 +182,7 @@ async def rerank_candidates(
             async with httpx.AsyncClient(
                 transport=transport,
                 timeout=httpx.Timeout(8.0, connect=3.0),
+                trust_env=should_trust_proxy_env(clean_url),
             ) as client:
                 resp = await client.post(clean_url, json=payload)
                 resp.raise_for_status()

@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import hmac
 import inspect
+import ipaddress
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, status
@@ -31,6 +33,17 @@ from bridges.sdk.models import (
 )
 
 StateReader = Callable[[], DeviceState | dict[str, Any] | Awaitable[DeviceState | dict[str, Any]]]
+
+
+def _should_trust_proxy_env(raw_url: str) -> bool:
+    host = (urlparse(raw_url).hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        return not (addr.is_loopback or addr.is_private or addr.is_link_local)
+    except ValueError:
+        return True
 ExecuteCallback = Callable[
     [str, Any],
     DeviceState | dict[str, Any] | Awaitable[DeviceState | dict[str, Any]],
@@ -352,7 +365,11 @@ class AegisDeviceBridge:
         headers = {"Authorization": f"Bearer {clean_owner}"}
         tx = transport if transport is not None else self._core_transport
         try:
-            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
+            async with httpx.AsyncClient(
+                transport=tx,
+                timeout=timeout,
+                trust_env=_should_trust_proxy_env(clean_core),
+            ) as client:
                 reg_resp = await client.post(
                     f"{clean_core}/api/v1/owner/bridges",
                     headers=headers,
@@ -396,7 +413,11 @@ class AegisDeviceBridge:
         clean_core = self._resolve_core_url(core_url)
         tx = transport if transport is not None else self._core_transport
         try:
-            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
+            async with httpx.AsyncClient(
+                transport=tx,
+                timeout=timeout,
+                trust_env=_should_trust_proxy_env(clean_core),
+            ) as client:
                 resp = await client.post(
                     f"{clean_core}/api/v1/owner/bridges/{self.bridge_id}/health",
                     headers={"Authorization": f"Bearer {clean_owner}"},
@@ -471,7 +492,11 @@ class AegisDeviceBridge:
         }
         tx = transport if transport is not None else self._core_transport
         try:
-            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
+            async with httpx.AsyncClient(
+                transport=tx,
+                timeout=timeout,
+                trust_env=_should_trust_proxy_env(clean_core),
+            ) as client:
                 resp = await client.post(
                     f"{clean_core}/api/v1/bridges/{self.bridge_id}/webhook",
                     headers={"X-Bridge-Webhook-Secret": secret},

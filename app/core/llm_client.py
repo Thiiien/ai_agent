@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import ipaddress
 import json
 import time
 from collections import OrderedDict
@@ -12,7 +13,7 @@ from urllib.parse import urlparse
 
 import httpx
 from agent_framework.openai import OpenAIChatCompletionClient
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
 from app.core.config import Settings
 from app.memory.db import connect_db, init_db, run_db
@@ -41,7 +42,19 @@ _TOOL_UNSUPPORTED_MARKERS: tuple[str, ...] = (
     "--tool-call-parser",
 )
 _EMBED_LRU_CACHE: OrderedDict[tuple[str, str, str], list[float]] = OrderedDict()
-_SHARED_HTTP_CLIENT: httpx.AsyncClient | None = None
+_SHARED_HTTP_CLIENTS: dict[bool, httpx.AsyncClient] = {}
+
+
+def should_trust_proxy_env(raw_url: str) -> bool:
+    """Bypass system HTTP proxies for loopback, .local, and private LAN inference/bridge endpoints."""
+    host = (urlparse(raw_url).hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith(".local"):
+        return False
+    try:
+        addr = ipaddress.ip_address(host)
+        return not (addr.is_loopback or addr.is_private or addr.is_link_local)
+    except ValueError:
+        return True
 
 
 def is_tool_calling_unsupported_error(exc: BaseException) -> bool:
@@ -90,14 +103,20 @@ def is_tool_calling_unsupported_error(exc: BaseException) -> bool:
     return any(marker in combined for marker in _TOOL_UNSUPPORTED_MARKERS)
 
 
-def _get_shared_http_client(timeout_seconds: float = 180.0) -> httpx.AsyncClient:
-    global _SHARED_HTTP_CLIENT  # noqa: PLW0603
-    if _SHARED_HTTP_CLIENT is None or _SHARED_HTTP_CLIENT.is_closed:
-        _SHARED_HTTP_CLIENT = httpx.AsyncClient(
+def _get_shared_http_client(
+    timeout_seconds: float = 180.0,
+    *,
+    trust_env: bool = False,
+) -> httpx.AsyncClient:
+    client = _SHARED_HTTP_CLIENTS.get(trust_env)
+    if client is None or client.is_closed:
+        client = httpx.AsyncClient(
             timeout=timeout_seconds,
             limits=httpx.Limits(max_keepalive_connections=12, max_connections=24),
+            trust_env=trust_env,
         )
-    return _SHARED_HTTP_CLIENT
+        _SHARED_HTTP_CLIENTS[trust_env] = client
+    return client
 
 
 def validate_knowledge_cutoff(raw: str) -> str:
@@ -187,10 +206,10 @@ async def close_chat_client(client: Any) -> None:
 
 
 async def close_shared_http_client() -> None:
-    global _SHARED_HTTP_CLIENT  # noqa: PLW0603
-    if _SHARED_HTTP_CLIENT is not None and not _SHARED_HTTP_CLIENT.is_closed:
-        await _SHARED_HTTP_CLIENT.aclose()
-    _SHARED_HTTP_CLIENT = None
+    for client in list(_SHARED_HTTP_CLIENTS.values()):
+        if not client.is_closed:
+            await client.aclose()
+    _SHARED_HTTP_CLIENTS.clear()
 
 
 def build_local_chat_client(settings: Settings) -> OpenAIChatCompletionClient:
@@ -199,6 +218,10 @@ def build_local_chat_client(settings: Settings) -> OpenAIChatCompletionClient:
         base_url=settings.local_llm_base_url,
         api_key=settings.local_llm_api_key,
         timeout=settings.local_llm_timeout_seconds,
+        http_client=DefaultAsyncHttpxClient(
+            timeout=settings.local_llm_timeout_seconds,
+            trust_env=should_trust_proxy_env(settings.local_llm_base_url),
+        ),
     )
     client = OpenAIChatCompletionClient(
         model=settings.local_llm_model_id,
@@ -223,9 +246,13 @@ async def check_local_llm_health(
     url = f"{settings.local_llm_base_url.rstrip('/')}/models"
     headers = {"Authorization": f"Bearer {settings.local_llm_api_key}"}
     started = time.perf_counter()
-    probe_timeout = httpx.Timeout(2.5, connect=settings.embedding_connect_timeout_seconds)
+    probe_timeout = httpx.Timeout(5.0, connect=settings.embedding_connect_timeout_seconds)
     try:
-        async with httpx.AsyncClient(timeout=probe_timeout, transport=transport) as client:
+        async with httpx.AsyncClient(
+            timeout=probe_timeout,
+            transport=transport,
+            trust_env=should_trust_proxy_env(url),
+        ) as client:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             payload = resp.json()
@@ -247,7 +274,11 @@ async def check_local_llm_health(
     if emb_base != settings.local_llm_base_url.rstrip("/"):
         try:
             emb_headers = {"Authorization": f"Bearer {settings.effective_embedding_api_key}"}
-            async with httpx.AsyncClient(timeout=probe_timeout, transport=transport) as client:
+            async with httpx.AsyncClient(
+                timeout=probe_timeout,
+                transport=transport,
+                trust_env=should_trust_proxy_env(emb_base),
+            ) as client:
                 emb_resp = await client.get(f"{emb_base}/models", headers=emb_headers)
                 emb_resp.raise_for_status()
                 embed_models = [
@@ -312,16 +343,21 @@ async def embed_texts(
                 settings.local_llm_timeout_seconds,
             ),
         )
+        trust_env = should_trust_proxy_env(url)
         if transport is not None:
             async with httpx.AsyncClient(
                 timeout=req_timeout,
                 transport=transport,
+                trust_env=trust_env,
             ) as client:
                 resp = await client.post(url, headers=headers, json=body)
                 resp.raise_for_status()
                 payload = resp.json()
         else:
-            client = _get_shared_http_client(settings.local_llm_timeout_seconds)
+            client = _get_shared_http_client(
+                settings.local_llm_timeout_seconds,
+                trust_env=trust_env,
+            )
             resp = await client.post(
                 url,
                 headers=headers,
@@ -383,7 +419,11 @@ async def inspect_ollama_runtime(
     active_details: dict[str, Any] = {}
 
     if health.get("reachable"):
-        async with httpx.AsyncClient(timeout=4.0, transport=transport) as client:
+        async with httpx.AsyncClient(
+            timeout=4.0,
+            transport=transport,
+            trust_env=should_trust_proxy_env(root),
+        ) as client:
             try:
                 tags_resp = await client.get(f"{root}/api/tags")
                 if tags_resp.status_code == 200:
@@ -419,7 +459,12 @@ async def inspect_ollama_runtime(
 
             if is_split_ports:
                 try:
-                    emb_ps_resp = await client.get(f"{emb_root}/api/ps")
+                    async with httpx.AsyncClient(
+                        timeout=4.0,
+                        transport=transport,
+                        trust_env=should_trust_proxy_env(emb_root),
+                    ) as emb_client:
+                        emb_ps_resp = await emb_client.get(f"{emb_root}/api/ps")
                     if emb_ps_resp.status_code == 200:
                         for m in emb_ps_resp.json().get("models", []):
                             running.append(
@@ -490,15 +535,31 @@ async def warmup_ollama_models(
     }
     try:
         if transport is not None:
-            async with httpx.AsyncClient(timeout=10.0, transport=transport) as temp_client:
+            async with httpx.AsyncClient(
+                timeout=10.0,
+                transport=transport,
+                trust_env=should_trust_proxy_env(root),
+            ) as temp_client:
                 await temp_client.post(f"{root}/api/generate", json=payload)
-                if emb_root != root:
-                    await temp_client.post(f"{emb_root}/api/embed", json=emb_payload)
-        else:
-            client = _get_shared_http_client(settings.local_llm_timeout_seconds)
-            warmup_timeout = min(30.0, settings.local_llm_timeout_seconds)
-            await client.post(f"{root}/api/generate", json=payload, timeout=warmup_timeout)
             if emb_root != root:
-                await client.post(f"{emb_root}/api/embed", json=emb_payload, timeout=warmup_timeout)
+                async with httpx.AsyncClient(
+                    timeout=10.0,
+                    transport=transport,
+                    trust_env=should_trust_proxy_env(emb_root),
+                ) as emb_client:
+                    await emb_client.post(f"{emb_root}/api/embed", json=emb_payload)
+        else:
+            warmup_timeout = min(30.0, settings.local_llm_timeout_seconds)
+            chat_http = _get_shared_http_client(
+                settings.local_llm_timeout_seconds,
+                trust_env=should_trust_proxy_env(root),
+            )
+            await chat_http.post(f"{root}/api/generate", json=payload, timeout=warmup_timeout)
+            if emb_root != root:
+                emb_http = _get_shared_http_client(
+                    settings.local_llm_timeout_seconds,
+                    trust_env=should_trust_proxy_env(emb_root),
+                )
+                await emb_http.post(f"{emb_root}/api/embed", json=emb_payload, timeout=warmup_timeout)
     except Exception:  # noqa: BLE001
         pass

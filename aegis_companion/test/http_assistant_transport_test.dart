@@ -698,4 +698,368 @@ void main() {
       expect(decided.executionReceiptSeq, 15);
     },
   );
+
+  test(
+    'HttpAssistantTransport parses supports_schedules and round-trips GET/POST/PATCH/DELETE Device Schedule endpoints with Bearer, X-Companion-Device-Id, and 401/403/400/501 detail mapping',
+    () async {
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+
+      final List<String> observedPaths = <String>[];
+      final List<String?> observedDeviceHeaders = <String?>[];
+      Map<String, dynamic>? createdBody;
+      Map<String, dynamic>? patchedBody;
+
+      server.listen((HttpRequest req) async {
+        final String path = req.uri.path;
+        final String? auth = req.headers.value(HttpHeaders.authorizationHeader);
+        if (auth != 'Bearer ag_sched_tok') {
+          req.response
+            ..statusCode = HttpStatus.unauthorized
+            ..headers.contentType = ContentType.json
+            ..write(jsonEncode(<String, String>{'detail': 'Invalid token'}));
+          await req.response.close();
+          return;
+        }
+
+        observedPaths.add('${req.method} $path');
+        observedDeviceHeaders.add(req.headers.value('x-companion-device-id'));
+
+        if (path == '/api/v1/devices/connected' && req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'devices': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'bridge_id': 'ha_bridge',
+                    'device_id': 'ha_bridge:light.living',
+                    'external_id': 'light.living',
+                    'name': 'Đèn phòng khách',
+                    'area': 'Phòng khách',
+                    'control_type': 'toggle',
+                    'state': 'off',
+                    'attributes': <String, Object?>{'value': false},
+                    'risk_tier': 'low',
+                    'supports_schedules': true,
+                  },
+                  <String, Object?>{
+                    'bridge_id': 'custom_bridge',
+                    'device_id': 'custom_bridge:relay_1',
+                    'external_id': 'relay_1',
+                    'name': 'Rơ-le phụ',
+                    'area': '',
+                    'control_type': 'toggle',
+                    'state': 'off',
+                    'risk_tier': 'low',
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected/ha_bridge:light.living/schedules' &&
+            req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'device_id': 'ha_bridge:light.living',
+                'supports_schedules': true,
+                'schedules': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'schedule_id': 'aegis_sched_1',
+                    'device_id': 'ha_bridge:light.living',
+                    'label': 'Bật buổi tối',
+                    'enabled': true,
+                    'time': '18:30',
+                    'repeat_mode': 'weekly',
+                    'weekdays': <String>['mon', 'wed', 'fri'],
+                    'action': 'turn_on',
+                    'value': null,
+                    'next_run_hint': '18:30 T2, T4, T6',
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected/ha_bridge:light.living/schedules' &&
+            req.method == 'POST') {
+          createdBody =
+              jsonDecode(await utf8.decoder.bind(req).join())
+                  as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.created
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'schedule': <String, Object?>{
+                  'schedule_id': 'aegis_sched_2',
+                  'device_id': 'ha_bridge:light.living',
+                  'label': createdBody!['label'] ?? '',
+                  'enabled': createdBody!['enabled'] ?? true,
+                  'time': createdBody!['time'],
+                  'repeat_mode': createdBody!['repeat_mode'],
+                  'weekdays': createdBody!['weekdays'] ?? <String>[],
+                  'action': createdBody!['action'],
+                  'value': createdBody!['value'],
+                  'next_run_hint': null,
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/connected/ha_bridge:light.living/schedules/aegis_sched_2' &&
+            req.method == 'PATCH') {
+          patchedBody =
+              jsonDecode(await utf8.decoder.bind(req).join())
+                  as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'schedule': <String, Object?>{
+                  'schedule_id': 'aegis_sched_2',
+                  'device_id': 'ha_bridge:light.living',
+                  'label': 'Tắt khuya',
+                  'enabled': patchedBody!['enabled'] ?? false,
+                  'time': '23:00',
+                  'repeat_mode': 'once',
+                  'weekdays': <String>[],
+                  'action': 'turn_off',
+                  'value': null,
+                  'next_run_hint': null,
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/connected/ha_bridge:light.living/schedules/aegis_sched_2' &&
+            req.method == 'DELETE') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'deleted': true,
+                'device_id': 'ha_bridge:light.living',
+                'schedule_id': 'aegis_sched_2',
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected/ha_bridge:lock.front/schedules' &&
+            req.method == 'POST') {
+          req.response
+            ..statusCode = HttpStatus.forbidden
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, String>{
+                'detail':
+                    'Thiết bị mức rủi ro CAO không cho phép tạo lịch tự chạy.',
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/connected/ha_bridge:sensor.temp/schedules' &&
+            req.method == 'POST') {
+          req.response
+            ..statusCode = HttpStatus.badRequest
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, String>{
+                'detail':
+                    'Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển.',
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/connected/custom_bridge:relay_1/schedules' &&
+            req.method == 'POST') {
+          req.response
+            ..statusCode = HttpStatus.notImplemented
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, String>{
+                'detail': 'Device Bridge custom_bridge chưa hỗ trợ lịch chạy.',
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final PairedCredentials creds = PairedCredentials(
+        baseUrl: 'http://127.0.0.1:${server.port}',
+        userId: 'alice',
+        token: 'ag_sched_tok',
+      );
+      final HttpAssistantTransport transport = HttpAssistantTransport(
+        clientFactory: () => HttpClient()..findProxy = (_) => 'DIRECT',
+      );
+
+      final List<ConnectedDevice> devices = await transport
+          .listConnectedDevices(creds);
+      expect(devices[0].supportsSchedules, isTrue);
+      expect(devices[1].supportsSchedules, isFalse);
+
+      // 1. GET schedules
+      final DeviceScheduleListResult listed = await transport
+          .listDeviceSchedules(
+            creds,
+            deviceId: 'ha_bridge:light.living',
+            companionDeviceId: 'android-pixel-01',
+          );
+      expect(listed.deviceId, 'ha_bridge:light.living');
+      expect(listed.supportsSchedules, isTrue);
+      expect(listed.schedules, hasLength(1));
+      expect(listed.schedules.single.scheduleId, 'aegis_sched_1');
+      expect(listed.schedules.single.weekdays, <String>['mon', 'wed', 'fri']);
+      expect(listed.schedules.single.nextRunHint, '18:30 T2, T4, T6');
+
+      // 2. POST create schedule
+      final DeviceSchedule created = await transport.createDeviceSchedule(
+        creds,
+        deviceId: 'ha_bridge:light.living',
+        label: 'Tắt khuya',
+        enabled: true,
+        time: '23:00',
+        repeatMode: 'once',
+        weekdays: const <String>[],
+        action: 'turn_off',
+        companionDeviceId: 'android-pixel-01',
+      );
+      expect(created.scheduleId, 'aegis_sched_2');
+      expect(created.time, '23:00');
+      expect(created.action, 'turn_off');
+      expect(createdBody?['label'], 'Tắt khuya');
+      expect(createdBody?['repeat_mode'], 'once');
+
+      // 3. PATCH update schedule (disable only)
+      final DeviceSchedule patched = await transport.updateDeviceSchedule(
+        creds,
+        deviceId: 'ha_bridge:light.living',
+        scheduleId: 'aegis_sched_2',
+        enabled: false,
+        companionDeviceId: 'android-pixel-01',
+      );
+      expect(patched.enabled, isFalse);
+      expect(patchedBody, equals(<String, Object?>{'enabled': false}));
+
+      // 4. DELETE schedule
+      await transport.deleteDeviceSchedule(
+        creds,
+        deviceId: 'ha_bridge:light.living',
+        scheduleId: 'aegis_sched_2',
+        companionDeviceId: 'android-pixel-01',
+      );
+
+      expect(
+        observedDeviceHeaders.where((String? h) => h == 'android-pixel-01'),
+        hasLength(4),
+      );
+
+      // 5. Error mapping: 401 -> AssistantAuthException; 403/400/501 -> AssistantApiException with clean `detail`
+      await expectLater(
+        () => transport.listDeviceSchedules(
+          PairedCredentials(
+            baseUrl: creds.baseUrl,
+            userId: 'alice',
+            token: 'wrong_tok',
+          ),
+          deviceId: 'ha_bridge:light.living',
+        ),
+        throwsA(isA<AssistantAuthException>()),
+      );
+
+      await expectLater(
+        () => transport.createDeviceSchedule(
+          creds,
+          deviceId: 'ha_bridge:lock.front',
+          time: '07:00',
+          repeatMode: 'once',
+          action: 'turn_on',
+        ),
+        throwsA(
+          isA<AssistantApiException>()
+              .having((AssistantApiException e) => e.statusCode, 'status', 403)
+              .having(
+                (AssistantApiException e) => e.message,
+                'message',
+                'Thiết bị mức rủi ro CAO không cho phép tạo lịch tự chạy.',
+              ),
+        ),
+      );
+
+      await expectLater(
+        () => transport.createDeviceSchedule(
+          creds,
+          deviceId: 'ha_bridge:sensor.temp',
+          time: '07:00',
+          repeatMode: 'once',
+          action: 'turn_on',
+        ),
+        throwsA(
+          isA<AssistantApiException>()
+              .having((AssistantApiException e) => e.statusCode, 'status', 400)
+              .having(
+                (AssistantApiException e) => e.message,
+                'message',
+                contains('cảm biến chỉ đọc'),
+              ),
+        ),
+      );
+
+      await expectLater(
+        () => transport.createDeviceSchedule(
+          creds,
+          deviceId: 'custom_bridge:relay_1',
+          time: '07:00',
+          repeatMode: 'once',
+          action: 'turn_on',
+        ),
+        throwsA(
+          isA<AssistantApiException>()
+              .having((AssistantApiException e) => e.statusCode, 'status', 501)
+              .having(
+                (AssistantApiException e) => e.message,
+                'message',
+                contains('chưa hỗ trợ lịch chạy'),
+              ),
+        ),
+      );
+    },
+  );
 }

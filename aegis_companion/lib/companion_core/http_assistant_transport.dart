@@ -125,6 +125,26 @@ class HttpAssistantTransport implements AssistantTransportPort {
     );
   }
 
+  String _extractErrorDetail(String responseBody, String fallback) {
+    final String trimmed = responseBody.trim();
+    if (trimmed.isEmpty) {
+      return fallback;
+    }
+    try {
+      final Object? decoded = jsonDecode(trimmed);
+      if (decoded is Map<String, dynamic>) {
+        final Object? detail =
+            decoded['detail'] ?? decoded['error'] ?? decoded['message'];
+        if (detail is String && detail.trim().isNotEmpty) {
+          return detail.trim();
+        }
+      }
+    } on FormatException {
+      // Plain-text response body.
+    }
+    return trimmed;
+  }
+
   AssistantAuthException _mapAuthException(String responseBody) {
     final String lower = responseBody.toLowerCase();
     if (lower.contains('revoked') || lower.contains('thu hồi')) {
@@ -176,11 +196,30 @@ class HttpAssistantTransport implements AssistantTransportPort {
           .join()
           .timeout(requestTimeout);
       final int status = response.statusCode;
-      if (status == HttpStatus.unauthorized || status == HttpStatus.forbidden) {
+      if (status == HttpStatus.unauthorized) {
         throw _mapAuthException(responseBody);
       }
+      if (status == HttpStatus.forbidden) {
+        final String lower = responseBody.toLowerCase();
+        if (lower.contains('revoked') || lower.contains('thu hồi')) {
+          throw _mapAuthException(responseBody);
+        }
+        throw AssistantApiException(
+          status,
+          _extractErrorDetail(
+            responseBody,
+            'Bạn không có quyền thực hiện thao tác này.',
+          ),
+        );
+      }
       if (status < 200 || status >= 300) {
-        throw AssistantApiException(status, responseBody);
+        throw AssistantApiException(
+          status,
+          _extractErrorDetail(
+            responseBody,
+            'Yêu cầu tới Assistant Core thất bại (HTTP $status).',
+          ),
+        );
       }
       if (responseBody.trim().isEmpty) {
         return null;
@@ -548,6 +587,9 @@ class HttpAssistantTransport implements AssistantTransportPort {
     }
   }
 
+  String _encodeDeviceId(String deviceId) =>
+      Uri.encodeComponent(deviceId.trim()).replaceAll('%3A', ':');
+
   @override
   Future<ConnectedDeviceActionResult> executeConnectedDeviceAction(
     PairedCredentials credentials, {
@@ -557,9 +599,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
     String? sessionId,
     String? companionDeviceId,
   }) async {
-    final String encodedId = Uri.encodeComponent(
-      deviceId.trim(),
-    ).replaceAll('%3A', ':');
+    final String encodedId = _encodeDeviceId(deviceId);
     final Map<String, Object?> payload = <String, Object?>{'action': action};
     if (value != null) {
       payload['value'] = value;
@@ -586,6 +626,151 @@ class HttpAssistantTransport implements AssistantTransportPort {
     return ConnectedDeviceActionResult.fromJson(
       decoded,
       fallbackSessionId: sessionId?.trim() ?? '',
+    );
+  }
+
+  @override
+  Future<DeviceScheduleListResult> listDeviceSchedules(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String? companionDeviceId,
+  }) async {
+    final String encodedId = _encodeDeviceId(deviceId);
+    final Object? decoded = await _requestJson(
+      method: 'GET',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/connected/$encodedId/schedules',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi danh sách Device Schedule không hợp lệ.',
+      );
+    }
+    return DeviceScheduleListResult.fromJson(decoded);
+  }
+
+  @override
+  Future<DeviceSchedule> createDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String label = '',
+    bool enabled = true,
+    required String time,
+    required String repeatMode,
+    List<String> weekdays = const <String>[],
+    required String action,
+    Object? value,
+    String? companionDeviceId,
+  }) async {
+    final String encodedId = _encodeDeviceId(deviceId);
+    final Map<String, Object?> payload = <String, Object?>{
+      'label': label.trim(),
+      'enabled': enabled,
+      'time': time.trim(),
+      'repeat_mode': repeatMode.trim().toLowerCase(),
+      'weekdays': weekdays,
+      'action': action.trim(),
+      if (value != null) 'value': value,
+    };
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/connected/$encodedId/schedules',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: payload,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi tạo Device Schedule không hợp lệ.',
+      );
+    }
+    final Object? rawSchedule = decoded['schedule'] ?? decoded;
+    if (rawSchedule is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi tạo Device Schedule không hợp lệ.',
+      );
+    }
+    return DeviceSchedule.fromJson(rawSchedule);
+  }
+
+  @override
+  Future<DeviceSchedule> updateDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? label,
+    bool? enabled,
+    String? time,
+    String? repeatMode,
+    List<String>? weekdays,
+    String? action,
+    Object? value,
+    String? companionDeviceId,
+  }) async {
+    final String encodedId = _encodeDeviceId(deviceId);
+    final String encodedSchedId = Uri.encodeComponent(scheduleId.trim());
+    final Map<String, Object?> payload = <String, Object?>{
+      if (label != null) 'label': label.trim(),
+      if (enabled != null) 'enabled': enabled,
+      if (time != null) 'time': time.trim(),
+      if (repeatMode != null) 'repeat_mode': repeatMode.trim().toLowerCase(),
+      if (weekdays != null) 'weekdays': weekdays,
+      if (action != null) 'action': action.trim(),
+      if (value != null) 'value': value,
+    };
+    final Object? decoded = await _requestJson(
+      method: 'PATCH',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/connected/$encodedId/schedules/$encodedSchedId',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: payload,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi cập nhật Device Schedule không hợp lệ.',
+      );
+    }
+    final Object? rawSchedule = decoded['schedule'] ?? decoded;
+    if (rawSchedule is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi cập nhật Device Schedule không hợp lệ.',
+      );
+    }
+    return DeviceSchedule.fromJson(rawSchedule);
+  }
+
+  @override
+  Future<void> deleteDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? companionDeviceId,
+  }) async {
+    final String encodedId = _encodeDeviceId(deviceId);
+    final String encodedSchedId = Uri.encodeComponent(scheduleId.trim());
+    await _requestJson(
+      method: 'DELETE',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/connected/$encodedId/schedules/$encodedSchedId',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
     );
   }
 

@@ -70,6 +70,11 @@ class CompanionController {
   List<DeviceCapabilityDescriptor> _supportedCapabilities =
       const <DeviceCapabilityDescriptor>[];
   List<ConnectedDevice> _connectedDevices = const <ConnectedDevice>[];
+  final Map<String, List<DeviceSchedule>> _schedulesByDevice =
+      <String, List<DeviceSchedule>>{};
+  final Set<String> _loadingScheduleDeviceIds = <String>{};
+  final Map<String, String> _scheduleErrorsByDevice = <String, String>{};
+  final Set<String> _mutatingScheduleIds = <String>{};
   List<BridgeAlertEvent> _bridgeAlerts = const <BridgeAlertEvent>[];
   List<ApprovalRequestInfo> _pendingApprovals = const <ApprovalRequestInfo>[];
   final Map<String, String> _decidedApprovalStatuses = <String, String>{};
@@ -118,6 +123,14 @@ class CompanionController {
       .toList(growable: false);
   List<ConnectedDevice> get connectedDevices => _connectedDevices;
   bool get hasConnectedDevices => _connectedDevices.isNotEmpty;
+  List<DeviceSchedule> schedulesForDevice(String deviceId) =>
+      _schedulesByDevice[deviceId] ?? const <DeviceSchedule>[];
+  bool isLoadingSchedules(String deviceId) =>
+      _loadingScheduleDeviceIds.contains(deviceId);
+  String? scheduleErrorForDevice(String deviceId) =>
+      _scheduleErrorsByDevice[deviceId];
+  bool isMutatingSchedule(String scheduleId) =>
+      _mutatingScheduleIds.contains(scheduleId);
   List<BridgeAlertEvent> get bridgeAlerts => _bridgeAlerts;
   List<ApprovalRequestInfo> get pendingApprovals => _pendingApprovals;
 
@@ -969,6 +982,211 @@ class CompanionController {
     }
   }
 
+  Future<void> loadDeviceSchedules(ConnectedDevice device) async {
+    final PairedCredentials? creds = _credentials;
+    final String deviceId = device.deviceId;
+    if (creds == null) {
+      return;
+    }
+    if (device.controlType == 'sensor' || !device.supportsSchedules) {
+      _schedulesByDevice.remove(deviceId);
+      _scheduleErrorsByDevice.remove(deviceId);
+      _loadingScheduleDeviceIds.remove(deviceId);
+      notifyListeners();
+      return;
+    }
+    _loadingScheduleDeviceIds.add(deviceId);
+    _scheduleErrorsByDevice.remove(deviceId);
+    notifyListeners();
+    try {
+      final DeviceScheduleListResult result = await transport
+          .listDeviceSchedules(
+            creds,
+            deviceId: deviceId,
+            companionDeviceId: _registeredDeviceId,
+          );
+      _isCoreOnline = true;
+      _schedulesByDevice[deviceId] = List<DeviceSchedule>.unmodifiable(
+        result.schedules,
+      );
+      _scheduleErrorsByDevice.remove(deviceId);
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _scheduleErrorsByDevice[deviceId] =
+          'Assistant Core tạm thời ngoại tuyến — không thể tải lịch hẹn.';
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return;
+      }
+      _scheduleErrorsByDevice[deviceId] = e.message;
+    } on AssistantApiException catch (e) {
+      _scheduleErrorsByDevice[deviceId] = e.message;
+    } finally {
+      _loadingScheduleDeviceIds.remove(deviceId);
+      notifyListeners();
+    }
+  }
+
+  Future<DeviceSchedule?> createDeviceSchedule(
+    ConnectedDevice device, {
+    String label = '',
+    bool enabled = true,
+    required String time,
+    required String repeatMode,
+    List<String> weekdays = const <String>[],
+    required String action,
+    Object? value,
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    final String deviceId = device.deviceId;
+    if (creds == null) {
+      return null;
+    }
+    _scheduleErrorsByDevice.remove(deviceId);
+    notifyListeners();
+    try {
+      final DeviceSchedule created = await transport.createDeviceSchedule(
+        creds,
+        deviceId: deviceId,
+        label: label,
+        enabled: enabled,
+        time: time,
+        repeatMode: repeatMode,
+        weekdays: weekdays,
+        action: action,
+        value: value,
+        companionDeviceId: _registeredDeviceId,
+      );
+      _isCoreOnline = true;
+      final List<DeviceSchedule> existing =
+          _schedulesByDevice[deviceId] ?? const <DeviceSchedule>[];
+      _schedulesByDevice[deviceId] = List<DeviceSchedule>.unmodifiable(
+        <DeviceSchedule>[...existing, created],
+      );
+      notifyListeners();
+      return created;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _scheduleErrorsByDevice[deviceId] =
+          'Assistant Core tạm thời ngoại tuyến — không thể lưu lịch hẹn.';
+      notifyListeners();
+      return null;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return null;
+      }
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      notifyListeners();
+      return null;
+    } on AssistantApiException catch (e) {
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      notifyListeners();
+      return null;
+    }
+  }
+
+  Future<bool> toggleDeviceScheduleEnabled(
+    ConnectedDevice device,
+    DeviceSchedule schedule,
+    bool enabled,
+  ) async {
+    final PairedCredentials? creds = _credentials;
+    final String deviceId = device.deviceId;
+    final String scheduleId = schedule.scheduleId;
+    if (creds == null || _mutatingScheduleIds.contains(scheduleId)) {
+      return false;
+    }
+    _mutatingScheduleIds.add(scheduleId);
+    _scheduleErrorsByDevice.remove(deviceId);
+    notifyListeners();
+    try {
+      final DeviceSchedule updated = await transport.updateDeviceSchedule(
+        creds,
+        deviceId: deviceId,
+        scheduleId: scheduleId,
+        enabled: enabled,
+        companionDeviceId: _registeredDeviceId,
+      );
+      _isCoreOnline = true;
+      final List<DeviceSchedule> existing =
+          _schedulesByDevice[deviceId] ?? const <DeviceSchedule>[];
+      _schedulesByDevice[deviceId] = List<DeviceSchedule>.unmodifiable(
+        existing.map(
+          (DeviceSchedule item) =>
+              item.scheduleId == scheduleId ? updated : item,
+        ),
+      );
+      return true;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _scheduleErrorsByDevice[deviceId] =
+          'Assistant Core tạm thời ngoại tuyến — không thể cập nhật lịch hẹn.';
+      return false;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return false;
+      }
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      return false;
+    } on AssistantApiException catch (e) {
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      return false;
+    } finally {
+      _mutatingScheduleIds.remove(scheduleId);
+      notifyListeners();
+    }
+  }
+
+  Future<bool> deleteDeviceSchedule(
+    ConnectedDevice device,
+    String scheduleId,
+  ) async {
+    final PairedCredentials? creds = _credentials;
+    final String deviceId = device.deviceId;
+    if (creds == null || _mutatingScheduleIds.contains(scheduleId)) {
+      return false;
+    }
+    _mutatingScheduleIds.add(scheduleId);
+    _scheduleErrorsByDevice.remove(deviceId);
+    notifyListeners();
+    try {
+      await transport.deleteDeviceSchedule(
+        creds,
+        deviceId: deviceId,
+        scheduleId: scheduleId,
+        companionDeviceId: _registeredDeviceId,
+      );
+      _isCoreOnline = true;
+      final List<DeviceSchedule> existing =
+          _schedulesByDevice[deviceId] ?? const <DeviceSchedule>[];
+      _schedulesByDevice[deviceId] = List<DeviceSchedule>.unmodifiable(
+        existing.where((DeviceSchedule item) => item.scheduleId != scheduleId),
+      );
+      return true;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _scheduleErrorsByDevice[deviceId] =
+          'Assistant Core tạm thời ngoại tuyến — không thể xóa lịch hẹn.';
+      return false;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return false;
+      }
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      return false;
+    } on AssistantApiException catch (e) {
+      _scheduleErrorsByDevice[deviceId] = e.message;
+      return false;
+    } finally {
+      _mutatingScheduleIds.remove(scheduleId);
+      notifyListeners();
+    }
+  }
+
   Future<void> refreshWorkspace() async {
     final PairedCredentials? creds = _credentials;
     if (creds == null) {
@@ -1421,6 +1639,10 @@ class CompanionController {
     _sessions = const <SessionSummary>[];
     _tasks = const <TaskItem>[];
     _connectedDevices = const <ConnectedDevice>[];
+    _schedulesByDevice.clear();
+    _loadingScheduleDeviceIds.clear();
+    _scheduleErrorsByDevice.clear();
+    _mutatingScheduleIds.clear();
     _bridgeAlerts = const <BridgeAlertEvent>[];
     _pendingApprovals = const <ApprovalRequestInfo>[];
     _decidedApprovalStatuses.clear();

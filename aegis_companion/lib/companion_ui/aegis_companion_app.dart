@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
 import 'package:aegis_companion/companion_ui/assistant_chat_view.dart';
+import 'package:aegis_companion/companion_ui/connected_device_detail_sheet.dart';
 import 'package:aegis_companion/companion_ui/connections_extensions_view.dart';
 import 'package:aegis_companion/companion_ui/home_bento_view.dart';
 import 'package:aegis_companion/companion_ui/notifications_approvals_view.dart';
@@ -308,7 +309,17 @@ class _AegisHomeShell extends StatelessWidget {
                 HomeBentoView(
                   controller: controller,
                   clock: clock,
-                  onOpenDeviceDetail: onOpenDeviceDetail,
+                  onOpenDeviceDetail:
+                      onOpenDeviceDetail ??
+                      (ConnectedDevice device) {
+                        unawaited(
+                          showConnectedDeviceDetailSheet(
+                            context: context,
+                            controller: controller,
+                            initialDevice: device,
+                          ),
+                        );
+                      },
                 ),
                 PersonalWorkspaceView(controller: controller),
                 NotificationsApprovalsView(controller: controller),

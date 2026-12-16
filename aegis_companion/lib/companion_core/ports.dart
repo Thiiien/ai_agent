@@ -122,6 +122,46 @@ abstract class AssistantTransportPort {
     String? companionDeviceId,
   });
 
+  Future<DeviceScheduleListResult> listDeviceSchedules(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String? companionDeviceId,
+  });
+
+  Future<DeviceSchedule> createDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String label = '',
+    bool enabled = true,
+    required String time,
+    required String repeatMode,
+    List<String> weekdays = const <String>[],
+    required String action,
+    Object? value,
+    String? companionDeviceId,
+  });
+
+  Future<DeviceSchedule> updateDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? label,
+    bool? enabled,
+    String? time,
+    String? repeatMode,
+    List<String>? weekdays,
+    String? action,
+    Object? value,
+    String? companionDeviceId,
+  });
+
+  Future<void> deleteDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? companionDeviceId,
+  });
+
   Future<List<ApprovalRequestInfo>> listPendingApprovals(
     PairedCredentials credentials,
   );

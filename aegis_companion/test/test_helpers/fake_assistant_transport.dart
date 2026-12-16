@@ -68,6 +68,8 @@ class FakeAssistantTransport implements AssistantTransportPort {
   final List<SessionDetail> sessions = <SessionDetail>[];
   final List<TaskItem> tasks = <TaskItem>[];
   final List<ConnectedDevice> connectedDevices = <ConnectedDevice>[];
+  final Map<String, List<DeviceSchedule>> schedulesByDeviceId =
+      <String, List<DeviceSchedule>>{};
   final List<BridgeAlertEvent> deviceAlerts = <BridgeAlertEvent>[];
   final List<ApprovalRequestInfo> pendingApprovals = <ApprovalRequestInfo>[];
   final Set<String> taintedSessionIds = <String>{};
@@ -82,6 +84,8 @@ class FakeAssistantTransport implements AssistantTransportPort {
   String? lastChatCompanionDeviceId;
   String? lastDeviceActionCompanionDeviceId;
   String? lastApprovalCompanionDeviceId;
+  String? lastScheduleCompanionDeviceId;
+  String? scheduleErrorOverride;
 
   _FakeCompanionRealtimeSession? _activeRealtime;
   final Map<String, Completer<Map<String, Object?>>> _pendingActions =
@@ -93,6 +97,7 @@ class FakeAssistantTransport implements AssistantTransportPort {
   int _nextTaskId = 1;
   int _nextSessionSeq = 1;
   int _nextApprovalSeq = 1;
+  int _nextScheduleSeq = 1;
 
   void _checkOnlineAndAuth(
     PairedCredentials credentials, {
@@ -535,6 +540,197 @@ class FakeAssistantTransport implements AssistantTransportPort {
       'value': value,
     });
     return ConnectedDeviceActionResult(status: 'ok', device: updated);
+  }
+
+  ConnectedDevice _requireDevice(String deviceId) {
+    final int idx = connectedDevices.indexWhere(
+      (ConnectedDevice d) => d.deviceId == deviceId,
+    );
+    if (idx < 0) {
+      throw const AssistantApiException(404, 'Connected Device not found');
+    }
+    return connectedDevices[idx];
+  }
+
+  @override
+  Future<DeviceScheduleListResult> listDeviceSchedules(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastScheduleCompanionDeviceId = companionDeviceId;
+    if (scheduleErrorOverride != null) {
+      throw AssistantApiException(502, scheduleErrorOverride!);
+    }
+    final ConnectedDevice target = _requireDevice(deviceId);
+    if (!target.supportsSchedules) {
+      return DeviceScheduleListResult(
+        deviceId: target.deviceId,
+        supportsSchedules: false,
+        schedules: const <DeviceSchedule>[],
+      );
+    }
+    final List<DeviceSchedule> items =
+        schedulesByDeviceId[target.deviceId] ?? const <DeviceSchedule>[];
+    return DeviceScheduleListResult(
+      deviceId: target.deviceId,
+      supportsSchedules: true,
+      schedules: List<DeviceSchedule>.unmodifiable(items),
+    );
+  }
+
+  @override
+  Future<DeviceSchedule> createDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    String label = '',
+    bool enabled = true,
+    required String time,
+    required String repeatMode,
+    List<String> weekdays = const <String>[],
+    required String action,
+    Object? value,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastScheduleCompanionDeviceId = companionDeviceId;
+    if (scheduleErrorOverride != null) {
+      throw AssistantApiException(502, scheduleErrorOverride!);
+    }
+    final ConnectedDevice target = _requireDevice(deviceId);
+    if (target.controlType == 'sensor') {
+      throw const AssistantApiException(
+        400,
+        'Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển.',
+      );
+    }
+    if (target.riskTier == 'high') {
+      throw const AssistantApiException(
+        403,
+        'Thiết bị mức rủi ro CAO (HIGH) không cho phép tạo lịch tự chạy vì lý do an ninh vật lý.',
+      );
+    }
+    if (!target.supportsSchedules) {
+      throw AssistantApiException(
+        501,
+        'Device Bridge ${target.bridgeId} chưa hỗ trợ lịch chạy.',
+      );
+    }
+    final DeviceSchedule created = DeviceSchedule(
+      scheduleId: 'aegis_sched_${_nextScheduleSeq++}',
+      deviceId: target.deviceId,
+      label: label.trim(),
+      enabled: enabled,
+      time: time.trim(),
+      repeatMode: repeatMode.trim().toLowerCase(),
+      weekdays: List<String>.unmodifiable(weekdays),
+      action: action.trim(),
+      value: value,
+    );
+    final List<DeviceSchedule> list = schedulesByDeviceId.putIfAbsent(
+      target.deviceId,
+      () => <DeviceSchedule>[],
+    );
+    list.add(created);
+    return created;
+  }
+
+  @override
+  Future<DeviceSchedule> updateDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? label,
+    bool? enabled,
+    String? time,
+    String? repeatMode,
+    List<String>? weekdays,
+    String? action,
+    Object? value,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastScheduleCompanionDeviceId = companionDeviceId;
+    if (scheduleErrorOverride != null) {
+      throw AssistantApiException(502, scheduleErrorOverride!);
+    }
+    final ConnectedDevice target = _requireDevice(deviceId);
+    if (target.controlType == 'sensor') {
+      throw const AssistantApiException(
+        400,
+        'Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển.',
+      );
+    }
+    final bool isDisableOnly =
+        enabled == false &&
+        label == null &&
+        time == null &&
+        repeatMode == null &&
+        weekdays == null &&
+        action == null &&
+        value == null;
+    if (target.riskTier == 'high' && !isDisableOnly) {
+      throw const AssistantApiException(
+        403,
+        'Thiết bị mức rủi ro CAO (HIGH) không cho phép bật hoặc chỉnh sửa lịch tự chạy.',
+      );
+    }
+    if (!target.supportsSchedules) {
+      throw AssistantApiException(
+        501,
+        'Device Bridge ${target.bridgeId} chưa hỗ trợ lịch chạy.',
+      );
+    }
+    final List<DeviceSchedule> list =
+        schedulesByDeviceId[target.deviceId] ?? <DeviceSchedule>[];
+    final int idx = list.indexWhere(
+      (DeviceSchedule s) => s.scheduleId == scheduleId,
+    );
+    if (idx < 0) {
+      throw const AssistantApiException(404, 'Device Schedule not found');
+    }
+    final DeviceSchedule updated = list[idx].copyWith(
+      label: label,
+      enabled: enabled,
+      time: time,
+      repeatMode: repeatMode,
+      weekdays: weekdays,
+      action: action,
+      value: value,
+    );
+    list[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<void> deleteDeviceSchedule(
+    PairedCredentials credentials, {
+    required String deviceId,
+    required String scheduleId,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    lastScheduleCompanionDeviceId = companionDeviceId;
+    if (scheduleErrorOverride != null) {
+      throw AssistantApiException(502, scheduleErrorOverride!);
+    }
+    final ConnectedDevice target = _requireDevice(deviceId);
+    if (!target.supportsSchedules) {
+      throw AssistantApiException(
+        501,
+        'Device Bridge ${target.bridgeId} chưa hỗ trợ lịch chạy.',
+      );
+    }
+    final List<DeviceSchedule>? list = schedulesByDeviceId[target.deviceId];
+    if (list == null) {
+      throw const AssistantApiException(404, 'Device Schedule not found');
+    }
+    final int before = list.length;
+    list.removeWhere((DeviceSchedule s) => s.scheduleId == scheduleId);
+    if (list.length == before) {
+      throw const AssistantApiException(404, 'Device Schedule not found');
+    }
   }
 
   @override

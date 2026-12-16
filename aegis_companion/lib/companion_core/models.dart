@@ -402,6 +402,7 @@ class ConnectedDevice {
     this.area = '',
     this.attributes = const <String, Object?>{},
     this.riskTier = 'low',
+    this.supportsSchedules = false,
   });
 
   final String bridgeId;
@@ -413,6 +414,7 @@ class ConnectedDevice {
   final String state;
   final Map<String, Object?> attributes;
   final String riskTier;
+  final bool supportsSchedules;
 
   String get groupLabel => area.trim().isNotEmpty ? area.trim() : bridgeId;
 
@@ -481,6 +483,7 @@ class ConnectedDevice {
     String? state,
     Map<String, Object?>? attributes,
     String? riskTier,
+    bool? supportsSchedules,
   }) {
     return ConnectedDevice(
       bridgeId: bridgeId,
@@ -492,6 +495,7 @@ class ConnectedDevice {
       state: state ?? this.state,
       attributes: attributes ?? this.attributes,
       riskTier: riskTier ?? this.riskTier,
+      supportsSchedules: supportsSchedules ?? this.supportsSchedules,
     );
   }
 
@@ -513,6 +517,110 @@ class ConnectedDevice {
       state: (json['state'] as String?) ?? 'unknown',
       attributes: attrs,
       riskTier: ((json['risk_tier'] as String?) ?? 'low').toLowerCase(),
+      supportsSchedules: (json['supports_schedules'] as bool?) ?? false,
+    );
+  }
+}
+
+class DeviceSchedule {
+  const DeviceSchedule({
+    required this.scheduleId,
+    required this.deviceId,
+    this.label = '',
+    this.enabled = true,
+    required this.time,
+    this.repeatMode = 'once',
+    this.weekdays = const <String>[],
+    required this.action,
+    this.value,
+    this.nextRunHint,
+  });
+
+  final String scheduleId;
+  final String deviceId;
+  final String label;
+  final bool enabled;
+  final String time;
+  final String repeatMode;
+  final List<String> weekdays;
+  final String action;
+  final Object? value;
+  final String? nextRunHint;
+
+  DeviceSchedule copyWith({
+    String? label,
+    bool? enabled,
+    String? time,
+    String? repeatMode,
+    List<String>? weekdays,
+    String? action,
+    Object? value,
+    String? nextRunHint,
+  }) {
+    return DeviceSchedule(
+      scheduleId: scheduleId,
+      deviceId: deviceId,
+      label: label ?? this.label,
+      enabled: enabled ?? this.enabled,
+      time: time ?? this.time,
+      repeatMode: repeatMode ?? this.repeatMode,
+      weekdays: weekdays ?? this.weekdays,
+      action: action ?? this.action,
+      value: value ?? this.value,
+      nextRunHint: nextRunHint ?? this.nextRunHint,
+    );
+  }
+
+  factory DeviceSchedule.fromJson(Map<String, dynamic> json) {
+    final Object? rawWeekdays = json['weekdays'];
+    final List<String> parsedWeekdays = rawWeekdays is List<dynamic>
+        ? rawWeekdays
+              .whereType<String>()
+              .map((String d) => d.trim().toLowerCase())
+              .where((String d) => d.isNotEmpty)
+              .toList(growable: false)
+        : const <String>[];
+    final String? rawHint = json['next_run_hint'] as String?;
+    return DeviceSchedule(
+      scheduleId: (json['schedule_id'] as String?) ?? '',
+      deviceId: (json['device_id'] as String?) ?? '',
+      label: (json['label'] as String?) ?? '',
+      enabled: (json['enabled'] as bool?) ?? true,
+      time: (json['time'] as String?) ?? '',
+      repeatMode: ((json['repeat_mode'] as String?) ?? 'once').toLowerCase(),
+      weekdays: parsedWeekdays,
+      action: (json['action'] as String?) ?? '',
+      value: json['value'],
+      nextRunHint: (rawHint != null && rawHint.trim().isNotEmpty)
+          ? rawHint.trim()
+          : null,
+    );
+  }
+}
+
+class DeviceScheduleListResult {
+  const DeviceScheduleListResult({
+    required this.deviceId,
+    required this.supportsSchedules,
+    required this.schedules,
+  });
+
+  final String deviceId;
+  final bool supportsSchedules;
+  final List<DeviceSchedule> schedules;
+
+  factory DeviceScheduleListResult.fromJson(Map<String, dynamic> json) {
+    final Object? rawSchedules = json['schedules'];
+    final List<DeviceSchedule> parsed = rawSchedules is List<dynamic>
+        ? rawSchedules
+              .whereType<Map<String, dynamic>>()
+              .map(DeviceSchedule.fromJson)
+              .toList(growable: false)
+        : const <DeviceSchedule>[];
+    return DeviceScheduleListResult(
+      deviceId: (json['device_id'] as String?) ?? '',
+      supportsSchedules: (json['supports_schedules'] as bool?) ?? false,
+      schedules: parsed,
     );
   }
 }

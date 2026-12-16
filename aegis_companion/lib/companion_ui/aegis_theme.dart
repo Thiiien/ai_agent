@@ -176,8 +176,8 @@ class AegisSemanticColors extends ThemeExtension<AegisSemanticColors> {
 }
 
 abstract final class AegisTheme {
-  static ThemeData light() {
-    const ColorScheme scheme = ColorScheme(
+  static final ThemeData _lightTheme = _buildTheme(
+    const ColorScheme(
       brightness: Brightness.light,
       primary: Color(0xFF4F46E5),
       onPrimary: Color(0xFFFFFFFF),
@@ -210,12 +210,12 @@ abstract final class AegisTheme {
       surfaceContainer: Color(0xFFFFFFFF),
       surfaceContainerHigh: Color(0xFFE2E8F0),
       surfaceContainerHighest: Color(0xFFE2E8F0),
-    );
-    return _buildTheme(scheme, AegisSemanticColors.light);
-  }
+    ),
+    AegisSemanticColors.light,
+  );
 
-  static ThemeData dark() {
-    const ColorScheme scheme = ColorScheme(
+  static final ThemeData _darkTheme = _buildTheme(
+    const ColorScheme(
       brightness: Brightness.dark,
       primary: Color(0xFF818CF8),
       onPrimary: Color(0xFF0F172A),
@@ -248,9 +248,13 @@ abstract final class AegisTheme {
       surfaceContainer: Color(0xFF131C31),
       surfaceContainerHigh: Color(0xFF1B2741),
       surfaceContainerHighest: Color(0xFF22304F),
-    );
-    return _buildTheme(scheme, AegisSemanticColors.dark);
-  }
+    ),
+    AegisSemanticColors.dark,
+  );
+
+  static ThemeData light() => _lightTheme;
+
+  static ThemeData dark() => _darkTheme;
 
   static ThemeData _buildTheme(
     ColorScheme scheme,

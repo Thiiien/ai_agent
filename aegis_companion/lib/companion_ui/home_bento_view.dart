@@ -324,153 +324,173 @@ class _HomeBentoViewState extends State<HomeBentoView> {
       controller,
     );
 
-    return RefreshIndicator(
-      onRefresh: () => controller.refreshWorkspace(),
-      child: SingleChildScrollView(
-        physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
-          AegisSpacing.lg,
-          AegisSpacing.lg,
-          AegisSpacing.lg,
-          AegisSpacing.xxl + 48,
-        ),
-        child: AegisResponsiveBody(
-          maxWidth: 880,
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: <Widget>[
-              _HomeGreetingHeader(
-                greeting: _greetingForHour(now.hour),
-                userId: userId,
-                avatarInitial: avatarInitial,
-              ),
-              const SizedBox(height: AegisSpacing.lg),
-              _HomeBriefingCard(
-                controller: controller,
-                todayOrOverdueTaskCount: todayOrOverdueCount,
-                overdueTasks: overdueTasks,
-                dueTodayTasks: dueTodayTasks,
-                openTaskCount: pendingTasks.length,
-                activeDeviceCount: activeDeviceCount,
-                temperatureSensor: tempSensor,
-              ),
-              if (allDevices.isEmpty) ...<Widget>[
-                const SizedBox(height: AegisSpacing.lg),
-                _EmptyDevicesQuickActionsCard(controller: controller),
-              ] else ...<Widget>[
-                const SizedBox(height: AegisSpacing.xl),
-                SingleChildScrollView(
-                  key: const Key('home_device_filter_bar'),
-                  scrollDirection: Axis.horizontal,
-                  child: Row(
+    const double maxContentWidth = 880;
+    const double bottomPadding = AegisSpacing.xxl + 48;
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final double viewportWidth = constraints.maxWidth;
+        final double contentWidth = math.max(
+          0,
+          math.min(maxContentWidth, viewportWidth - AegisSpacing.lg * 2),
+        );
+        final double horizontalPadding = (viewportWidth - contentWidth) / 2;
+        final int columns = contentWidth >= 900
+            ? 4
+            : (contentWidth >= 600 ? 3 : 2);
+        final double textScale =
+            MediaQuery.textScalerOf(context).scale(14) / 14;
+        final double mainAxisExtent =
+            196 + (textScale - 1.0).clamp(0.0, 1.0) * 64;
+
+        return RefreshIndicator(
+          onRefresh: () => controller.refreshWorkspace(),
+          child: CustomScrollView(
+            physics: const AlwaysScrollableScrollPhysics(),
+            slivers: <Widget>[
+              SliverPadding(
+                padding: EdgeInsets.fromLTRB(
+                  horizontalPadding,
+                  AegisSpacing.lg,
+                  horizontalPadding,
+                  allDevices.isEmpty ? bottomPadding : AegisSpacing.md,
+                ),
+                sliver: SliverToBoxAdapter(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: <Widget>[
-                      for (int i = 0; i < filterTabs.length; i++) ...<Widget>[
-                        if (i > 0) const SizedBox(width: AegisSpacing.xs),
-                        _FilterTabButton(
-                          tab: filterTabs[i],
-                          selected: filterTabs[i].id == activeFilterId,
-                          onTap: () {
-                            setState(() {
-                              _selectedFilterId = filterTabs[i].id;
-                            });
-                          },
+                      _HomeGreetingHeader(
+                        greeting: _greetingForHour(now.hour),
+                        userId: userId,
+                        avatarInitial: avatarInitial,
+                      ),
+                      const SizedBox(height: AegisSpacing.lg),
+                      _HomeBriefingCard(
+                        controller: controller,
+                        todayOrOverdueTaskCount: todayOrOverdueCount,
+                        overdueTasks: overdueTasks,
+                        dueTodayTasks: dueTodayTasks,
+                        openTaskCount: pendingTasks.length,
+                        activeDeviceCount: activeDeviceCount,
+                        temperatureSensor: tempSensor,
+                      ),
+                      if (allDevices.isEmpty) ...<Widget>[
+                        const SizedBox(height: AegisSpacing.lg),
+                        _EmptyDevicesQuickActionsCard(controller: controller),
+                      ] else ...<Widget>[
+                        const SizedBox(height: AegisSpacing.xl),
+                        SingleChildScrollView(
+                          key: const Key('home_device_filter_bar'),
+                          scrollDirection: Axis.horizontal,
+                          child: Row(
+                            children: <Widget>[
+                              for (
+                                int i = 0;
+                                i < filterTabs.length;
+                                i++
+                              ) ...<Widget>[
+                                if (i > 0)
+                                  const SizedBox(width: AegisSpacing.xs),
+                                _FilterTabButton(
+                                  tab: filterTabs[i],
+                                  selected: filterTabs[i].id == activeFilterId,
+                                  onTap: () {
+                                    setState(() {
+                                      _selectedFilterId = filterTabs[i].id;
+                                    });
+                                  },
+                                ),
+                              ],
+                            ],
+                          ),
                         ),
                       ],
                     ],
                   ),
                 ),
-                const SizedBox(height: AegisSpacing.md),
-                Container(
+              ),
+              if (allDevices.isNotEmpty)
+                SliverPadding(
                   key: const Key('connected_devices_section'),
-                  child: visibleDevices.isEmpty
-                      ? Card(
-                          child: Padding(
-                            padding: const EdgeInsets.all(AegisSpacing.lg),
-                            child: Row(
-                              children: <Widget>[
-                                Icon(
-                                  Icons.star_outline_rounded,
-                                  color: scheme.primary,
-                                  size: 22,
-                                ),
-                                const SizedBox(width: AegisSpacing.md),
-                                Expanded(
-                                  child: Text(
-                                    activeFilterId == _filterFavorites
-                                        ? 'Chưa có thiết bị Yêu thích. Nhấn giữ thẻ thiết bị hoặc chạm biểu tượng sao để ghim.'
-                                        : 'Không có thiết bị nào trong mục này.',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium
-                                        ?.copyWith(color: semantic.mutedText),
+                  padding: EdgeInsets.fromLTRB(
+                    horizontalPadding,
+                    0,
+                    horizontalPadding,
+                    bottomPadding,
+                  ),
+                  sliver: visibleDevices.isEmpty
+                      ? SliverToBoxAdapter(
+                          child: Card(
+                            child: Padding(
+                              padding: const EdgeInsets.all(AegisSpacing.lg),
+                              child: Row(
+                                children: <Widget>[
+                                  Icon(
+                                    Icons.star_outline_rounded,
+                                    color: scheme.primary,
+                                    size: 22,
                                   ),
-                                ),
-                              ],
+                                  const SizedBox(width: AegisSpacing.md),
+                                  Expanded(
+                                    child: Text(
+                                      activeFilterId == _filterFavorites
+                                          ? 'Chưa có thiết bị Yêu thích. Nhấn giữ thẻ thiết bị hoặc chạm biểu tượng sao để ghim.'
+                                          : 'Không có thiết bị nào trong mục này.',
+                                      style: Theme.of(context)
+                                          .textTheme
+                                          .bodyMedium
+                                          ?.copyWith(color: semantic.mutedText),
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
                           ),
                         )
-                      : LayoutBuilder(
-                          builder: (
-                            BuildContext context,
-                            BoxConstraints constraints,
-                          ) {
-                            final double width = constraints.maxWidth;
-                            final int columns = width >= 900
-                                ? 4
-                                : (width >= 600 ? 3 : 2);
-                            final double textScale =
-                                MediaQuery.textScalerOf(context).scale(14) / 14;
-                            final double mainAxisExtent =
-                                196 + (textScale - 1.0).clamp(0.0, 1.0) * 64;
-                            return GridView.builder(
-                              shrinkWrap: true,
-                              physics: const NeverScrollableScrollPhysics(),
-                              itemCount: visibleDevices.length,
-                              gridDelegate:
-                                  SliverGridDelegateWithFixedCrossAxisCount(
-                                    crossAxisCount: columns,
-                                    crossAxisSpacing: AegisSpacing.md,
-                                    mainAxisSpacing: AegisSpacing.md,
-                                    mainAxisExtent: mainAxisExtent,
-                                  ),
-                              itemBuilder: (BuildContext context, int index) {
-                                final ConnectedDevice device =
-                                    visibleDevices[index];
-                                return _BentoDeviceCard(
-                                  device: device,
-                                  subtitle: device.area.trim().isNotEmpty
-                                      ? device.area.trim()
-                                      : inferDeviceCategory(device),
-                                  isFavorite: controller.isFavoriteDevice(
-                                    device.deviceId,
-                                  ),
-                                  onToggleFavorite: () => unawaited(
-                                    controller.toggleFavoriteDevice(
-                                      device.deviceId,
+                      : SliverGrid.builder(
+                          itemCount: visibleDevices.length,
+                          gridDelegate:
+                              SliverGridDelegateWithFixedCrossAxisCount(
+                                crossAxisCount: columns,
+                                crossAxisSpacing: AegisSpacing.md,
+                                mainAxisSpacing: AegisSpacing.md,
+                                mainAxisExtent: mainAxisExtent,
+                              ),
+                          itemBuilder: (BuildContext context, int index) {
+                            final ConnectedDevice device =
+                                visibleDevices[index];
+                            return _BentoDeviceCard(
+                              device: device,
+                              subtitle: device.area.trim().isNotEmpty
+                                  ? device.area.trim()
+                                  : inferDeviceCategory(device),
+                              isFavorite: controller.isFavoriteDevice(
+                                device.deviceId,
+                              ),
+                              onToggleFavorite: () => unawaited(
+                                controller.toggleFavoriteDevice(
+                                  device.deviceId,
+                                ),
+                              ),
+                              onExecuteAction: (String action, Object? val) =>
+                                  unawaited(
+                                    _executeDeviceAction(
+                                      device,
+                                      action: action,
+                                      value: val,
                                     ),
                                   ),
-                                  onExecuteAction: (String action, Object? val) =>
-                                      unawaited(
-                                        _executeDeviceAction(
-                                          device,
-                                          action: action,
-                                          value: val,
-                                        ),
-                                      ),
-                                  onTapBody: widget.onOpenDeviceDetail != null
-                                      ? () => widget.onOpenDeviceDetail!(device)
-                                      : null,
-                                );
-                              },
+                              onTapBody: widget.onOpenDeviceDetail != null
+                                  ? () => widget.onOpenDeviceDetail!(device)
+                                  : null,
                             );
                           },
                         ),
                 ),
-              ],
             ],
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }

@@ -557,7 +557,16 @@ void main() {
       final Finder sceneBtn = find.byKey(
         const Key('connected_device_button_b1:scene.movie'),
       );
-      await tester.ensureVisible(sceneBtn);
+      await tester.scrollUntilVisible(
+        sceneBtn,
+        300,
+        scrollable: find
+            .byWidgetPredicate(
+              (Widget w) =>
+                  w is Scrollable && w.axisDirection == AxisDirection.down,
+            )
+            .first,
+      );
       final Size btnSize = tester.getSize(sceneBtn);
       expect(btnSize.width, greaterThanOrEqualTo(48));
       expect(btnSize.height, greaterThanOrEqualTo(48));

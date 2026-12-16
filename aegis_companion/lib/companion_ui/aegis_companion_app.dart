@@ -35,7 +35,6 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    widget.controller.addListener(_onChanged);
     unawaited(widget.controller.setAppForegroundState(true));
     unawaited(widget.controller.initialize(initialLink: widget.initialLink));
   }
@@ -44,9 +43,7 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
   void didUpdateWidget(covariant AegisCompanionApp oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
-      oldWidget.controller.removeListener(_onChanged);
       unawaited(oldWidget.controller.setAppForegroundState(false));
-      widget.controller.addListener(_onChanged);
       unawaited(widget.controller.setAppForegroundState(true));
       unawaited(widget.controller.initialize(initialLink: widget.initialLink));
     }
@@ -68,15 +65,8 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
-    widget.controller.removeListener(_onChanged);
     unawaited(widget.controller.setAppForegroundState(false));
     super.dispose();
-  }
-
-  void _onChanged() {
-    if (mounted) {
-      setState(() {});
-    }
   }
 
   @override
@@ -96,7 +86,7 @@ class _AegisCompanionAppState extends State<AegisCompanionApp>
   }
 }
 
-class _AegisHomeShell extends StatelessWidget {
+class _AegisHomeShell extends StatefulWidget {
   const _AegisHomeShell({
     required this.controller,
     this.clock,
@@ -106,6 +96,38 @@ class _AegisHomeShell extends StatelessWidget {
   final CompanionController controller;
   final DateTime Function()? clock;
   final void Function(ConnectedDevice device)? onOpenDeviceDetail;
+
+  @override
+  State<_AegisHomeShell> createState() => _AegisHomeShellState();
+}
+
+class _AegisHomeShellState extends State<_AegisHomeShell> {
+  @override
+  void initState() {
+    super.initState();
+    widget.controller.addListener(_onChanged);
+  }
+
+  @override
+  void didUpdateWidget(covariant _AegisHomeShell oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.controller != widget.controller) {
+      oldWidget.controller.removeListener(_onChanged);
+      widget.controller.addListener(_onChanged);
+    }
+  }
+
+  @override
+  void dispose() {
+    widget.controller.removeListener(_onChanged);
+    super.dispose();
+  }
+
+  void _onChanged() {
+    if (mounted) {
+      setState(() {});
+    }
+  }
 
   String _subtitleForTab(int tab) {
     switch (tab) {
@@ -119,7 +141,7 @@ class _AegisHomeShell extends StatelessWidget {
         return 'Trợ lý Aegis';
       case CompanionController.tabHome:
       default:
-        final String userId = controller.credentials?.userId ?? '';
+        final String userId = widget.controller.credentials?.userId ?? '';
         return userId.isNotEmpty
             ? 'Trợ lý Cá nhân • $userId'
             : 'Trợ lý Cá nhân';
@@ -128,6 +150,7 @@ class _AegisHomeShell extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final CompanionController controller = widget.controller;
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final AegisSemanticColors semantic = AegisSemanticColors.of(context);
 
@@ -174,7 +197,8 @@ class _AegisHomeShell extends StatelessWidget {
         controller.pendingApprovals.length + controller.bridgeAlerts.length;
 
     return Scaffold(
-      extendBody: !isAssistantOpen,
+      // Keep extendBody constant so Scaffold never reparents the IndexedStack body when toggling Assistant.
+      extendBody: true,
       appBar: AppBar(
         leading: isAssistantOpen
             ? IconButton(
@@ -304,27 +328,47 @@ class _AegisHomeShell extends StatelessWidget {
             ),
           Expanded(
             child: IndexedStack(
+              key: ValueKey<CompanionController>(controller),
               index: tab,
               children: <Widget>[
-                HomeBentoView(
-                  controller: controller,
-                  clock: clock,
-                  onOpenDeviceDetail:
-                      onOpenDeviceDetail ??
-                      (ConnectedDevice device) {
-                        unawaited(
-                          showConnectedDeviceDetailSheet(
-                            context: context,
-                            controller: controller,
-                            initialDevice: device,
-                          ),
-                        );
-                      },
+                _ActiveTabGate(
+                  active: tab == CompanionController.tabHome,
+                  builder: (BuildContext context) => HomeBentoView(
+                    controller: controller,
+                    clock: widget.clock,
+                    onOpenDeviceDetail:
+                        widget.onOpenDeviceDetail ??
+                        (ConnectedDevice device) {
+                          unawaited(
+                            showConnectedDeviceDetailSheet(
+                              context: context,
+                              controller: controller,
+                              initialDevice: device,
+                            ),
+                          );
+                        },
+                  ),
                 ),
-                PersonalWorkspaceView(controller: controller),
-                NotificationsApprovalsView(controller: controller),
-                ConnectionsExtensionsView(controller: controller),
-                AssistantChatView(controller: controller),
+                _ActiveTabGate(
+                  active: tab == CompanionController.tabWorkspace,
+                  builder: (BuildContext context) =>
+                      PersonalWorkspaceView(controller: controller),
+                ),
+                _ActiveTabGate(
+                  active: tab == CompanionController.tabAlerts,
+                  builder: (BuildContext context) =>
+                      NotificationsApprovalsView(controller: controller),
+                ),
+                _ActiveTabGate(
+                  active: tab == CompanionController.tabProfile,
+                  builder: (BuildContext context) =>
+                      ConnectionsExtensionsView(controller: controller),
+                ),
+                _ActiveTabGate(
+                  active: tab == CompanionController.tabAssistant,
+                  builder: (BuildContext context) =>
+                      AssistantChatView(controller: controller),
+                ),
               ],
             ),
           ),
@@ -431,6 +475,31 @@ class _AegisHomeShell extends StatelessWidget {
               ),
             ),
     );
+  }
+}
+
+class _ActiveTabGate extends StatefulWidget {
+  const _ActiveTabGate({
+    required this.active,
+    required this.builder,
+  });
+
+  final bool active;
+  final WidgetBuilder builder;
+
+  @override
+  State<_ActiveTabGate> createState() => _ActiveTabGateState();
+}
+
+class _ActiveTabGateState extends State<_ActiveTabGate> {
+  Widget? _cachedChild;
+
+  @override
+  Widget build(BuildContext context) {
+    if (widget.active) {
+      _cachedChild = widget.builder(context);
+    }
+    return _cachedChild ?? const SizedBox.shrink();
   }
 }
 

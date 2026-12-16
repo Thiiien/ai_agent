@@ -172,4 +172,6 @@ abstract class AssistantTransportPort {
     String reason = '',
     String? companionDeviceId,
   });
+
+  void close();
 }

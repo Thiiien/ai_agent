@@ -120,6 +120,13 @@ class FakeAssistantTransport implements AssistantTransportPort {
     }
   }
 
+  int closeCalls = 0;
+
+  @override
+  void close() {
+    closeCalls += 1;
+  }
+
   @override
   Future<void> verifyPairing(PairedCredentials credentials) async {
     _checkOnlineAndAuth(credentials);

@@ -71,6 +71,8 @@ class CompanionController {
       const <DeviceCapabilityDescriptor>[];
   List<ConnectedDevice> _connectedDevices = const <ConnectedDevice>[];
   final Map<String, int> _deviceActionSeq = <String, int>{};
+  final Map<String, int> _inFlightDeviceActions = <String, int>{};
+  final Set<String> _latestDeviceActionFailed = <String>{};
   final Map<String, ConnectedDevice> _optimisticRollbackByDevice =
       <String, ConnectedDevice>{};
   final Map<String, List<DeviceSchedule>> _schedulesByDevice =
@@ -952,53 +954,89 @@ class CompanionController {
     Object? value,
   }) async {
     final PairedCredentials? creds = _credentials;
-    if (creds == null || device.controlType == 'sensor') {
+    if (creds == null) {
       return null;
     }
 
     final String deviceId = device.deviceId;
+    final int existingIdx = _connectedDevices.indexWhere(
+      (ConnectedDevice item) => item.deviceId == deviceId,
+    );
+    final ConnectedDevice current = existingIdx >= 0
+        ? _connectedDevices[existingIdx]
+        : device;
+    if (current.controlType == 'sensor') {
+      return null;
+    }
+
     final int requestSeq = (_deviceActionSeq[deviceId] ?? 0) + 1;
     _deviceActionSeq[deviceId] = requestSeq;
+    _inFlightDeviceActions[deviceId] =
+        (_inFlightDeviceActions[deviceId] ?? 0) + 1;
+    _latestDeviceActionFailed.remove(deviceId);
 
+    final String riskTier = current.riskTier.toLowerCase();
     final bool canOptimisticToggle =
-        device.controlType == 'toggle' &&
-        device.riskTier.toLowerCase() != 'high' &&
+        existingIdx >= 0 &&
+        current.controlType == 'toggle' &&
+        (riskTier == 'low' || riskTier == 'medium') &&
         (action == 'turn_on' || action == 'turn_off');
 
     if (canOptimisticToggle) {
-      final int existingIdx = _connectedDevices.indexWhere(
-        (ConnectedDevice item) => item.deviceId == deviceId,
+      _optimisticRollbackByDevice.putIfAbsent(deviceId, () => current);
+      final bool nextOn = action == 'turn_on';
+      final Map<String, Object?> nextAttrs = Map<String, Object?>.from(
+        current.attributes,
       );
-      if (existingIdx >= 0) {
-        final ConnectedDevice current = _connectedDevices[existingIdx];
-        _optimisticRollbackByDevice.putIfAbsent(deviceId, () => current);
-        final bool nextOn = action == 'turn_on';
-        final Map<String, Object?> nextAttrs = Map<String, Object?>.from(
-          current.attributes,
-        );
-        if (nextAttrs['value'] is bool) {
-          nextAttrs['value'] = nextOn;
-        }
-        _replaceConnectedDevice(
-          current.copyWith(
-            state: nextOn ? 'on' : 'off',
-            attributes: Map<String, Object?>.unmodifiable(nextAttrs),
-          ),
-        );
-        notifyListeners();
+      if (nextAttrs['value'] is bool) {
+        nextAttrs['value'] = nextOn;
+      }
+      _replaceConnectedDevice(
+        current.copyWith(
+          state: nextOn ? 'on' : 'off',
+          attributes: Map<String, Object?>.unmodifiable(nextAttrs),
+        ),
+      );
+      notifyListeners();
+    }
+
+    int decrementInFlight() {
+      final int count = _inFlightDeviceActions[deviceId] ?? 0;
+      final int remaining = count > 1 ? count - 1 : 0;
+      if (remaining == 0) {
+        _inFlightDeviceActions.remove(deviceId);
+      } else {
+        _inFlightDeviceActions[deviceId] = remaining;
+      }
+      return remaining;
+    }
+
+    void clearTrackingIfIdle(int remaining) {
+      if (remaining == 0) {
+        _optimisticRollbackByDevice.remove(deviceId);
+        _latestDeviceActionFailed.remove(deviceId);
       }
     }
 
-    void rollbackIfLatest() {
-      if (_deviceActionSeq[deviceId] != requestSeq) {
-        return;
+    void rollbackOnFailure(int remaining) {
+      final bool isLatest = _deviceActionSeq[deviceId] == requestSeq;
+      if (isLatest) {
+        _latestDeviceActionFailed.add(deviceId);
       }
-      final ConnectedDevice? rollback = _optimisticRollbackByDevice.remove(
-        deviceId,
-      );
-      if (rollback != null) {
-        _replaceConnectedDevice(rollback);
+      if (isLatest ||
+          (remaining == 0 && _latestDeviceActionFailed.contains(deviceId))) {
+        final ConnectedDevice? rollback = _optimisticRollbackByDevice[deviceId];
+        if (rollback != null) {
+          _replaceConnectedDevice(rollback);
+        }
       }
+      clearTrackingIfIdle(remaining);
+    }
+
+    bool decremented = false;
+    int finishInFlight() {
+      decremented = true;
+      return decrementInFlight();
     }
 
     try {
@@ -1011,45 +1049,56 @@ class CompanionController {
             sessionId: _activeSessionId,
             companionDeviceId: _registeredDeviceId,
           );
+      final int remaining = finishInFlight();
       _isCoreOnline = true;
       final bool isLatest = _deviceActionSeq[deviceId] == requestSeq;
       if (result.isPendingApproval) {
-        rollbackIfLatest();
+        rollbackOnFailure(remaining);
         if (result.approvalRequest != null) {
           _upsertPendingApproval(result.approvalRequest!);
         }
       } else if (result.device != null) {
-        if (isLatest) {
-          _optimisticRollbackByDevice.remove(deviceId);
-          _replaceConnectedDevice(result.device!);
-        } else if (_optimisticRollbackByDevice.containsKey(deviceId)) {
-          // Preserve server-confirmed state as rollback baseline for the newer in-flight toggle.
+        if (_optimisticRollbackByDevice.containsKey(deviceId)) {
           _optimisticRollbackByDevice[deviceId] = result.device!;
         }
-      } else if (isLatest) {
-        _optimisticRollbackByDevice.remove(deviceId);
+        if (isLatest ||
+            (remaining == 0 && _latestDeviceActionFailed.contains(deviceId))) {
+          _replaceConnectedDevice(result.device!);
+          _latestDeviceActionFailed.remove(deviceId);
+        }
+        clearTrackingIfIdle(remaining);
+      } else {
+        clearTrackingIfIdle(remaining);
       }
       notifyListeners();
       return result;
     } on AssistantOfflineException {
+      final int remaining = finishInFlight();
       _isCoreOnline = false;
-      rollbackIfLatest();
+      rollbackOnFailure(remaining);
       notifyListeners();
       return null;
     } on AssistantAuthException catch (e) {
+      final int remaining = finishInFlight();
       if (e.isDeviceRevoked) {
+        clearTrackingIfIdle(remaining);
         await _handleDeviceRevoked(e.message);
         return null;
       }
       _chatError = e.message;
-      rollbackIfLatest();
+      rollbackOnFailure(remaining);
       notifyListeners();
       return null;
     } on AssistantApiException catch (e) {
+      final int remaining = finishInFlight();
       _chatError = e.message;
-      rollbackIfLatest();
+      rollbackOnFailure(remaining);
       notifyListeners();
       return null;
+    } finally {
+      if (!decremented) {
+        clearTrackingIfIdle(decrementInFlight());
+      }
     }
   }
 
@@ -1297,50 +1346,108 @@ class CompanionController {
     if (creds == null) {
       return;
     }
-    try {
-      final Future<List<SessionSummary>> sessionsFuture = transport
-          .listSessions(creds);
-      final Future<List<TaskItem>> tasksFuture = transport.listTasks(creds);
-      final Future<List<ConnectedDevice>> devicesFuture = transport
-          .listConnectedDevices(creds);
-      final Future<List<BridgeAlertEvent>> alertsFuture = transport
-          .listDeviceAlerts(creds);
-      final Future<List<ApprovalRequestInfo>> approvalsFuture = transport
-          .listPendingApprovals(creds);
-      await Future.wait<void>(<Future<void>>[
-        sessionsFuture,
-        tasksFuture,
-        devicesFuture,
-        alertsFuture,
-        approvalsFuture,
-      ]);
-      if (_disposed || _credentials == null) {
-        return;
+    final List<Object> errors = <Object>[];
+    Future<T?> capture<T>(Future<T> future) async {
+      try {
+        return await future;
+      } on AssistantAuthException catch (e) {
+        errors.add(e);
+      } on AssistantOfflineException catch (e) {
+        errors.add(e);
+      } on AssistantApiException catch (e) {
+        errors.add(e);
       }
-      _sessions = await sessionsFuture;
-      _tasks = await tasksFuture;
-      _connectedDevices = List<ConnectedDevice>.unmodifiable(
-        await devicesFuture,
-      );
-      _bridgeAlerts = _mergeBridgeAlerts(_bridgeAlerts, await alertsFuture);
-      _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(
-        await approvalsFuture,
-      );
-      _isCoreOnline = true;
-      _chatError = null;
-      await _ensureDeviceRegisteredAndRealtimeConnected();
-      await _refreshLocalCalendarEvents();
-    } on AssistantOfflineException {
-      _isCoreOnline = false;
-    } on AssistantAuthException catch (e) {
-      if (e.isDeviceRevoked) {
-        await _handleDeviceRevoked(e.message);
-        return;
-      }
-      _chatError = e.message;
-    } on AssistantApiException catch (e) {
-      _chatError = e.message;
+      return null;
     }
+
+    final Future<List<SessionSummary>?> sessionsFuture = capture(
+      transport.listSessions(creds),
+    );
+    final Future<List<TaskItem>?> tasksFuture = capture(
+      transport.listTasks(creds),
+    );
+    final Future<List<ConnectedDevice>?> devicesFuture = capture(
+      transport.listConnectedDevices(creds),
+    );
+    final Future<List<BridgeAlertEvent>?> alertsFuture = capture(
+      transport.listDeviceAlerts(creds),
+    );
+    final Future<List<ApprovalRequestInfo>?> approvalsFuture = capture(
+      transport.listPendingApprovals(creds),
+    );
+    await Future.wait<void>(<Future<void>>[
+      sessionsFuture,
+      tasksFuture,
+      devicesFuture,
+      alertsFuture,
+      approvalsFuture,
+    ]);
+    if (_disposed || _credentials == null) {
+      return;
+    }
+
+    if (errors.isNotEmpty) {
+      AssistantAuthException? revokedError;
+      bool offline = false;
+      String? messageError;
+      for (final Object error in errors) {
+        if (error is AssistantAuthException && error.isDeviceRevoked) {
+          revokedError ??= error;
+        } else if (error is AssistantOfflineException ||
+            (error is AssistantApiException &&
+                (error.statusCode == 502 ||
+                    error.statusCode == 503 ||
+                    error.statusCode == 504))) {
+          offline = true;
+        } else if (error is AssistantAuthException) {
+          messageError ??= error.message;
+        } else if (error is AssistantApiException) {
+          messageError ??= error.message;
+        }
+      }
+      if (revokedError != null) {
+        await _handleDeviceRevoked(revokedError.message);
+        return;
+      }
+      if (offline) {
+        _isCoreOnline = false;
+      } else if (messageError != null) {
+        _chatError = messageError;
+      }
+      notifyListeners();
+      return;
+    }
+
+    _sessions = (await sessionsFuture)!;
+    _tasks = (await tasksFuture)!;
+    final List<ConnectedDevice> freshDevices = (await devicesFuture)!;
+    if (_optimisticRollbackByDevice.isEmpty) {
+      _connectedDevices = List<ConnectedDevice>.unmodifiable(freshDevices);
+    } else {
+      final Map<String, ConnectedDevice> currentById =
+          <String, ConnectedDevice>{
+            for (final ConnectedDevice item in _connectedDevices)
+              item.deviceId: item,
+          };
+      _connectedDevices = List<ConnectedDevice>.unmodifiable(
+        freshDevices.map((ConnectedDevice fresh) {
+          if (_optimisticRollbackByDevice.containsKey(fresh.deviceId)) {
+            // Update rollback baseline to fresh server snapshot while preserving optimistic UI.
+            _optimisticRollbackByDevice[fresh.deviceId] = fresh;
+            return currentById[fresh.deviceId] ?? fresh;
+          }
+          return fresh;
+        }),
+      );
+    }
+    _bridgeAlerts = _mergeBridgeAlerts(_bridgeAlerts, (await alertsFuture)!);
+    _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(
+      (await approvalsFuture)!,
+    );
+    _isCoreOnline = true;
+    _chatError = null;
+    await _ensureDeviceRegisteredAndRealtimeConnected();
+    await _refreshLocalCalendarEvents();
     notifyListeners();
   }
 
@@ -1752,6 +1859,8 @@ class CompanionController {
     _upcomingCalendarEvents = const <Map<String, Object?>>[];
     _connectedDevices = const <ConnectedDevice>[];
     _deviceActionSeq.clear();
+    _inFlightDeviceActions.clear();
+    _latestDeviceActionFailed.clear();
     _optimisticRollbackByDevice.clear();
     _schedulesByDevice.clear();
     _loadingScheduleDeviceIds.clear();
@@ -1785,6 +1894,7 @@ class CompanionController {
     _isRealtimeConnected = false;
     unawaited(_chatStreamSub?.cancel());
     unawaited(_voiceSub?.cancel());
+    transport.close();
     _listeners.clear();
   }
 }

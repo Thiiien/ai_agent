@@ -114,6 +114,26 @@ class _ControlledWorkspaceTransport extends FakeAssistantTransport {
   }
 }
 
+ConnectedDevice _deskLamp({
+  String name = 'Đèn bàn',
+  String area = 'Phòng làm việc',
+  String state = 'off',
+  Map<String, Object?> attributes = const <String, Object?>{'value': false},
+  String riskTier = 'low',
+}) {
+  return ConnectedDevice(
+    bridgeId: 'office_bridge',
+    deviceId: 'office_bridge:desk_lamp',
+    externalId: 'desk_lamp',
+    name: name,
+    area: area,
+    controlType: 'toggle',
+    state: state,
+    attributes: attributes,
+    riskTier: riskTier,
+  );
+}
+
 void main() {
   PairedCredentials aliceCreds() => const PairedCredentials(
     baseUrl: 'http://192.168.1.10:8001',
@@ -187,19 +207,7 @@ void main() {
           updatedAt: '2026-12-16T08:00:00Z',
         ),
       ]);
-      transport.devicesGate!.complete(const <ConnectedDevice>[
-        ConnectedDevice(
-          bridgeId: 'office_bridge',
-          deviceId: 'office_bridge:desk_lamp',
-          externalId: 'desk_lamp',
-          name: 'Đèn bàn',
-          area: 'Phòng làm việc',
-          controlType: 'toggle',
-          state: 'off',
-          attributes: <String, Object?>{'value': false},
-          riskTier: 'low',
-        ),
-      ]);
+      transport.devicesGate!.complete(<ConnectedDevice>[_deskLamp()]);
       transport.alertsGate!.complete(const <BridgeAlertEvent>[
         BridgeAlertEvent(
           alertId: 'alrt_par_1',
@@ -403,17 +411,7 @@ void main() {
     () async {
       final _ControlledWorkspaceTransport transport =
           _ControlledWorkspaceTransport();
-      const ConnectedDevice lowLamp = ConnectedDevice(
-        bridgeId: 'office_bridge',
-        deviceId: 'office_bridge:desk_lamp',
-        externalId: 'desk_lamp',
-        name: 'Đèn bàn',
-        area: 'Phòng làm việc',
-        controlType: 'toggle',
-        state: 'off',
-        attributes: <String, Object?>{'value': false},
-        riskTier: 'low',
-      );
+      final ConnectedDevice lowLamp = _deskLamp();
       const ConnectedDevice mediumHeater = ConnectedDevice(
         bridgeId: 'office_bridge',
         deviceId: 'office_bridge:heater',
@@ -425,7 +423,7 @@ void main() {
         attributes: <String, Object?>{'value': true},
         riskTier: 'medium',
       );
-      transport.connectedDevices.addAll(const <ConnectedDevice>[
+      transport.connectedDevices.addAll(<ConnectedDevice>[
         lowLamp,
         mediumHeater,
       ]);
@@ -505,16 +503,7 @@ void main() {
     () async {
       final _ControlledWorkspaceTransport transport =
           _ControlledWorkspaceTransport();
-      const ConnectedDevice lamp = ConnectedDevice(
-        bridgeId: 'office_bridge',
-        deviceId: 'office_bridge:desk_lamp',
-        externalId: 'desk_lamp',
-        name: 'Đèn bàn',
-        controlType: 'toggle',
-        state: 'off',
-        attributes: <String, Object?>{'value': false},
-        riskTier: 'low',
-      );
+      final ConnectedDevice lamp = _deskLamp(area: '');
       transport.connectedDevices.add(lamp);
 
       final CompanionController controller = buildController(transport);
@@ -590,16 +579,7 @@ void main() {
     () async {
       final _ControlledWorkspaceTransport transport =
           _ControlledWorkspaceTransport();
-      const ConnectedDevice lamp = ConnectedDevice(
-        bridgeId: 'office_bridge',
-        deviceId: 'office_bridge:desk_lamp',
-        externalId: 'desk_lamp',
-        name: 'Đèn bàn',
-        controlType: 'toggle',
-        state: 'off',
-        attributes: <String, Object?>{'value': false},
-        riskTier: 'low',
-      );
+      final ConnectedDevice lamp = _deskLamp(area: '');
       transport.connectedDevices.add(lamp);
 
       final CompanionController controller = buildController(transport);
@@ -756,19 +736,7 @@ void main() {
 
       final _ControlledWorkspaceTransport transport =
           _ControlledWorkspaceTransport();
-      transport.connectedDevices.add(
-        const ConnectedDevice(
-          bridgeId: 'office_bridge',
-          deviceId: 'office_bridge:desk_lamp',
-          externalId: 'desk_lamp',
-          name: 'Đèn bàn làm việc',
-          area: 'Phòng làm việc',
-          controlType: 'toggle',
-          state: 'off',
-          attributes: <String, Object?>{'value': false},
-          riskTier: 'low',
-        ),
-      );
+      transport.connectedDevices.add(_deskLamp(name: 'Đèn bàn làm việc'));
       final Completer<ConnectedDeviceActionResult> gate =
           Completer<ConnectedDeviceActionResult>();
       transport.deviceActionInterceptor = (_, __, ___) => gate.future;
@@ -793,6 +761,156 @@ void main() {
       gate.completeError(const AssistantApiException(502, 'Bridge error'));
       await tester.pumpAndSettle();
       expect(tester.widget<Switch>(switchFinder).value, isFalse);
+    },
+  );
+
+  test('CompanionController.dispose() calls transport.close()', () async {
+    final FakeAssistantTransport transport = FakeAssistantTransport();
+    final CompanionController controller = buildController(transport);
+
+    await controller.initialize();
+    expect(transport.closeCalls, 0);
+
+    controller.dispose();
+    expect(transport.closeCalls, 1);
+  });
+
+  test(
+    'mid-flight refreshWorkspace during optimistic toggle preserves optimistic display and updates rollback baseline to fresh server state',
+    () async {
+      final _ControlledWorkspaceTransport transport =
+          _ControlledWorkspaceTransport();
+      transport.connectedDevices.add(
+        _deskLamp(
+          attributes: const <String, Object?>{'value': false, 'brightness': 10},
+        ),
+      );
+
+      final CompanionController controller = buildController(transport);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      final Completer<ConnectedDeviceActionResult> toggleGate =
+          Completer<ConnectedDeviceActionResult>();
+      transport.deviceActionInterceptor = (_, __, ___) => toggleGate.future;
+
+      final Future<ConnectedDeviceActionResult?> toggleCall = controller
+          .controlConnectedDevice(
+            controller.connectedDevices.single,
+            action: 'turn_on',
+          );
+      expect(controller.connectedDevices.single.state, 'on');
+      expect(controller.connectedDevices.single.isToggleOn, isTrue);
+
+      // Server state updates while toggle is still in-flight.
+      transport.connectedDevices[0] = _deskLamp(
+        state: 'off',
+        attributes: const <String, Object?>{'value': false, 'brightness': 80},
+      );
+      await controller.refreshWorkspace();
+
+      // Optimistic display must remain 'on' until the in-flight toggle settles.
+      expect(controller.connectedDevices.single.state, 'on');
+      expect(controller.connectedDevices.single.isToggleOn, isTrue);
+
+      // Toggle fails -> rollback restores the fresh server snapshot (brightness: 80), not stale brightness: 10.
+      toggleGate.completeError(const AssistantApiException(502, 'Bridge fail'));
+      await toggleCall;
+      expect(controller.connectedDevices.single.state, 'off');
+      expect(controller.connectedDevices.single.isToggleOn, isFalse);
+      expect(controller.connectedDevices.single.attributes['brightness'], 80);
+    },
+  );
+
+  test(
+    'out-of-order rapid toggle completion (seq 2 fails before seq 1 succeeds) applies seq 1 server-confirmed state',
+    () async {
+      final _ControlledWorkspaceTransport transport =
+          _ControlledWorkspaceTransport();
+      final ConnectedDevice lamp = _deskLamp();
+      transport.connectedDevices.add(lamp);
+
+      final CompanionController controller = buildController(transport);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+
+      final List<Completer<ConnectedDeviceActionResult>> gates =
+          <Completer<ConnectedDeviceActionResult>>[];
+      transport.deviceActionInterceptor = (_, __, ___) {
+        final Completer<ConnectedDeviceActionResult> c =
+            Completer<ConnectedDeviceActionResult>();
+        gates.add(c);
+        return c.future;
+      };
+
+      final Future<ConnectedDeviceActionResult?> call1 = controller
+          .controlConnectedDevice(
+            controller.connectedDevices.single,
+            action: 'turn_on',
+          );
+      final Future<ConnectedDeviceActionResult?> call2 = controller
+          .controlConnectedDevice(
+            controller.connectedDevices.single,
+            action: 'turn_off',
+          );
+      expect(gates, hasLength(2));
+      expect(controller.connectedDevices.single.isToggleOn, isFalse);
+
+      // Newer call2 fails FIRST while call1 is still in-flight.
+      gates[1].completeError(const AssistantApiException(502, 'Second failed'));
+      await call2;
+      expect(controller.connectedDevices.single.state, 'off');
+
+      // Earlier call1 succeeds AFTER call2 failed -> must apply server-confirmed 'on' instead of dropping it.
+      gates[0].complete(
+        ConnectedDeviceActionResult(
+          status: 'ok',
+          device: lamp.copyWith(
+            state: 'on',
+            attributes: const <String, Object?>{'value': true, 'power_w': 9},
+          ),
+        ),
+      );
+      await call1;
+      expect(controller.connectedDevices.single.state, 'on');
+      expect(controller.connectedDevices.single.isToggleOn, isTrue);
+      expect(controller.connectedDevices.single.attributes['power_w'], 9);
+    },
+  );
+
+  test(
+    'refreshWorkspace resolves mixed parallel errors with deterministic priority (offline beats generic API error)',
+    () async {
+      final _ControlledWorkspaceTransport transport =
+          _ControlledWorkspaceTransport();
+      final CompanionController controller = buildController(transport);
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(controller.isCoreOnline, isTrue);
+
+      transport.sessionsGate = Completer<List<SessionSummary>>();
+      transport.tasksGate = Completer<List<TaskItem>>();
+      transport.devicesGate = Completer<List<ConnectedDevice>>();
+      transport.alertsGate = Completer<List<BridgeAlertEvent>>();
+      transport.approvalsGate = Completer<List<ApprovalRequestInfo>>();
+
+      final Future<void> refresh = controller.refreshWorkspace();
+      await Future<void>.delayed(Duration.zero);
+
+      // API error finishes FIRST, offline error finishes SECOND.
+      transport.sessionsGate!.completeError(
+        const AssistantApiException(500, 'Internal error'),
+      );
+      await Future<void>.delayed(Duration.zero);
+      transport.tasksGate!.completeError(
+        const AssistantOfflineException('Connection dropped'),
+      );
+      transport.devicesGate!.complete(const <ConnectedDevice>[]);
+      transport.alertsGate!.complete(const <BridgeAlertEvent>[]);
+      transport.approvalsGate!.complete(const <ApprovalRequestInfo>[]);
+
+      await refresh;
+      expect(controller.isCoreOnline, isFalse);
     },
   );
 }

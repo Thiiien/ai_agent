@@ -116,10 +116,11 @@ class HttpAssistantTransport implements AssistantTransportPort {
     return client;
   }
 
-  void close({bool force = false}) {
+  @override
+  void close() {
     final HttpClient? client = _sharedClient;
     _sharedClient = null;
-    client?.close(force: force);
+    client?.close(force: false);
   }
 
   Uri _resolve(String baseUrl, String path) {
@@ -182,30 +183,32 @@ class HttpAssistantTransport implements AssistantTransportPort {
     Map<String, Object?>? body,
   }) async {
     final HttpClient client = _acquireSharedClient();
+    HttpClientRequest? request;
     try {
-      final HttpClientRequest request = await client
+      final HttpClientRequest req = await client
           .openUrl(method, uri)
           .timeout(requestTimeout);
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      request = req;
+      req.headers.set(HttpHeaders.acceptHeader, 'application/json');
       if (bearerToken != null && bearerToken.isNotEmpty) {
-        request.headers.set(
+        req.headers.set(
           HttpHeaders.authorizationHeader,
           'Bearer $bearerToken',
         );
       }
       if (companionDeviceId != null && companionDeviceId.trim().isNotEmpty) {
-        request.headers.set(
+        req.headers.set(
           'X-Companion-Device-Id',
           companionDeviceId.trim(),
         );
       }
       if (body != null) {
         final List<int> encoded = utf8.encode(jsonEncode(body));
-        request.headers.contentType = ContentType.json;
-        request.contentLength = encoded.length;
-        request.add(encoded);
+        req.headers.contentType = ContentType.json;
+        req.contentLength = encoded.length;
+        req.add(encoded);
       }
-      final HttpClientResponse response = await request.close().timeout(
+      final HttpClientResponse response = await req.close().timeout(
         requestTimeout,
       );
       final String responseBody = await response
@@ -249,6 +252,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
     } on HandshakeException catch (e) {
       throw AssistantOfflineException(e.message);
     } on TimeoutException {
+      request?.abort();
       throw const AssistantOfflineException(
         'Quá thời gian chờ phản hồi từ Assistant Core.',
       );

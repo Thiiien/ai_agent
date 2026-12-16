@@ -335,9 +335,7 @@ class _HomeBentoViewState extends State<HomeBentoView> {
           math.min(maxContentWidth, viewportWidth - AegisSpacing.lg * 2),
         );
         final double horizontalPadding = (viewportWidth - contentWidth) / 2;
-        final int columns = contentWidth >= 900
-            ? 4
-            : (contentWidth >= 600 ? 3 : 2);
+        final int columns = contentWidth >= 600 ? 3 : 2;
         final double textScale =
             MediaQuery.textScalerOf(context).scale(14) / 14;
         final double mainAxisExtent =

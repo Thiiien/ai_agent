@@ -547,7 +547,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
   }
 
   @override
-  Future<List<ConnectedDevice>> listConnectedDevices(
+  Future<ConnectedDevicesCatalogResult> listConnectedDevicesCatalog(
     PairedCredentials credentials,
   ) async {
     try {
@@ -556,22 +556,163 @@ class HttpAssistantTransport implements AssistantTransportPort {
         uri: _resolve(credentials.baseUrl, '/api/v1/devices/connected'),
         bearerToken: credentials.token,
       );
-      final Object? rawList = decoded is Map<String, dynamic>
-          ? decoded['devices']
-          : decoded;
-      if (rawList is! List<dynamic>) {
-        return const <ConnectedDevice>[];
-      }
-      return rawList
-          .whereType<Map<String, dynamic>>()
-          .map(ConnectedDevice.fromJson)
-          .toList();
+      return ConnectedDevicesCatalogResult.fromJson(decoded);
     } on AssistantApiException catch (e) {
       if (e.statusCode == HttpStatus.notFound) {
-        return const <ConnectedDevice>[];
+        return const ConnectedDevicesCatalogResult(
+          devices: <ConnectedDevice>[],
+          canOnboardDevices: false,
+        );
       }
       rethrow;
     }
+  }
+
+  @override
+  Future<List<ConnectedDevice>> listConnectedDevices(
+    PairedCredentials credentials,
+  ) async {
+    final ConnectedDevicesCatalogResult catalog =
+        await listConnectedDevicesCatalog(credentials);
+    return catalog.devices;
+  }
+
+  @override
+  Future<OnboardingOptionsResult> listOnboardingOptions(
+    PairedCredentials credentials, {
+    String? companionDeviceId,
+  }) async {
+    final Object? decoded = await _requestJson(
+      method: 'GET',
+      uri: _resolve(credentials.baseUrl, '/api/v1/devices/onboarding/options'),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      return const OnboardingOptionsResult();
+    }
+    return OnboardingOptionsResult.fromJson(decoded);
+  }
+
+  @override
+  Future<List<OnboardingCandidateMatch>> matchOnboardingCandidates(
+    PairedCredentials credentials, {
+    required List<Map<String, Object?>> candidates,
+    String? companionDeviceId,
+  }) async {
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(credentials.baseUrl, '/api/v1/devices/onboarding/match'),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: <String, Object?>{'candidates': candidates},
+    );
+    if (decoded is! Map<String, dynamic>) {
+      return const <OnboardingCandidateMatch>[];
+    }
+    final Object? rawResults = decoded['results'];
+    if (rawResults is! List<dynamic>) {
+      return const <OnboardingCandidateMatch>[];
+    }
+    return rawResults
+        .whereType<Map<String, dynamic>>()
+        .map(OnboardingCandidateMatch.fromJson)
+        .toList(growable: false);
+  }
+
+  @override
+  Future<OnboardingStep> startOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String handler,
+    String? flowId,
+    Map<String, Object?> discoveryData = const <String, Object?>{},
+    String? companionDeviceId,
+  }) async {
+    final String encodedBridge = Uri.encodeComponent(bridgeId.trim());
+    final Map<String, Object?> payload = <String, Object?>{
+      'handler': handler.trim(),
+      'discovery_data': discoveryData,
+      if (flowId != null && flowId.trim().isNotEmpty) 'flow_id': flowId.trim(),
+    };
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/onboarding/bridges/$encodedBridge/flows',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: payload,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi khởi tạo quy trình thêm thiết bị không hợp lệ.',
+      );
+    }
+    return OnboardingStep.fromEnvelopeJson(
+      decoded,
+      fallbackBridgeId: bridgeId.trim(),
+    );
+  }
+
+  @override
+  Future<OnboardingStep> submitOnboardingStep(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    Map<String, Object?> userInput = const <String, Object?>{},
+    String? nextStepId,
+    String? companionDeviceId,
+  }) async {
+    final String encodedBridge = Uri.encodeComponent(bridgeId.trim());
+    final String encodedFlow = Uri.encodeComponent(flowId.trim());
+    final Map<String, Object?> payload = <String, Object?>{
+      'user_input': userInput,
+      if (nextStepId != null && nextStepId.trim().isNotEmpty)
+        'next_step_id': nextStepId.trim(),
+    };
+    final Object? decoded = await _requestJson(
+      method: 'POST',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/onboarding/bridges/$encodedBridge/flows/$encodedFlow',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+      body: payload,
+    );
+    if (decoded is! Map<String, dynamic>) {
+      throw const AssistantApiException(
+        500,
+        'Phản hồi bước thêm thiết bị không hợp lệ.',
+      );
+    }
+    return OnboardingStep.fromEnvelopeJson(
+      decoded,
+      fallbackBridgeId: bridgeId.trim(),
+    );
+  }
+
+  @override
+  Future<void> cancelOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    String? companionDeviceId,
+  }) async {
+    final String encodedBridge = Uri.encodeComponent(bridgeId.trim());
+    final String encodedFlow = Uri.encodeComponent(flowId.trim());
+    await _requestJson(
+      method: 'DELETE',
+      uri: _resolve(
+        credentials.baseUrl,
+        '/api/v1/devices/onboarding/bridges/$encodedBridge/flows/$encodedFlow',
+      ),
+      bearerToken: credentials.token,
+      companionDeviceId: companionDeviceId,
+    );
   }
 
   @override

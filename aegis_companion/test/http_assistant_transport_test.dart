@@ -1062,4 +1062,380 @@ void main() {
       );
     },
   );
+
+  test(
+    'HttpAssistantTransport parses can_onboard_devices and exercises onboarding options, match, start, submit, and cancel endpoints',
+    () async {
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+
+      final List<String?> observedDeviceHeaders = <String?>[];
+      Map<String, dynamic>? matchPayload;
+      Map<String, dynamic>? startPayload;
+      Map<String, dynamic>? submitPayload;
+      bool cancelledFlow = false;
+
+      server.listen((HttpRequest req) async {
+        final String path = req.uri.path;
+        final String? auth = req.headers.value(HttpHeaders.authorizationHeader);
+        if (auth != 'Bearer ag_owner_tok') {
+          req.response
+            ..statusCode = HttpStatus.forbidden
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'detail': 'Owner privilege required for Device Onboarding',
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+        observedDeviceHeaders.add(req.headers.value('x-companion-device-id'));
+
+        if (path == '/api/v1/devices/connected' && req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'can_onboard_devices': true,
+                'devices': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'bridge_id': 'bridge_a',
+                    'device_id': 'bridge_a:lamp_1',
+                    'external_id': 'lamp_1',
+                    'name': 'Đèn phòng khách',
+                    'area': 'Phòng khách',
+                    'control_type': 'toggle',
+                    'state': 'off',
+                    'attributes': <String, Object?>{'value': false},
+                    'risk_tier': 'low',
+                    'supports_schedules': true,
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/onboarding/options' &&
+            req.method == 'GET') {
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'bridges': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'bridge_id': 'bridge_a',
+                    'bridge_name': 'Cầu nối Phòng khách',
+                    'reachable': true,
+                    'discovery_hints': const <Object?>[],
+                    'options': const <Object?>[],
+                  },
+                ],
+                'options': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'bridge_id': 'bridge_a',
+                    'bridge_name': 'Cầu nối Phòng khách',
+                    'handler': 'esphome',
+                    'label': 'ESPHome (Proxy 01)',
+                    'description': 'Phát hiện tự động trên mạng nội bộ.',
+                    'transports': <String>['wifi'],
+                    'discovered': true,
+                    'flow_id': 'disc_flow_01',
+                    'host': '192.168.1.42',
+                    'context': <String, Object?>{'source': 'zeroconf'},
+                  },
+                  <String, Object?>{
+                    'bridge_id': 'bridge_a',
+                    'bridge_name': 'Cầu nối Phòng khách',
+                    'handler': 'shelly',
+                    'label': 'Shelly',
+                    'description': 'Thêm công tắc Shelly qua địa chỉ IP.',
+                    'transports': <String>['wifi'],
+                    'discovered': false,
+                    'flow_id': null,
+                    'host': null,
+                    'context': const <String, Object?>{},
+                  },
+                ],
+                'discovery_hints': const <Object?>[],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/onboarding/match' &&
+            req.method == 'POST') {
+          final String body = await utf8.decoder.bind(req).join();
+          matchPayload = jsonDecode(body) as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'total_count': 2,
+                'matched_count': 1,
+                'results': <Map<String, Object?>>[
+                  <String, Object?>{
+                    'candidate_id': 'wifi:192.168.1.42:6053',
+                    'transport': 'wifi',
+                    'name': 'Living Room Proxy',
+                    'matched': true,
+                    'bridge_id': 'bridge_a',
+                    'bridge_name': 'Cầu nối Phòng khách',
+                    'handler': 'esphome',
+                    'label': 'ESPHome',
+                    'reason': "Matched mDNS service '_esphomelib._tcp'",
+                  },
+                  <String, Object?>{
+                    'candidate_id': 'ble:aa:bb:cc:dd:ee:ff',
+                    'transport': 'bluetooth',
+                    'name': 'ShellyBLU Button1',
+                    'matched': false,
+                    'bridge_id': null,
+                    'bridge_name': null,
+                    'handler': null,
+                    'label': null,
+                    'reason':
+                        'No registered Bluetooth-capable Device Bridge matches this BLE advertisement',
+                  },
+                ],
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path == '/api/v1/devices/onboarding/bridges/bridge_a/flows' &&
+            req.method == 'POST') {
+          final String body = await utf8.decoder.bind(req).join();
+          startPayload = jsonDecode(body) as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'bridge_id': 'bridge_a',
+                'step': <String, Object?>{
+                  'flow_id': 'flow_abc_1',
+                  'handler': 'esphome',
+                  'step_type': 'form',
+                  'step_id': 'user',
+                  'title': 'Kết nối ESPHome',
+                  'description': 'Nhập địa chỉ thiết bị.',
+                  'fields': <Map<String, Object?>>[
+                    <String, Object?>{
+                      'name': 'host',
+                      'label': 'Địa chỉ IP',
+                      'field_type': 'text',
+                      'required': true,
+                      'default': '192.168.1.42',
+                    },
+                    <String, Object?>{
+                      'name': 'port',
+                      'label': 'Cổng',
+                      'field_type': 'integer',
+                      'required': true,
+                      'default': 6053,
+                    },
+                    <String, Object?>{
+                      'name': 'mode',
+                      'label': 'Chế độ',
+                      'field_type': 'select',
+                      'required': false,
+                      'default': 'auto',
+                      'options': <Map<String, String>>[
+                        <String, String>{'value': 'auto', 'label': 'Tự động'},
+                        <String, String>{'value': 'manual', 'label': 'Thủ công'},
+                      ],
+                    },
+                  ],
+                  'errors': const <String, String>{},
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/onboarding/bridges/bridge_a/flows/flow_abc_1' &&
+            req.method == 'POST') {
+          final String body = await utf8.decoder.bind(req).join();
+          submitPayload = jsonDecode(body) as Map<String, dynamic>;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'bridge_id': 'bridge_a',
+                'synced_devices_count': 2,
+                'step': <String, Object?>{
+                  'flow_id': 'flow_abc_1',
+                  'handler': 'esphome',
+                  'step_type': 'create_entry',
+                  'title': 'Đã kết nối ESPHome',
+                  'entry_title': 'Living Room Proxy',
+                  'created_device_ids': <String>['bridge_a:proxy_1'],
+                },
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        if (path ==
+                '/api/v1/devices/onboarding/bridges/bridge_a/flows/flow_abc_1' &&
+            req.method == 'DELETE') {
+          cancelledFlow = true;
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'status': 'ok',
+                'bridge_id': 'bridge_a',
+                'flow_id': 'flow_abc_1',
+                'cancelled': true,
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final String baseUrl = 'http://127.0.0.1:${server.port}';
+      final HttpAssistantTransport transport = HttpAssistantTransport(
+        clientFactory: () => HttpClient()..findProxy = (_) => 'DIRECT',
+      );
+      addTearDown(transport.close);
+
+      final PairedCredentials ownerCreds = PairedCredentials(
+        baseUrl: baseUrl,
+        userId: 'owner',
+        token: 'ag_owner_tok',
+      );
+
+      final ConnectedDevicesCatalogResult catalog = await transport
+          .listConnectedDevicesCatalog(ownerCreds);
+      expect(catalog.canOnboardDevices, isTrue);
+      expect(catalog.devices, hasLength(1));
+      expect(catalog.devices.single.deviceId, 'bridge_a:lamp_1');
+
+      final OnboardingOptionsResult optionsRes = await transport
+          .listOnboardingOptions(
+            ownerCreds,
+            companionDeviceId: 'android-pixel-01',
+          );
+      expect(optionsRes.bridges.single.bridgeId, 'bridge_a');
+      expect(optionsRes.bridges.single.reachable, isTrue);
+      expect(optionsRes.options, hasLength(2));
+      expect(optionsRes.options.first.discovered, isTrue);
+      expect(optionsRes.options.first.source, 'discovered');
+      expect(optionsRes.options.first.flowId, 'disc_flow_01');
+      expect(optionsRes.options.last.discovered, isFalse);
+      expect(optionsRes.options.last.source, 'manual');
+
+      final List<OnboardingCandidateMatch> matches = await transport
+          .matchOnboardingCandidates(
+            ownerCreds,
+            candidates: <Map<String, Object?>>[
+              <String, Object?>{
+                'candidate_id': 'wifi:192.168.1.42:6053',
+                'transport': 'wifi',
+                'name': 'Living Room Proxy',
+                'mdns_service': '_esphomelib._tcp',
+              },
+            ],
+            companionDeviceId: 'android-pixel-01',
+          );
+      expect(matchPayload?['candidates'], hasLength(1));
+      expect(matches, hasLength(2));
+      expect(matches.first.matched, isTrue);
+      expect(matches.first.bridgeId, 'bridge_a');
+      expect(matches.first.handler, 'esphome');
+      expect(matches.last.matched, isFalse);
+
+      final OnboardingStep firstStep = await transport.startOnboardingFlow(
+        ownerCreds,
+        bridgeId: 'bridge_a',
+        handler: 'esphome',
+        flowId: 'disc_flow_01',
+        discoveryData: const <String, Object?>{'host': '192.168.1.42'},
+        companionDeviceId: 'android-pixel-01',
+      );
+      expect(startPayload?['handler'], 'esphome');
+      expect(startPayload?['flow_id'], 'disc_flow_01');
+      expect(
+        (startPayload?['discovery_data'] as Map<String, dynamic>?)?['host'],
+        '192.168.1.42',
+      );
+      expect(firstStep.flowId, 'flow_abc_1');
+      expect(firstStep.stepType, 'form');
+      expect(firstStep.fields, hasLength(3));
+      expect(firstStep.fields[0].defaultValue, '192.168.1.42');
+      expect(firstStep.fields[1].fieldType, 'integer');
+      expect(firstStep.fields[2].options, hasLength(2));
+
+      final OnboardingStep finalStep = await transport.submitOnboardingStep(
+        ownerCreds,
+        bridgeId: 'bridge_a',
+        flowId: 'flow_abc_1',
+        userInput: const <String, Object?>{'host': '192.168.1.42', 'port': 6053},
+        companionDeviceId: 'android-pixel-01',
+      );
+      expect(
+        (submitPayload?['user_input'] as Map<String, dynamic>?)?['port'],
+        6053,
+      );
+      expect(finalStep.stepType, 'create_entry');
+      expect(finalStep.entryTitle, 'Living Room Proxy');
+      expect(finalStep.syncedDevicesCount, 2);
+      expect(finalStep.createdDeviceIds, <String>['bridge_a:proxy_1']);
+
+      await transport.cancelOnboardingFlow(
+        ownerCreds,
+        bridgeId: 'bridge_a',
+        flowId: 'flow_abc_1',
+        companionDeviceId: 'android-pixel-01',
+      );
+      expect(cancelledFlow, isTrue);
+      expect(
+        observedDeviceHeaders.where((String? h) => h == 'android-pixel-01'),
+        hasLength(5),
+      );
+
+      // Non-Owner receives 403 AssistantApiException
+      await expectLater(
+        () => transport.listOnboardingOptions(
+          PairedCredentials(
+            baseUrl: baseUrl,
+            userId: 'bob',
+            token: 'ag_bob_tok',
+          ),
+        ),
+        throwsA(
+          isA<AssistantApiException>().having(
+            (AssistantApiException e) => e.statusCode,
+            'status',
+            403,
+          ),
+        ),
+      );
+    },
+  );
 }

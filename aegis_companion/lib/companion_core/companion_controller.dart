@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aegis_companion/companion_core/models.dart';
+import 'package:aegis_companion/companion_core/nearby_device_scanner.dart';
 import 'package:aegis_companion/companion_core/otp_redactor.dart';
 import 'package:aegis_companion/companion_core/ports.dart';
 
@@ -40,6 +41,11 @@ class CompanionController {
   final List<void Function()> _listeners = <void Function()>[];
   StreamSubscription<ChatStreamEvent>? _chatStreamSub;
   StreamSubscription<VoiceTranscriptUpdate>? _voiceSub;
+  StreamSubscription<NearbyScanEvent>? _nearbyScanSub;
+  Timer? _matchDebounceTimer;
+  int _scanSessionSeq = 0;
+  int _matchRequestSeq = 0;
+  String _lastMatchedSignature = '';
   CompanionRealtimeSession? _realtimeSession;
   StreamSubscription<Map<String, Object?>>? _realtimeSub;
   Timer? _reconnectTimer;
@@ -72,6 +78,23 @@ class CompanionController {
   List<DeviceCapabilityDescriptor> _supportedCapabilities =
       const <DeviceCapabilityDescriptor>[];
   List<ConnectedDevice> _connectedDevices = const <ConnectedDevice>[];
+  bool _canOnboardDevices = false;
+  bool _isScanningNearby = false;
+  List<DiscoveredNearbyDevice> _nearbyDevices =
+      const <DiscoveredNearbyDevice>[];
+  NearbyRadioStatus _nearbyRadioStatus = const NearbyRadioStatus();
+  String? _nearbyScanError;
+  Map<String, OnboardingCandidateMatch> _candidateMatchesById =
+      const <String, OnboardingCandidateMatch>{};
+  List<OnboardingOption> _onboardingOptions = const <OnboardingOption>[];
+  List<OnboardingBridgeInfo> _onboardingBridges =
+      const <OnboardingBridgeInfo>[];
+  bool _isLoadingOnboardingOptions = false;
+  OnboardingStep? _activeOnboardingStep;
+  String? _activeOnboardingBridgeId;
+  String? _activeOnboardingBridgeName;
+  bool _isSubmittingOnboarding = false;
+  String? _onboardingError;
   final Map<String, int> _deviceActionSeq = <String, int>{};
   final Map<String, int> _inFlightDeviceActions = <String, int>{};
   final Set<String> _latestDeviceActionFailed = <String>{};
@@ -132,6 +155,23 @@ class CompanionController {
       .toList(growable: false);
   List<ConnectedDevice> get connectedDevices => _connectedDevices;
   bool get hasConnectedDevices => _connectedDevices.isNotEmpty;
+  bool get canOnboardDevices => _canOnboardDevices;
+  bool get isScanningNearby => _isScanningNearby;
+  List<DiscoveredNearbyDevice> get nearbyDevices => _nearbyDevices;
+  NearbyRadioStatus get nearbyRadioStatus => _nearbyRadioStatus;
+  String? get nearbyScanError => _nearbyScanError;
+  Map<String, OnboardingCandidateMatch> get candidateMatchesById =>
+      _candidateMatchesById;
+  OnboardingCandidateMatch? matchForNearbyDevice(String deviceId) =>
+      _candidateMatchesById[deviceId];
+  List<OnboardingOption> get onboardingOptions => _onboardingOptions;
+  List<OnboardingBridgeInfo> get onboardingBridges => _onboardingBridges;
+  bool get isLoadingOnboardingOptions => _isLoadingOnboardingOptions;
+  OnboardingStep? get activeOnboardingStep => _activeOnboardingStep;
+  String? get activeOnboardingBridgeId => _activeOnboardingBridgeId;
+  String? get activeOnboardingBridgeName => _activeOnboardingBridgeName;
+  bool get isSubmittingOnboarding => _isSubmittingOnboarding;
+  String? get onboardingError => _onboardingError;
   List<DeviceSchedule> schedulesForDevice(String deviceId) =>
       _schedulesByDevice[deviceId] ?? const <DeviceSchedule>[];
   bool isLoadingSchedules(String deviceId) =>
@@ -1343,6 +1383,423 @@ class CompanionController {
     }
   }
 
+  String _resolveOnboardingBridgeName(String bridgeId) {
+    for (final OnboardingBridgeInfo bridge in _onboardingBridges) {
+      if (bridge.bridgeId == bridgeId) {
+        return bridge.bridgeName;
+      }
+    }
+    for (final OnboardingOption option in _onboardingOptions) {
+      if (option.bridgeId == bridgeId && option.bridgeName.isNotEmpty) {
+        return option.bridgeName;
+      }
+    }
+    for (final OnboardingCandidateMatch match in _candidateMatchesById.values) {
+      if (match.bridgeId == bridgeId &&
+          match.bridgeName != null &&
+          match.bridgeName!.isNotEmpty) {
+        return match.bridgeName!;
+      }
+    }
+    return bridgeId;
+  }
+
+  String _candidateSignature(List<DiscoveredNearbyDevice> devices) {
+    return devices
+        .map(
+          (DiscoveredNearbyDevice d) =>
+              '${d.id}|${d.transport.wireValue}|${d.displayName}|${d.host ?? ""}|${d.serviceType ?? ""}|${d.serviceUuids.join(",")}',
+        )
+        .join(';');
+  }
+
+  Future<void> startNearbyDeviceScan({
+    Duration duration = NearbyDeviceClassifier.defaultScanDuration,
+  }) async {
+    if (_disposed) {
+      return;
+    }
+    _scanSessionSeq += 1;
+    final int sessionSeq = _scanSessionSeq;
+    _matchDebounceTimer?.cancel();
+    _matchDebounceTimer = null;
+    final StreamSubscription<NearbyScanEvent>? prevSub = _nearbyScanSub;
+    _nearbyScanSub = null;
+    if (prevSub != null) {
+      await prevSub.cancel();
+    }
+
+    _lastMatchedSignature = '';
+    _nearbyScanError = null;
+    _nearbyDevices = const <DiscoveredNearbyDevice>[];
+    _candidateMatchesById = const <String, OnboardingCandidateMatch>{};
+
+    final NearbyDeviceScannerPort? scanner = nearbyScanner;
+    if (scanner == null) {
+      _isScanningNearby = false;
+      _nearbyRadioStatus = const NearbyRadioStatus(
+        wifiState: NearbyRadioState.unavailable,
+        bluetoothState: NearbyRadioState.unavailable,
+        wifiMessage: 'Thiết bị chưa cấu hình bộ quét Wi-Fi cục bộ.',
+        bluetoothMessage: 'Thiết bị chưa cấu hình bộ quét Bluetooth LE.',
+      );
+      notifyListeners();
+      return;
+    }
+
+    _isScanningNearby = true;
+    _nearbyRadioStatus = const NearbyRadioStatus(
+      wifiState: NearbyRadioState.scanning,
+      bluetoothState: NearbyRadioState.scanning,
+    );
+    notifyListeners();
+
+    _nearbyScanSub = scanner
+        .scanNearby(duration: duration)
+        .listen(
+          (NearbyScanEvent event) {
+            if (_disposed || sessionSeq != _scanSessionSeq) {
+              return;
+            }
+            _nearbyDevices = List<DiscoveredNearbyDevice>.unmodifiable(
+              event.devices,
+            );
+            _nearbyRadioStatus = event.radioStatus;
+            _nearbyScanError = event.errorMessage;
+            _isScanningNearby = event.isScanning && !event.isDone;
+            notifyListeners();
+            if (_nearbyDevices.isNotEmpty) {
+              _scheduleCandidateMatch(
+                sessionSeq: sessionSeq,
+                immediate: event.isDone,
+              );
+            }
+          },
+          onError: (Object error) {
+            if (_disposed || sessionSeq != _scanSessionSeq) {
+              return;
+            }
+            _isScanningNearby = false;
+            _nearbyScanError = error.toString();
+            notifyListeners();
+          },
+          onDone: () {
+            if (_disposed || sessionSeq != _scanSessionSeq) {
+              return;
+            }
+            _nearbyScanSub = null;
+            _isScanningNearby = false;
+            if (_nearbyDevices.isNotEmpty) {
+              _scheduleCandidateMatch(sessionSeq: sessionSeq, immediate: true);
+            }
+            notifyListeners();
+          },
+          cancelOnError: false,
+        );
+  }
+
+  void _scheduleCandidateMatch({
+    required int sessionSeq,
+    required bool immediate,
+  }) {
+    _matchDebounceTimer?.cancel();
+    _matchDebounceTimer = null;
+    if (immediate) {
+      unawaited(_matchDiscoveredCandidates(sessionSeq: sessionSeq));
+      return;
+    }
+    _matchDebounceTimer = Timer(const Duration(milliseconds: 150), () {
+      _matchDebounceTimer = null;
+      unawaited(_matchDiscoveredCandidates(sessionSeq: sessionSeq));
+    });
+  }
+
+  Future<void> _matchDiscoveredCandidates({required int sessionSeq}) async {
+    final PairedCredentials? creds = _credentials;
+    final List<DiscoveredNearbyDevice> snapshot = _nearbyDevices;
+    if (_disposed ||
+        creds == null ||
+        snapshot.isEmpty ||
+        sessionSeq != _scanSessionSeq) {
+      return;
+    }
+    final String signature = _candidateSignature(snapshot);
+    if (signature == _lastMatchedSignature) {
+      return;
+    }
+    _lastMatchedSignature = signature;
+    final int reqSeq = ++_matchRequestSeq;
+    try {
+      final List<OnboardingCandidateMatch> matches = await transport
+          .matchOnboardingCandidates(
+            creds,
+            candidates: snapshot
+                .map((DiscoveredNearbyDevice d) => d.toMatchCandidateJson())
+                .toList(growable: false),
+            companionDeviceId: _registeredDeviceId,
+          );
+      if (_disposed ||
+          sessionSeq != _scanSessionSeq ||
+          reqSeq != _matchRequestSeq) {
+        return;
+      }
+      _isCoreOnline = true;
+      final Map<String, OnboardingCandidateMatch> byId =
+          <String, OnboardingCandidateMatch>{
+            for (final OnboardingCandidateMatch item in matches)
+              if (item.candidateId.isNotEmpty) item.candidateId: item,
+          };
+      _candidateMatchesById = Map<String, OnboardingCandidateMatch>.unmodifiable(
+        byId,
+      );
+      notifyListeners();
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+      }
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      notifyListeners();
+    } on AssistantApiException {
+      // Keep scan results visible even if match endpoint temporarily fails.
+    }
+  }
+
+  Future<void> stopNearbyDeviceScan({bool notify = true}) async {
+    _scanSessionSeq += 1;
+    _matchDebounceTimer?.cancel();
+    _matchDebounceTimer = null;
+    final StreamSubscription<NearbyScanEvent>? sub = _nearbyScanSub;
+    _nearbyScanSub = null;
+    final bool wasScanning = _isScanningNearby;
+    _isScanningNearby = false;
+    if (sub != null) {
+      await sub.cancel();
+    }
+    if (nearbyScanner != null) {
+      await nearbyScanner!.stopScan();
+    }
+    if (notify && wasScanning && !_disposed) {
+      notifyListeners();
+    }
+  }
+
+  Future<void> loadOnboardingOptions() async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || _disposed) {
+      return;
+    }
+    _isLoadingOnboardingOptions = true;
+    _onboardingError = null;
+    notifyListeners();
+    try {
+      final OnboardingOptionsResult result = await transport
+          .listOnboardingOptions(
+            creds,
+            companionDeviceId: _registeredDeviceId,
+          );
+      if (_disposed) {
+        return;
+      }
+      _isCoreOnline = true;
+      _onboardingBridges = List<OnboardingBridgeInfo>.unmodifiable(
+        result.bridges,
+      );
+      _onboardingOptions = List<OnboardingOption>.unmodifiable(result.options);
+      _onboardingError = null;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _onboardingError =
+          'Assistant Core tạm thời ngoại tuyến — không thể tải danh sách tích hợp.';
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return;
+      }
+      _onboardingError = e.message;
+    } on AssistantApiException catch (e) {
+      _onboardingError = e.message;
+    } finally {
+      _isLoadingOnboardingOptions = false;
+      notifyListeners();
+    }
+  }
+
+  Future<OnboardingStep?> startDeviceOnboarding({
+    required String bridgeId,
+    required String handler,
+    String? flowId,
+    String? bridgeName,
+    Map<String, Object?> discoveryData = const <String, Object?>{},
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    if (creds == null || _isSubmittingOnboarding || _disposed) {
+      return null;
+    }
+    if (_isScanningNearby) {
+      unawaited(stopNearbyDeviceScan());
+    }
+    _isSubmittingOnboarding = true;
+    _onboardingError = null;
+    notifyListeners();
+    try {
+      final OnboardingStep step = await transport.startOnboardingFlow(
+        creds,
+        bridgeId: bridgeId,
+        handler: handler,
+        flowId: flowId,
+        discoveryData: discoveryData,
+        companionDeviceId: _registeredDeviceId,
+      );
+      if (_disposed) {
+        return null;
+      }
+      _isCoreOnline = true;
+      final String resolvedBridgeId = step.bridgeId.isNotEmpty
+          ? step.bridgeId
+          : bridgeId;
+      _activeOnboardingBridgeId = resolvedBridgeId;
+      _activeOnboardingBridgeName =
+          (bridgeName != null && bridgeName.trim().isNotEmpty)
+          ? bridgeName.trim()
+          : _resolveOnboardingBridgeName(resolvedBridgeId);
+      _activeOnboardingStep = step;
+      _isSubmittingOnboarding = false;
+      notifyListeners();
+      if (step.stepType == 'create_entry') {
+        await refreshWorkspace();
+      }
+      return step;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _onboardingError =
+          'Assistant Core tạm thời ngoại tuyến — không thể khởi tạo kết nối.';
+      return null;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return null;
+      }
+      _onboardingError = e.message;
+      return null;
+    } on AssistantApiException catch (e) {
+      _onboardingError = e.message;
+      return null;
+    } finally {
+      if (_isSubmittingOnboarding) {
+        _isSubmittingOnboarding = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<OnboardingStep?> submitDeviceOnboardingStep({
+    Map<String, Object?> userInput = const <String, Object?>{},
+    String? nextStepId,
+  }) async {
+    final PairedCredentials? creds = _credentials;
+    final OnboardingStep? current = _activeOnboardingStep;
+    final String? bridgeId = _activeOnboardingBridgeId;
+    if (creds == null ||
+        current == null ||
+        bridgeId == null ||
+        bridgeId.isEmpty ||
+        current.flowId.isEmpty ||
+        _isSubmittingOnboarding ||
+        _disposed) {
+      return null;
+    }
+    _isSubmittingOnboarding = true;
+    _onboardingError = null;
+    notifyListeners();
+    try {
+      final OnboardingStep nextStep = await transport.submitOnboardingStep(
+        creds,
+        bridgeId: bridgeId,
+        flowId: current.flowId,
+        userInput: userInput,
+        nextStepId: nextStepId,
+        companionDeviceId: _registeredDeviceId,
+      );
+      if (_disposed) {
+        return null;
+      }
+      _isCoreOnline = true;
+      _activeOnboardingStep = nextStep;
+      _isSubmittingOnboarding = false;
+      notifyListeners();
+      if (nextStep.stepType == 'create_entry') {
+        await refreshWorkspace();
+      }
+      return nextStep;
+    } on AssistantOfflineException {
+      _isCoreOnline = false;
+      _onboardingError =
+          'Assistant Core tạm thời ngoại tuyến — vui lòng thử lại.';
+      return null;
+    } on AssistantAuthException catch (e) {
+      if (e.isDeviceRevoked) {
+        await _handleDeviceRevoked(e.message);
+        return null;
+      }
+      _onboardingError = e.message;
+      return null;
+    } on AssistantApiException catch (e) {
+      _onboardingError = e.message;
+      return null;
+    } finally {
+      if (_isSubmittingOnboarding) {
+        _isSubmittingOnboarding = false;
+        notifyListeners();
+      }
+    }
+  }
+
+  Future<void> cancelDeviceOnboarding() async {
+    final PairedCredentials? creds = _credentials;
+    final OnboardingStep? step = _activeOnboardingStep;
+    final String? bridgeId = _activeOnboardingBridgeId;
+    _activeOnboardingStep = null;
+    _activeOnboardingBridgeId = null;
+    _activeOnboardingBridgeName = null;
+    _onboardingError = null;
+    _isSubmittingOnboarding = false;
+    notifyListeners();
+
+    if (creds != null &&
+        bridgeId != null &&
+        bridgeId.isNotEmpty &&
+        step != null &&
+        step.flowId.isNotEmpty &&
+        step.stepType != 'create_entry' &&
+        step.stepType != 'abort') {
+      try {
+        await transport.cancelOnboardingFlow(
+          creds,
+          bridgeId: bridgeId,
+          flowId: step.flowId,
+          companionDeviceId: _registeredDeviceId,
+        );
+      } on Object {
+        // Best-effort cancellation so closing the sheet never blocks the user.
+      }
+    }
+  }
+
+  void clearActiveOnboardingFlow() {
+    if (_activeOnboardingStep == null &&
+        _activeOnboardingBridgeId == null &&
+        _onboardingError == null) {
+      return;
+    }
+    _activeOnboardingStep = null;
+    _activeOnboardingBridgeId = null;
+    _activeOnboardingBridgeName = null;
+    _onboardingError = null;
+    _isSubmittingOnboarding = false;
+    notifyListeners();
+  }
+
   Future<void> refreshWorkspace() async {
     final PairedCredentials? creds = _credentials;
     if (creds == null) {
@@ -1368,8 +1825,8 @@ class CompanionController {
     final Future<List<TaskItem>?> tasksFuture = capture(
       transport.listTasks(creds),
     );
-    final Future<List<ConnectedDevice>?> devicesFuture = capture(
-      transport.listConnectedDevices(creds),
+    final Future<ConnectedDevicesCatalogResult?> devicesFuture = capture(
+      transport.listConnectedDevicesCatalog(creds),
     );
     final Future<List<BridgeAlertEvent>?> alertsFuture = capture(
       transport.listDeviceAlerts(creds),
@@ -1422,7 +1879,9 @@ class CompanionController {
 
     _sessions = (await sessionsFuture)!;
     _tasks = (await tasksFuture)!;
-    final List<ConnectedDevice> freshDevices = (await devicesFuture)!;
+    final ConnectedDevicesCatalogResult deviceCatalog = (await devicesFuture)!;
+    _canOnboardDevices = deviceCatalog.canOnboardDevices;
+    final List<ConnectedDevice> freshDevices = deviceCatalog.devices;
     if (_optimisticRollbackByDevice.isEmpty) {
       _connectedDevices = List<ConnectedDevice>.unmodifiable(freshDevices);
     } else {
@@ -1860,6 +2319,29 @@ class CompanionController {
     _tasks = const <TaskItem>[];
     _upcomingCalendarEvents = const <Map<String, Object?>>[];
     _connectedDevices = const <ConnectedDevice>[];
+    _canOnboardDevices = false;
+    _isScanningNearby = false;
+    _nearbyDevices = const <DiscoveredNearbyDevice>[];
+    _nearbyRadioStatus = const NearbyRadioStatus();
+    _nearbyScanError = null;
+    _candidateMatchesById = const <String, OnboardingCandidateMatch>{};
+    _lastMatchedSignature = '';
+    _onboardingOptions = const <OnboardingOption>[];
+    _onboardingBridges = const <OnboardingBridgeInfo>[];
+    _isLoadingOnboardingOptions = false;
+    _activeOnboardingStep = null;
+    _activeOnboardingBridgeId = null;
+    _activeOnboardingBridgeName = null;
+    _isSubmittingOnboarding = false;
+    _onboardingError = null;
+    _matchDebounceTimer?.cancel();
+    _matchDebounceTimer = null;
+    final StreamSubscription<NearbyScanEvent>? scanSub = _nearbyScanSub;
+    _nearbyScanSub = null;
+    unawaited(scanSub?.cancel());
+    if (nearbyScanner != null) {
+      unawaited(nearbyScanner!.stopScan());
+    }
     _deviceActionSeq.clear();
     _inFlightDeviceActions.clear();
     _latestDeviceActionFailed.clear();
@@ -1896,6 +2378,10 @@ class CompanionController {
     _isRealtimeConnected = false;
     unawaited(_chatStreamSub?.cancel());
     unawaited(_voiceSub?.cancel());
+    _matchDebounceTimer?.cancel();
+    _matchDebounceTimer = null;
+    unawaited(_nearbyScanSub?.cancel());
+    _nearbyScanSub = null;
     if (nearbyScanner != null) {
       unawaited(nearbyScanner!.stopScan());
     }

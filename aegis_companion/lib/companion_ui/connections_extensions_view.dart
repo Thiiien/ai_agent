@@ -1,14 +1,19 @@
+import 'dart:async';
+
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
+import 'package:aegis_companion/companion_ui/device_onboarding_sheet.dart';
 import 'package:flutter/material.dart';
 
 class ConnectionsExtensionsView extends StatelessWidget {
   const ConnectionsExtensionsView({
     super.key,
     required this.controller,
+    this.onOpenAddDevice,
   });
 
   final CompanionController controller;
+  final VoidCallback? onOpenAddDevice;
 
   IconData _capabilityIcon(String capId) {
     switch (capId) {
@@ -157,6 +162,68 @@ class ConnectionsExtensionsView extends StatelessWidget {
                   ),
                 ),
               ),
+              if (controller.canOnboardDevices) ...<Widget>[
+                const SizedBox(height: AegisSpacing.xl),
+                Card(
+                  child: Padding(
+                    padding: const EdgeInsets.all(AegisSpacing.lg),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: <Widget>[
+                        Row(
+                          children: <Widget>[
+                            Container(
+                              width: 40,
+                              height: 40,
+                              decoration: BoxDecoration(
+                                color: scheme.secondaryContainer,
+                                borderRadius: BorderRadius.circular(
+                                  AegisRadius.sm,
+                                ),
+                              ),
+                              child: Icon(
+                                Icons.radar_rounded,
+                                size: 22,
+                                color: scheme.onSecondaryContainer,
+                              ),
+                            ),
+                            const SizedBox(width: AegisSpacing.md),
+                            Expanded(
+                              child: Text(
+                                'Quét & Thêm thiết bị',
+                                style: Theme.of(context).textTheme.titleMedium,
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: AegisSpacing.sm),
+                        Text(
+                          'Quét thiết bị Wi-Fi cục bộ hoặc Bluetooth LE xung quanh và kết nối qua các Device Bridge đã đăng ký.',
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                        const SizedBox(height: AegisSpacing.md),
+                        FilledButton.icon(
+                          key: const Key('profile_add_device_button'),
+                          onPressed: () {
+                            if (onOpenAddDevice != null) {
+                              onOpenAddDevice!();
+                              return;
+                            }
+                            unawaited(
+                              showDeviceOnboardingSheet(
+                                context: context,
+                                controller: controller,
+                              ),
+                            );
+                          },
+                          icon: const Icon(Icons.add_circle_outline_rounded, size: 18),
+                          label: const Text('+ Thêm thiết bị'),
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+              ],
               if (profile.supportsBackgroundNotificationCollector) ...<Widget>[
                 const SizedBox(height: AegisSpacing.xl),
                 Card(

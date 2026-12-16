@@ -1008,6 +1008,423 @@ class BridgeAlertEvent {
   }
 }
 
+class ConnectedDevicesCatalogResult {
+  const ConnectedDevicesCatalogResult({
+    required this.devices,
+    this.canOnboardDevices = false,
+  });
+
+  final List<ConnectedDevice> devices;
+  final bool canOnboardDevices;
+
+  factory ConnectedDevicesCatalogResult.fromJson(Object? raw) {
+    if (raw is Map<String, dynamic>) {
+      final Object? rawDevices = raw['devices'];
+      final List<ConnectedDevice> parsed = rawDevices is List<dynamic>
+          ? rawDevices
+                .whereType<Map<String, dynamic>>()
+                .map(ConnectedDevice.fromJson)
+                .toList(growable: false)
+          : const <ConnectedDevice>[];
+      return ConnectedDevicesCatalogResult(
+        devices: parsed,
+        canOnboardDevices: (raw['can_onboard_devices'] as bool?) ?? false,
+      );
+    }
+    if (raw is List<dynamic>) {
+      return ConnectedDevicesCatalogResult(
+        devices: raw
+            .whereType<Map<String, dynamic>>()
+            .map(ConnectedDevice.fromJson)
+            .toList(growable: false),
+        canOnboardDevices: false,
+      );
+    }
+    return const ConnectedDevicesCatalogResult(
+      devices: <ConnectedDevice>[],
+      canOnboardDevices: false,
+    );
+  }
+}
+
+class OnboardingBridgeInfo {
+  const OnboardingBridgeInfo({
+    required this.bridgeId,
+    required this.bridgeName,
+    this.reachable = true,
+    this.error,
+  });
+
+  final String bridgeId;
+  final String bridgeName;
+  final bool reachable;
+  final String? error;
+
+  factory OnboardingBridgeInfo.fromJson(Map<String, dynamic> json) {
+    final String id = ((json['bridge_id'] as String?) ?? '').trim();
+    final String name = ((json['bridge_name'] as String?) ?? '').trim();
+    final String? err = (json['error'] as String?)?.trim();
+    return OnboardingBridgeInfo(
+      bridgeId: id,
+      bridgeName: name.isNotEmpty ? name : id,
+      reachable: (json['reachable'] as bool?) ?? true,
+      error: (err != null && err.isNotEmpty) ? err : null,
+    );
+  }
+}
+
+class OnboardingOption {
+  const OnboardingOption({
+    required this.bridgeId,
+    required this.bridgeName,
+    required this.handler,
+    required this.label,
+    this.description = '',
+    this.transports = const <String>[],
+    this.discovered = false,
+    this.flowId,
+    this.host,
+    this.context = const <String, Object?>{},
+  });
+
+  final String bridgeId;
+  final String bridgeName;
+  final String handler;
+  final String label;
+  final String description;
+  final List<String> transports;
+  final bool discovered;
+  final String? flowId;
+  final String? host;
+  final Map<String, Object?> context;
+
+  String get source => discovered ? 'discovered' : 'manual';
+
+  factory OnboardingOption.fromJson(Map<String, dynamic> json) {
+    final String bridgeId = ((json['bridge_id'] as String?) ?? '').trim();
+    final String rawBridgeName = ((json['bridge_name'] as String?) ?? '').trim();
+    final String handler = ((json['handler'] as String?) ?? '').trim();
+    final String rawLabel = ((json['label'] as String?) ?? '').trim();
+    final Object? rawTransports = json['transports'];
+    final List<String> transports = rawTransports is List<dynamic>
+        ? rawTransports
+              .whereType<String>()
+              .map((String s) => s.trim().toLowerCase())
+              .where((String s) => s.isNotEmpty)
+              .toList(growable: false)
+        : const <String>[];
+    final String? rawFlowId = (json['flow_id'] as String?)?.trim();
+    final String? rawHost = (json['host'] as String?)?.trim();
+    final Object? rawCtx = json['context'];
+    final Map<String, Object?> ctx = rawCtx is Map<Object?, Object?>
+        ? Map<String, Object?>.unmodifiable(<String, Object?>{
+            for (final MapEntry<Object?, Object?> e in rawCtx.entries)
+              if (e.key is String) e.key as String: e.value,
+          })
+        : const <String, Object?>{};
+    final bool isDiscovered =
+        (json['discovered'] as bool?) ??
+        (((json['source'] as String?) ?? '').trim().toLowerCase() ==
+            'discovered');
+    return OnboardingOption(
+      bridgeId: bridgeId,
+      bridgeName: rawBridgeName.isNotEmpty ? rawBridgeName : bridgeId,
+      handler: handler,
+      label: rawLabel.isNotEmpty ? rawLabel : handler,
+      description: ((json['description'] as String?) ?? '').trim(),
+      transports: transports,
+      discovered: isDiscovered,
+      flowId: (rawFlowId != null && rawFlowId.isNotEmpty) ? rawFlowId : null,
+      host: (rawHost != null && rawHost.isNotEmpty) ? rawHost : null,
+      context: ctx,
+    );
+  }
+}
+
+class OnboardingOptionsResult {
+  const OnboardingOptionsResult({
+    this.bridges = const <OnboardingBridgeInfo>[],
+    this.options = const <OnboardingOption>[],
+  });
+
+  final List<OnboardingBridgeInfo> bridges;
+  final List<OnboardingOption> options;
+
+  factory OnboardingOptionsResult.fromJson(Map<String, dynamic> json) {
+    final Object? rawBridges = json['bridges'];
+    final List<OnboardingBridgeInfo> bridges = rawBridges is List<dynamic>
+        ? rawBridges
+              .whereType<Map<String, dynamic>>()
+              .map(OnboardingBridgeInfo.fromJson)
+              .toList(growable: false)
+        : const <OnboardingBridgeInfo>[];
+    final Object? rawOptions = json['options'];
+    final List<OnboardingOption> options = rawOptions is List<dynamic>
+        ? rawOptions
+              .whereType<Map<String, dynamic>>()
+              .map(OnboardingOption.fromJson)
+              .toList(growable: false)
+        : const <OnboardingOption>[];
+    return OnboardingOptionsResult(bridges: bridges, options: options);
+  }
+}
+
+class OnboardingSelectOption {
+  const OnboardingSelectOption({required this.value, required this.label});
+
+  final String value;
+  final String label;
+
+  factory OnboardingSelectOption.fromJson(Object? raw) {
+    if (raw is Map<Object?, Object?>) {
+      final String val = (raw['value'] ?? '').toString().trim();
+      final String lbl = (raw['label'] ?? val).toString().trim();
+      return OnboardingSelectOption(
+        value: val,
+        label: lbl.isNotEmpty ? lbl : val,
+      );
+    }
+    final String text = (raw ?? '').toString().trim();
+    return OnboardingSelectOption(value: text, label: text);
+  }
+}
+
+class OnboardingField {
+  const OnboardingField({
+    required this.name,
+    required this.label,
+    this.fieldType = 'text',
+    this.required = true,
+    this.defaultValue,
+    this.description = '',
+    this.options = const <OnboardingSelectOption>[],
+    this.minValue,
+    this.maxValue,
+  });
+
+  final String name;
+  final String label;
+  final String fieldType;
+  final bool required;
+  final Object? defaultValue;
+  final String description;
+  final List<OnboardingSelectOption> options;
+  final num? minValue;
+  final num? maxValue;
+
+  factory OnboardingField.fromJson(Map<String, dynamic> json) {
+    final String name = ((json['name'] as String?) ?? '').trim();
+    final String rawLabel = ((json['label'] as String?) ?? '').trim();
+    final Object? rawOptions = json['options'];
+    final List<OnboardingSelectOption> parsedOptions = rawOptions is List<dynamic>
+        ? rawOptions
+              .map(OnboardingSelectOption.fromJson)
+              .where((OnboardingSelectOption opt) => opt.value.isNotEmpty)
+              .toList(growable: false)
+        : const <OnboardingSelectOption>[];
+    final Object? rawMin = json['min_value'];
+    final Object? rawMax = json['max_value'];
+    return OnboardingField(
+      name: name,
+      label: rawLabel.isNotEmpty ? rawLabel : name,
+      fieldType: ((json['field_type'] as String?) ?? 'text')
+          .trim()
+          .toLowerCase(),
+      required: (json['required'] as bool?) ?? true,
+      defaultValue: json['default'],
+      description: ((json['description'] as String?) ?? '').trim(),
+      options: parsedOptions,
+      minValue: rawMin is num ? rawMin : null,
+      maxValue: rawMax is num ? rawMax : null,
+    );
+  }
+}
+
+class OnboardingMenuOption {
+  const OnboardingMenuOption({
+    required this.id,
+    required this.label,
+    this.description = '',
+  });
+
+  final String id;
+  final String label;
+  final String description;
+
+  factory OnboardingMenuOption.fromJson(Map<String, dynamic> json) {
+    final String id = ((json['id'] as String?) ?? '').trim();
+    final String rawLabel = ((json['label'] as String?) ?? '').trim();
+    return OnboardingMenuOption(
+      id: id,
+      label: rawLabel.isNotEmpty ? rawLabel : id,
+      description: ((json['description'] as String?) ?? '').trim(),
+    );
+  }
+}
+
+class OnboardingStep {
+  const OnboardingStep({
+    this.bridgeId = '',
+    required this.flowId,
+    required this.handler,
+    required this.stepType,
+    this.stepId = '',
+    this.title = '',
+    this.description = '',
+    this.fields = const <OnboardingField>[],
+    this.menuOptions = const <OnboardingMenuOption>[],
+    this.externalUrl,
+    this.errors = const <String, String>{},
+    this.reason,
+    this.entryTitle,
+    this.createdDeviceIds = const <String>[],
+    this.syncedDevicesCount,
+  });
+
+  final String bridgeId;
+  final String flowId;
+  final String handler;
+  final String stepType;
+  final String stepId;
+  final String title;
+  final String description;
+  final List<OnboardingField> fields;
+  final List<OnboardingMenuOption> menuOptions;
+  final String? externalUrl;
+  final Map<String, String> errors;
+  final String? reason;
+  final String? entryTitle;
+  final List<String> createdDeviceIds;
+  final int? syncedDevicesCount;
+
+  factory OnboardingStep.fromEnvelopeJson(
+    Map<String, dynamic> envelope, {
+    String fallbackBridgeId = '',
+  }) {
+    final Object? rawStep = envelope['step'];
+    final Map<String, dynamic> stepMap = rawStep is Map<String, dynamic>
+        ? rawStep
+        : envelope;
+    final String bridgeId =
+        ((envelope['bridge_id'] as String?) ?? fallbackBridgeId).trim();
+    final Object? rawSynced = envelope['synced_devices_count'];
+    return OnboardingStep.fromJson(
+      stepMap,
+      bridgeId: bridgeId,
+      syncedDevicesCount: rawSynced is num ? rawSynced.toInt() : null,
+    );
+  }
+
+  factory OnboardingStep.fromJson(
+    Map<String, dynamic> json, {
+    String bridgeId = '',
+    int? syncedDevicesCount,
+  }) {
+    final Object? rawFields = json['fields'];
+    final List<OnboardingField> fields = rawFields is List<dynamic>
+        ? rawFields
+              .whereType<Map<String, dynamic>>()
+              .map(OnboardingField.fromJson)
+              .toList(growable: false)
+        : const <OnboardingField>[];
+    final Object? rawMenu = json['menu_options'];
+    final List<OnboardingMenuOption> menuOptions = rawMenu is List<dynamic>
+        ? rawMenu
+              .whereType<Map<String, dynamic>>()
+              .map(OnboardingMenuOption.fromJson)
+              .toList(growable: false)
+        : const <OnboardingMenuOption>[];
+    final Object? rawErrors = json['errors'];
+    final Map<String, String> errors = rawErrors is Map<Object?, Object?>
+        ? Map<String, String>.unmodifiable(<String, String>{
+            for (final MapEntry<Object?, Object?> e in rawErrors.entries)
+              if (e.key is String && e.value != null)
+                (e.key as String).trim(): e.value.toString().trim(),
+          })
+        : const <String, String>{};
+    final Object? rawCreated = json['created_device_ids'];
+    final List<String> createdIds = rawCreated is List<dynamic>
+        ? rawCreated
+              .whereType<String>()
+              .map((String s) => s.trim())
+              .where((String s) => s.isNotEmpty)
+              .toList(growable: false)
+        : const <String>[];
+    final String? rawUrl = (json['external_url'] as String?)?.trim();
+    final String? rawReason = (json['reason'] as String?)?.trim();
+    final String? rawEntryTitle = (json['entry_title'] as String?)?.trim();
+    return OnboardingStep(
+      bridgeId: bridgeId,
+      flowId: ((json['flow_id'] as String?) ?? '').trim(),
+      handler: ((json['handler'] as String?) ?? '').trim(),
+      stepType: ((json['step_type'] as String?) ?? '').trim().toLowerCase(),
+      stepId: ((json['step_id'] as String?) ?? '').trim(),
+      title: ((json['title'] as String?) ?? '').trim(),
+      description: ((json['description'] as String?) ?? '').trim(),
+      fields: fields,
+      menuOptions: menuOptions,
+      externalUrl: (rawUrl != null && rawUrl.isNotEmpty) ? rawUrl : null,
+      errors: errors,
+      reason: (rawReason != null && rawReason.isNotEmpty) ? rawReason : null,
+      entryTitle: (rawEntryTitle != null && rawEntryTitle.isNotEmpty)
+          ? rawEntryTitle
+          : null,
+      createdDeviceIds: createdIds,
+      syncedDevicesCount: syncedDevicesCount,
+    );
+  }
+}
+
+class OnboardingCandidateMatch {
+  const OnboardingCandidateMatch({
+    required this.candidateId,
+    required this.transport,
+    this.name = '',
+    required this.matched,
+    this.bridgeId,
+    this.bridgeName,
+    this.handler,
+    this.label,
+    this.reason = '',
+  });
+
+  final String candidateId;
+  final String transport;
+  final String name;
+  final bool matched;
+  final String? bridgeId;
+  final String? bridgeName;
+  final String? handler;
+  final String? label;
+  final String reason;
+
+  factory OnboardingCandidateMatch.fromJson(Map<String, dynamic> json) {
+    final String? rawBridgeId = (json['bridge_id'] as String?)?.trim();
+    final String? rawBridgeName = (json['bridge_name'] as String?)?.trim();
+    final String? rawHandler = (json['handler'] as String?)?.trim();
+    final String? rawLabel = (json['label'] as String?)?.trim();
+    return OnboardingCandidateMatch(
+      candidateId: ((json['candidate_id'] as String?) ?? '').trim(),
+      transport: ((json['transport'] as String?) ?? 'wifi')
+          .trim()
+          .toLowerCase(),
+      name: ((json['name'] as String?) ?? '').trim(),
+      matched: (json['matched'] as bool?) ?? false,
+      bridgeId: (rawBridgeId != null && rawBridgeId.isNotEmpty)
+          ? rawBridgeId
+          : null,
+      bridgeName: (rawBridgeName != null && rawBridgeName.isNotEmpty)
+          ? rawBridgeName
+          : null,
+      handler: (rawHandler != null && rawHandler.isNotEmpty)
+          ? rawHandler
+          : null,
+      label: (rawLabel != null && rawLabel.isNotEmpty) ? rawLabel : null,
+      reason: ((json['reason'] as String?) ?? '').trim(),
+    );
+  }
+}
+
 enum VoicePermissionStatus { granted, denied }
 
 class VoiceTranscriptUpdate {

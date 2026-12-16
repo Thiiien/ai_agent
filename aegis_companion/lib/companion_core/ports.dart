@@ -118,6 +118,40 @@ abstract class AssistantTransportPort {
   Future<List<ConnectedDevice>> listConnectedDevices(
     PairedCredentials credentials,
   );
+  Future<ConnectedDevicesCatalogResult> listConnectedDevicesCatalog(
+    PairedCredentials credentials,
+  );
+  Future<OnboardingOptionsResult> listOnboardingOptions(
+    PairedCredentials credentials, {
+    String? companionDeviceId,
+  });
+  Future<List<OnboardingCandidateMatch>> matchOnboardingCandidates(
+    PairedCredentials credentials, {
+    required List<Map<String, Object?>> candidates,
+    String? companionDeviceId,
+  });
+  Future<OnboardingStep> startOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String handler,
+    String? flowId,
+    Map<String, Object?> discoveryData = const <String, Object?>{},
+    String? companionDeviceId,
+  });
+  Future<OnboardingStep> submitOnboardingStep(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    Map<String, Object?> userInput = const <String, Object?>{},
+    String? nextStepId,
+    String? companionDeviceId,
+  });
+  Future<void> cancelOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    String? companionDeviceId,
+  });
   Future<List<BridgeAlertEvent>> listDeviceAlerts(
     PairedCredentials credentials, {
     int limit = 50,

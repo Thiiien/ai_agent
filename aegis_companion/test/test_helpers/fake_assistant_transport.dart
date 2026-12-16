@@ -68,6 +68,34 @@ class FakeAssistantTransport implements AssistantTransportPort {
   final List<SessionDetail> sessions = <SessionDetail>[];
   final List<TaskItem> tasks = <TaskItem>[];
   final List<ConnectedDevice> connectedDevices = <ConnectedDevice>[];
+  bool canOnboardDevices = false;
+  final List<OnboardingBridgeInfo> onboardingBridges = <OnboardingBridgeInfo>[];
+  final List<OnboardingOption> onboardingOptions = <OnboardingOption>[];
+  List<OnboardingCandidateMatch> Function(List<Map<String, Object?>> candidates)?
+  onboardingCandidateMatcher;
+  Future<OnboardingStep> Function({
+    required String bridgeId,
+    required String handler,
+    String? flowId,
+    required Map<String, Object?> discoveryData,
+  })?
+  startOnboardingHandler;
+  Future<OnboardingStep> Function({
+    required String bridgeId,
+    required String flowId,
+    required Map<String, Object?> userInput,
+    String? nextStepId,
+  })?
+  submitOnboardingHandler;
+  final List<Map<String, Object?>> recordedMatchRequests =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> recordedOnboardingStarts =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> recordedOnboardingSubmissions =
+      <Map<String, Object?>>[];
+  final List<Map<String, Object?>> recordedOnboardingCancellations =
+      <Map<String, Object?>>[];
+  String? onboardingErrorOverride;
   final Map<String, List<DeviceSchedule>> schedulesByDeviceId =
       <String, List<DeviceSchedule>>{};
   final List<BridgeAlertEvent> deviceAlerts = <BridgeAlertEvent>[];
@@ -465,6 +493,165 @@ class FakeAssistantTransport implements AssistantTransportPort {
   ) async {
     _checkOnlineAndAuth(credentials);
     return List<ConnectedDevice>.unmodifiable(connectedDevices);
+  }
+
+  @override
+  Future<ConnectedDevicesCatalogResult> listConnectedDevicesCatalog(
+    PairedCredentials credentials,
+  ) async {
+    final List<ConnectedDevice> devices = await listConnectedDevices(
+      credentials,
+    );
+    return ConnectedDevicesCatalogResult(
+      devices: devices,
+      canOnboardDevices: canOnboardDevices,
+    );
+  }
+
+  @override
+  Future<OnboardingOptionsResult> listOnboardingOptions(
+    PairedCredentials credentials, {
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    if (onboardingErrorOverride != null) {
+      throw AssistantApiException(502, onboardingErrorOverride!);
+    }
+    return OnboardingOptionsResult(
+      bridges: List<OnboardingBridgeInfo>.unmodifiable(onboardingBridges),
+      options: List<OnboardingOption>.unmodifiable(onboardingOptions),
+    );
+  }
+
+  @override
+  Future<List<OnboardingCandidateMatch>> matchOnboardingCandidates(
+    PairedCredentials credentials, {
+    required List<Map<String, Object?>> candidates,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    recordedMatchRequests.add(<String, Object?>{
+      'candidates': candidates,
+      'companion_device_id': companionDeviceId,
+    });
+    if (onboardingCandidateMatcher != null) {
+      return onboardingCandidateMatcher!(candidates);
+    }
+    return candidates
+        .map(
+          (Map<String, Object?> c) => OnboardingCandidateMatch(
+            candidateId: (c['candidate_id'] as String?) ?? '',
+            transport: (c['transport'] as String?) ?? 'wifi',
+            name: (c['name'] as String?) ?? '',
+            matched: false,
+            reason:
+                (c['transport'] == 'bluetooth')
+                    ? 'No registered Bluetooth-capable Device Bridge matches this BLE advertisement'
+                    : 'No registered onboarding-capable Device Bridge matches this Wi-Fi candidate',
+          ),
+        )
+        .toList(growable: false);
+  }
+
+  @override
+  Future<OnboardingStep> startOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String handler,
+    String? flowId,
+    Map<String, Object?> discoveryData = const <String, Object?>{},
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    if (onboardingErrorOverride != null) {
+      throw AssistantApiException(502, onboardingErrorOverride!);
+    }
+    recordedOnboardingStarts.add(<String, Object?>{
+      'bridge_id': bridgeId,
+      'handler': handler,
+      'flow_id': flowId,
+      'discovery_data': discoveryData,
+      'companion_device_id': companionDeviceId,
+    });
+    if (startOnboardingHandler != null) {
+      return startOnboardingHandler!(
+        bridgeId: bridgeId,
+        handler: handler,
+        flowId: flowId,
+        discoveryData: discoveryData,
+      );
+    }
+    return OnboardingStep(
+      bridgeId: bridgeId,
+      flowId: flowId ?? 'fake_flow_${recordedOnboardingStarts.length}',
+      handler: handler,
+      stepType: 'form',
+      stepId: 'user',
+      title: 'Kết nối $handler',
+      fields: <OnboardingField>[
+        OnboardingField(
+          name: 'host',
+          label: 'Địa chỉ thiết bị',
+          fieldType: 'text',
+          required: true,
+          defaultValue: discoveryData['host'],
+        ),
+      ],
+    );
+  }
+
+  @override
+  Future<OnboardingStep> submitOnboardingStep(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    Map<String, Object?> userInput = const <String, Object?>{},
+    String? nextStepId,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    if (onboardingErrorOverride != null) {
+      throw AssistantApiException(502, onboardingErrorOverride!);
+    }
+    recordedOnboardingSubmissions.add(<String, Object?>{
+      'bridge_id': bridgeId,
+      'flow_id': flowId,
+      'user_input': userInput,
+      'next_step_id': nextStepId,
+      'companion_device_id': companionDeviceId,
+    });
+    if (submitOnboardingHandler != null) {
+      return submitOnboardingHandler!(
+        bridgeId: bridgeId,
+        flowId: flowId,
+        userInput: userInput,
+        nextStepId: nextStepId,
+      );
+    }
+    return OnboardingStep(
+      bridgeId: bridgeId,
+      flowId: flowId,
+      handler: 'generic',
+      stepType: 'create_entry',
+      title: 'Hoàn tất kết nối',
+      entryTitle: 'Thiết bị mới',
+      syncedDevicesCount: connectedDevices.length,
+    );
+  }
+
+  @override
+  Future<void> cancelOnboardingFlow(
+    PairedCredentials credentials, {
+    required String bridgeId,
+    required String flowId,
+    String? companionDeviceId,
+  }) async {
+    _checkOnlineAndAuth(credentials, deviceId: companionDeviceId);
+    recordedOnboardingCancellations.add(<String, Object?>{
+      'bridge_id': bridgeId,
+      'flow_id': flowId,
+      'companion_device_id': companionDeviceId,
+    });
   }
 
   @override

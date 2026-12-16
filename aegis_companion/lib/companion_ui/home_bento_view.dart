@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
+import 'package:aegis_companion/companion_ui/device_onboarding_sheet.dart';
 import 'package:aegis_companion/companion_ui/device_visual_helpers.dart';
 import 'package:flutter/material.dart';
 
@@ -12,11 +13,13 @@ class HomeBentoView extends StatefulWidget {
     required this.controller,
     this.clock,
     this.onOpenDeviceDetail,
+    this.onOpenAddDevice,
   });
 
   final CompanionController controller;
   final DateTime Function()? clock;
   final void Function(ConnectedDevice device)? onOpenDeviceDetail;
+  final VoidCallback? onOpenAddDevice;
 
   @override
   State<HomeBentoView> createState() => _HomeBentoViewState();
@@ -262,6 +265,19 @@ class _HomeBentoViewState extends State<HomeBentoView> {
     return devices;
   }
 
+  void _handleOpenAddDevice() {
+    if (widget.onOpenAddDevice != null) {
+      widget.onOpenAddDevice!();
+      return;
+    }
+    unawaited(
+      showDeviceOnboardingSheet(
+        context: context,
+        controller: widget.controller,
+      ),
+    );
+  }
+
   Future<void> _executeDeviceAction(
     ConnectedDevice device, {
     required String action,
@@ -374,33 +390,58 @@ class _HomeBentoViewState extends State<HomeBentoView> {
                       ),
                       if (allDevices.isEmpty) ...<Widget>[
                         const SizedBox(height: AegisSpacing.lg),
-                        _EmptyDevicesQuickActionsCard(controller: controller),
+                        _EmptyDevicesQuickActionsCard(
+                          controller: controller,
+                          onOpenAddDevice: _handleOpenAddDevice,
+                        ),
                       ] else ...<Widget>[
                         const SizedBox(height: AegisSpacing.xl),
-                        SingleChildScrollView(
-                          key: const Key('home_device_filter_bar'),
-                          scrollDirection: Axis.horizontal,
-                          child: Row(
-                            children: <Widget>[
-                              for (
-                                int i = 0;
-                                i < filterTabs.length;
-                                i++
-                              ) ...<Widget>[
-                                if (i > 0)
-                                  const SizedBox(width: AegisSpacing.xs),
-                                _FilterTabButton(
-                                  tab: filterTabs[i],
-                                  selected: filterTabs[i].id == activeFilterId,
-                                  onTap: () {
-                                    setState(() {
-                                      _selectedFilterId = filterTabs[i].id;
-                                    });
-                                  },
+                        Row(
+                          children: <Widget>[
+                            Expanded(
+                              child: SingleChildScrollView(
+                                key: const Key('home_device_filter_bar'),
+                                scrollDirection: Axis.horizontal,
+                                child: Row(
+                                  children: <Widget>[
+                                    for (
+                                      int i = 0;
+                                      i < filterTabs.length;
+                                      i++
+                                    ) ...<Widget>[
+                                      if (i > 0)
+                                        const SizedBox(width: AegisSpacing.xs),
+                                      _FilterTabButton(
+                                        tab: filterTabs[i],
+                                        selected:
+                                            filterTabs[i].id == activeFilterId,
+                                        onTap: () {
+                                          setState(() {
+                                            _selectedFilterId =
+                                                filterTabs[i].id;
+                                          });
+                                        },
+                                      ),
+                                    ],
+                                  ],
                                 ),
-                              ],
+                              ),
+                            ),
+                            if (controller.canOnboardDevices) ...<Widget>[
+                              const SizedBox(width: AegisSpacing.sm),
+                              FilledButton.tonal(
+                                key: const Key('home_add_device_button'),
+                                style: FilledButton.styleFrom(
+                                  minimumSize: const Size(48, 48),
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: AegisSpacing.md,
+                                  ),
+                                ),
+                                onPressed: _handleOpenAddDevice,
+                                child: const Text('+ Thêm thiết bị'),
+                              ),
                             ],
-                          ),
+                          ],
                         ),
                       ],
                     ],
@@ -1017,9 +1058,13 @@ class _BriefingMetricTile extends StatelessWidget {
 }
 
 class _EmptyDevicesQuickActionsCard extends StatelessWidget {
-  const _EmptyDevicesQuickActionsCard({required this.controller});
+  const _EmptyDevicesQuickActionsCard({
+    required this.controller,
+    required this.onOpenAddDevice,
+  });
 
   final CompanionController controller;
+  final VoidCallback onOpenAddDevice;
 
   @override
   Widget build(BuildContext context) {
@@ -1072,6 +1117,15 @@ class _EmptyDevicesQuickActionsCard extends StatelessWidget {
                 ),
               ],
             ),
+            if (controller.canOnboardDevices) ...<Widget>[
+              const SizedBox(height: AegisSpacing.md),
+              FilledButton.icon(
+                key: const Key('home_add_device_button'),
+                onPressed: onOpenAddDevice,
+                icon: const Icon(Icons.radar_rounded, size: 18),
+                label: const Text('+ Thêm thiết bị'),
+              ),
+            ],
             const SizedBox(height: AegisSpacing.md),
             Text(
               'Các Connected Device được cấp quyền qua Device Bridge sẽ tự động xuất hiện tại đây.',

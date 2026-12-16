@@ -5,6 +5,7 @@ import 'package:aegis_companion/companion_ui/aegis_theme.dart';
 import 'package:aegis_companion/companion_ui/assistant_chat_view.dart';
 import 'package:aegis_companion/companion_ui/connected_device_detail_sheet.dart';
 import 'package:aegis_companion/companion_ui/connections_extensions_view.dart';
+import 'package:aegis_companion/companion_ui/device_onboarding_sheet.dart';
 import 'package:aegis_companion/companion_ui/home_bento_view.dart';
 import 'package:aegis_companion/companion_ui/notifications_approvals_view.dart';
 import 'package:aegis_companion/companion_ui/pairing_screen.dart';
@@ -347,6 +348,14 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
                             ),
                           );
                         },
+                    onOpenAddDevice: () {
+                      unawaited(
+                        showDeviceOnboardingSheet(
+                          context: context,
+                          controller: controller,
+                        ),
+                      );
+                    },
                   ),
                 ),
                 _ActiveTabGate(
@@ -361,8 +370,17 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
                 ),
                 _ActiveTabGate(
                   active: tab == CompanionController.tabProfile,
-                  builder: (BuildContext context) =>
-                      ConnectionsExtensionsView(controller: controller),
+                  builder: (BuildContext context) => ConnectionsExtensionsView(
+                    controller: controller,
+                    onOpenAddDevice: () {
+                      unawaited(
+                        showDeviceOnboardingSheet(
+                          context: context,
+                          controller: controller,
+                        ),
+                      );
+                    },
+                  ),
                 ),
                 _ActiveTabGate(
                   active: tab == CompanionController.tabAssistant,

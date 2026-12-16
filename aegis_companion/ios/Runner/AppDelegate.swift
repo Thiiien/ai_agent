@@ -702,6 +702,48 @@ final class AegisIosCapabilityHandler {
   }
 }
 
+final class AegisIosNearbyScannerStub: NSObject, FlutterStreamHandler {
+  private var eventSink: FlutterEventSink?
+
+  func onListen(withArguments arguments: Any?, eventSink events: @escaping FlutterEventSink) -> FlutterError? {
+    self.eventSink = events
+    return nil
+  }
+
+  func onCancel(withArguments arguments: Any?) -> FlutterError? {
+    self.eventSink = nil
+    return nil
+  }
+
+  func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    switch call.method {
+    case "startScan":
+      let args = call.arguments as? [String: Any]
+      let durationMs = (args?["durationMs"] as? Int) ?? 9000
+      let message = "Quét Wi-Fi/Bluetooth lân cận hiện chỉ hỗ trợ trên Android."
+      eventSink?([
+        "is_scanning": false,
+        "is_done": true,
+        "elapsed_ms": 0,
+        "duration_ms": durationMs,
+        "radio_status": [
+          "wifi_state": "unavailable",
+          "bluetooth_state": "unavailable",
+          "wifi_message": message,
+          "bluetooth_message": message,
+        ],
+        "devices": [],
+        "error_message": message,
+      ])
+      result(nil)
+    case "stopScan":
+      result(nil)
+    default:
+      result(FlutterMethodNotImplemented)
+    }
+  }
+}
+
 @main
 @objc class AppDelegate: FlutterAppDelegate, FlutterImplicitEngineDelegate {
   static var sharedDeepLinkHandler: AegisDeepLinkCoordinator? = AegisDeepLinkCoordinator.shared
@@ -709,6 +751,7 @@ final class AegisIosCapabilityHandler {
   private let vaultAccount = "paired_credentials"
   private let synthesizer = AVSpeechSynthesizer()
   private let capabilityHandler = AegisIosCapabilityHandler()
+  private let nearbyScannerStub = AegisIosNearbyScannerStub()
   private var audioEngine: AVAudioEngine?
   private var recognitionRequest: SFSpeechAudioBufferRecognitionRequest?
   private var recognitionTask: SFSpeechRecognitionTask?
@@ -888,6 +931,21 @@ final class AegisIosCapabilityHandler {
     capabilitiesChannel.setMethodCallHandler { [weak self] call, result in
       self?.capabilityHandler.handle(call, result: result)
     }
+
+    // 6. Nearby Scanner Stub (vn.aegis.companion/nearby_scanner)
+    // shortcut: iOS stub returns unavailable radio status until CoreBluetooth/NWBrowser implementation is added for iOS
+    let nearbyChannel = FlutterMethodChannel(
+      name: "vn.aegis.companion/nearby_scanner",
+      binaryMessenger: messenger
+    )
+    nearbyChannel.setMethodCallHandler { [weak self] call, result in
+      self?.nearbyScannerStub.handle(call, result: result)
+    }
+    let nearbyEventsChannel = FlutterEventChannel(
+      name: "vn.aegis.companion/nearby_scanner_events",
+      binaryMessenger: messenger
+    )
+    nearbyEventsChannel.setStreamHandler(nearbyScannerStub)
   }
 
   private func activePresenterViewController() -> UIViewController? {

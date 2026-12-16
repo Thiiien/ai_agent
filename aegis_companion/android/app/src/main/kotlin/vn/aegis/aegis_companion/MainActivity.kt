@@ -20,6 +20,7 @@ import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodChannel
 import org.json.JSONObject
 import java.security.KeyStore
@@ -67,6 +68,7 @@ class MainActivity : FlutterActivity() {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private lateinit var capabilityHandler: AndroidCapabilityHandler
+    private lateinit var nearbyScanner: NearbyDeviceScanner
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -263,6 +265,13 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, CAPABILITIES_CHANNEL).setMethodCallHandler { call, result ->
             capabilityHandler.handleMethodCall(call, result)
         }
+
+        // 6. On-Demand Wi-Fi (NSD/mDNS + SSDP) & BLE Nearby Scanner
+        nearbyScanner = NearbyDeviceScanner(this)
+        MethodChannel(messenger, NearbyDeviceScanner.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            nearbyScanner.handleMethodCall(call, result)
+        }
+        EventChannel(messenger, NearbyDeviceScanner.EVENT_CHANNEL).setStreamHandler(nearbyScanner)
     }
 
     private fun isBiometricOrDeviceCredentialAvailable(): Boolean {
@@ -479,6 +488,9 @@ class MainActivity : FlutterActivity() {
             completePendingMicPermission(if (granted) "granted" else "denied")
             return
         }
+        if (::nearbyScanner.isInitialized && nearbyScanner.onRequestPermissionsResult(requestCode)) {
+            return
+        }
         if (::capabilityHandler.isInitialized) {
             capabilityHandler.onRequestPermissionsResult(requestCode)
         }
@@ -551,6 +563,9 @@ class MainActivity : FlutterActivity() {
             }
         }
         completePendingMicPermission("denied")
+        if (::nearbyScanner.isInitialized) {
+            nearbyScanner.dispose()
+        }
         if (::capabilityHandler.isInitialized) {
             capabilityHandler.disposePendingPermissions()
         }

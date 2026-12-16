@@ -20,6 +20,12 @@ class PlatformChannelNames {
   static const MethodChannel preferences = MethodChannel(
     'vn.aegis.companion/preferences',
   );
+  static const MethodChannel nearbyScanner = MethodChannel(
+    'vn.aegis.companion/nearby_scanner',
+  );
+  static const EventChannel nearbyScannerEvents = EventChannel(
+    'vn.aegis.companion/nearby_scanner_events',
+  );
 }
 
 Map<String, Object?> normalizePlatformMap(Map<Object?, Object?> raw) {
@@ -462,6 +468,199 @@ class MethodChannelPreferencesAdapter implements PreferencesPort {
       // Fall back to in-memory cache when native channel is unavailable.
     } on PlatformException {
       // Keep local cache updated without blocking UI.
+    }
+  }
+}
+
+class MethodChannelNearbyDeviceScanner implements NearbyDeviceScannerPort {
+  MethodChannelNearbyDeviceScanner({
+    MethodChannel? channel,
+    EventChannel? eventChannel,
+  }) : _channel = channel ?? PlatformChannelNames.nearbyScanner,
+       _eventChannel = eventChannel ?? PlatformChannelNames.nearbyScannerEvents;
+
+  final MethodChannel _channel;
+  final EventChannel _eventChannel;
+  StreamSubscription<Object?>? _eventSub;
+  StreamController<NearbyScanEvent>? _activeController;
+
+  @override
+  Stream<NearbyScanEvent> scanNearby({
+    Duration duration = NearbyDeviceClassifier.defaultScanDuration,
+  }) {
+    final Duration bounded = NearbyDeviceClassifier.clampScanDuration(duration);
+    final int durationMs = bounded.inMilliseconds;
+
+    final StreamSubscription<Object?>? prevSub = _eventSub;
+    final StreamController<NearbyScanEvent>? prevController = _activeController;
+    _eventSub = null;
+    _activeController = null;
+    if (prevController != null && !prevController.isClosed) {
+      unawaited(prevController.close());
+    }
+
+    late final StreamController<NearbyScanEvent> controller;
+    controller = StreamController<NearbyScanEvent>(
+      onCancel: () async {
+        if (identical(_activeController, controller)) {
+          await stopScan();
+        }
+      },
+    );
+    _activeController = controller;
+
+    void attachAndStart() {
+      if (controller.isClosed || !identical(_activeController, controller)) {
+        return;
+      }
+      _attachAndInvokeStart(controller, durationMs);
+    }
+
+    if (prevSub != null) {
+      unawaited(
+        prevSub
+            .cancel()
+            .catchError((Object _) {})
+            .whenComplete(attachAndStart),
+      );
+    } else {
+      attachAndStart();
+    }
+
+    return controller.stream;
+  }
+
+  void _attachAndInvokeStart(
+    StreamController<NearbyScanEvent> controller,
+    int durationMs,
+  ) {
+    void finishUnavailable(String message) {
+      if (!controller.isClosed) {
+        controller.add(
+          NearbyScanEvent(
+            isScanning: false,
+            isDone: true,
+            radioStatus: NearbyRadioStatus(
+              wifiState: NearbyRadioState.unavailable,
+              bluetoothState: NearbyRadioState.unavailable,
+              wifiMessage: message,
+              bluetoothMessage: message,
+            ),
+            devices: const <DiscoveredNearbyDevice>[],
+            elapsedMs: 0,
+            durationMs: durationMs,
+            errorMessage: message,
+          ),
+        );
+        unawaited(controller.close());
+      }
+      if (identical(_activeController, controller)) {
+        _activeController = null;
+      }
+    }
+
+    try {
+      _eventSub = _eventChannel.receiveBroadcastStream().listen(
+        (Object? raw) {
+          if (controller.isClosed || raw is! Map<Object?, Object?>) {
+            return;
+          }
+          final NearbyScanEvent parsed = NearbyScanEvent.fromJson(
+            Map<String, dynamic>.from(normalizePlatformMap(raw)),
+          );
+          final List<DiscoveredNearbyDevice> normalizedDevices =
+              NearbyDeviceClassifier.deduplicateAndMerge(parsed.devices);
+          final NearbyScanEvent cleanEvent = NearbyScanEvent(
+            isScanning: parsed.isScanning,
+            isDone: parsed.isDone,
+            radioStatus: parsed.radioStatus,
+            devices: normalizedDevices,
+            elapsedMs: parsed.elapsedMs,
+            durationMs: parsed.durationMs > 0 ? parsed.durationMs : durationMs,
+            errorMessage: parsed.errorMessage,
+          );
+          controller.add(cleanEvent);
+          if (cleanEvent.isDone) {
+            unawaited(_cleanupActiveStream(invokeNativeStop: false));
+          }
+        },
+        onError: (Object error) {
+          if (error is MissingPluginException) {
+            finishUnavailable(
+              'Trình quét thiết bị lân cận không khả dụng trên nền tảng này.',
+            );
+            return;
+          }
+          finishUnavailable(
+            error is PlatformException
+                ? (error.message ?? 'Không thể quét thiết bị lân cận.')
+                : error.toString(),
+          );
+        },
+        onDone: () {
+          if (!controller.isClosed) {
+            unawaited(controller.close());
+          }
+          if (identical(_activeController, controller)) {
+            _activeController = null;
+            _eventSub = null;
+          }
+        },
+        cancelOnError: true,
+      );
+    } on MissingPluginException {
+      finishUnavailable(
+        'Trình quét thiết bị lân cận không khả dụng trên nền tảng này.',
+      );
+      return;
+    }
+
+    unawaited(
+      _channel
+          .invokeMethod<void>('startScan', <String, Object?>{
+            'durationMs': durationMs,
+          })
+          .catchError((Object error) {
+            if (error is MissingPluginException) {
+              finishUnavailable(
+                'Trình quét thiết bị lân cận không khả dụng trên nền tảng này.',
+              );
+              return;
+            }
+            finishUnavailable(
+              error is PlatformException
+                  ? (error.message ?? 'Không thể bắt đầu quét thiết bị lân cận.')
+                  : error.toString(),
+            );
+          }),
+    );
+  }
+
+  @override
+  Future<void> stopScan() async {
+    await _cleanupActiveStream(invokeNativeStop: true);
+  }
+
+  Future<void> _cleanupActiveStream({required bool invokeNativeStop}) async {
+    final StreamController<NearbyScanEvent>? controller = _activeController;
+    _activeController = null;
+    if (invokeNativeStop) {
+      try {
+        await _channel.invokeMethod<void>('stopScan');
+      } on MissingPluginException {
+        // Ignore if native scanner channel is not attached.
+      } on PlatformException {
+        // Ignore teardown failures.
+      }
+    }
+    try {
+      await _eventSub?.cancel();
+    } on MissingPluginException {
+      // Ignore if event channel cancel is unimplemented on stub host.
+    }
+    _eventSub = null;
+    if (controller != null && !controller.isClosed) {
+      await controller.close();
     }
   }
 }

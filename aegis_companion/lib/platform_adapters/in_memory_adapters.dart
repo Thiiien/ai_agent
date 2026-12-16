@@ -243,3 +243,177 @@ class InMemoryPreferencesAdapter implements PreferencesPort {
     _favoriteDeviceIds = Set<String>.from(deviceIds);
   }
 }
+
+class InMemoryNearbyDeviceScanner implements NearbyDeviceScannerPort {
+  InMemoryNearbyDeviceScanner({
+    this.radioStatus = const NearbyRadioStatus(
+      wifiState: NearbyRadioState.scanning,
+      bluetoothState: NearbyRadioState.scanning,
+    ),
+    List<DiscoveredNearbyDevice> initialDevices =
+        const <DiscoveredNearbyDevice>[],
+    this.autoComplete = true,
+  }) : _initialDevices = List<DiscoveredNearbyDevice>.from(initialDevices);
+
+  NearbyRadioStatus radioStatus;
+  final List<DiscoveredNearbyDevice> _initialDevices;
+  bool autoComplete;
+
+  bool isScanning = false;
+  int startScanCalls = 0;
+  int stopScanCalls = 0;
+  Duration? lastRequestedDuration;
+
+  StreamController<NearbyScanEvent>? _controller;
+  List<DiscoveredNearbyDevice> _accumulated = <DiscoveredNearbyDevice>[];
+  int _activeDurationMs = 9000;
+
+  @override
+  Stream<NearbyScanEvent> scanNearby({
+    Duration duration = NearbyDeviceClassifier.defaultScanDuration,
+  }) {
+    final Duration bounded = NearbyDeviceClassifier.clampScanDuration(duration);
+    startScanCalls += 1;
+    lastRequestedDuration = bounded;
+    _activeDurationMs = bounded.inMilliseconds;
+    _accumulated = NearbyDeviceClassifier.deduplicateAndMerge(_initialDevices);
+
+    final StreamController<NearbyScanEvent>? previous = _controller;
+    _controller = null;
+    if (previous != null && !previous.isClosed) {
+      unawaited(previous.close());
+    }
+
+    late final StreamController<NearbyScanEvent> controller;
+    controller = StreamController<NearbyScanEvent>(
+      onCancel: () async {
+        if (identical(_controller, controller)) {
+          await stopScan();
+        }
+      },
+    );
+    _controller = controller;
+
+    if (!radioStatus.anyAvailable) {
+      isScanning = false;
+      scheduleMicrotask(() {
+        if (!controller.isClosed) {
+          controller.add(
+            NearbyScanEvent(
+              isScanning: false,
+              isDone: true,
+              radioStatus: radioStatus,
+              devices: const <DiscoveredNearbyDevice>[],
+              elapsedMs: 0,
+              durationMs: _activeDurationMs,
+            ),
+          );
+          unawaited(controller.close());
+        }
+      });
+      return controller.stream;
+    }
+
+    isScanning = true;
+    scheduleMicrotask(() {
+      if (controller.isClosed || !identical(_controller, controller)) {
+        return;
+      }
+      controller.add(
+        NearbyScanEvent(
+          isScanning: true,
+          isDone: false,
+          radioStatus: radioStatus,
+          devices: _accumulated,
+          elapsedMs: 0,
+          durationMs: _activeDurationMs,
+        ),
+      );
+      if (autoComplete) {
+        completeScan();
+      }
+    });
+
+    return controller.stream;
+  }
+
+  void emitDevices(Iterable<DiscoveredNearbyDevice> devices, {int elapsedMs = 250}) {
+    _accumulated = NearbyDeviceClassifier.deduplicateAndMerge(
+      <DiscoveredNearbyDevice>[..._accumulated, ...devices],
+    );
+    final StreamController<NearbyScanEvent>? controller = _controller;
+    if (controller != null && !controller.isClosed && isScanning) {
+      controller.add(
+        NearbyScanEvent(
+          isScanning: true,
+          isDone: false,
+          radioStatus: radioStatus,
+          devices: _accumulated,
+          elapsedMs: elapsedMs,
+          durationMs: _activeDurationMs,
+        ),
+      );
+    }
+  }
+
+  void emitEvent(NearbyScanEvent event) {
+    final StreamController<NearbyScanEvent>? controller = _controller;
+    if (controller != null && !controller.isClosed) {
+      controller.add(event);
+    }
+  }
+
+  void completeScan() {
+    isScanning = false;
+    final StreamController<NearbyScanEvent>? controller = _controller;
+    _controller = null;
+    if (controller != null && !controller.isClosed) {
+      controller.add(
+        NearbyScanEvent(
+          isScanning: false,
+          isDone: true,
+          radioStatus: _finalizedStatus(radioStatus),
+          devices: _accumulated,
+          elapsedMs: _activeDurationMs,
+          durationMs: _activeDurationMs,
+        ),
+      );
+      unawaited(controller.close());
+    }
+  }
+
+  @override
+  Future<void> stopScan() async {
+    stopScanCalls += 1;
+    final bool wasScanning = isScanning;
+    isScanning = false;
+    final StreamController<NearbyScanEvent>? controller = _controller;
+    _controller = null;
+    if (controller != null && !controller.isClosed) {
+      if (wasScanning) {
+        controller.add(
+          NearbyScanEvent(
+            isScanning: false,
+            isDone: true,
+            radioStatus: _finalizedStatus(radioStatus),
+            devices: _accumulated,
+            elapsedMs: _activeDurationMs,
+            durationMs: _activeDurationMs,
+          ),
+        );
+      }
+      await controller.close();
+    }
+  }
+
+  NearbyRadioStatus _finalizedStatus(NearbyRadioStatus status) {
+    return status.copyWith(
+      wifiState: status.wifiState == NearbyRadioState.scanning
+          ? NearbyRadioState.ready
+          : status.wifiState,
+      bluetoothState: status.bluetoothState == NearbyRadioState.scanning
+          ? NearbyRadioState.ready
+          : status.bluetoothState,
+    );
+  }
+}

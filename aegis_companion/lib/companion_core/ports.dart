@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:aegis_companion/companion_core/models.dart';
+import 'package:aegis_companion/companion_core/nearby_device_scanner.dart';
 
 abstract class SecureVaultPort {
   Future<PairedCredentials?> readCredentials();
@@ -53,6 +54,14 @@ abstract class DeviceCapabilityPort {
 
 abstract class QrScannerPort {
   Future<String?> scanQrCode();
+}
+
+abstract class NearbyDeviceScannerPort {
+  Stream<NearbyScanEvent> scanNearby({
+    Duration duration = NearbyDeviceClassifier.defaultScanDuration,
+  });
+
+  Future<void> stopScan();
 }
 
 abstract class CompanionRealtimeSession {

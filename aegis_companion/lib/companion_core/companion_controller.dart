@@ -18,6 +18,7 @@ class CompanionController {
     required this.biometric,
     required this.capabilities,
     required this.qrScanner,
+    this.nearbyScanner,
     this.preferences,
     this.reconnectBaseDelay = const Duration(seconds: 1),
     this.maxReconnectDelay = const Duration(seconds: 30),
@@ -31,6 +32,7 @@ class CompanionController {
   final BiometricPort biometric;
   final DeviceCapabilityPort capabilities;
   final QrScannerPort qrScanner;
+  final NearbyDeviceScannerPort? nearbyScanner;
   final PreferencesPort? preferences;
   final Duration reconnectBaseDelay;
   final Duration maxReconnectDelay;
@@ -1894,6 +1896,9 @@ class CompanionController {
     _isRealtimeConnected = false;
     unawaited(_chatStreamSub?.cancel());
     unawaited(_voiceSub?.cancel());
+    if (nearbyScanner != null) {
+      unawaited(nearbyScanner!.stopScan());
+    }
     transport.close();
     _listeners.clear();
   }

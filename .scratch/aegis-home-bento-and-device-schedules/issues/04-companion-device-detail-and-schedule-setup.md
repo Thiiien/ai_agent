@@ -4,10 +4,15 @@
 
 **Blocked by:** 01: Hợp đồng Open Device Bridge Protocol cho Device Schedule & cổng quản trị lịch trên Assistant Core, 03: Khung điều hướng 4 tab + nút + Trợ lý trung tâm, Trang chủ Bento & thẻ Home Briefing trên Companion Device
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Chạm vào thân thẻ bất kỳ **Connected Device** nào trên lưới *Trang chủ* sẽ mở màn hình/tấm chi tiết thiết bị với đầy đủ điều khiển theo `control_type` (`toggle`, `slider`, `button`, `sensor`) và nút ghim/bỏ ghim *Yêu thích*.
-- [ ] Đối với thiết bị mức `LOW`/`MEDIUM` có `supports_schedules: true`, màn hình chi tiết tải danh sách **Device Schedule** từ **Assistant Core** và cho phép tạo nhiều lịch mới (giờ:phút, `once` hoặc `weekly` với `T2..CN`, hành động/giá trị khớp `control_type`), bật/tắt từng lịch và xóa lịch kèm phản hồi tải/lỗi rõ ràng.
-- [ ] Đối với thiết bị mức `HIGH` (khóa cửa, cổng gara, báo động), màn hình chi tiết hiển thị cảnh báo an ninh và không cho phép tạo hoặc bật **Device Schedule** tự chạy (vẫn cho điều khiển trực tiếp thông qua **Approval Request** sinh trắc học).
-- [ ] Đối với thiết bị `sensor` hoặc thiết bị thuộc **Device Bridge** có `supports_schedules: false`, màn hình chi tiết không hiển thị biểu mẫu đặt lịch và không phát sinh lỗi khi mở.
-- [ ] Bộ kiểm thử Widget và Transport của ứng dụng đồng hành bao phủ đầy đủ luồng mở chi tiết thiết bị, CRUD **Device Schedule**, ràng buộc `HIGH`/`sensor`/`supports_schedules: false` và vượt qua toàn bộ cùng kiểm thử ranh giới kiến trúc 3 lớp.
+- [x] Chạm vào thân thẻ bất kỳ **Connected Device** nào trên lưới *Trang chủ* sẽ mở màn hình/tấm chi tiết thiết bị với đầy đủ điều khiển theo `control_type` (`toggle`, `slider`, `button`, `sensor`) và nút ghim/bỏ ghim *Yêu thích*.
+- [x] Đối với thiết bị mức `LOW`/`MEDIUM` có `supports_schedules: true`, màn hình chi tiết tải danh sách **Device Schedule** từ **Assistant Core** và cho phép tạo nhiều lịch mới (giờ:phút, `once` hoặc `weekly` với `T2..CN`, hành động/giá trị khớp `control_type`), bật/tắt từng lịch và xóa lịch kèm phản hồi tải/lỗi rõ ràng.
+- [x] Đối với thiết bị mức `HIGH` (khóa cửa, cổng gara, báo động), màn hình chi tiết hiển thị cảnh báo an ninh và không cho phép tạo hoặc bật **Device Schedule** tự chạy (vẫn cho điều khiển trực tiếp thông qua **Approval Request** sinh trắc học).
+- [x] Đối với thiết bị `sensor` hoặc thiết bị thuộc **Device Bridge** có `supports_schedules: false`, màn hình chi tiết không hiển thị biểu mẫu đặt lịch và không phát sinh lỗi khi mở.
+- [x] Bộ kiểm thử Widget và Transport của ứng dụng đồng hành bao phủ đầy đủ luồng mở chi tiết thiết bị, CRUD **Device Schedule**, ràng buộc `HIGH`/`sensor`/`supports_schedules: false` và vượt qua toàn bộ cùng kiểm thử ranh giới kiến trúc 3 lớp.
+
+## Comments
+
+- Hoàn tất trên nhánh `feat/aegis-home-bento-and-device-schedules` qua commit `112133f`, `1b33ac0` và bản xử lý review `0174a40`.
+- Xác minh: `flutter analyze` (0 lỗi), `flutter test` (40/40 xanh, bao gồm `connected_device_detail_and_schedules_test.dart` và `http_assistant_transport_test.dart`) và cài thực tế lên `SM_A166P`.

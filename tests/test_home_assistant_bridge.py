@@ -22,7 +22,7 @@ from tests._bridge_test_helpers import (
 
 
 class MockHomeAssistantServer:
-    """In-process stateful mock of Home Assistant's REST API (/api/, /api/states, /api/services)."""
+    """In-process stateful mock of Home Assistant's REST API (/api/, /api/states, /api/services, /api/config/automation/config)."""
 
     def __init__(
         self,
@@ -30,9 +30,11 @@ class MockHomeAssistantServer:
         expected_token: str = "ha_llat_super_secret_token_2026",
         entities: list[dict[str, Any]] | None = None,
         template_areas: dict[str, str] | None = None,
+        automations: dict[str, dict[str, Any]] | None = None,
     ) -> None:
         self.expected_token = expected_token
         self.available = True
+        self.automation_config_error: tuple[int, dict[str, Any]] | None = None
         self.entities: dict[str, dict[str, Any]] = {
             item["entity_id"]: {
                 "entity_id": item["entity_id"],
@@ -41,9 +43,59 @@ class MockHomeAssistantServer:
             }
             for item in (entities or self.default_entities())
         }
+        self.automations: dict[str, dict[str, Any]] = {}
+        for auto_id, cfg in (automations or {}).items():
+            self.register_automation(auto_id, cfg, enabled=True)
         self.template_areas = dict(template_areas or {})
         self.service_calls: list[tuple[str, str, dict[str, Any]]] = []
         self.requests: list[tuple[str, str]] = []
+
+    @staticmethod
+    def _slugify_alias(alias: str, fallback: str) -> str:
+        import re
+
+        slug = re.sub(r"[^a-z0-9]+", "_", alias.lower()).strip("_")
+        return slug or fallback
+
+    def register_automation(
+        self,
+        auto_id: str,
+        config: dict[str, Any],
+        *,
+        enabled: bool = True,
+        entity_id: str | None = None,
+    ) -> str:
+        stored = dict(config)
+        stored.setdefault("id", auto_id)
+        self.automations[auto_id] = stored
+        existing_eid = self._find_automation_entity_id(auto_id)
+        if existing_eid is not None:
+            eid = existing_eid
+            self.entities[eid]["attributes"]["friendly_name"] = str(stored.get("alias") or auto_id)
+            self.entities[eid]["state"] = "on" if enabled else "off"
+            return eid
+        slug = self._slugify_alias(str(stored.get("alias") or ""), auto_id)
+        eid = entity_id or f"automation.{slug}"
+        suffix = 2
+        while eid in self.entities:
+            eid = f"automation.{slug}_{suffix}"
+            suffix += 1
+        self.entities[eid] = {
+            "entity_id": eid,
+            "state": "on" if enabled else "off",
+            "attributes": {
+                "id": auto_id,
+                "friendly_name": str(stored.get("alias") or auto_id),
+                "mode": str(stored.get("mode") or "single"),
+            },
+        }
+        return eid
+
+    def _find_automation_entity_id(self, auto_id: str) -> str | None:
+        for eid, ent in self.entities.items():
+            if eid.startswith("automation.") and ent.get("attributes", {}).get("id") == auto_id:
+                return eid
+        return None
 
     @staticmethod
     def default_entities() -> list[dict[str, Any]]:
@@ -216,6 +268,29 @@ class MockHomeAssistantServer:
                 return httpx.Response(404, json={"message": "Template endpoint disabled"})
             return httpx.Response(200, text=json.dumps(self.template_areas, ensure_ascii=False))
 
+        if path.startswith("/api/config/automation/config/"):
+            if self.automation_config_error is not None:
+                err_code, err_body = self.automation_config_error
+                return httpx.Response(err_code, json=err_body)
+            auto_id = path[len("/api/config/automation/config/") :]
+            if request.method == "GET":
+                cfg = self.automations.get(auto_id)
+                if cfg is None:
+                    return httpx.Response(404, json={"message": "Resource not found"})
+                return httpx.Response(200, json=cfg)
+            if request.method == "POST":
+                payload = json.loads(request.content.decode("utf-8")) if request.content else {}
+                self.register_automation(auto_id, payload, enabled=True)
+                return httpx.Response(200, json={"result": "ok"})
+            if request.method == "DELETE":
+                if auto_id not in self.automations:
+                    return httpx.Response(404, json={"message": "Resource not found"})
+                self.automations.pop(auto_id, None)
+                eid = self._find_automation_entity_id(auto_id)
+                if eid is not None:
+                    self.entities.pop(eid, None)
+                return httpx.Response(200, json={"result": "ok"})
+
         if request.method == "POST" and path.startswith("/api/services/"):
             parts = path[len("/api/services/") :].split("/", 1)
             if len(parts) != 2:
@@ -239,7 +314,7 @@ class MockHomeAssistantServer:
         payload: dict[str, Any],
         ent: dict[str, Any],
     ) -> None:
-        if domain in {"light", "switch", "fan", "input_boolean", "climate"} and service in {
+        if domain in {"light", "switch", "fan", "input_boolean", "climate", "automation"} and service in {
             "turn_on",
             "turn_off",
         }:
@@ -345,7 +420,7 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
             "bridge_id": "home_assistant",
             "online": True,
             "device_count": 0,
-            "supports_schedules": False,
+            "supports_schedules": True,
         }
         assert ha_server.requests == [("GET", "/api/")]
 
@@ -1251,6 +1326,644 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
         audit_ok = client.get("/api/v1/audit/verify", headers=owner_hdr)
         assert audit_ok.status_code == 200
         assert audit_ok.json()["valid"] is True
+
+
+def test_ha_bridge_device_schedules_crud_weekly_once_and_control_types() -> None:
+    ha_server = MockHomeAssistantServer(expected_token="ha_sched_secret_token_101")
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_sched_secret_202",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_sched_secret_token_101",
+        include_domains=("number", "input_number", "script", "button"),
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_sched_secret_202"}
+
+    with TestClient(bridge.app) as client:
+        # 1. Health declares supports_schedules=True
+        health = client.get("/health", headers=hdr)
+        assert health.status_code == 200
+        assert health.json()["supports_schedules"] is True
+
+        # 2. Weekly toggle schedule on light.living_room
+        r_weekly = client.post(
+            "/devices/light.living_room/schedules",
+            headers=hdr,
+            json={
+                "label": "Tắt đèn phòng khách buổi tối",
+                "enabled": True,
+                "time": "22:30",
+                "repeat_mode": "weekly",
+                "weekdays": ["fri", "mon", "wed"],
+                "action": "turn_off",
+            },
+        )
+        assert r_weekly.status_code == 201, r_weekly.text
+        weekly = r_weekly.json()["schedule"]
+        weekly_id = weekly["schedule_id"]
+        assert weekly_id.startswith("aegis_sched_")
+        assert weekly["device_id"] == "home_assistant:light.living_room"
+        assert weekly["label"] == "Tắt đèn phòng khách buổi tối"
+        assert weekly["enabled"] is True
+        assert weekly["time"] == "22:30"
+        assert weekly["repeat_mode"] == "weekly"
+        assert weekly["weekdays"] == ["mon", "wed", "fri"]
+        assert weekly["action"] == "turn_off"
+
+        ha_weekly_cfg = ha_server.automations[weekly_id]
+        assert ha_weekly_cfg["id"] == weekly_id
+        assert ha_weekly_cfg["trigger"] == [{"platform": "time", "at": "22:30:00"}]
+        assert ha_weekly_cfg["condition"] == [
+            {"condition": "time", "weekday": ["mon", "wed", "fri"]}
+        ]
+        assert ha_weekly_cfg["action"] == [
+            {"service": "light.turn_off", "target": {"entity_id": "light.living_room"}}
+        ]
+        desc_meta = json.loads(ha_weekly_cfg["description"])
+        assert desc_meta["aegis_schedule_v1"]["external_id"] == "light.living_room"
+
+        # 3. Once slider schedule on climate.living_room_ac appends self-disabling automation.turn_off
+        r_once = client.post(
+            "/devices/climate.living_room_ac/schedules",
+            headers=hdr,
+            json={
+                "label": "Làm mát trước khi ngủ",
+                "enabled": True,
+                "time": "21:15",
+                "repeat_mode": "once",
+                "action": "set_value",
+                "value": 24,
+            },
+        )
+        assert r_once.status_code == 201, r_once.text
+        once_sched = r_once.json()["schedule"]
+        once_id = once_sched["schedule_id"]
+        assert once_id.startswith("aegis_sched_")
+        assert once_sched["device_id"] == "home_assistant:climate.living_room_ac"
+        assert once_sched["repeat_mode"] == "once"
+        assert once_sched["weekdays"] == []
+        assert once_sched["action"] == "set_value"
+        assert once_sched["value"] == 24
+
+        ha_once_cfg = ha_server.automations[once_id]
+        assert ha_once_cfg["trigger"] == [{"platform": "time", "at": "21:15:00"}]
+        assert ha_once_cfg["condition"] == []
+        assert ha_once_cfg["action"] == [
+            {
+                "service": "climate.set_temperature",
+                "target": {"entity_id": "climate.living_room_ac"},
+                "data": {"temperature": 24},
+            },
+            {
+                "service": "automation.turn_off",
+                "target": {"entity_id": "{{ this.entity_id }}"},
+            },
+        ]
+
+        # 4. Cover slider, number/input_number sliders, scene/script/button triggers
+        r_cover = client.post(
+            "/devices/cover.living_room_curtain/schedules",
+            headers=hdr,
+            json={
+                "label": "Mở rèm sáng",
+                "time": "06:45",
+                "repeat_mode": "weekly",
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "action": "set_value",
+                "value": 40,
+            },
+        )
+        assert r_cover.status_code == 201
+        cover_id = r_cover.json()["schedule"]["schedule_id"]
+        assert ha_server.automations[cover_id]["action"] == [
+            {
+                "service": "cover.set_cover_position",
+                "target": {"entity_id": "cover.living_room_curtain"},
+                "data": {"position": 40},
+            }
+        ]
+
+        r_num = client.post(
+            "/devices/number.boiler_target/schedules",
+            headers=hdr,
+            json={
+                "time": "05:30",
+                "repeat_mode": "once",
+                "action": "set_value",
+                "value": 60,
+            },
+        )
+        assert r_num.status_code == 201
+        num_id = r_num.json()["schedule"]["schedule_id"]
+        assert ha_server.automations[num_id]["action"][0] == {
+            "service": "number.set_value",
+            "target": {"entity_id": "number.boiler_target"},
+            "data": {"value": 60},
+        }
+
+        r_in_num = client.post(
+            "/devices/input_number.irrigation_minutes/schedules",
+            headers=hdr,
+            json={
+                "time": "06:00",
+                "repeat_mode": "once",
+                "action": "set_value",
+                "value": 25,
+            },
+        )
+        assert r_in_num.status_code == 201
+        in_num_id = r_in_num.json()["schedule"]["schedule_id"]
+        assert ha_server.automations[in_num_id]["action"][0] == {
+            "service": "input_number.set_value",
+            "target": {"entity_id": "input_number.irrigation_minutes"},
+            "data": {"value": 25},
+        }
+
+        r_scene = client.post(
+            "/devices/scene.movie_night/schedules",
+            headers=hdr,
+            json={"time": "20:00", "repeat_mode": "once", "action": "trigger"},
+        )
+        assert r_scene.status_code == 201
+        assert ha_server.automations[r_scene.json()["schedule"]["schedule_id"]]["action"][0] == {
+            "service": "scene.turn_on",
+            "target": {"entity_id": "scene.movie_night"},
+        }
+
+        r_script = client.post(
+            "/devices/script.reboot_modem/schedules",
+            headers=hdr,
+            json={"time": "03:00", "repeat_mode": "weekly", "weekdays": ["sun"], "action": "trigger"},
+        )
+        assert r_script.status_code == 201
+        assert ha_server.automations[r_script.json()["schedule"]["schedule_id"]]["action"] == [
+            {"service": "script.turn_on", "target": {"entity_id": "script.reboot_modem"}}
+        ]
+
+        r_btn = client.post(
+            "/devices/button.doorbell_chime/schedules",
+            headers=hdr,
+            json={"time": "07:00", "repeat_mode": "once", "action": "trigger"},
+        )
+        assert r_btn.status_code == 201
+        assert ha_server.automations[r_btn.json()["schedule"]["schedule_id"]]["action"][0] == {
+            "service": "button.press",
+            "target": {"entity_id": "button.doorbell_chime"},
+        }
+
+        # 5. Creating with enabled=False disables the newly created HA automation immediately
+        r_disabled = client.post(
+            "/devices/light.living_room/schedules",
+            headers=hdr,
+            json={
+                "label": "Bật đèn dự phòng",
+                "enabled": False,
+                "time": "18:00",
+                "repeat_mode": "once",
+                "action": "turn_on",
+            },
+        )
+        assert r_disabled.status_code == 201
+        dis_sched = r_disabled.json()["schedule"]
+        assert dis_sched["enabled"] is False
+        dis_eid = ha_server._find_automation_entity_id(dis_sched["schedule_id"])
+        assert dis_eid is not None
+        assert ha_server.entities[dis_eid]["state"] == "off"
+
+    # 6. Stateless reload: a brand new HomeAssistantBridge restores exact per-device schedules from HA
+    fresh_bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_sched_secret_202",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_sched_secret_token_101",
+        include_domains=("number", "input_number", "script", "button"),
+        ha_transport=ha_server.transport(),
+    )
+    with TestClient(fresh_bridge.app) as fresh_client:
+        list_light = fresh_client.get("/devices/light.living_room/schedules", headers=hdr)
+        assert list_light.status_code == 200
+        light_items = {s["schedule_id"]: s for s in list_light.json()["schedules"]}
+        assert set(light_items) == {weekly_id, dis_sched["schedule_id"]}
+        assert light_items[weekly_id]["enabled"] is True
+        assert light_items[weekly_id]["weekdays"] == ["mon", "wed", "fri"]
+        assert light_items[dis_sched["schedule_id"]]["enabled"] is False
+
+        list_ac = fresh_client.get("/devices/climate.living_room_ac/schedules", headers=hdr)
+        assert list_ac.status_code == 200
+        assert [s["schedule_id"] for s in list_ac.json()["schedules"]] == [once_id]
+        assert list_ac.json()["schedules"][0]["value"] == 24
+
+
+def test_ha_bridge_device_schedules_patch_delete_and_namespace_isolation() -> None:
+    user_auto_cfg = {
+        "id": "user_morning_routine_01",
+        "alias": "Morning Coffee Routine",
+        "description": "User hand-written automation",
+        "trigger": [{"platform": "time", "at": "06:30:00"}],
+        "condition": [],
+        "action": [{"service": "light.turn_on", "target": {"entity_id": "light.living_room"}}],
+    }
+    numeric_user_auto_cfg = {
+        "id": "1700123456789",
+        "alias": "HA UI Automation",
+        "description": "",
+        "trigger": [{"platform": "time", "at": "23:00:00"}],
+        "condition": [],
+        "action": [{"service": "light.turn_off", "target": {"entity_id": "light.living_room"}}],
+    }
+    ha_server = MockHomeAssistantServer(
+        expected_token="ha_iso_secret_token_303",
+        automations={
+            "user_morning_routine_01": user_auto_cfg,
+            "1700123456789": numeric_user_auto_cfg,
+        },
+    )
+    # Also add a YAML-defined HA automation without any attributes.id
+    ha_server.entities["automation.yaml_manual_rule"] = {
+        "entity_id": "automation.yaml_manual_rule",
+        "state": "on",
+        "attributes": {"friendly_name": "YAML Manual Rule"},
+    }
+
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_iso_secret_404",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_iso_secret_token_303",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": "Bearer br_iso_secret_404"}
+
+    with TestClient(bridge.app) as client:
+        # 1. Listing schedules ignores ALL user hand-written automations and NEVER queries their configs
+        ha_server.requests.clear()
+        empty_list = client.get("/devices/light.living_room/schedules", headers=hdr)
+        assert empty_list.status_code == 200
+        assert empty_list.json()["schedules"] == []
+        assert all(
+            not path.startswith("/api/config/automation/config/")
+            for _, path in ha_server.requests
+        )
+
+        # 2. Attempting PATCH or DELETE on user automation IDs returns 404 with ZERO HA API calls
+        ha_server.requests.clear()
+        for foreign_id in ("user_morning_routine_01", "1700123456789", "yaml_manual_rule"):
+            r_patch_foreign = client.patch(
+                f"/devices/light.living_room/schedules/{foreign_id}",
+                headers=hdr,
+                json={"enabled": False},
+            )
+            assert r_patch_foreign.status_code == 404
+            r_del_foreign = client.delete(
+                f"/devices/light.living_room/schedules/{foreign_id}",
+                headers=hdr,
+            )
+            assert r_del_foreign.status_code == 404
+        assert ha_server.requests == []
+        assert "user_morning_routine_01" in ha_server.automations
+        assert "1700123456789" in ha_server.automations
+        assert ha_server.entities["automation.morning_coffee_routine"]["state"] == "on"
+        assert ha_server.entities["automation.yaml_manual_rule"]["state"] == "on"
+
+        # 3. Create an Aegis schedule on light.living_room, then toggle off/on via PATCH
+        r_create = client.post(
+            "/devices/light.living_room/schedules",
+            headers=hdr,
+            json={
+                "label": "Bật đèn chiều",
+                "time": "17:45",
+                "repeat_mode": "once",
+                "action": "turn_on",
+            },
+        )
+        assert r_create.status_code == 201
+        sched_id = r_create.json()["schedule"]["schedule_id"]
+        auto_eid = ha_server._find_automation_entity_id(sched_id)
+        assert auto_eid is not None
+
+        ha_server.requests.clear()
+        r_off = client.patch(
+            f"/devices/light.living_room/schedules/{sched_id}",
+            headers=hdr,
+            json={"enabled": False},
+        )
+        assert r_off.status_code == 200, r_off.text
+        assert r_off.json()["schedule"]["enabled"] is False
+        assert ha_server.entities[auto_eid]["state"] == "off"
+        assert ha_server.service_calls[-1] == ("automation", "turn_off", {"entity_id": auto_eid})
+        # Toggle-only PATCH does not rewrite automations.yaml
+        assert all(
+            not (method == "POST" and path.startswith("/api/config/automation/config/"))
+            for method, path in ha_server.requests
+        )
+
+        # 4. Edit time + switch once -> weekly while preserving disabled state (enabled=False)
+        r_edit = client.patch(
+            f"/devices/light.living_room/schedules/{sched_id}",
+            headers=hdr,
+            json={
+                "label": "Tắt đèn mỗi tối thứ 2-6",
+                "time": "22:00",
+                "repeat_mode": "weekly",
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "action": "turn_off",
+            },
+        )
+        assert r_edit.status_code == 200, r_edit.text
+        edited = r_edit.json()["schedule"]
+        assert edited["label"] == "Tắt đèn mỗi tối thứ 2-6"
+        assert edited["time"] == "22:00"
+        assert edited["repeat_mode"] == "weekly"
+        assert edited["weekdays"] == ["mon", "tue", "wed", "thu", "fri"]
+        assert edited["action"] == "turn_off"
+        assert edited["enabled"] is False
+        assert ha_server.entities[auto_eid]["state"] == "off"
+        assert ha_server.automations[sched_id]["trigger"] == [{"platform": "time", "at": "22:00:00"}]
+        assert ha_server.automations[sched_id]["condition"] == [
+            {"condition": "time", "weekday": ["mon", "tue", "wed", "thu", "fri"]}
+        ]
+        assert ha_server.automations[sched_id]["action"] == [
+            {"service": "light.turn_off", "target": {"entity_id": "light.living_room"}}
+        ]
+
+        # Re-enable via PATCH
+        r_on = client.patch(
+            f"/devices/light.living_room/schedules/{sched_id}",
+            headers=hdr,
+            json={"enabled": True},
+        )
+        assert r_on.status_code == 200
+        assert r_on.json()["schedule"]["enabled"] is True
+        assert ha_server.entities[auto_eid]["state"] == "on"
+
+        # 5. Cross-device isolation: switch.coffee_maker cannot PATCH or DELETE light.living_room's schedule
+        assert (
+            client.patch(
+                f"/devices/switch.coffee_maker/schedules/{sched_id}",
+                headers=hdr,
+                json={"enabled": False},
+            ).status_code
+            == 404
+        )
+        assert (
+            client.delete(
+                f"/devices/switch.coffee_maker/schedules/{sched_id}",
+                headers=hdr,
+            ).status_code
+            == 404
+        )
+        assert sched_id in ha_server.automations
+
+        # 6. Delete Aegis schedule succeeds, removes only the Aegis automation, and leaves user automations intact
+        r_del = client.delete(
+            f"/devices/light.living_room/schedules/{sched_id}",
+            headers=hdr,
+        )
+        assert r_del.status_code == 200
+        assert r_del.json() == {
+            "status": "ok",
+            "deleted": True,
+            "schedule_id": sched_id,
+            "device_id": "home_assistant:light.living_room",
+        }
+        assert sched_id not in ha_server.automations
+        assert client.get("/devices/light.living_room/schedules", headers=hdr).json()["schedules"] == []
+        # Deleting again returns 404
+        assert (
+            client.delete(
+                f"/devices/light.living_room/schedules/{sched_id}",
+                headers=hdr,
+            ).status_code
+            == 404
+        )
+        # User automations are completely untouched
+        assert ha_server.automations["user_morning_routine_01"] == user_auto_cfg
+        assert ha_server.automations["1700123456789"] == numeric_user_auto_cfg
+        assert ha_server.entities["automation.yaml_manual_rule"]["state"] == "on"
+
+
+def test_ha_bridge_device_schedules_guards_errors_secret_scrubbing_and_core_e2e(
+    tmp_path: Any,
+) -> None:
+    import functools
+    from pathlib import Path
+
+    ha_secret = "ha_guard_llat_secret_999"
+    br_secret = "br_guard_tok_888"
+    alarm_pin = "4242"
+    ha_server = MockHomeAssistantServer(expected_token=ha_secret)
+
+    # Pre-seed a legacy Aegis schedule on HIGH-risk lock.front_door to verify inspect/disable/delete
+    legacy_lock_id = "aegis_sched_legacy_lock_01"
+    ha_server.register_automation(
+        legacy_lock_id,
+        {
+            "id": legacy_lock_id,
+            "alias": "Aegis: Khóa cửa cũ",
+            "description": json.dumps(
+                {
+                    "aegis_schedule_v1": {
+                        "device_id": "home_assistant:lock.front_door",
+                        "external_id": "lock.front_door",
+                        "label": "Khóa cửa cũ",
+                        "time": "23:00",
+                        "repeat_mode": "once",
+                        "weekdays": [],
+                        "action": "turn_on",
+                        "value": None,
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            "trigger": [{"platform": "time", "at": "23:00:00"}],
+            "condition": [],
+            "action": [
+                {"service": "lock.lock", "target": {"entity_id": "lock.front_door"}},
+                {"service": "automation.turn_off", "target": {"entity_id": "{{ this.entity_id }}"}},
+            ],
+        },
+        enabled=True,
+    )
+
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token=br_secret,
+        ha_url="http://ha.local:8123",
+        ha_token=ha_secret,
+        alarm_code=alarm_pin,
+        base_url="http://ha-sched-bridge.local:9120",
+        core_url="http://aegis-core.local",
+        ha_transport=ha_server.transport(),
+    )
+    hdr = {"Authorization": f"Bearer {br_secret}"}
+
+    with TestClient(bridge.app) as client:
+        # 1. Defense-in-depth: HIGH-risk entities reject create & enable/edit (403)
+        for high_eid in ("lock.front_door", "alarm_control_panel.home_security", "cover.main_garage_door"):
+            r_high = client.post(
+                f"/devices/{high_eid}/schedules",
+                headers=hdr,
+                json={"time": "22:00", "repeat_mode": "once", "action": "turn_on"},
+            )
+            assert r_high.status_code == 403, f"Expected 403 for HIGH entity {high_eid}"
+
+        # Legacy HIGH-risk schedule can be listed, disabled, and deleted, but NEVER enabled or edited
+        r_lock_list = client.get("/devices/lock.front_door/schedules", headers=hdr)
+        assert r_lock_list.status_code == 200
+        assert [s["schedule_id"] for s in r_lock_list.json()["schedules"]] == [legacy_lock_id]
+
+        assert (
+            client.patch(
+                f"/devices/lock.front_door/schedules/{legacy_lock_id}",
+                headers=hdr,
+                json={"enabled": True},
+            ).status_code
+            == 403
+        )
+        assert (
+            client.patch(
+                f"/devices/lock.front_door/schedules/{legacy_lock_id}",
+                headers=hdr,
+                json={"time": "23:30"},
+            ).status_code
+            == 403
+        )
+        r_lock_dis = client.patch(
+            f"/devices/lock.front_door/schedules/{legacy_lock_id}",
+            headers=hdr,
+            json={"enabled": False},
+        )
+        assert r_lock_dis.status_code == 200
+        assert r_lock_dis.json()["schedule"]["enabled"] is False
+        assert (
+            client.delete(
+                f"/devices/lock.front_door/schedules/{legacy_lock_id}",
+                headers=hdr,
+            ).status_code
+            == 200
+        )
+
+        # 2. Read-only sensors, invalid actions, out-of-bounds slider values -> 400; unknown entity -> 404
+        for bad_eid, bad_body in (
+            ("sensor.living_room_temperature", {"time": "08:00", "repeat_mode": "once", "action": "turn_on"}),
+            ("binary_sensor.back_door", {"time": "08:00", "repeat_mode": "once", "action": "turn_off"}),
+            ("light.living_room", {"time": "08:00", "repeat_mode": "once", "action": "set_value", "value": 50}),
+            ("climate.living_room_ac", {"time": "08:00", "repeat_mode": "once", "action": "set_value", "value": 45}),
+            ("cover.living_room_curtain", {"time": "08:00", "repeat_mode": "once", "action": "set_value", "value": 150}),
+        ):
+            r400 = client.post(f"/devices/{bad_eid}/schedules", headers=hdr, json=bad_body)
+            assert r400.status_code == 400, f"Expected 400 for {bad_eid}: {r400.text}"
+
+        for missing_eid in ("light.does_not_exist", "sun.sun"):
+            assert client.get(f"/devices/{missing_eid}/schedules", headers=hdr).status_code == 404
+            assert (
+                client.post(
+                    f"/devices/{missing_eid}/schedules",
+                    headers=hdr,
+                    json={"time": "08:00", "repeat_mode": "once", "action": "turn_on"},
+                ).status_code
+                == 404
+            )
+
+        # 3. HA missing automations.yaml (405/500 echoing secret) -> clear 502 with ZERO secret leaks
+        ha_server.automation_config_error = (
+            405,
+            {"message": f"automations.yaml disabled for token {ha_secret}"},
+        )
+        r_no_yaml = client.post(
+            "/devices/light.living_room/schedules",
+            headers=hdr,
+            json={"time": "21:00", "repeat_mode": "once", "action": "turn_off"},
+        )
+        assert r_no_yaml.status_code == 502
+        assert "automations.yaml" in r_no_yaml.text.lower()
+        for secret in (ha_secret, br_secret, alarm_pin):
+            assert secret not in r_no_yaml.text
+        ha_server.automation_config_error = None
+
+        # 4. HA down (503) & Bridge offline -> 502 / 503 with ZERO secret leaks
+        ha_server.available = False
+        r_ha_down = client.get("/devices/light.living_room/schedules", headers=hdr)
+        assert r_ha_down.status_code == 502
+        for secret in (ha_secret, br_secret, alarm_pin):
+            assert secret not in r_ha_down.text
+        ha_server.available = True
+
+        bridge.set_online(False)
+        r_br_off = client.get("/devices/light.living_room/schedules", headers=hdr)
+        assert r_br_off.status_code == 503
+        for secret in (ha_secret, br_secret, alarm_pin):
+            assert secret not in r_br_off.text
+        bridge.set_online(True)
+
+    # 5. End-to-end via Assistant Core gateway: register HA bridge -> supports_schedules=True -> full CRUD + audit
+    core_app = build_test_core_app(
+        Path(tmp_path),
+        bridge_transport=httpx.ASGITransport(app=bridge.app),
+    )
+    core_tx = httpx.ASGITransport(app=core_app)
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+
+    with TestClient(core_app) as core_client:
+        assert core_client.portal is not None
+        core_client.portal.call(
+            functools.partial(
+                bridge.register_with_core,
+                owner_token="tok_owner",
+                transport=core_tx,
+            )
+        )
+        devs = {
+            d["device_id"]: d
+            for d in core_client.get("/api/v1/devices/connected", headers=owner_hdr).json()["devices"]
+        }
+        assert devs["home_assistant:light.living_room"]["supports_schedules"] is True
+
+        c_post = core_client.post(
+            "/api/v1/devices/connected/home_assistant:light.living_room/schedules",
+            headers=owner_hdr,
+            json={
+                "label": "Bật đèn đón tối",
+                "time": "18:30",
+                "repeat_mode": "weekly",
+                "weekdays": ["mon", "tue", "wed", "thu", "fri"],
+                "action": "turn_on",
+            },
+        )
+        assert c_post.status_code == 201, c_post.text
+        c_sid = c_post.json()["schedule"]["schedule_id"]
+        assert c_sid.startswith("aegis_sched_")
+
+        c_list = core_client.get(
+            "/api/v1/devices/connected/home_assistant:light.living_room/schedules",
+            headers=owner_hdr,
+        )
+        assert c_list.status_code == 200
+        assert c_list.json()["supports_schedules"] is True
+        assert [s["schedule_id"] for s in c_list.json()["schedules"]] == [c_sid]
+
+        c_patch = core_client.patch(
+            f"/api/v1/devices/connected/home_assistant:light.living_room/schedules/{c_sid}",
+            headers=owner_hdr,
+            json={"enabled": False},
+        )
+        assert c_patch.status_code == 200
+        assert c_patch.json()["schedule"]["enabled"] is False
+
+        c_del = core_client.delete(
+            f"/api/v1/devices/connected/home_assistant:light.living_room/schedules/{c_sid}",
+            headers=owner_hdr,
+        )
+        assert c_del.status_code == 200
+        assert c_del.json()["deleted"] is True
+
+        audit_ok = core_client.get("/api/v1/audit/verify", headers=owner_hdr)
+        assert audit_ok.status_code == 200
+        assert audit_ok.json()["valid"] is True
+
+
+
 
 
 

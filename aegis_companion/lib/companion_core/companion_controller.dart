@@ -146,6 +146,7 @@ class CompanionController {
       !_disposed &&
       isPaired &&
       (_isAppInForeground ||
+          _isStreamingChat ||
           (_deviceProfile.supportsBackgroundNotificationCollector &&
               _deviceProfile.backgroundNotificationCollectorEnabled));
 
@@ -1074,6 +1075,11 @@ class CompanionController {
     _chatError = null;
     notifyListeners();
 
+    // Ensure Companion Device WebSocket is open before Assistant Core starts the turn.
+    if (_shouldMaintainRealtimeConnection && !_isRealtimeConnected) {
+      await _ensureDeviceRegisteredAndRealtimeConnected();
+    }
+
     final Completer<void> doneCompleter = Completer<void>();
     final List<ToolCallInfo> liveToolCalls = <ToolCallInfo>[];
     String completedReplyText = '';
@@ -1213,6 +1219,10 @@ class CompanionController {
         );
 
     await doneCompleter.future;
+    if (!_shouldMaintainRealtimeConnection && _isRealtimeConnected) {
+      await _disconnectRealtime();
+      notifyListeners();
+    }
     if (_isCoreOnline) {
       await refreshWorkspace();
     }

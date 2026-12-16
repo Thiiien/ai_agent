@@ -10,6 +10,7 @@ from uuid import uuid4
 from fastapi import WebSocket
 
 COMPANION_ACTION_TIMEOUT_SECONDS = 15.0
+COMPANION_RECONNECT_WAIT_SECONDS = 3.0
 
 
 @dataclass(slots=True)
@@ -26,10 +27,16 @@ class CompanionConnection:
 class CompanionRealtimeHub:
     """In-memory bidirectional WebSocket hub strictly isolated by (user_id, device_id)."""
 
-    def __init__(self, action_timeout: float = COMPANION_ACTION_TIMEOUT_SECONDS) -> None:
+    def __init__(
+        self,
+        action_timeout: float = COMPANION_ACTION_TIMEOUT_SECONDS,
+        reconnect_wait: float = COMPANION_RECONNECT_WAIT_SECONDS,
+    ) -> None:
         self.action_timeout = action_timeout
+        self.reconnect_wait = max(0.0, float(reconnect_wait))
         self._connections: dict[str, CompanionConnection] = {}
         self._pending_requests: dict[str, tuple[str, str, asyncio.Future[dict[str, Any]]]] = {}
+        self._reconnect_waiters: dict[str, list[asyncio.Event]] = {}
 
     def online_device_ids(self) -> set[str]:
         return set(self._connections.keys())
@@ -71,7 +78,38 @@ class CompanionRealtimeHub:
             websocket=websocket,
         )
         self._connections[device_id] = conn
+        self._notify_reconnect_waiters(device_id)
         return conn
+
+    def _notify_reconnect_waiters(self, device_id: str) -> None:
+        for event in list(self._reconnect_waiters.get(device_id, ())):
+            event.set()
+
+    async def _wait_for_connection(
+        self,
+        user_id: str,
+        device_id: str,
+        wait_seconds: float,
+    ) -> CompanionConnection | None:
+        conn = self.get_user_connection(user_id, device_id)
+        if conn is not None or wait_seconds <= 0:
+            return conn
+        event = asyncio.Event()
+        waiters = self._reconnect_waiters.setdefault(device_id, [])
+        waiters.append(event)
+        try:
+            conn = self.get_user_connection(user_id, device_id)
+            if conn is not None:
+                return conn
+            await asyncio.wait_for(event.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            return self.get_user_connection(user_id, device_id)
+        finally:
+            if event in waiters:
+                waiters.remove(event)
+            if not waiters:
+                self._reconnect_waiters.pop(device_id, None)
+        return self.get_user_connection(user_id, device_id)
 
     def unregister_connection(self, device_id: str, websocket: WebSocket | None = None) -> None:
         current = self._connections.get(device_id)
@@ -127,8 +165,10 @@ class CompanionRealtimeHub:
         action: str,
         arguments: dict[str, Any],
         timeout: float | None = None,
+        reconnect_wait: float | None = None,
     ) -> Any:
-        conn = self.get_user_connection(user_id, device_id)
+        wait_budget = self.reconnect_wait if reconnect_wait is None else max(0.0, float(reconnect_wait))
+        conn = await self._wait_for_connection(user_id, device_id, wait_budget)
         if conn is None:
             raise RuntimeError(
                 f"Companion Device '{device_id}' của người dùng '{user_id}' hiện không trực tuyến."
@@ -178,6 +218,7 @@ class CompanionRealtimeHub:
 
     async def revoke_device(self, device_id: str) -> None:
         conn = self._connections.pop(device_id, None)
+        self._notify_reconnect_waiters(device_id)
         self._fail_pending_for_device(
             device_id,
             PermissionError(f"Companion Device '{device_id}' đã bị Owner thu hồi."),

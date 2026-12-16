@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/platform_adapters/in_memory_adapters.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -219,11 +221,11 @@ void main() {
                         'contacts': <Map<String, Object?>>[
                           <String, Object?>{
                             'display_name': 'Nguyễn Văn An',
-                            'phones': <String>['0901112233'],
+                            'phones': <String>['0901 112 233'],
                           },
                           <String, Object?>{
-                            'display_name': 'Trần Thị Bình',
-                            'phones': <String>['0909998877'],
+                            'display_name': 'Trần Đức Bình',
+                            'phones': <String>['+84 909-998-877'],
                           },
                           <String, Object?>{
                             'display_name': 'Phạm Hoàng Anh',
@@ -332,6 +334,40 @@ void main() {
             .map((Object? c) => (c as Map<String, Object?>)['display_name'])
             .toList(),
         equals(<String>['Nguyễn Văn An', 'Phạm Hoàng Anh']),
+      );
+
+      // Vietnamese accented case-insensitive match (ĐỨC -> Trần Đức Bình)
+      final Map<String, Object?> vietnameseNameMatch = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_vn_case',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{'query': 'ĐỨC', 'limit': 5},
+          );
+      expect(vietnameseNameMatch['ok'], isTrue);
+      final List<Object?> vnItems =
+          (vietnameseNameMatch['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(vnItems, hasLength(1));
+      expect(
+        (vnItems.single as Map<String, Object?>)['display_name'],
+        'Trần Đức Bình',
+      );
+
+      // Phone number segment match ignores formatting spaces/dashes and respects limit
+      final Map<String, Object?> phoneSegmentMatch = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_phone',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{'query': '112233', 'limit': 1},
+          );
+      expect(phoneSegmentMatch['ok'], isTrue);
+      final List<Object?> phoneItems =
+          (phoneSegmentMatch['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(phoneItems, hasLength(1));
+      expect(
+        (phoneItems.single as Map<String, Object?>)['display_name'],
+        'Nguyễn Văn An',
       );
 
       // 3. alarms.set (alarm & timer) and apps.launch (app & map)
@@ -486,6 +522,68 @@ void main() {
       expect(controller.isRealtimeConnected, isFalse);
       expect(await vault.readCredentials(), isNull);
       expect(controller.pairingError, contains('thu hồi'));
+    },
+  );
+
+  test(
+    'keeps realtime WebSocket alive while chat stream is active even if app backgrounds, then disconnects on completion',
+    () async {
+      final InMemorySecureVault vault = InMemorySecureVault(
+        initialCredentials: aliceCreds(),
+      );
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      final Completer<void> finishStream = Completer<void>();
+      transport.sseWireBuilder = (String message, String? sessionId) async* {
+        yield 'event: token\ndata: {"text":"Đang đặt báo thức..."}\n\n';
+        await finishStream.future;
+        yield 'event: done\ndata: {"session_id":"sess_bg_1","tool_calls":[],"citations":[]}\n\n';
+      };
+      final InMemoryDeviceCapabilityAdapter capabilities =
+          InMemoryDeviceCapabilityAdapter(
+            deviceProfile: const CompanionDeviceProfile(
+              deviceId: 'android-chat-bg-01',
+              deviceName: 'Galaxy A16',
+              platform: 'android',
+              supportsBackgroundNotificationCollector: true,
+              backgroundNotificationCollectorEnabled: false,
+            ),
+            initialCapabilities: androidEnabledCapabilities(),
+          );
+      final CompanionController controller = CompanionController(
+        vault: vault,
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: capabilities,
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+      await controller.initialize();
+      expect(controller.isRealtimeConnected, isTrue);
+
+      // Simulate transient WebSocket drop before sending chat -> sendChatMessage must reconnect
+      await transport.simulateServerDisconnect();
+      await Future<void>.delayed(Duration.zero);
+      expect(controller.isRealtimeConnected, isFalse);
+
+      final Future<void> chatFuture = controller.sendChatMessage(
+        'Đặt báo thức 7h',
+      );
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(controller.isStreamingChat, isTrue);
+      expect(controller.isRealtimeConnected, isTrue);
+
+      // App goes to background mid-chat -> WebSocket MUST stay open until chat completes
+      await controller.setAppForegroundState(false);
+      expect(controller.isRealtimeConnected, isTrue);
+      expect(transport.hasOpenRealtimeSession, isTrue);
+
+      finishStream.complete();
+      await chatFuture;
+      expect(controller.isStreamingChat, isFalse);
+      // Once chat ends while still backgrounded (no bg collector), WebSocket closes cleanly
+      expect(controller.isRealtimeConnected, isFalse);
+      expect(transport.hasOpenRealtimeSession, isFalse);
     },
   );
 }

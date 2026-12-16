@@ -459,4 +459,135 @@ void main() {
       expect(pbxproj, contains('AegisAppIntents.swift'));
     },
   );
+
+  test(
+    'Android contacts.search uses CONTENT_FILTER_URI with Uri.encode for Vietnamese case-insensitive and phone-segment matching',
+    () {
+      final String capKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AndroidCapabilityHandler.kt',
+      ).readAsStringSync();
+      expect(capKt, contains('ContactsContract.Contacts.CONTENT_FILTER_URI'));
+      expect(capKt, contains('Uri.encode(query)'));
+      expect(capKt, isNot(contains('DISPLAY_NAME_PRIMARY} LIKE ?')));
+    },
+  );
+
+  test(
+    'Android runtime permission handlers complete prior pending results on rapid re-request and clean up in onDestroy',
+    () {
+      final String capKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AndroidCapabilityHandler.kt',
+      ).readAsStringSync();
+      final String mainActivityKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/MainActivity.kt',
+      ).readAsStringSync();
+
+      // AndroidCapabilityHandler exposes disposePendingPermissions() and clears/completes prior pending result before re-requesting
+      expect(capKt, contains('fun disposePendingPermissions()'));
+      final RegExp reqRuntimeBody = RegExp(
+        r'private fun requestRuntimePermissions\([\s\S]*?\n    \}',
+      );
+      final String? reqRuntimeMatch = reqRuntimeBody.stringMatch(capKt);
+      expect(reqRuntimeMatch, isNotNull);
+      expect(
+        reqRuntimeMatch!.indexOf('disposePendingPermissions()'),
+        lessThan(reqRuntimeMatch.indexOf('pendingPermissionResult = result')),
+      );
+      expect(reqRuntimeMatch.indexOf('disposePendingPermissions()'), isNonNegative);
+
+      // MainActivity completes prior pendingMicPermissionResult before overwriting and cleans up both in onDestroy()
+      final RegExp micBranch = RegExp(
+        r'"requestMicrophonePermission" -> \{[\s\S]*?REQ_RECORD_AUDIO[\s\S]*?\}',
+      );
+      final String? micBranchMatch = micBranch.stringMatch(mainActivityKt);
+      expect(micBranchMatch, isNotNull);
+      expect(
+        micBranchMatch,
+        contains('completePendingMicPermission("denied")'),
+      );
+
+      final RegExp onDestroyBody = RegExp(
+        r'override fun onDestroy\(\) \{[\s\S]*?super\.onDestroy\(\)[\s\S]*?\}',
+      );
+      final String? onDestroyMatch = onDestroyBody.stringMatch(mainActivityKt);
+      expect(onDestroyMatch, isNotNull);
+      expect(
+        onDestroyMatch,
+        contains('completePendingMicPermission("denied")'),
+      );
+      expect(
+        onDestroyMatch,
+        contains('capabilityHandler.disposePendingPermissions()'),
+      );
+    },
+  );
+
+  test(
+    'Android alarms.set and apps.launch catch ActivityNotFoundException and return clear Vietnamese errors',
+    () async {
+      final String capKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AndroidCapabilityHandler.kt',
+      ).readAsStringSync();
+
+      expect(capKt, contains('import android.content.ActivityNotFoundException'));
+      expect(capKt, contains('catch (_: ActivityNotFoundException)'));
+
+      final RegExp setAlarmBody = RegExp(
+        r'private fun setAlarmOrTimer\([\s\S]*?\n    \}',
+      );
+      final String? setAlarmMatch = setAlarmBody.stringMatch(capKt);
+      expect(setAlarmMatch, isNotNull);
+      expect(setAlarmMatch, isNot(contains('activity.startActivity(')));
+      expect(setAlarmMatch, contains('startActivityOrThrow('));
+      expect(setAlarmMatch, contains('đồng hồ'));
+
+      final RegExp launchAppBody = RegExp(
+        r'private fun launchAppOrMap\([\s\S]*?\n    \}',
+      );
+      final String? launchAppMatch = launchAppBody.stringMatch(capKt);
+      expect(launchAppMatch, isNotNull);
+      expect(launchAppMatch, contains('catch (_: ActivityNotFoundException)'));
+      expect(launchAppMatch, contains('startActivityOrThrow('));
+      expect(launchAppMatch, contains('bản đồ hoặc trình duyệt'));
+
+      // Verify MethodChannelDeviceCapabilityAdapter propagates native Vietnamese error message cleanly
+      final TestDefaultBinaryMessenger messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.capabilities,
+        (MethodCall call) async {
+          if (call.method == 'executeAction') {
+            throw PlatformException(
+              code: 'ACTION_FAILED',
+              message: 'Thiết bị không có ứng dụng đồng hồ hỗ trợ đặt báo thức.',
+            );
+          }
+          return null;
+        },
+      );
+      addTearDown(() {
+        messenger.setMockMethodCallHandler(
+          PlatformChannelNames.capabilities,
+          null,
+        );
+      });
+
+      final MethodChannelDeviceCapabilityAdapter caps =
+          MethodChannelDeviceCapabilityAdapter();
+      await expectLater(
+        () => caps.executeAction('alarms.set', const <String, Object?>{
+          'kind': 'alarm',
+          'hour': 7,
+          'minute': 0,
+        }),
+        throwsA(
+          isA<PlatformException>().having(
+            (PlatformException e) => e.message,
+            'message',
+            contains('không có ứng dụng đồng hồ'),
+          ),
+        ),
+      );
+    },
+  );
 }

@@ -4,6 +4,7 @@ import json
 from collections.abc import Iterable
 from typing import Any
 from urllib.parse import urlparse
+from uuid import uuid4
 
 import httpx
 from fastapi import Depends, HTTPException, Request, status
@@ -16,9 +17,13 @@ from bridges.sdk import (
     ControlType,
     DeviceDefinition,
     DeviceNotFoundError,
+    DeviceSchedule,
+    DeviceScheduleCreate,
+    DeviceScheduleUpdate,
     DeviceState,
     ExecuteCommand,
     RiskTier,
+    ScheduleNotFoundError,
     validate_device_command,
     validate_external_id,
     verify_secret,
@@ -76,6 +81,8 @@ _REDACTED_EVENT_ATTR_KEYS: frozenset[str] = frozenset(
 _CRITICAL_EVENT_CLASSES: frozenset[str] = frozenset(
     {"moisture", "smoke", "gas", "carbon_monoxide", "safety", "tamper"}
 )
+_SCHEDULE_ID_PREFIX = "aegis_sched_"
+_SCHEDULE_META_KEY = "aegis_schedule_v1"
 
 
 class HAEventPayload(BaseModel):
@@ -187,6 +194,11 @@ class HomeAssistantBridge(AegisDeviceBridge):
             catalog_provider=self._discover_catalog,
             execute_handler=self._execute_ha_command,
             health_provider=self._check_ha_health,
+            supports_schedules=True,
+            list_schedules_handler=self._list_ha_schedules,
+            create_schedule_handler=self._create_ha_schedule,
+            update_schedule_handler=self._update_ha_schedule,
+            delete_schedule_handler=self._delete_ha_schedule,
         )
         self._register_ha_event_routes()
 
@@ -302,12 +314,14 @@ class HomeAssistantBridge(AegisDeviceBridge):
             if isinstance(v, str) and v.strip()
         }
 
-    async def _discover_catalog(self) -> list[DeviceDefinition]:
+    async def _fetch_ha_states_list(self) -> list[dict[str, Any]]:
         resp = await self._ha_request("GET", "/api/states")
         if resp.status_code >= 400:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Home Assistant /api/states returned HTTP {resp.status_code}",
+                detail=self._scrub_secrets(
+                    f"Home Assistant /api/states returned HTTP {resp.status_code}"
+                ),
             )
         try:
             raw_states = resp.json()
@@ -321,12 +335,14 @@ class HomeAssistantBridge(AegisDeviceBridge):
                 status_code=status.HTTP_502_BAD_GATEWAY,
                 detail="Home Assistant /api/states must return a JSON list",
             )
+        return [item for item in raw_states if isinstance(item, dict)]
+
+    async def _discover_catalog(self) -> list[DeviceDefinition]:
+        raw_states = await self._fetch_ha_states_list()
 
         candidates: list[dict[str, Any]] = []
         missing_area_ids: list[str] = []
         for raw in raw_states:
-            if not isinstance(raw, dict):
-                continue
             eid = str(raw.get("entity_id") or "").strip()
             if not self._is_entity_enabled(eid):
                 continue
@@ -505,19 +521,18 @@ class HomeAssistantBridge(AegisDeviceBridge):
             return "high"
         return "low"
 
-    async def _execute_ha_command(self, cmd: ExecuteCommand) -> DeviceState:
-        ext_id = cmd.external_id
+    async def _fetch_ha_entity_def(self, ext_id: str) -> tuple[DeviceDefinition, dict[str, Any]]:
         if not self._is_entity_enabled(ext_id):
             raise DeviceNotFoundError(f"Home Assistant entity '{ext_id}' not found")
-        domain, _, _ = ext_id.partition(".")
-
         cur_resp = await self._ha_request("GET", f"/api/states/{ext_id}")
         if cur_resp.status_code == 404:
             raise DeviceNotFoundError(f"Home Assistant entity '{ext_id}' not found")
         if cur_resp.status_code >= 400:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,
-                detail=f"Home Assistant state lookup failed with HTTP {cur_resp.status_code}",
+                detail=self._scrub_secrets(
+                    f"Home Assistant state lookup failed with HTTP {cur_resp.status_code}"
+                ),
             )
         try:
             cur_raw = cur_resp.json()
@@ -534,6 +549,12 @@ class HomeAssistantBridge(AegisDeviceBridge):
         cur_def = self._map_ha_entity(cur_raw)
         if cur_def is None:
             raise DeviceNotFoundError(f"Home Assistant entity '{ext_id}' is not supported")
+        return cur_def, cur_raw
+
+    async def _execute_ha_command(self, cmd: ExecuteCommand) -> DeviceState:
+        ext_id = cmd.external_id
+        domain, _, _ = ext_id.partition(".")
+        cur_def, cur_raw = await self._fetch_ha_entity_def(ext_id)
 
         validated_val = validate_device_command(cur_def, cmd.action, cmd.value)
         num_val: int | float | None = validated_val if cmd.action == "set_value" else None
@@ -638,6 +659,398 @@ class HomeAssistantBridge(AegisDeviceBridge):
             return "alarm_control_panel", svc, payload
 
         raise BridgeActionError(f"Unsupported Home Assistant domain '{domain}'")
+
+    @staticmethod
+    def _is_aegis_schedule_id(schedule_id: str) -> bool:
+        return schedule_id.startswith(_SCHEDULE_ID_PREFIX)
+
+    def _build_ha_automation_config(
+        self,
+        *,
+        schedule_id: str,
+        cur_def: DeviceDefinition,
+        payload: DeviceScheduleCreate,
+        validated_val: Any,
+    ) -> dict[str, Any]:
+        ext_id = cur_def.external_id
+        domain = ext_id.partition(".")[0]
+        num_val: int | float | None = validated_val if payload.action == "set_value" else None
+        svc_domain, svc_name, svc_payload = self._translate_service_call(
+            domain=domain,
+            ext_id=ext_id,
+            action=payload.action,
+            num_val=num_val,
+            cur_def=cur_def,
+        )
+        svc_data = {k: v for k, v in svc_payload.items() if k != "entity_id"}
+        device_action: dict[str, Any] = {
+            "service": f"{svc_domain}.{svc_name}",
+            "target": {"entity_id": ext_id},
+        }
+        if svc_data:
+            device_action["data"] = svc_data
+
+        actions: list[dict[str, Any]] = [device_action]
+        conditions: list[dict[str, Any]] = []
+        if payload.repeat_mode == "weekly":
+            conditions.append({"condition": "time", "weekday": list(payload.weekdays)})
+        else:
+            # HA exposes `this.entity_id` at runtime so one-shot automations always self-disable regardless of alias slugification.
+            actions.append(
+                {
+                    "service": "automation.turn_off",
+                    "target": {"entity_id": "{{ this.entity_id }}"},
+                }
+            )
+
+        meta_value = validated_val if payload.action == "set_value" else payload.value
+        meta = {
+            _SCHEDULE_META_KEY: {
+                "device_id": f"{self.bridge_id}:{ext_id}",
+                "external_id": ext_id,
+                "label": payload.label,
+                "time": payload.time,
+                "repeat_mode": payload.repeat_mode,
+                "weekdays": list(payload.weekdays),
+                "action": payload.action,
+                "value": meta_value,
+            }
+        }
+        alias_suffix = payload.label or f"{cur_def.name} ({payload.time})"
+        return {
+            "id": schedule_id,
+            "alias": f"Aegis: {alias_suffix}"[:160],
+            "description": json.dumps(meta, ensure_ascii=False, separators=(",", ":")),
+            "mode": "single",
+            "trigger": [{"platform": "time", "at": f"{payload.time}:00"}],
+            "condition": conditions,
+            "action": actions,
+        }
+
+    def _parse_ha_schedule_config(
+        self,
+        *,
+        schedule_id: str,
+        external_id: str,
+        config: dict[str, Any],
+        enabled: bool,
+    ) -> DeviceSchedule | None:
+        raw_desc = config.get("description")
+        if not isinstance(raw_desc, str) or not raw_desc.strip():
+            return None
+        try:
+            parsed_desc = json.loads(raw_desc)
+        except ValueError:
+            return None
+        if not isinstance(parsed_desc, dict):
+            return None
+        meta = parsed_desc.get(_SCHEDULE_META_KEY)
+        if not isinstance(meta, dict):
+            return None
+        if str(meta.get("external_id") or "").strip() != external_id:
+            return None
+        try:
+            return DeviceSchedule(
+                schedule_id=schedule_id,
+                device_id=f"{self.bridge_id}:{external_id}",
+                label=str(meta.get("label") or ""),
+                enabled=enabled,
+                time=meta.get("time"),  # type: ignore[arg-type]
+                repeat_mode=meta.get("repeat_mode", "once"),
+                weekdays=meta.get("weekdays", []),
+                action=meta.get("action"),  # type: ignore[arg-type]
+                value=meta.get("value"),
+            )
+        except ValueError:
+            return None
+
+    async def _fetch_ha_automation_config(self, schedule_id: str) -> dict[str, Any] | None:
+        resp = await self._ha_request("GET", f"/api/config/automation/config/{schedule_id}")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Automation Config API failed (HTTP {resp.status_code}); "
+                    "ensure automations.yaml is enabled."
+                ),
+            )
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail="Home Assistant Automation Config API returned invalid JSON",
+            ) from exc
+        if not isinstance(data, dict):
+            return None
+        return data
+
+    async def _set_ha_automation_enabled(
+        self,
+        schedule_id: str,
+        *,
+        enabled: bool,
+        automation_entity_id: str | None = None,
+    ) -> None:
+        target_eid = automation_entity_id
+        if not target_eid:
+            target_eid, _ = await self._find_ha_automation_entity(schedule_id)
+        if not target_eid:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant automation entity for '{schedule_id}' was not found after save"
+                ),
+            )
+        svc = "turn_on" if enabled else "turn_off"
+        resp = await self._ha_request(
+            "POST",
+            f"/api/services/automation/{svc}",
+            json_body={"entity_id": target_eid},
+        )
+        if resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant service automation/{svc} failed with HTTP {resp.status_code}"
+                ),
+            )
+
+    async def _list_ha_schedules(self, external_id: str) -> list[DeviceSchedule]:
+        if not self._is_entity_enabled(external_id):
+            raise DeviceNotFoundError(f"Home Assistant entity '{external_id}' not found")
+        raw_states = await self._fetch_ha_states_list()
+        entity_exists = False
+        aegis_automations: list[tuple[str, bool]] = []
+        for item in raw_states:
+            eid = str(item.get("entity_id") or "").strip()
+            if eid == external_id:
+                entity_exists = True
+            if not eid.startswith("automation."):
+                continue
+            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+            auto_id = attrs.get("id")
+            if isinstance(auto_id, str) and self._is_aegis_schedule_id(auto_id):
+                live_enabled = str(item.get("state") or "").strip().lower() == "on"
+                aegis_automations.append((auto_id, live_enabled))
+        if not entity_exists:
+            raise DeviceNotFoundError(f"Home Assistant entity '{external_id}' not found")
+
+        schedules: list[DeviceSchedule] = []
+        for auto_id, live_enabled in aegis_automations:
+            cfg = await self._fetch_ha_automation_config(auto_id)
+            if cfg is None:
+                continue
+            parsed = self._parse_ha_schedule_config(
+                schedule_id=auto_id,
+                external_id=external_id,
+                config=cfg,
+                enabled=live_enabled,
+            )
+            if parsed is not None:
+                schedules.append(parsed)
+        schedules.sort(key=lambda s: (s.time, s.schedule_id))
+        return schedules
+
+    async def _create_ha_schedule(
+        self,
+        external_id: str,
+        payload: DeviceScheduleCreate,
+    ) -> DeviceSchedule:
+        cur_def, _ = await self._fetch_ha_entity_def(external_id)
+        if cur_def.risk_tier == "high":
+            raise PermissionError(
+                f"High-risk Home Assistant entity '{external_id}' cannot be scheduled automatically"
+            )
+        validated_val = validate_device_command(cur_def, payload.action, payload.value)
+        schedule_id = f"{_SCHEDULE_ID_PREFIX}{uuid4().hex[:12]}"
+        auto_cfg = self._build_ha_automation_config(
+            schedule_id=schedule_id,
+            cur_def=cur_def,
+            payload=payload,
+            validated_val=validated_val,
+        )
+        save_resp = await self._ha_request(
+            "POST",
+            f"/api/config/automation/config/{schedule_id}",
+            json_body=auto_cfg,
+        )
+        if save_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Automation Config API rejected schedule save (HTTP {save_resp.status_code}); "
+                    "ensure automations.yaml is enabled."
+                ),
+            )
+        if not payload.enabled:
+            await self._set_ha_automation_enabled(schedule_id, enabled=False)
+        return DeviceSchedule(
+            schedule_id=schedule_id,
+            device_id=f"{self.bridge_id}:{external_id}",
+            label=payload.label,
+            enabled=payload.enabled,
+            time=payload.time,
+            repeat_mode=payload.repeat_mode,
+            weekdays=list(payload.weekdays),
+            action=payload.action,
+            value=validated_val if payload.action == "set_value" else payload.value,
+        )
+
+    async def _find_ha_automation_entity(self, schedule_id: str) -> tuple[str | None, bool]:
+        raw_states = await self._fetch_ha_states_list()
+        for item in raw_states:
+            eid = str(item.get("entity_id") or "").strip()
+            attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+            if eid.startswith("automation.") and attrs.get("id") == schedule_id:
+                return eid, str(item.get("state") or "").strip().lower() == "on"
+        return None, True
+
+    async def _update_ha_schedule(
+        self,
+        external_id: str,
+        schedule_id: str,
+        payload: DeviceScheduleUpdate,
+    ) -> DeviceSchedule:
+        if not self._is_aegis_schedule_id(schedule_id):
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found")
+        cur_def, _ = await self._fetch_ha_entity_def(external_id)
+        if cur_def.control_type == "sensor":
+            raise BridgeActionError(
+                f"Read-only sensor '{external_id}' does not accept Device Schedules"
+            )
+        if cur_def.risk_tier == "high":
+            is_disable_only = payload.model_fields_set == {"enabled"} and payload.enabled is False
+            if not is_disable_only:
+                raise PermissionError(
+                    f"High-risk Home Assistant entity '{external_id}' cannot enable or modify schedules"
+                )
+
+        cfg = await self._fetch_ha_automation_config(schedule_id)
+        if cfg is None:
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found")
+        auto_eid, current_enabled = await self._find_ha_automation_entity(schedule_id)
+        existing = self._parse_ha_schedule_config(
+            schedule_id=schedule_id,
+            external_id=external_id,
+            config=cfg,
+            enabled=current_enabled,
+        )
+        if existing is None:
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found on '{external_id}'")
+
+        target_enabled = existing.enabled if payload.enabled is None else payload.enabled
+        config_fields = payload.model_fields_set - {"enabled"}
+        if not config_fields:
+            await self._set_ha_automation_enabled(
+                schedule_id,
+                enabled=target_enabled,
+                automation_entity_id=auto_eid,
+            )
+            return existing.model_copy(update={"enabled": target_enabled})
+
+        next_label = (
+            existing.label
+            if "label" not in payload.model_fields_set or payload.label is None
+            else payload.label
+        )
+        next_time = existing.time if payload.time is None else payload.time
+        next_repeat = existing.repeat_mode if payload.repeat_mode is None else payload.repeat_mode
+        next_weekdays = (
+            []
+            if next_repeat == "once"
+            else (list(payload.weekdays) if payload.weekdays is not None else list(existing.weekdays))
+        )
+        next_action = existing.action if payload.action is None else payload.action
+        next_value = (
+            payload.value
+            if "value" in payload.model_fields_set
+            else (existing.value if next_action == existing.action else None)
+        )
+
+        merged = DeviceScheduleCreate(
+            label=next_label,
+            enabled=target_enabled,
+            time=next_time,
+            repeat_mode=next_repeat,
+            weekdays=next_weekdays,
+            action=next_action,
+            value=next_value,
+        )
+        validated_val = validate_device_command(cur_def, merged.action, merged.value)
+        auto_cfg = self._build_ha_automation_config(
+            schedule_id=schedule_id,
+            cur_def=cur_def,
+            payload=merged,
+            validated_val=validated_val,
+        )
+        save_resp = await self._ha_request(
+            "POST",
+            f"/api/config/automation/config/{schedule_id}",
+            json_body=auto_cfg,
+        )
+        if save_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Automation Config API rejected schedule update (HTTP {save_resp.status_code}); "
+                    "ensure automations.yaml is enabled."
+                ),
+            )
+        if not target_enabled:
+            await self._set_ha_automation_enabled(
+                schedule_id,
+                enabled=False,
+                automation_entity_id=auto_eid,
+            )
+        elif payload.enabled is True and not current_enabled:
+            await self._set_ha_automation_enabled(
+                schedule_id,
+                enabled=True,
+                automation_entity_id=auto_eid,
+            )
+        return DeviceSchedule(
+            schedule_id=schedule_id,
+            device_id=f"{self.bridge_id}:{external_id}",
+            label=merged.label,
+            enabled=target_enabled,
+            time=merged.time,
+            repeat_mode=merged.repeat_mode,
+            weekdays=list(merged.weekdays),
+            action=merged.action,
+            value=validated_val if merged.action == "set_value" else merged.value,
+        )
+
+    async def _delete_ha_schedule(self, external_id: str, schedule_id: str) -> bool:
+        if not self._is_aegis_schedule_id(schedule_id):
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found")
+        if not self._is_entity_enabled(external_id):
+            raise DeviceNotFoundError(f"Home Assistant entity '{external_id}' not found")
+        cfg = await self._fetch_ha_automation_config(schedule_id)
+        if cfg is None:
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found")
+        existing = self._parse_ha_schedule_config(
+            schedule_id=schedule_id,
+            external_id=external_id,
+            config=cfg,
+            enabled=True,
+        )
+        if existing is None:
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found on '{external_id}'")
+        del_resp = await self._ha_request("DELETE", f"/api/config/automation/config/{schedule_id}")
+        if del_resp.status_code == 404:
+            raise ScheduleNotFoundError(f"Device Schedule '{schedule_id}' not found")
+        if del_resp.status_code >= 400:
+            raise HTTPException(
+                status_code=status.HTTP_502_BAD_GATEWAY,
+                detail=self._scrub_secrets(
+                    f"Home Assistant Automation Config API rejected schedule delete (HTTP {del_resp.status_code}); "
+                    "ensure automations.yaml is enabled."
+                ),
+            )
+        return True
 
     def _verify_ha_event_auth(self, request: Request) -> None:
         ev_hdr = request.headers.get("X-HA-Event-Secret")

@@ -22,12 +22,19 @@ from app.api.deps import (
 from app.api.schemas import (
     BridgeWebhookAlertRequest,
     ConnectedDeviceActionRequest,
+    CreateDeviceScheduleRequest,
     OwnerBridgeAccessPolicyRequest,
     OwnerDeviceRiskTierRequest,
     OwnerRegisterBridgeRequest,
     OwnerSyncBridgeRequest,
+    UpdateDeviceScheduleRequest,
 )
-from app.bridges.store import BridgeStore
+from app.bridges.store import (
+    BridgeStore,
+    validate_create_schedule_payload,
+    validate_schedule_id,
+    validate_update_schedule_payload,
+)
 from app.core.config import Settings
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
@@ -37,6 +44,14 @@ from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore, session_has_untrusted_external_history
 
 router = APIRouter(prefix="/api/v1", tags=["bridges"])
+
+_HIGH_RISK_SCHEDULE_DENIED_MSG = (
+    "Không thể thiết lập hoặc kích hoạt lịch tự động cho thiết bị có mức rủi ro cao (HIGH) "
+    "để đảm bảo an ninh vật lý. Vui lòng điều khiển trực tiếp kèm xác thực phê duyệt."
+)
+_UNSUPPORTED_SCHEDULE_BRIDGE_MSG = (
+    "Cầu nối '{bridge_id}' hiện chưa hỗ trợ quản lý lịch hẹn thiết bị."
+)
 
 
 @router.get("/owner/bridges")
@@ -63,6 +78,7 @@ async def owner_register_or_update_bridge(
             bridge_token=req.bridge_token,
             webhook_secret=req.webhook_secret,
             is_enabled=req.is_enabled,
+            supports_schedules=req.supports_schedules,
             devices=req.devices,
         )
     except ValueError as exc:
@@ -435,6 +451,576 @@ async def execute_connected_device_action(
         device_id=companion_did,
     )
     return {"status": "ok", "device": updated.model_dump()}
+
+
+@router.get("/devices/connected/{device_id}/schedules")
+async def list_connected_device_schedules(
+    device_id: str,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id="http",
+        tool_name="list_device_schedules",
+        companion_store=companion_store,
+        ledger=ledger,
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj={"device_id": device_id},
+    )
+    try:
+        device = await bridge_store.get_authorized_device_for_user(user, device_id)
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id="http",
+            tool_name="list_device_schedules",
+            risk_tier="low",
+            outcome="denied",
+            args_obj={"device_id": device_id},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    try:
+        supported, schedules = await bridge_store.list_device_schedules(
+            device,
+            transport=settings._bridge_transport,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    return {
+        "device_id": device.device_id,
+        "supports_schedules": supported,
+        "schedules": [s.model_dump() for s in schedules],
+    }
+
+
+@router.post(
+    "/devices/connected/{device_id}/schedules",
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_connected_device_schedule(
+    device_id: str,
+    req: CreateDeviceScheduleRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"sched_{uuid4().hex[:8]}"
+    raw_args = {"device_id": device_id, **req.model_dump(exclude_none=True)}
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="create_device_schedule",
+        companion_store=companion_store,
+        ledger=ledger,
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=raw_args,
+    )
+
+    try:
+        device = await bridge_store.get_authorized_device_for_user(user, device_id)
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier="high",
+            outcome="denied",
+            args_obj=raw_args,
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    if device.control_type == "sensor":
+        detail = "Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển."
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **req.model_dump(exclude_none=True)},
+            result_obj=detail,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    if device.risk_tier == "high":
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier="high",
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **req.model_dump(exclude_none=True)},
+            result_obj=_HIGH_RISK_SCHEDULE_DENIED_MSG,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=_HIGH_RISK_SCHEDULE_DENIED_MSG,
+        )
+
+    try:
+        normalized = validate_create_schedule_payload(device, req)
+    except ValueError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **req.model_dump(exclude_none=True)},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not device.supports_schedules:
+        detail = _UNSUPPORTED_SCHEDULE_BRIDGE_MSG.format(bridge_id=device.bridge_id)
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **normalized},
+            result_obj=detail,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=detail)
+
+    try:
+        created = await bridge_store.create_device_schedule(
+            device,
+            payload=normalized,
+            transport=settings._bridge_transport,
+        )
+    except NotImplementedError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **normalized},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, **normalized},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="create_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="error",
+            args_obj={"device_id": device.device_id, **normalized},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    await ledger.append_receipt(
+        receipt_type="agent.tool_call.v1",
+        user_id=user.user_id,
+        session_id=session_ref,
+        tool_name="create_device_schedule",
+        risk_tier=device.risk_tier,
+        outcome="executed",
+        args_obj={"device_id": device.device_id, **normalized},
+        result_obj=created.model_dump(),
+        impersonated_by=user.impersonated_by,
+        device_id=companion_did,
+    )
+    return {"status": "ok", "schedule": created.model_dump()}
+
+
+@router.patch("/devices/connected/{device_id}/schedules/{schedule_id}")
+async def update_connected_device_schedule(
+    device_id: str,
+    schedule_id: str,
+    req: UpdateDeviceScheduleRequest,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"sched_{uuid4().hex[:8]}"
+    raw_args = {
+        "device_id": device_id,
+        "schedule_id": schedule_id,
+        **req.model_dump(exclude_unset=True),
+    }
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="update_device_schedule",
+        companion_store=companion_store,
+        ledger=ledger,
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=raw_args,
+    )
+
+    try:
+        device = await bridge_store.get_authorized_device_for_user(user, device_id)
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier="high",
+            outcome="denied",
+            args_obj=raw_args,
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    if device.control_type == "sensor":
+        detail = "Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển."
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj=raw_args,
+            result_obj=detail,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
+
+    if device.risk_tier == "high":
+        is_disable_only = req.model_fields_set == {"enabled"} and req.enabled is False
+        if not is_disable_only:
+            await ledger.append_receipt(
+                receipt_type="agent.tool_call.v1",
+                user_id=user.user_id,
+                session_id=session_ref,
+                tool_name="update_device_schedule",
+                risk_tier="high",
+                outcome="denied",
+                args_obj=raw_args,
+                result_obj=_HIGH_RISK_SCHEDULE_DENIED_MSG,
+                impersonated_by=user.impersonated_by,
+                device_id=companion_did,
+            )
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=_HIGH_RISK_SCHEDULE_DENIED_MSG,
+            )
+
+    try:
+        clean_sid = validate_schedule_id(schedule_id)
+        patch_payload = validate_update_schedule_payload(device, req)
+    except ValueError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj=raw_args,
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not device.supports_schedules:
+        detail = _UNSUPPORTED_SCHEDULE_BRIDGE_MSG.format(bridge_id=device.bridge_id)
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid, **patch_payload},
+            result_obj=detail,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=detail)
+
+    try:
+        updated = await bridge_store.update_device_schedule(
+            device,
+            schedule_id=clean_sid,
+            payload=patch_payload,
+            transport=settings._bridge_transport,
+        )
+    except NotImplementedError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid, **patch_payload},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid, **patch_payload},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="update_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="error",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid, **patch_payload},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    await ledger.append_receipt(
+        receipt_type="agent.tool_call.v1",
+        user_id=user.user_id,
+        session_id=session_ref,
+        tool_name="update_device_schedule",
+        risk_tier=device.risk_tier,
+        outcome="executed",
+        args_obj={"device_id": device.device_id, "schedule_id": clean_sid, **patch_payload},
+        result_obj=updated.model_dump(),
+        impersonated_by=user.impersonated_by,
+        device_id=companion_did,
+    )
+    return {"status": "ok", "schedule": updated.model_dump()}
+
+
+@router.delete("/devices/connected/{device_id}/schedules/{schedule_id}")
+async def delete_connected_device_schedule(
+    device_id: str,
+    schedule_id: str,
+    x_companion_device_id: Annotated[
+        str | None, Header(alias="X-Companion-Device-Id")
+    ] = None,
+    user: Principal = Depends(get_current_user),
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    companion_store: CompanionDeviceStore = Depends(get_companion_store),
+    companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    session_ref = f"sched_{uuid4().hex[:8]}"
+    raw_args = {"device_id": device_id, "schedule_id": schedule_id}
+    companion_did = await resolve_verified_companion_device_id(
+        x_companion_device_id,
+        user=user,
+        session_id=session_ref,
+        tool_name="delete_device_schedule",
+        companion_store=companion_store,
+        ledger=ledger,
+        online_device_ids=companion_hub.online_device_ids(),
+        args_obj=raw_args,
+    )
+
+    try:
+        device = await bridge_store.get_authorized_device_for_user(user, device_id)
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="delete_device_schedule",
+            risk_tier="high",
+            outcome="denied",
+            args_obj=raw_args,
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+
+    try:
+        clean_sid = validate_schedule_id(schedule_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+    if not device.supports_schedules:
+        detail = _UNSUPPORTED_SCHEDULE_BRIDGE_MSG.format(bridge_id=device.bridge_id)
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="delete_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid},
+            result_obj=detail,
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=detail)
+
+    try:
+        res = await bridge_store.delete_device_schedule(
+            device,
+            schedule_id=clean_sid,
+            transport=settings._bridge_transport,
+        )
+    except NotImplementedError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="delete_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="delete_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="denied",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    except RuntimeError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=user.user_id,
+            session_id=session_ref,
+            tool_name="delete_device_schedule",
+            risk_tier=device.risk_tier,
+            outcome="error",
+            args_obj={"device_id": device.device_id, "schedule_id": clean_sid},
+            result_obj=str(exc),
+            impersonated_by=user.impersonated_by,
+            device_id=companion_did,
+        )
+        raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    await ledger.append_receipt(
+        receipt_type="agent.tool_call.v1",
+        user_id=user.user_id,
+        session_id=session_ref,
+        tool_name="delete_device_schedule",
+        risk_tier=device.risk_tier,
+        outcome="executed",
+        args_obj={"device_id": device.device_id, "schedule_id": clean_sid},
+        result_obj=res,
+        impersonated_by=user.impersonated_by,
+        device_id=companion_did,
+    )
+    return res
 
 
 async def _dispatch_bridge_alert_listeners(

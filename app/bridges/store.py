@@ -3,11 +3,13 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import math
 import re
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 from uuid import uuid4
 
 import httpx
@@ -17,6 +19,9 @@ from app.api.schemas import (
     ConnectedControlType,
     ConnectedDeviceCatalogInput,
     ConnectedDeviceDTO,
+    CreateDeviceScheduleRequest,
+    DeviceScheduleDTO,
+    UpdateDeviceScheduleRequest,
 )
 from app.core.config import validate_user_id
 from app.core.llm_client import should_trust_proxy_env
@@ -25,9 +30,20 @@ from app.security.access_policy import OWNER_USER_ID, Principal
 
 BRIDGE_TIMEOUT_SECONDS = 6.0
 EXTERNAL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
+SCHEDULE_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.:-]{1,120}$")
+SCHEDULE_TIME_PATTERN = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
 VALID_CONTROL_TYPES: frozenset[str] = frozenset({"toggle", "slider", "sensor", "button"})
 VALID_RISK_TIERS: frozenset[str] = frozenset({"low", "medium", "high"})
 VALID_DEVICE_ACTIONS: frozenset[str] = frozenset({"turn_on", "turn_off", "set_value", "trigger"})
+VALID_SCHEDULE_REPEAT_MODES: frozenset[str] = frozenset({"once", "weekly"})
+SCHEDULE_WEEKDAYS_ORDER: tuple[str, ...] = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
+VALID_SCHEDULE_WEEKDAYS: frozenset[str] = frozenset(SCHEDULE_WEEKDAYS_ORDER)
+ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
+    "sensor": frozenset(),
+    "toggle": frozenset({"turn_on", "turn_off"}),
+    "slider": frozenset({"set_value", "turn_on", "turn_off"}),
+    "button": frozenset({"trigger", "turn_on"}),
+}
 _RISK_RANK: dict[str, int] = {"low": 0, "medium": 1, "high": 2}
 
 
@@ -48,6 +64,178 @@ def validate_base_url(base_url: str) -> str:
     if not clean.startswith(("http://", "https://")):
         raise ValueError("Bridge base_url must start with http:// or https://")
     return clean
+
+
+def _is_real_number(value: Any) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
+
+
+def validate_schedule_id(schedule_id: str) -> str:
+    clean = (schedule_id or "").strip()
+    if not SCHEDULE_ID_PATTERN.fullmatch(clean):
+        raise ValueError(
+            f"Invalid schedule_id '{schedule_id}': must match ^[a-zA-Z0-9_.:-]{{1,120}}$"
+        )
+    return clean
+
+
+def validate_schedule_time(raw_time: str) -> str:
+    clean = (raw_time or "").strip()
+    if not SCHEDULE_TIME_PATTERN.fullmatch(clean):
+        raise ValueError(f"Giờ hẹn '{raw_time}' không hợp lệ (yêu cầu định dạng 24 giờ HH:MM).")
+    return clean
+
+
+def validate_schedule_weekdays(raw_weekdays: Sequence[str] | None) -> list[str]:
+    if raw_weekdays is None:
+        return []
+    seen: set[str] = set()
+    for raw in raw_weekdays:
+        code = str(raw or "").strip().lower()
+        if code not in VALID_SCHEDULE_WEEKDAYS:
+            raise ValueError(
+                f"Ngày trong tuần '{raw}' không hợp lệ (hợp lệ: {', '.join(SCHEDULE_WEEKDAYS_ORDER)})."
+            )
+        seen.add(code)
+    return [day for day in SCHEDULE_WEEKDAYS_ORDER if day in seen]
+
+
+def _validate_schedule_action_for_device(
+    device: ConnectedDeviceDTO,
+    action: str,
+    value: Any,
+    *,
+    value_provided: bool,
+) -> tuple[str, Any]:
+    if device.control_type == "sensor":
+        raise ValueError("Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển.")
+    clean_action = (action or "").strip()
+    if clean_action not in VALID_DEVICE_ACTIONS:
+        raise ValueError(f"Hành động '{action}' không được hỗ trợ.")
+    allowed = ALLOWED_ACTIONS_BY_CONTROL.get(device.control_type, frozenset())
+    if clean_action not in allowed:
+        raise ValueError(
+            f"Hành động '{clean_action}' không phù hợp với loại điều khiển '{device.control_type}'."
+        )
+    if clean_action == "set_value":
+        if not value_provided or value is None or isinstance(value, bool):
+            raise ValueError("Hành động 'set_value' yêu cầu giá trị số hợp lệ.")
+        if device.control_type == "slider":
+            return clean_action, _coerce_slider_value(device, value)
+    return clean_action, value
+
+
+def _coerce_slider_value(device: ConnectedDeviceDTO, value: Any) -> int | float:
+    if isinstance(value, bool) or value is None:
+        raise ValueError("Giá trị thanh trượt phải là số hợp lệ.")
+    if isinstance(value, int):
+        num: int | float = value
+    else:
+        try:
+            fval = float(value)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Giá trị '{value}' không phải là số hợp lệ.") from exc
+        if not math.isfinite(fval):
+            raise ValueError("Giá trị thanh trượt phải là số hữu hạn.")
+        num = int(fval) if isinstance(value, str) and fval.is_integer() and "." not in value else fval
+    min_v = device.attributes.get("min")
+    max_v = device.attributes.get("max")
+    if _is_real_number(min_v) and _is_real_number(max_v):
+        if not (float(min_v) <= float(num) <= float(max_v)):
+            raise ValueError(
+                f"Giá trị {num} nằm ngoài phạm vi cho phép [{min_v}, {max_v}]."
+            )
+    return num
+
+
+def validate_create_schedule_payload(
+    device: ConnectedDeviceDTO,
+    req: CreateDeviceScheduleRequest,
+) -> dict[str, Any]:
+    clean_time = validate_schedule_time(req.time)
+    clean_mode = (req.repeat_mode or "").strip().lower()
+    if clean_mode not in VALID_SCHEDULE_REPEAT_MODES:
+        raise ValueError("Chế độ lặp không hợp lệ (chỉ hỗ trợ 'once' hoặc 'weekly').")
+    clean_weekdays = validate_schedule_weekdays(req.weekdays)
+    if clean_mode == "weekly" and not clean_weekdays:
+        raise ValueError("Lịch lặp hằng tuần ('weekly') yêu cầu chọn ít nhất một ngày trong tuần.")
+    if clean_mode == "once":
+        clean_weekdays = []
+    clean_action, clean_value = _validate_schedule_action_for_device(
+        device,
+        req.action,
+        req.value,
+        value_provided=("value" in req.model_fields_set and req.value is not None),
+    )
+    clean_label = (req.label or "").strip()[:160]
+    return {
+        "label": clean_label,
+        "enabled": bool(req.enabled),
+        "time": clean_time,
+        "repeat_mode": clean_mode,
+        "weekdays": clean_weekdays,
+        "action": clean_action,
+        "value": clean_value if clean_action == "set_value" else None,
+    }
+
+
+def validate_update_schedule_payload(
+    device: ConnectedDeviceDTO,
+    req: UpdateDeviceScheduleRequest,
+) -> dict[str, Any]:
+    if not req.model_fields_set:
+        raise ValueError("Yêu cầu cập nhật lịch phải cung cấp ít nhất một trường thay đổi.")
+    if device.control_type == "sensor":
+        raise ValueError("Thiết bị cảm biến chỉ đọc không hỗ trợ thiết lập lịch điều khiển.")
+
+    patch: dict[str, Any] = {}
+    if "label" in req.model_fields_set and req.label is not None:
+        patch["label"] = req.label.strip()[:160]
+    if "enabled" in req.model_fields_set and req.enabled is not None:
+        patch["enabled"] = bool(req.enabled)
+    if "time" in req.model_fields_set and req.time is not None:
+        patch["time"] = validate_schedule_time(req.time)
+    if "repeat_mode" in req.model_fields_set and req.repeat_mode is not None:
+        clean_mode = req.repeat_mode.strip().lower()
+        if clean_mode not in VALID_SCHEDULE_REPEAT_MODES:
+            raise ValueError("Chế độ lặp không hợp lệ (chỉ hỗ trợ 'once' hoặc 'weekly').")
+        patch["repeat_mode"] = clean_mode
+    if "weekdays" in req.model_fields_set and req.weekdays is not None:
+        patch["weekdays"] = validate_schedule_weekdays(req.weekdays)
+
+    if patch.get("repeat_mode") == "weekly":
+        if not patch.get("weekdays"):
+            raise ValueError(
+                "Lịch lặp hằng tuần ('weekly') yêu cầu chọn ít nhất một ngày trong tuần."
+            )
+    elif patch.get("repeat_mode") == "once":
+        patch["weekdays"] = []
+
+    if "action" in req.model_fields_set and req.action is not None:
+        clean_action, clean_value = _validate_schedule_action_for_device(
+            device,
+            req.action,
+            req.value,
+            value_provided=("value" in req.model_fields_set and req.value is not None),
+        )
+        patch["action"] = clean_action
+        if clean_action == "set_value":
+            patch["value"] = clean_value
+        elif "value" in req.model_fields_set:
+            patch["value"] = None
+    elif "value" in req.model_fields_set and req.value is not None:
+        if device.control_type == "slider":
+            patch["value"] = _coerce_slider_value(device, req.value)
+        else:
+            patch["value"] = req.value
+
+    if not patch:
+        raise ValueError("Yêu cầu cập nhật lịch không có trường hợp lệ nào.")
+    return patch
 
 
 def max_risk_tier(*tiers: str) -> BridgeRiskTier:
@@ -109,6 +297,7 @@ def _row_to_device_dto(
     row: Any,
     *,
     user_override_tier: str = "",
+    supports_schedules: bool | None = None,
 ) -> ConnectedDeviceDTO:
     attrs_raw = json.loads(str(row["attributes_json"] or "{}"))
     attrs = attrs_raw if isinstance(attrs_raw, dict) else {}
@@ -117,6 +306,11 @@ def _row_to_device_dto(
         str(row["risk_tier_override"] or ""),
         user_override_tier,
     )
+    if supports_schedules is None:
+        row_keys = row.keys() if hasattr(row, "keys") else ()
+        resolved_supports = bool(row["supports_schedules"]) if "supports_schedules" in row_keys else False
+    else:
+        resolved_supports = bool(supports_schedules)
     return ConnectedDeviceDTO(
         bridge_id=str(row["bridge_id"]),
         device_id=str(row["device_id"]),
@@ -127,17 +321,21 @@ def _row_to_device_dto(
         state=str(row["state"]),
         attributes=attrs,
         risk_tier=effective_tier,
+        supports_schedules=resolved_supports,
     )
 
 
 def _format_bridge_summary(row: Any, devices: list[ConnectedDeviceDTO]) -> dict[str, Any]:
     has_token = bool(str(row["bridge_token"] or ""))
     has_secret = bool(str(row["webhook_secret_hash"] or ""))
+    row_keys = row.keys() if hasattr(row, "keys") else ()
+    supports_sched = bool(row["supports_schedules"]) if "supports_schedules" in row_keys else False
     return {
         "bridge_id": str(row["bridge_id"]),
         "display_name": str(row["display_name"]),
         "base_url": str(row["base_url"]),
         "is_enabled": bool(row["is_enabled"]),
+        "supports_schedules": supports_sched,
         "has_bridge_token": has_token,
         "bridge_token_masked": "***REDACTED***" if has_token else "",
         "has_webhook_secret": has_secret,
@@ -169,6 +367,7 @@ class BridgeStore:
         bridge_token: str | None = None,
         webhook_secret: str | None = None,
         is_enabled: bool = True,
+        supports_schedules: bool | None = None,
         devices: Sequence[ConnectedDeviceCatalogInput | dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         clean_id = validate_bridge_id(bridge_id)
@@ -196,13 +395,14 @@ class BridgeStore:
                         else ""
                     )
                     last_sync = now if normalized_devices is not None else ""
+                    sched_int = 1 if supports_schedules else 0
                     conn.execute(
                         """
                         INSERT INTO device_bridges (
                             bridge_id, display_name, base_url, bridge_token,
-                            webhook_secret_hash, is_enabled, last_sync_at,
-                            last_health_status, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+                            webhook_secret_hash, is_enabled, supports_schedules,
+                            last_sync_at, last_health_status, created_at, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
                         """,
                         (
                             clean_id,
@@ -211,6 +411,7 @@ class BridgeStore:
                             tok,
                             wh_hash,
                             1 if is_enabled else 0,
+                            sched_int,
                             last_sync,
                             now,
                             now,
@@ -232,12 +433,17 @@ class BridgeStore:
                         if normalized_devices is not None
                         else str(existing["last_sync_at"] or "")
                     )
+                    sched_int = (
+                        (1 if supports_schedules else 0)
+                        if supports_schedules is not None
+                        else int(existing["supports_schedules"] or 0)
+                    )
                     conn.execute(
                         """
                         UPDATE device_bridges
                         SET display_name = ?, base_url = ?, bridge_token = ?,
                             webhook_secret_hash = ?, is_enabled = ?,
-                            last_sync_at = ?, updated_at = ?
+                            supports_schedules = ?, last_sync_at = ?, updated_at = ?
                         WHERE bridge_id = ?
                         """,
                         (
@@ -246,6 +452,7 @@ class BridgeStore:
                             tok,
                             wh_hash,
                             1 if is_enabled else 0,
+                            sched_int,
                             last_sync,
                             now,
                             clean_id,
@@ -264,7 +471,11 @@ class BridgeStore:
                     "SELECT * FROM connected_devices WHERE bridge_id = ? ORDER BY device_id",
                     (clean_id,),
                 ).fetchall()
-                return _format_bridge_summary(row, [_row_to_device_dto(r) for r in dev_rows])
+                b_supports = bool(row["supports_schedules"])
+                return _format_bridge_summary(
+                    row,
+                    [_row_to_device_dto(r, supports_schedules=b_supports) for r in dev_rows],
+                )
 
         return await run_db(_save)
 
@@ -321,7 +532,13 @@ class BridgeStore:
                 ),
             )
         rows = conn.execute(
-            "SELECT * FROM connected_devices WHERE bridge_id = ? ORDER BY device_id",
+            """
+            SELECT cd.*, db.supports_schedules AS supports_schedules
+            FROM connected_devices cd
+            JOIN device_bridges db ON db.bridge_id = cd.bridge_id
+            WHERE cd.bridge_id = ?
+            ORDER BY cd.device_id
+            """,
             (bridge_id,),
         ).fetchall()
         return [_row_to_device_dto(r) for r in rows]
@@ -334,7 +551,12 @@ class BridgeStore:
                     "SELECT * FROM device_bridges ORDER BY bridge_id"
                 ).fetchall()
                 d_rows = conn.execute(
-                    "SELECT * FROM connected_devices ORDER BY device_id"
+                    """
+                    SELECT cd.*, db.supports_schedules AS supports_schedules
+                    FROM connected_devices cd
+                    JOIN device_bridges db ON db.bridge_id = cd.bridge_id
+                    ORDER BY cd.device_id
+                    """
                 ).fetchall()
             by_bridge: dict[str, list[ConnectedDeviceDTO]] = {}
             for dr in d_rows:
@@ -412,14 +634,32 @@ class BridgeStore:
             detail = str(exc)
 
         status_label = "ok" if reachable else "unreachable"
+        reported_supports: bool | None = None
+        if reachable and isinstance(detail, dict) and "supports_schedules" in detail:
+            reported_supports = bool(detail["supports_schedules"])
+        effective_supports = (
+            reported_supports
+            if reported_supports is not None
+            else bool(bridge.get("supports_schedules", 0))
+        )
         now = _utc_now_iso()
 
         def _update_health() -> None:
             with connect_db(self.db_path) as conn:
-                conn.execute(
-                    "UPDATE device_bridges SET last_health_status = ?, updated_at = ? WHERE bridge_id = ?",
-                    (status_label, now, bridge["bridge_id"]),
-                )
+                if reported_supports is not None:
+                    conn.execute(
+                        """
+                        UPDATE device_bridges
+                        SET last_health_status = ?, supports_schedules = ?, updated_at = ?
+                        WHERE bridge_id = ?
+                        """,
+                        (status_label, 1 if reported_supports else 0, now, bridge["bridge_id"]),
+                    )
+                else:
+                    conn.execute(
+                        "UPDATE device_bridges SET last_health_status = ?, updated_at = ? WHERE bridge_id = ?",
+                        (status_label, now, bridge["bridge_id"]),
+                    )
                 conn.commit()
 
         await run_db(_update_health)
@@ -427,6 +667,7 @@ class BridgeStore:
             "bridge_id": bridge["bridge_id"],
             "reachable": reachable,
             "status": status_label,
+            "supports_schedules": effective_supports,
             "detail": detail,
         }
 
@@ -442,6 +683,7 @@ class BridgeStore:
             raise LookupError(f"Device Bridge '{bridge_id}' not found")
         clean_id = str(bridge["bridge_id"])
 
+        reported_supports: bool | None = None
         if inline_devices is not None:
             raw_list: Sequence[Any] = inline_devices
         else:
@@ -461,6 +703,8 @@ class BridgeStore:
 
             if isinstance(payload, dict) and isinstance(payload.get("devices"), list):
                 raw_list = payload["devices"]
+                if "supports_schedules" in payload:
+                    reported_supports = bool(payload["supports_schedules"])
             elif isinstance(payload, list):
                 raw_list = payload
             else:
@@ -471,14 +715,25 @@ class BridgeStore:
 
         def _save_catalog() -> tuple[dict[str, Any], list[ConnectedDeviceDTO]]:
             with connect_db(self.db_path) as conn:
-                conn.execute(
-                    """
-                    UPDATE device_bridges
-                    SET last_sync_at = ?, last_health_status = 'ok', updated_at = ?
-                    WHERE bridge_id = ?
-                    """,
-                    (now, now, clean_id),
-                )
+                if reported_supports is not None:
+                    conn.execute(
+                        """
+                        UPDATE device_bridges
+                        SET last_sync_at = ?, last_health_status = 'ok',
+                            supports_schedules = ?, updated_at = ?
+                        WHERE bridge_id = ?
+                        """,
+                        (now, 1 if reported_supports else 0, now, clean_id),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE device_bridges
+                        SET last_sync_at = ?, last_health_status = 'ok', updated_at = ?
+                        WHERE bridge_id = ?
+                        """,
+                        (now, now, clean_id),
+                    )
                 dtos = self._replace_bridge_catalog_sync(conn, clean_id, normalized, now)
                 conn.commit()
                 b_row = conn.execute(
@@ -502,7 +757,7 @@ class BridgeStore:
             with connect_db(self.db_path) as conn:
                 rows = conn.execute(
                     """
-                    SELECT cd.*
+                    SELECT cd.*, db.supports_schedules AS supports_schedules
                     FROM connected_devices cd
                     JOIN device_bridges db ON db.bridge_id = cd.bridge_id
                     WHERE db.is_enabled = 1
@@ -715,7 +970,12 @@ class BridgeStore:
                 )
                 conn.commit()
                 updated = conn.execute(
-                    "SELECT * FROM connected_devices WHERE device_id = ?",
+                    """
+                    SELECT cd.*, db.supports_schedules AS supports_schedules
+                    FROM connected_devices cd
+                    JOIN device_bridges db ON db.bridge_id = cd.bridge_id
+                    WHERE cd.device_id = ?
+                    """,
                     (clean_did,),
                 ).fetchone()
                 return _row_to_device_dto(updated)
@@ -734,7 +994,7 @@ class BridgeStore:
             with connect_db(self.db_path) as conn:
                 row = conn.execute(
                     """
-                    SELECT cd.*
+                    SELECT cd.*, db.supports_schedules AS supports_schedules
                     FROM connected_devices cd
                     JOIN device_bridges db ON db.bridge_id = cd.bridge_id
                     WHERE cd.device_id = ? AND db.is_enabled = 1
@@ -854,6 +1114,225 @@ class BridgeStore:
 
         await run_db(_persist_state)
         return await self.get_authorized_device_for_user(user, device.device_id)
+
+    @staticmethod
+    def _parse_bridge_schedule_dto(raw: Any, *, device_id: str) -> DeviceScheduleDTO:
+        if not isinstance(raw, dict):
+            raise RuntimeError("Device Bridge returned an invalid Device Schedule payload")
+        data = dict(raw)
+        data["device_id"] = device_id
+        data["weekdays"] = validate_schedule_weekdays(data.get("weekdays"))
+        try:
+            return DeviceScheduleDTO.model_validate(data)
+        except Exception as exc:
+            raise RuntimeError(f"Invalid Device Schedule returned by bridge: {exc}") from exc
+
+    @staticmethod
+    def _extract_error_detail(resp: httpx.Response) -> str:
+        try:
+            body = resp.json()
+            if isinstance(body, dict) and body.get("detail"):
+                return str(body["detail"])
+        except ValueError:
+            pass
+        return f"HTTP {resp.status_code}"
+
+    @classmethod
+    def _raise_for_bridge_schedule_status(
+        cls,
+        bridge_id: str,
+        operation: str,
+        resp: httpx.Response,
+    ) -> None:
+        if 200 <= resp.status_code < 300:
+            return
+        detail = cls._extract_error_detail(resp)
+        if resp.status_code == 501:
+            raise NotImplementedError(detail)
+        if resp.status_code == 404:
+            raise LookupError(detail)
+        if resp.status_code == 403:
+            raise PermissionError(detail)
+        if resp.status_code in (400, 422):
+            raise ValueError(detail)
+        raise RuntimeError(f"Device Bridge '{bridge_id}' failed to {operation}: {detail}")
+
+    async def _require_enabled_bridge(self, bridge_id: str) -> tuple[str, dict[str, str]]:
+        bridge = await self._get_bridge_record(bridge_id)
+        if bridge is None or not bool(bridge.get("is_enabled", 1)):
+            raise LookupError(f"Device Bridge '{bridge_id}' is unavailable")
+        base_url = str(bridge["base_url"]).rstrip("/")
+        headers = self._build_bridge_headers(str(bridge["bridge_token"] or ""))
+        return base_url, headers
+
+    async def list_device_schedules(
+        self,
+        device: ConnectedDeviceDTO,
+        *,
+        transport: Any | None = None,
+    ) -> tuple[bool, list[DeviceScheduleDTO]]:
+        if not device.supports_schedules:
+            return False, []
+        if device.control_type == "sensor":
+            return True, []
+
+        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
+        ext_seg = quote(device.external_id, safe=".:_-")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.get(
+                    f"{base_url}/devices/{ext_seg}/schedules",
+                    headers=headers,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' failed to list schedules: {exc}"
+            ) from exc
+
+        if resp.status_code == 501:
+            return False, []
+        self._raise_for_bridge_schedule_status(device.bridge_id, "list schedules", resp)
+        try:
+            body = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
+            ) from exc
+
+        raw_items = (
+            body.get("schedules", [])
+            if isinstance(body, dict)
+            else (body if isinstance(body, list) else [])
+        )
+        if not isinstance(raw_items, list):
+            raise RuntimeError("Device Bridge /schedules endpoint must return a list")
+        return True, [
+            self._parse_bridge_schedule_dto(item, device_id=device.device_id)
+            for item in raw_items
+        ]
+
+    async def create_device_schedule(
+        self,
+        device: ConnectedDeviceDTO,
+        *,
+        payload: dict[str, Any],
+        transport: Any | None = None,
+    ) -> DeviceScheduleDTO:
+        if not device.supports_schedules:
+            raise NotImplementedError(
+                f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
+            )
+        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
+        ext_seg = quote(device.external_id, safe=".:_-")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.post(
+                    f"{base_url}/devices/{ext_seg}/schedules",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' failed to create schedule: {exc}"
+            ) from exc
+
+        self._raise_for_bridge_schedule_status(device.bridge_id, "create schedule", resp)
+        try:
+            body = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
+            ) from exc
+        raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
+        return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
+
+    async def update_device_schedule(
+        self,
+        device: ConnectedDeviceDTO,
+        *,
+        schedule_id: str,
+        payload: dict[str, Any],
+        transport: Any | None = None,
+    ) -> DeviceScheduleDTO:
+        clean_sid = validate_schedule_id(schedule_id)
+        if not device.supports_schedules:
+            raise NotImplementedError(
+                f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
+            )
+        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
+        ext_seg = quote(device.external_id, safe=".:_-")
+        sid_seg = quote(clean_sid, safe=".:_-")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.patch(
+                    f"{base_url}/devices/{ext_seg}/schedules/{sid_seg}",
+                    headers=headers,
+                    json=payload,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' failed to update schedule: {exc}"
+            ) from exc
+
+        self._raise_for_bridge_schedule_status(device.bridge_id, "update schedule", resp)
+        try:
+            body = resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
+            ) from exc
+        raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
+        return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
+
+    async def delete_device_schedule(
+        self,
+        device: ConnectedDeviceDTO,
+        *,
+        schedule_id: str,
+        transport: Any | None = None,
+    ) -> dict[str, Any]:
+        clean_sid = validate_schedule_id(schedule_id)
+        if not device.supports_schedules:
+            raise NotImplementedError(
+                f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
+            )
+        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
+        ext_seg = quote(device.external_id, safe=".:_-")
+        sid_seg = quote(clean_sid, safe=".:_-")
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                resp = await client.delete(
+                    f"{base_url}/devices/{ext_seg}/schedules/{sid_seg}",
+                    headers=headers,
+                )
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' failed to delete schedule: {exc}"
+            ) from exc
+
+        self._raise_for_bridge_schedule_status(device.bridge_id, "delete schedule", resp)
+        return {
+            "status": "ok",
+            "deleted": True,
+            "device_id": device.device_id,
+            "schedule_id": clean_sid,
+        }
 
     async def verify_webhook_secret(
         self,

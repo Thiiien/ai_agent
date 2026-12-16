@@ -246,6 +246,8 @@ class OwnerWebPolicyUpdateRequest(BaseModel):
 ConnectedControlType = Literal["toggle", "slider", "sensor", "button"]
 BridgeRiskTier = Literal["low", "medium", "high"]
 ConnectedDeviceActionName = Literal["turn_on", "turn_off", "set_value", "trigger"]
+ScheduleRepeatMode = Literal["once", "weekly"]
+ScheduleWeekday = Literal["mon", "tue", "wed", "thu", "fri", "sat", "sun"]
 
 
 class ConnectedDeviceCatalogInput(BaseModel):
@@ -271,6 +273,44 @@ class ConnectedDeviceDTO(BaseModel):
     state: str
     attributes: dict[str, Any] = Field(default_factory=dict)
     risk_tier: BridgeRiskTier = "low"
+    supports_schedules: bool = False
+
+
+class DeviceScheduleDTO(BaseModel):
+    schedule_id: str
+    device_id: str
+    label: str = ""
+    enabled: bool = True
+    time: str
+    repeat_mode: ScheduleRepeatMode = "once"
+    weekdays: list[ScheduleWeekday] = Field(default_factory=list)
+    action: ConnectedDeviceActionName
+    value: Any = None
+    next_run_hint: str | None = None
+
+
+class CreateDeviceScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str = Field(default="", max_length=160)
+    enabled: bool = True
+    time: str = Field(default="", max_length=16)
+    repeat_mode: str = Field(default="once", max_length=16)
+    weekdays: list[str] = Field(default_factory=list)
+    action: str = Field(default="", max_length=32)
+    value: Any = None
+
+
+class UpdateDeviceScheduleRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    label: str | None = Field(default=None, max_length=160)
+    enabled: bool | None = None
+    time: str | None = Field(default=None, max_length=16)
+    repeat_mode: str | None = Field(default=None, max_length=16)
+    weekdays: list[str] | None = None
+    action: str | None = Field(default=None, max_length=32)
+    value: Any = None
 
 
 class OwnerRegisterBridgeRequest(BaseModel):
@@ -282,6 +322,7 @@ class OwnerRegisterBridgeRequest(BaseModel):
     bridge_token: str | None = Field(default=None, max_length=512)
     webhook_secret: str | None = Field(default=None, max_length=512)
     is_enabled: bool = True
+    supports_schedules: bool | None = None
     devices: list[ConnectedDeviceCatalogInput] | None = None
 
 

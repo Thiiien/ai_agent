@@ -1533,5 +1533,68 @@ def test_companion_websocket_fails_closed_on_non_loopback_when_no_owner_credenti
         assert getattr(exc_lan_anon.value, "status_code", None) == 401
 
 
+def test_companion_hub_waits_for_brief_reconnect_before_failing_offline() -> None:
+    import asyncio
+    from app.devices.hub import CompanionRealtimeHub
+
+    class _FakeWebSocket:
+        def __init__(self, hub: CompanionRealtimeHub, user_id: str, device_id: str) -> None:
+            self.hub = hub
+            self.user_id = user_id
+            self.device_id = device_id
+
+        async def send_json(self, frame: dict[str, Any]) -> None:
+            if frame.get("type") == "action.invoke":
+                self.hub.resolve_action_result(
+                    user_id=self.user_id,
+                    device_id=self.device_id,
+                    frame={
+                        "type": "action.result",
+                        "request_id": frame["request_id"],
+                        "ok": True,
+                        "result": {"scheduled": True, "hour": 7, "minute": 0},
+                    },
+                )
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            return None
+
+    async def _run() -> None:
+        hub = CompanionRealtimeHub(action_timeout=2.0, reconnect_wait=0.5)
+
+        async def _reconnect_shortly() -> None:
+            await asyncio.sleep(0.05)
+            await hub.register_connection(
+                user_id="owner",
+                device_id="android-reconnect-1",
+                platform="android",
+                capabilities=["alarms.set"],
+                websocket=_FakeWebSocket(hub, "owner", "android-reconnect-1"),  # type: ignore[arg-type]
+            )
+
+        task = asyncio.create_task(_reconnect_shortly())
+        result = await hub.invoke_device_action(
+            user_id="owner",
+            device_id="android-reconnect-1",
+            action="alarms.set",
+            arguments={"kind": "alarm", "hour": 7, "minute": 0},
+        )
+        await task
+        assert result == {"scheduled": True, "hour": 7, "minute": 0}
+
+        # Still offline past grace window raises RuntimeError promptly
+        with pytest.raises(RuntimeError, match="không trực tuyến"):
+            await hub.invoke_device_action(
+                user_id="owner",
+                device_id="android-never-online",
+                action="alarms.set",
+                arguments={"kind": "alarm", "hour": 7, "minute": 0},
+                reconnect_wait=0.05,
+            )
+
+    asyncio.run(_run())
+
+
+
 
 

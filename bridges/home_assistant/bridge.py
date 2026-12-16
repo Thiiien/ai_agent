@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Iterable
 from typing import Any
@@ -787,6 +788,23 @@ class HomeAssistantBridge(AegisDeviceBridge):
             return None
         return data
 
+    async def _resolve_ha_automation_entity_id(
+        self,
+        schedule_id: str,
+        *,
+        max_attempts: int = 6,
+    ) -> str | None:
+        # HA reloads automations asynchronously after POST /api/config/automation/config/{id}.
+        delay = 0.15 if self._ha_transport is None else 0.01
+        attempts = max(1, int(max_attempts))
+        for attempt in range(attempts):
+            eid, _ = await self._find_ha_automation_entity(schedule_id)
+            if eid:
+                return eid
+            if attempt + 1 < attempts:
+                await asyncio.sleep(delay)
+        return None
+
     async def _set_ha_automation_enabled(
         self,
         schedule_id: str,
@@ -796,7 +814,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
     ) -> None:
         target_eid = automation_entity_id
         if not target_eid:
-            target_eid, _ = await self._find_ha_automation_entity(schedule_id)
+            target_eid = await self._resolve_ha_automation_entity_id(schedule_id)
         if not target_eid:
             raise HTTPException(
                 status_code=status.HTTP_502_BAD_GATEWAY,

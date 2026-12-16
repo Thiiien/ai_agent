@@ -330,113 +330,106 @@ class _AegisHomeShell extends StatelessWidget {
           ),
         ],
       ),
-      floatingActionButtonLocation: FloatingActionButtonLocation.centerDocked,
-      floatingActionButton: Semantics(
-        button: true,
-        selected: isAssistantOpen,
-        label: 'Trợ lý Aegis. Nhấn giữ để nói nhanh.',
-        child: GestureDetector(
-          onLongPress: () => unawaited(controller.triggerQuickAssistVoice()),
-          child: Container(
-            padding: const EdgeInsets.all(2),
-            decoration: isAssistantOpen
-                ? BoxDecoration(
-                    shape: BoxShape.circle,
-                    border: Border.all(
-                      color: scheme.secondary,
-                      width: 2.5,
-                    ),
-                  )
-                : null,
-            child: FloatingActionButton(
-              key: const Key('nav_assistant_fab'),
-              onPressed: controller.openAssistant,
-              elevation: isAssistantOpen ? 6 : 3,
-              backgroundColor: isAssistantOpen
-                  ? scheme.secondary
-                  : scheme.primary,
-              foregroundColor: isAssistantOpen
-                  ? scheme.onSecondary
-                  : scheme.onPrimary,
-              shape: const CircleBorder(),
-              child: const Icon(Icons.add_rounded, size: 28),
+      floatingActionButtonLocation: isAssistantOpen
+          ? null
+          : FloatingActionButtonLocation.centerDocked,
+      floatingActionButton: isAssistantOpen
+          ? null
+          : Semantics(
+              button: true,
+              selected: false,
+              label: 'Trợ lý Aegis. Nhấn giữ để nói nhanh.',
+              child: GestureDetector(
+                onLongPress: () =>
+                    unawaited(controller.triggerQuickAssistVoice()),
+                child: FloatingActionButton(
+                  key: const Key('nav_assistant_fab'),
+                  onPressed: controller.openAssistant,
+                  elevation: 3,
+                  backgroundColor: scheme.primary,
+                  foregroundColor: scheme.onPrimary,
+                  shape: const CircleBorder(),
+                  child: const Icon(Icons.add_rounded, size: 28),
+                ),
+              ),
             ),
-          ),
-        ),
-      ),
-      bottomNavigationBar: MediaQuery(
-        data: MediaQuery.of(context).copyWith(
-          textScaler: MediaQuery.textScalerOf(
-            context,
-          ).clamp(minScaleFactor: 0.9, maxScaleFactor: 1.05),
-        ),
-        child: BottomAppBar(
-          shape: const CircularNotchedRectangle(),
-          notchMargin: 8,
-          color: scheme.surfaceContainer,
-          surfaceTintColor: Colors.transparent,
-          elevation: 0,
-          height: 68,
-          padding: const EdgeInsets.symmetric(horizontal: AegisSpacing.xs),
-          child: SafeArea(
-            top: false,
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: _NotchedNavItem(
-                    itemKey: const Key('nav_tab_home'),
-                    icon: Icons.home_outlined,
-                    selectedIcon: Icons.home_rounded,
-                    label: 'Trang chủ',
-                    selected: tab == CompanionController.tabHome,
-                    onTap: () => controller.selectTab(
-                      CompanionController.tabHome,
-                    ),
+      bottomNavigationBar: isAssistantOpen
+          ? null
+          : MediaQuery(
+              data: MediaQuery.of(context).copyWith(
+                textScaler: MediaQuery.textScalerOf(
+                  context,
+                ).clamp(minScaleFactor: 0.9, maxScaleFactor: 1.05),
+              ),
+              child: BottomAppBar(
+                shape: const CircularNotchedRectangle(),
+                notchMargin: 8,
+                color: scheme.surfaceContainer,
+                surfaceTintColor: Colors.transparent,
+                elevation: 0,
+                height: 68,
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AegisSpacing.xs,
+                ),
+                child: SafeArea(
+                  top: false,
+                  child: Row(
+                    children: <Widget>[
+                      Expanded(
+                        child: _NotchedNavItem(
+                          itemKey: const Key('nav_tab_home'),
+                          icon: Icons.home_outlined,
+                          selectedIcon: Icons.home_rounded,
+                          label: 'Trang chủ',
+                          selected: tab == CompanionController.tabHome,
+                          onTap: () => controller.selectTab(
+                            CompanionController.tabHome,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: _NotchedNavItem(
+                          itemKey: const Key('nav_tab_workspace'),
+                          icon: Icons.checklist_outlined,
+                          selectedIcon: Icons.checklist_rounded,
+                          label: 'Công việc & Phiên',
+                          selected: tab == CompanionController.tabWorkspace,
+                          onTap: () => controller.selectTab(
+                            CompanionController.tabWorkspace,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 68),
+                      Expanded(
+                        child: _NotchedNavItem(
+                          itemKey: const Key('nav_tab_alerts'),
+                          icon: Icons.notifications_outlined,
+                          selectedIcon: Icons.notifications_rounded,
+                          label: 'Thông báo & Phê duyệt',
+                          selected: tab == CompanionController.tabAlerts,
+                          badgeCount: alertsBadgeCount,
+                          onTap: () => controller.selectTab(
+                            CompanionController.tabAlerts,
+                          ),
+                        ),
+                      ),
+                      Expanded(
+                        child: _NotchedNavItem(
+                          itemKey: const Key('nav_tab_profile'),
+                          icon: Icons.person_outline_rounded,
+                          selectedIcon: Icons.person_rounded,
+                          label: 'Cá nhân & Thiết bị',
+                          selected: tab == CompanionController.tabProfile,
+                          onTap: () => controller.selectTab(
+                            CompanionController.tabProfile,
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
-                Expanded(
-                  child: _NotchedNavItem(
-                    itemKey: const Key('nav_tab_workspace'),
-                    icon: Icons.checklist_outlined,
-                    selectedIcon: Icons.checklist_rounded,
-                    label: 'Công việc & Phiên',
-                    selected: tab == CompanionController.tabWorkspace,
-                    onTap: () => controller.selectTab(
-                      CompanionController.tabWorkspace,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 68),
-                Expanded(
-                  child: _NotchedNavItem(
-                    itemKey: const Key('nav_tab_alerts'),
-                    icon: Icons.notifications_outlined,
-                    selectedIcon: Icons.notifications_rounded,
-                    label: 'Thông báo & Phê duyệt',
-                    selected: tab == CompanionController.tabAlerts,
-                    badgeCount: alertsBadgeCount,
-                    onTap: () => controller.selectTab(
-                      CompanionController.tabAlerts,
-                    ),
-                  ),
-                ),
-                Expanded(
-                  child: _NotchedNavItem(
-                    itemKey: const Key('nav_tab_profile'),
-                    icon: Icons.person_outline_rounded,
-                    selectedIcon: Icons.person_rounded,
-                    label: 'Cá nhân & Thiết bị',
-                    selected: tab == CompanionController.tabProfile,
-                    onTap: () => controller.selectTab(
-                      CompanionController.tabProfile,
-                    ),
-                  ),
-                ),
-              ],
+              ),
             ),
-          ),
-        ),
-      ),
     );
   }
 }

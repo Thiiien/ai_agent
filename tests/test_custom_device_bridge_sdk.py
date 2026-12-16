@@ -1086,6 +1086,9 @@ def test_sdk_device_schedule_protocol_capability_auth_validation_and_crud() -> N
         h = client.get("/health", headers=plain_hdr)
         assert h.status_code == 200
         assert h.json()["supports_schedules"] is False
+        d_plain = client.get("/devices", headers=plain_hdr)
+        assert d_plain.status_code == 200
+        assert d_plain.json()["supports_schedules"] is False
         assert client.get("/devices/desk_lamp/schedules").status_code == 401
         assert client.get("/devices/desk_lamp/schedules", headers=plain_hdr).status_code == 501
         assert (
@@ -1205,6 +1208,9 @@ def test_sdk_device_schedule_protocol_capability_auth_validation_and_crud() -> N
         health = client.get("/health", headers=hdr)
         assert health.status_code == 200
         assert health.json()["supports_schedules"] is True
+        d_sched = client.get("/devices", headers=hdr)
+        assert d_sched.status_code == 200
+        assert d_sched.json()["supports_schedules"] is True
 
         # Auth check on all 4 schedule routes
         for method, path, body in (
@@ -1504,5 +1510,22 @@ def test_core_to_sdk_bridge_end_to_end_device_schedule_flow(tmp_path: Path) -> N
         )
         assert blocked.status_code == 403
         assert schedules_map.get("door_lock") is None
+
+        # Re-register bridge without supports_schedules and sync ONLY (no /health) -> GET /devices propagates True
+        client.post(
+            "/api/v1/owner/bridges",
+            headers=owner_hdr,
+            json={
+                "bridge_id": "sdk_sched_bridge",
+                "display_name": "SDK Schedule Bridge",
+                "base_url": "http://sdk-sched.local",
+                "bridge_token": "tok_sdk_sched_e2e",
+                "supports_schedules": False,
+            },
+        )
+        sync_only = client.post("/api/v1/owner/bridges/sdk_sched_bridge/sync", headers=owner_hdr)
+        assert sync_only.status_code == 200
+        assert sync_only.json()["bridge"]["supports_schedules"] is True
+        assert all(d["supports_schedules"] is True for d in sync_only.json()["devices"])
 
         assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True

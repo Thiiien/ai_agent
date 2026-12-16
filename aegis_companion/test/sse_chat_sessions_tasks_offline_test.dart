@@ -197,8 +197,8 @@ void main() {
         findsNothing,
       );
 
-      // Delete saved Session from Công việc & Phiên
-      await tester.tap(find.byKey(const Key('nav_tab_workspace')));
+      // Return to Công việc & Phiên via back button and delete saved Session
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
       await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('session_delete_sess_saved_1')));
       await tester.pumpAndSettle();

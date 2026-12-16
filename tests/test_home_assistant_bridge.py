@@ -1963,6 +1963,60 @@ def test_ha_bridge_device_schedules_guards_errors_secret_scrubbing_and_core_e2e(
         assert audit_ok.json()["valid"] is True
 
 
+def test_ha_bridge_retries_automation_entity_lookup_during_async_reload() -> None:
+    ha_server = MockHomeAssistantServer(expected_token="ha_reload_retry_secret")
+    hidden_polls: dict[str, int] = {}
+
+    def _delayed_handler(request: httpx.Request) -> httpx.Response:
+        resp = ha_server.handler(request)
+        if request.method == "POST" and request.url.path.startswith("/api/config/automation/config/"):
+            sid = request.url.path.rsplit("/", 1)[-1]
+            hidden_polls[sid] = 3
+            return resp
+        if request.method == "GET" and request.url.path == "/api/states" and resp.status_code == 200:
+            items = resp.json()
+            filtered = []
+            for item in items:
+                attrs = item.get("attributes") if isinstance(item.get("attributes"), dict) else {}
+                auto_id = attrs.get("id")
+                if isinstance(auto_id, str) and hidden_polls.get(auto_id, 0) > 0:
+                    hidden_polls[auto_id] -= 1
+                    continue
+                filtered.append(item)
+            return httpx.Response(200, json=filtered)
+        return resp
+
+    bridge = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_reload_retry_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_reload_retry_secret",
+        ha_transport=httpx.MockTransport(_delayed_handler),
+    )
+    hdr = {"Authorization": "Bearer br_reload_retry_tok"}
+
+    with TestClient(bridge.app) as client:
+        created = client.post(
+            "/devices/light.living_room/schedules",
+            headers=hdr,
+            json={
+                "label": "Đèn chờ reload",
+                "enabled": False,
+                "time": "19:30",
+                "repeat_mode": "once",
+                "action": "turn_on",
+            },
+        )
+        assert created.status_code == 201, created.text
+        sid = created.json()["schedule"]["schedule_id"]
+        assert created.json()["schedule"]["enabled"] is False
+        assert hidden_polls[sid] == 0
+        auto_eid = ha_server._find_automation_entity_id(sid)
+        assert auto_eid is not None
+        assert ha_server.entities[auto_eid]["state"] == "off"
+
+
+
 
 
 

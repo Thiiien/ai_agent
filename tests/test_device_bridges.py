@@ -1812,6 +1812,132 @@ def test_core_device_schedule_gateway_enforces_policy_high_risk_guard_validation
         )
 
 
+def test_core_schedule_routes_audit_delete_invalid_id_and_bridge_400_404_rejections(
+    tmp_path: Path,
+) -> None:
+    def _mock_bridge(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path == "/devices":
+            return httpx.Response(
+                200,
+                json={
+                    "supports_schedules": True,
+                    "devices": [
+                        {
+                            "external_id": "lamp_1",
+                            "name": "Đèn 1",
+                            "area": "Phòng khách",
+                            "control_type": "toggle",
+                            "state": "off",
+                            "risk_tier": "low",
+                        }
+                    ],
+                },
+            )
+        if request.method == "POST" and request.url.path.endswith("/schedules"):
+            return httpx.Response(400, json={"detail": "Bridge rejected schedule rule"})
+        if request.method == "PATCH" and "/schedules/bad_400" in request.url.path:
+            return httpx.Response(400, json={"detail": "Bridge rejected patch"})
+        if request.method in ("PATCH", "DELETE") and "/schedules/missing_404" in request.url.path:
+            return httpx.Response(404, json={"detail": "Schedule not found on bridge"})
+        return httpx.Response(404, json={"detail": "Not found"})
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+    )
+    app = create_app(
+        settings=settings,
+        embed_fn=_const_embed,
+        bridge_transport=httpx.MockTransport(_mock_bridge),
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(app) as client:
+        assert (
+            client.post(
+                "/api/v1/owner/bridges",
+                headers=owner_hdr,
+                json={
+                    "bridge_id": "audit_bridge",
+                    "display_name": "Audit Bridge",
+                    "base_url": "http://audit-bridge.local",
+                    "bridge_token": "tok_audit",
+                },
+            ).status_code
+            == 200
+        )
+        # Sync picks up supports_schedules=True directly from GET /devices without /health
+        sync_resp = client.post("/api/v1/owner/bridges/audit_bridge/sync", headers=owner_hdr)
+        assert sync_resp.status_code == 200
+        assert sync_resp.json()["bridge"]["supports_schedules"] is True
+
+        assert (
+            client.put(
+                "/api/v1/owner/bridges/access-policy/alice",
+                headers=owner_hdr,
+                json={"bridge_ids": ["audit_bridge"]},
+            ).status_code
+            == 200
+        )
+
+        # 1. DELETE invalid schedule_id -> 400 + denied Receipt
+        r_bad_del = client.delete(
+            "/api/v1/devices/connected/audit_bridge:lamp_1/schedules/bad%20id!",
+            headers=alice_hdr,
+        )
+        assert r_bad_del.status_code == 400
+
+        # 2. Bridge 400 on POST & PATCH -> 400 + denied Receipts
+        r_post_400 = client.post(
+            "/api/v1/devices/connected/audit_bridge:lamp_1/schedules",
+            headers=alice_hdr,
+            json={"time": "18:00", "repeat_mode": "once", "action": "turn_on"},
+        )
+        assert r_post_400.status_code == 400
+
+        r_patch_400 = client.patch(
+            "/api/v1/devices/connected/audit_bridge:lamp_1/schedules/bad_400",
+            headers=alice_hdr,
+            json={"enabled": False},
+        )
+        assert r_patch_400.status_code == 400
+
+        # 3. Bridge 404 on PATCH & DELETE -> 404 + error Receipts
+        r_patch_404 = client.patch(
+            "/api/v1/devices/connected/audit_bridge:lamp_1/schedules/missing_404",
+            headers=alice_hdr,
+            json={"enabled": False},
+        )
+        assert r_patch_404.status_code == 404
+
+        r_del_404 = client.delete(
+            "/api/v1/devices/connected/audit_bridge:lamp_1/schedules/missing_404",
+            headers=alice_hdr,
+        )
+        assert r_del_404.status_code == 404
+
+        receipts_data = client.get("/api/v1/owner/receipts?limit=100", headers=owner_hdr).json()
+        assert receipts_data["verification"]["valid"] is True
+        alice_sched = [
+            (r["tool_name"], r["outcome"])
+            for r in sorted(receipts_data["receipts"], key=lambda item: int(item["sequence"]))
+            if r["user_id"] == "alice"
+            and r["tool_name"]
+            in {"create_device_schedule", "update_device_schedule", "delete_device_schedule"}
+        ]
+        assert alice_sched == [
+            ("delete_device_schedule", "denied"),
+            ("create_device_schedule", "denied"),
+            ("update_device_schedule", "denied"),
+            ("update_device_schedule", "error"),
+            ("delete_device_schedule", "error"),
+        ]
+
+
+
 
 
 

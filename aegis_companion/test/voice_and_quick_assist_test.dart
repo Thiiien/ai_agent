@@ -141,6 +141,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(voice.isListening, isFalse);
 
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
       expect(controller.selectedTabIndex, CompanionController.tabProfile);

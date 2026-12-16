@@ -1165,6 +1165,43 @@ class BridgeStore:
         headers = self._build_bridge_headers(str(bridge["bridge_token"] or ""))
         return base_url, headers
 
+    async def _schedule_bridge_request(
+        self,
+        device: ConnectedDeviceDTO,
+        *,
+        method: str,
+        operation: str,
+        schedule_id: str | None = None,
+        json_body: dict[str, Any] | None = None,
+        transport: Any | None = None,
+    ) -> httpx.Response:
+        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
+        ext_seg = quote(device.external_id, safe=".:_-")
+        url = f"{base_url}/devices/{ext_seg}/schedules"
+        if schedule_id is not None:
+            sid_seg = quote(schedule_id, safe=".:_-")
+            url = f"{url}/{sid_seg}"
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                timeout=BRIDGE_TIMEOUT_SECONDS,
+                trust_env=should_trust_proxy_env(base_url),
+            ) as client:
+                return await client.request(method, url, headers=headers, json=json_body)
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{device.bridge_id}' failed to {operation}: {exc}"
+            ) from exc
+
+    @staticmethod
+    def _decode_schedule_json(bridge_id: str, resp: httpx.Response) -> Any:
+        try:
+            return resp.json() if resp.content else {}
+        except ValueError as exc:
+            raise RuntimeError(
+                f"Device Bridge '{bridge_id}' returned malformed schedule JSON"
+            ) from exc
+
     async def list_device_schedules(
         self,
         device: ConnectedDeviceDTO,
@@ -1176,32 +1213,16 @@ class BridgeStore:
         if device.control_type == "sensor":
             return True, []
 
-        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
-        ext_seg = quote(device.external_id, safe=".:_-")
-        try:
-            async with httpx.AsyncClient(
-                transport=transport,
-                timeout=BRIDGE_TIMEOUT_SECONDS,
-                trust_env=should_trust_proxy_env(base_url),
-            ) as client:
-                resp = await client.get(
-                    f"{base_url}/devices/{ext_seg}/schedules",
-                    headers=headers,
-                )
-        except httpx.HTTPError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' failed to list schedules: {exc}"
-            ) from exc
-
+        resp = await self._schedule_bridge_request(
+            device,
+            method="GET",
+            operation="list schedules",
+            transport=transport,
+        )
         if resp.status_code == 501:
             return False, []
         self._raise_for_bridge_schedule_status(device.bridge_id, "list schedules", resp)
-        try:
-            body = resp.json() if resp.content else {}
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
-            ) from exc
+        body = self._decode_schedule_json(device.bridge_id, resp)
 
         raw_items = (
             body.get("schedules", [])
@@ -1226,31 +1247,15 @@ class BridgeStore:
             raise NotImplementedError(
                 f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
             )
-        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
-        ext_seg = quote(device.external_id, safe=".:_-")
-        try:
-            async with httpx.AsyncClient(
-                transport=transport,
-                timeout=BRIDGE_TIMEOUT_SECONDS,
-                trust_env=should_trust_proxy_env(base_url),
-            ) as client:
-                resp = await client.post(
-                    f"{base_url}/devices/{ext_seg}/schedules",
-                    headers=headers,
-                    json=payload,
-                )
-        except httpx.HTTPError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' failed to create schedule: {exc}"
-            ) from exc
-
+        resp = await self._schedule_bridge_request(
+            device,
+            method="POST",
+            operation="create schedule",
+            json_body=payload,
+            transport=transport,
+        )
         self._raise_for_bridge_schedule_status(device.bridge_id, "create schedule", resp)
-        try:
-            body = resp.json() if resp.content else {}
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
-            ) from exc
+        body = self._decode_schedule_json(device.bridge_id, resp)
         raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
         return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
 
@@ -1267,32 +1272,16 @@ class BridgeStore:
             raise NotImplementedError(
                 f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
             )
-        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
-        ext_seg = quote(device.external_id, safe=".:_-")
-        sid_seg = quote(clean_sid, safe=".:_-")
-        try:
-            async with httpx.AsyncClient(
-                transport=transport,
-                timeout=BRIDGE_TIMEOUT_SECONDS,
-                trust_env=should_trust_proxy_env(base_url),
-            ) as client:
-                resp = await client.patch(
-                    f"{base_url}/devices/{ext_seg}/schedules/{sid_seg}",
-                    headers=headers,
-                    json=payload,
-                )
-        except httpx.HTTPError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' failed to update schedule: {exc}"
-            ) from exc
-
+        resp = await self._schedule_bridge_request(
+            device,
+            method="PATCH",
+            operation="update schedule",
+            schedule_id=clean_sid,
+            json_body=payload,
+            transport=transport,
+        )
         self._raise_for_bridge_schedule_status(device.bridge_id, "update schedule", resp)
-        try:
-            body = resp.json() if resp.content else {}
-        except ValueError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' returned malformed schedule JSON"
-            ) from exc
+        body = self._decode_schedule_json(device.bridge_id, resp)
         raw_sched = body.get("schedule") if isinstance(body, dict) and "schedule" in body else body
         return self._parse_bridge_schedule_dto(raw_sched, device_id=device.device_id)
 
@@ -1308,24 +1297,13 @@ class BridgeStore:
             raise NotImplementedError(
                 f"Cầu nối '{device.bridge_id}' hiện chưa hỗ trợ thiết lập lịch hẹn thiết bị."
             )
-        base_url, headers = await self._require_enabled_bridge(device.bridge_id)
-        ext_seg = quote(device.external_id, safe=".:_-")
-        sid_seg = quote(clean_sid, safe=".:_-")
-        try:
-            async with httpx.AsyncClient(
-                transport=transport,
-                timeout=BRIDGE_TIMEOUT_SECONDS,
-                trust_env=should_trust_proxy_env(base_url),
-            ) as client:
-                resp = await client.delete(
-                    f"{base_url}/devices/{ext_seg}/schedules/{sid_seg}",
-                    headers=headers,
-                )
-        except httpx.HTTPError as exc:
-            raise RuntimeError(
-                f"Device Bridge '{device.bridge_id}' failed to delete schedule: {exc}"
-            ) from exc
-
+        resp = await self._schedule_bridge_request(
+            device,
+            method="DELETE",
+            operation="delete schedule",
+            schedule_id=clean_sid,
+            transport=transport,
+        )
         self._raise_for_bridge_schedule_status(device.bridge_id, "delete schedule", resp)
         return {
             "status": "ok",

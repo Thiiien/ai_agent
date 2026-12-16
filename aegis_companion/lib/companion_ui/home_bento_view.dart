@@ -3,6 +3,7 @@ import 'dart:math' as math;
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
+import 'package:aegis_companion/companion_ui/device_visual_helpers.dart';
 import 'package:flutter/material.dart';
 
 class HomeBentoView extends StatefulWidget {
@@ -119,15 +120,48 @@ class _HomeBentoViewState extends State<HomeBentoView> {
         sig.contains('nhiet');
   }
 
+  static const Set<String> _activeClimateStates = <String>{
+    'cool',
+    'heat',
+    'auto',
+    'dry',
+    'fan_only',
+    'heat_cool',
+  };
+
   static bool _isDeviceActive(ConnectedDevice device) {
+    if (device.controlType == 'sensor') {
+      return false;
+    }
+    final String domain = ((device.attributes['domain'] as String?) ?? '')
+        .trim()
+        .toLowerCase();
+    final String id = '${device.deviceId} ${device.externalId}'.toLowerCase();
+    final String state = device.state.trim().toLowerCase();
+
+    // Locked security locks / armed alarms are resting safe states, not turned-on actuators.
+    if (domain == 'lock' ||
+        id.contains('lock.') ||
+        device.attributes.containsKey('locked')) {
+      return state == 'unlocked' || state == 'open';
+    }
+    if (domain == 'alarm_control_panel' ||
+        id.contains('alarm_control_panel') ||
+        device.attributes.containsKey('armed')) {
+      return state == 'disarmed';
+    }
     if (device.controlType == 'toggle') {
       return device.isToggleOn;
     }
-    final String state = device.state.trim().toLowerCase();
+    final String hvacMode = ((device.attributes['hvac_mode'] as String?) ?? '')
+        .trim()
+        .toLowerCase();
     return state == 'on' ||
         state == 'open' ||
         state == 'active' ||
-        state == 'unlocked';
+        state == 'unlocked' ||
+        _activeClimateStates.contains(state) ||
+        _activeClimateStates.contains(hvacMode);
   }
 
   static DateTime? _parseIsoDateOnly(String raw) {
@@ -387,7 +421,7 @@ class _HomeBentoViewState extends State<HomeBentoView> {
                             final double textScale =
                                 MediaQuery.textScalerOf(context).scale(14) / 14;
                             final double mainAxisExtent =
-                                178 + (textScale - 1.0).clamp(0.0, 1.0) * 64;
+                                196 + (textScale - 1.0).clamp(0.0, 1.0) * 64;
                             return GridView.builder(
                               shrinkWrap: true,
                               physics: const NeverScrollableScrollPhysics(),
@@ -532,6 +566,22 @@ class _HomeBriefingCard extends StatelessWidget {
   final int activeDeviceCount;
   final ConnectedDevice? temperatureSensor;
 
+  static String _formatCalendarEventTime(Object? rawStart) {
+    final String text = (rawStart is String ? rawStart : '${rawStart ?? ''}')
+        .trim();
+    if (text.isEmpty) {
+      return '';
+    }
+    final DateTime? parsed = DateTime.tryParse(text);
+    if (parsed == null) {
+      return text;
+    }
+    final DateTime local = parsed.isUtc ? parsed.toLocal() : parsed;
+    final String hh = local.hour.toString().padLeft(2, '0');
+    final String mm = local.minute.toString().padLeft(2, '0');
+    return '$hh:$mm';
+  }
+
   ({
     IconData icon,
     String title,
@@ -598,6 +648,30 @@ class _HomeBriefingCard extends StatelessWidget {
             ? semantic.onDangerContainer
             : semantic.onWarningContainer,
         onTap: () => controller.selectTab(CompanionController.tabAlerts),
+      );
+    }
+    if (controller.upcomingCalendarEvents.isNotEmpty) {
+      final Map<String, Object?> nextEvent =
+          controller.upcomingCalendarEvents.first;
+      final String rawTitle = ((nextEvent['title'] as String?) ?? '').trim();
+      final String title = rawTitle.isNotEmpty ? rawTitle : 'Sự kiện sắp tới';
+      final String timeLabel = _formatCalendarEventTime(
+        nextEvent['start_time'],
+      );
+      final String location = ((nextEvent['location'] as String?) ?? '').trim();
+      final List<String> details = <String>[
+        if (timeLabel.isNotEmpty) timeLabel,
+        if (location.isNotEmpty) location,
+      ];
+      return (
+        icon: Icons.calendar_today_rounded,
+        title: 'Lịch sắp tới: $title',
+        subtitle: details.isNotEmpty
+            ? details.join(' • ')
+            : 'Chạm để trao đổi cùng Trợ lý Aegis',
+        bg: scheme.secondaryContainer,
+        fg: scheme.onSecondaryContainer,
+        onTap: controller.openAssistant,
       );
     }
     if (!controller.isCoreOnline) {
@@ -1078,52 +1152,6 @@ class _BentoDeviceCard extends StatelessWidget {
   final void Function(String action, Object? value) onExecuteAction;
   final VoidCallback? onTapBody;
 
-  IconData _deviceIcon() {
-    final String id = '${device.deviceId} ${device.externalId}'.toLowerCase();
-    if (id.contains('lock.')) {
-      return Icons.lock_outline_rounded;
-    }
-    if (id.contains('alarm_control_panel')) {
-      return Icons.security_rounded;
-    }
-    if (id.contains('garage') || id.contains('gate')) {
-      return Icons.garage_outlined;
-    }
-    if (id.contains('light.') || id.contains('lamp')) {
-      return Icons.lightbulb_outline_rounded;
-    }
-    if (id.contains('climate.') || id.contains('thermostat') || id.contains('ac_')) {
-      return Icons.thermostat_outlined;
-    }
-    if (id.contains('fan.')) {
-      return Icons.wind_power_rounded;
-    }
-    if (id.contains('cover.') || id.contains('curtain') || id.contains('blind')) {
-      return Icons.blinds_outlined;
-    }
-    if (device.controlType == 'sensor') {
-      return Icons.sensors_rounded;
-    }
-    if (device.controlType == 'button') {
-      return Icons.smart_button_rounded;
-    }
-    return Icons.power_settings_new_rounded;
-  }
-
-  String _friendlyStateLabel() {
-    if (device.controlType == 'toggle') {
-      final String s = device.state.trim().toLowerCase();
-      if (s == 'locked') {
-        return 'Đã khóa';
-      }
-      if (s == 'unlocked') {
-        return 'Đã mở khóa';
-      }
-      return device.isToggleOn ? 'Đang bật' : 'Đang tắt';
-    }
-    return device.displayValue;
-  }
-
   @override
   Widget build(BuildContext context) {
     final ColorScheme scheme = Theme.of(context).colorScheme;
@@ -1141,17 +1169,16 @@ class _BentoDeviceCard extends StatelessWidget {
         ? scheme.surfaceContainerHigh
         : scheme.surfaceContainer;
 
-    final Widget favoriteButton = InkResponse(
+    final Widget favoriteButton = IconButton(
       key: Key('connected_device_favorite_${device.deviceId}'),
-      onTap: onToggleFavorite,
-      radius: 20,
-      child: Padding(
-        padding: const EdgeInsets.all(6),
-        child: Icon(
-          isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
-          size: 18,
-          color: isFavorite ? semantic.warning : semantic.mutedText,
-        ),
+      onPressed: onToggleFavorite,
+      tooltip: isFavorite ? 'Bỏ yêu thích' : 'Ghim yêu thích',
+      iconSize: 20,
+      constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+      padding: EdgeInsets.zero,
+      icon: Icon(
+        isFavorite ? Icons.star_rounded : Icons.star_outline_rounded,
+        color: isFavorite ? semantic.warning : semantic.mutedText,
       ),
     );
 
@@ -1185,7 +1212,7 @@ class _BentoDeviceCard extends StatelessWidget {
                                 : scheme.surfaceContainerLow),
                     ),
                     child: Icon(
-                      _deviceIcon(),
+                      deviceVisualIcon(device),
                       size: 20,
                       color: isHighRisk
                           ? semantic.onDangerContainer
@@ -1198,7 +1225,6 @@ class _BentoDeviceCard extends StatelessWidget {
                   if (device.controlType == 'toggle')
                     Switch(
                       key: Key('connected_device_toggle_${device.deviceId}'),
-                      materialTapTargetSize: MaterialTapTargetSize.shrinkWrap,
                       value: device.isToggleOn,
                       onChanged: (bool next) => onExecuteAction(
                         next ? 'turn_on' : 'turn_off',
@@ -1209,7 +1235,7 @@ class _BentoDeviceCard extends StatelessWidget {
                     favoriteButton,
                 ],
               ),
-              const SizedBox(height: AegisSpacing.sm),
+              const SizedBox(height: AegisSpacing.xs),
               Text(
                 device.name,
                 maxLines: 1,
@@ -1247,7 +1273,7 @@ class _BentoDeviceCard extends StatelessWidget {
           children: <Widget>[
             Expanded(
               child: Text(
-                _friendlyStateLabel(),
+                deviceFriendlyStateLabel(device),
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.labelLarge?.copyWith(
@@ -1272,13 +1298,11 @@ class _BentoDeviceCard extends StatelessWidget {
         final String label = rawLabel.isNotEmpty ? rawLabel : 'Kích hoạt';
         return SizedBox(
           width: double.infinity,
-          height: 36,
           child: FilledButton.tonal(
             key: Key('connected_device_button_${device.deviceId}'),
             style: FilledButton.styleFrom(
-              minimumSize: const Size(0, 36),
+              minimumSize: const Size(48, 48),
               padding: const EdgeInsets.symmetric(horizontal: AegisSpacing.sm),
-              tapTargetSize: MaterialTapTargetSize.shrinkWrap,
             ),
             onPressed: () => onExecuteAction('trigger', null),
             child: Text(

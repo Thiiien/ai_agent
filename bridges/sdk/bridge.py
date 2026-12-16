@@ -773,7 +773,10 @@ class AegisDeviceBridge:
         @app.get("/devices", dependencies=[auth_dep])
         async def _devices() -> dict[str, Any]:
             self._require_online()
-            return {"devices": await self.list_devices()}
+            return {
+                "devices": await self.list_devices(),
+                "supports_schedules": self.supports_schedules,
+            }
 
         @app.post("/execute", dependencies=[auth_dep])
         async def _execute(payload: ExecuteRequest) -> dict[str, Any]:
@@ -792,12 +795,10 @@ class AegisDeviceBridge:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
             return {"status": "ok", "device": device_result}
 
-        @app.get("/devices/{external_id}/schedules", dependencies=[auth_dep])
-        async def _list_schedules(external_id: str) -> dict[str, Any]:
+        async def _run_schedule_op(op: Callable[[], Awaitable[Any]]) -> Any:
             self._require_online()
             try:
-                clean_ext = validate_external_id(external_id)
-                items = await self.list_schedules(clean_ext)
+                return await op()
             except NotImplementedError as exc:
                 raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
             except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
@@ -806,6 +807,11 @@ class AegisDeviceBridge:
                 raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
             except (BridgeActionError, ValueError) as exc:
                 raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+
+        @app.get("/devices/{external_id}/schedules", dependencies=[auth_dep])
+        async def _list_schedules(external_id: str) -> dict[str, Any]:
+            items = await _run_schedule_op(lambda: self.list_schedules(external_id))
+            clean_ext = external_id.strip()
             return {
                 "device_id": f"{self.bridge_id}:{clean_ext}",
                 "external_id": clean_ext,
@@ -818,17 +824,7 @@ class AegisDeviceBridge:
             dependencies=[auth_dep],
         )
         async def _create_schedule(external_id: str, payload: DeviceScheduleCreate) -> dict[str, Any]:
-            self._require_online()
-            try:
-                created = await self.create_schedule(external_id, payload)
-            except NotImplementedError as exc:
-                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
-            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-            except PermissionError as exc:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-            except (BridgeActionError, ValueError) as exc:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            created = await _run_schedule_op(lambda: self.create_schedule(external_id, payload))
             return {"status": "ok", "schedule": created}
 
         @app.patch("/devices/{external_id}/schedules/{schedule_id}", dependencies=[auth_dep])
@@ -837,31 +833,13 @@ class AegisDeviceBridge:
             schedule_id: str,
             payload: DeviceScheduleUpdate,
         ) -> dict[str, Any]:
-            self._require_online()
-            try:
-                updated = await self.update_schedule(external_id, schedule_id, payload)
-            except NotImplementedError as exc:
-                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
-            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-            except PermissionError as exc:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-            except (BridgeActionError, ValueError) as exc:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            updated = await _run_schedule_op(
+                lambda: self.update_schedule(external_id, schedule_id, payload)
+            )
             return {"status": "ok", "schedule": updated}
 
         @app.delete("/devices/{external_id}/schedules/{schedule_id}", dependencies=[auth_dep])
         async def _delete_schedule(external_id: str, schedule_id: str) -> dict[str, Any]:
-            self._require_online()
-            try:
-                return await self.delete_schedule(external_id, schedule_id)
-            except NotImplementedError as exc:
-                raise HTTPException(status_code=status.HTTP_501_NOT_IMPLEMENTED, detail=str(exc)) from exc
-            except (DeviceNotFoundError, ScheduleNotFoundError) as exc:
-                raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
-            except PermissionError as exc:
-                raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
-            except (BridgeActionError, ValueError) as exc:
-                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            return await _run_schedule_op(lambda: self.delete_schedule(external_id, schedule_id))
 
         return app

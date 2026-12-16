@@ -172,13 +172,16 @@ void main() {
         expect(size.height, greaterThanOrEqualTo(48));
       }
 
-      // Tap center + FAB -> opens Assistant chat full-screen
+      // Tap center + FAB -> opens Assistant chat full-screen (bottom bar & FAB hidden, back button shown)
       await tester.tap(find.byKey(const Key('nav_assistant_fab')));
       await tester.pumpAndSettle();
       expect(controller.isAssistantOpen, isTrue);
       expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+      expect(find.byKey(const Key('assistant_back_button')), findsOneWidget);
+      expect(find.byType(BottomAppBar), findsNothing);
+      expect(find.byKey(const Key('nav_assistant_fab')), findsNothing);
 
-      // Send a message, switch away to Tab 2 (Alerts), then return via + FAB -> Session preserved!
+      // Send a message, return via back button -> switch to Tab 2 (Alerts) -> return via + FAB -> Session preserved!
       await tester.enterText(
         find.byKey(const Key('chat_input_field')),
         'Kiểm tra trạng thái hôm nay',
@@ -187,6 +190,12 @@ void main() {
       await tester.pumpAndSettle();
       final String? activeSession = controller.activeSessionId;
       expect(activeSession, isNotNull);
+
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isFalse);
+      expect(controller.selectedTabIndex, CompanionController.tabHome);
+      expect(find.byType(BottomAppBar), findsOneWidget);
 
       await tester.tap(find.byKey(const Key('nav_tab_alerts')));
       await tester.pumpAndSettle();
@@ -207,7 +216,10 @@ void main() {
       expect(controller.activeSessionId, activeSession);
       expect(find.text('Chào bạn: Kiểm tra trạng thái hôm nay'), findsOneWidget);
 
-      // Go back to Home and long-press + FAB -> opens Assistant + starts Quick-Assist voice!
+      // Tap back button -> returns to prior tab (Profile), then go Home and long-press + FAB -> Quick-Assist voice!
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pumpAndSettle();
+      expect(controller.selectedTabIndex, CompanionController.tabProfile);
       await tester.tap(find.byKey(const Key('nav_tab_home')));
       await tester.pumpAndSettle();
       expect(voice.isListening, isFalse);
@@ -249,12 +261,43 @@ void main() {
         ),
       );
 
+      final InMemoryDeviceCapabilityAdapter capabilities =
+          InMemoryDeviceCapabilityAdapter(
+            initialCapabilities: const <DeviceCapabilityDescriptor>[
+              DeviceCapabilityDescriptor(
+                id: 'calendar.read',
+                title: 'Đọc lịch biểu',
+                description: 'Đọc sự kiện sắp tới trên thiết bị.',
+                supportedOnPlatform: true,
+                enabled: true,
+                permissionGranted: true,
+                riskTier: 'low',
+              ),
+            ],
+            actionHandler:
+                (String action, Map<String, Object?> arguments) async {
+                  if (action == 'calendar.read') {
+                    return <String, Object?>{
+                      'events': <Map<String, Object?>>[
+                        <String, Object?>{
+                          'event_id': 'evt_1',
+                          'title': 'Họp đồng bộ sprint',
+                          'start_time': '2026-12-16T10:30:00',
+                          'location': 'Phòng họp A',
+                        },
+                      ],
+                    };
+                  }
+                  return <String, Object?>{'ok': true};
+                },
+          );
+
       final CompanionController controller = CompanionController(
         vault: InMemorySecureVault(initialCredentials: aliceCreds()),
         transport: transport,
         voice: InMemoryVoiceAdapter(),
         biometric: InMemoryBiometricAdapter(),
-        capabilities: InMemoryDeviceCapabilityAdapter(),
+        capabilities: capabilities,
         qrScanner: InMemoryQrScanner(),
       );
       addTearDown(controller.dispose);
@@ -337,6 +380,32 @@ void main() {
       await tester.tap(find.byKey(const Key('home_briefing_action_tile')));
       await tester.pumpAndSettle();
       expect(controller.selectedTabIndex, CompanionController.tabWorkspace);
+
+      // Clear due-today tasks -> Priority 3: local calendar upcoming event surfaces in Home Briefing!
+      transport.tasks.clear();
+      await controller.refreshWorkspace();
+      controller.selectTab(CompanionController.tabHome);
+      await tester.pumpAndSettle();
+
+      expect(controller.upcomingCalendarEvents, hasLength(1));
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('home_briefing_action_tile')),
+          matching: find.textContaining('Họp đồng bộ sprint'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('home_briefing_action_tile')),
+          matching: find.textContaining('10:30 • Phòng họp A'),
+        ),
+        findsOneWidget,
+      );
+
+      // Unpair clears upcomingCalendarEvents cleanly
+      await controller.unpair();
+      expect(controller.upcomingCalendarEvents, isEmpty);
     },
   );
 
@@ -390,8 +459,41 @@ void main() {
           area: '',
           controlType: 'toggle',
           state: 'locked',
-          attributes: <String, Object?>{'locked': true},
+          attributes: <String, Object?>{
+            'domain': 'lock',
+            'value': true,
+            'locked': true,
+          },
           riskTier: 'high',
+        ),
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:climate.living_ac',
+          externalId: 'climate.living_ac',
+          name: 'Điều hòa phòng khách',
+          area: 'Phòng khách',
+          controlType: 'slider',
+          state: 'cool',
+          attributes: <String, Object?>{
+            'domain': 'climate',
+            'hvac_mode': 'cool',
+            'value': 24,
+            'min': 16,
+            'max': 30,
+            'unit': '°C',
+          },
+          riskTier: 'low',
+        ),
+        ConnectedDevice(
+          bridgeId: 'b1',
+          deviceId: 'b1:scene.movie',
+          externalId: 'scene.movie',
+          name: 'Kịch bản xem phim',
+          area: 'Phòng khách',
+          controlType: 'button',
+          state: 'idle',
+          attributes: <String, Object?>{'action_label': 'Chạy'},
+          riskTier: 'low',
         ),
       ]);
 
@@ -427,6 +529,38 @@ void main() {
       // Afternoon greeting + zero overflow at 360px & 1.4x font scale
       expect(find.text('Chào buổi chiều!'), findsOneWidget);
       expect(tester.takeException(), isNull);
+
+      // Active-device count counts ON light + cool climate (= 2), NOT the locked security lock!
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('briefing_metric_active_devices')),
+          matching: find.text('2'),
+        ),
+        findsOneWidget,
+      );
+
+      // Verify >= 48dp accessible hit targets on Bento card Switch, Favorite IconButton, and Action Button
+      final Size toggleSize = tester.getSize(
+        find.byKey(const Key('connected_device_toggle_b1:light.living_ceiling')),
+      );
+      expect(toggleSize.width, greaterThanOrEqualTo(48));
+      expect(toggleSize.height, greaterThanOrEqualTo(48));
+
+      final Size favSize = tester.getSize(
+        find.byKey(
+          const Key('connected_device_favorite_b1:light.living_ceiling'),
+        ),
+      );
+      expect(favSize.width, greaterThanOrEqualTo(48));
+      expect(favSize.height, greaterThanOrEqualTo(48));
+
+      final Finder sceneBtn = find.byKey(
+        const Key('connected_device_button_b1:scene.movie'),
+      );
+      await tester.ensureVisible(sceneBtn);
+      final Size btnSize = tester.getSize(sceneBtn);
+      expect(btnSize.width, greaterThanOrEqualTo(48));
+      expect(btnSize.height, greaterThanOrEqualTo(48));
 
       // Horizontal filter bar has Yêu thích, Tất cả, non-empty area (Phòng khách), and auto-categories for empty area (Đèn, Điều hòa & Quạt, An ninh)
       expect(find.byKey(const Key('home_device_filter_bar')), findsOneWidget);

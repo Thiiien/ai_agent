@@ -401,7 +401,9 @@ void main() {
       expect(find.textContaining('home_bridge:desk_lamp'), findsWidgets);
       expect(find.textContaining('2026-12-15T13:00:00Z'), findsOneWidget);
 
-      // Also visible in Thông báo & Phê duyệt tab
+      // Also visible in Thông báo & Phê duyệt tab (close full-frame Assistant first)
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pumpAndSettle();
       await tester.tap(find.byKey(const Key('nav_tab_alerts')));
       await tester.pumpAndSettle();
       expect(

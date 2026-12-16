@@ -89,6 +89,8 @@ class CompanionController {
 
   List<SessionSummary> _sessions = const <SessionSummary>[];
   List<TaskItem> _tasks = const <TaskItem>[];
+  List<Map<String, Object?>> _upcomingCalendarEvents =
+      const <Map<String, Object?>>[];
 
   String _voiceLocale = VoicePort.localeViVn;
   bool _isVoiceListening = false;
@@ -164,6 +166,8 @@ class CompanionController {
 
   List<SessionSummary> get sessions => _sessions;
   List<TaskItem> get tasks => _tasks;
+  List<Map<String, Object?>> get upcomingCalendarEvents =>
+      _upcomingCalendarEvents;
 
   String get voiceLocale => _voiceLocale;
   bool get isVoiceListening => _isVoiceListening;
@@ -1187,6 +1191,40 @@ class CompanionController {
     }
   }
 
+  Future<void> _refreshLocalCalendarEvents() async {
+    if (!activeCapabilityIds.contains('calendar.read')) {
+      _upcomingCalendarEvents = const <Map<String, Object?>>[];
+      return;
+    }
+    try {
+      final Map<String, Object?> payload = await capabilities.executeAction(
+        'calendar.read',
+        const <String, Object?>{'limit': 3},
+      );
+      final Object? rawEvents = payload['events'];
+      if (rawEvents is List<Object?>) {
+        final List<Map<String, Object?>> parsed = <Map<String, Object?>>[];
+        for (final Object? item in rawEvents) {
+          if (item is Map<Object?, Object?>) {
+            parsed.add(
+              Map<String, Object?>.unmodifiable(<String, Object?>{
+                for (final MapEntry<Object?, Object?> entry in item.entries)
+                  if (entry.key is String) entry.key as String: entry.value,
+              }),
+            );
+          }
+        }
+        _upcomingCalendarEvents = List<Map<String, Object?>>.unmodifiable(
+          parsed,
+        );
+      } else {
+        _upcomingCalendarEvents = const <Map<String, Object?>>[];
+      }
+    } on Object {
+      _upcomingCalendarEvents = const <Map<String, Object?>>[];
+    }
+  }
+
   Future<void> refreshWorkspace() async {
     final PairedCredentials? creds = _credentials;
     if (creds == null) {
@@ -1219,6 +1257,7 @@ class CompanionController {
       _isCoreOnline = true;
       _chatError = null;
       await _ensureDeviceRegisteredAndRealtimeConnected();
+      await _refreshLocalCalendarEvents();
     } on AssistantOfflineException {
       _isCoreOnline = false;
     } on AssistantAuthException catch (e) {
@@ -1638,6 +1677,7 @@ class CompanionController {
     _chatError = null;
     _sessions = const <SessionSummary>[];
     _tasks = const <TaskItem>[];
+    _upcomingCalendarEvents = const <Map<String, Object?>>[];
     _connectedDevices = const <ConnectedDevice>[];
     _schedulesByDevice.clear();
     _loadingScheduleDeviceIds.clear();

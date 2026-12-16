@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:aegis_companion/companion_core/companion_core.dart';
 import 'package:aegis_companion/companion_ui/aegis_theme.dart';
+import 'package:aegis_companion/companion_ui/device_visual_helpers.dart';
 import 'package:flutter/material.dart';
 
 Future<void> showConnectedDeviceDetailSheet({
@@ -118,53 +119,6 @@ class _ConnectedDeviceDetailSheetState
       }
     }
     return widget.initialDevice;
-  }
-
-  IconData _deviceIcon(ConnectedDevice device) {
-    final String id = '${device.deviceId} ${device.externalId}'.toLowerCase();
-    if (id.contains('lock.')) {
-      return Icons.lock_outline_rounded;
-    }
-    if (id.contains('alarm_control_panel')) {
-      return Icons.security_rounded;
-    }
-    if (id.contains('garage') || id.contains('gate')) {
-      return Icons.garage_outlined;
-    }
-    if (id.contains('light.') || id.contains('lamp')) {
-      return Icons.lightbulb_outline_rounded;
-    }
-    if (id.contains('climate.') ||
-        id.contains('thermostat') ||
-        id.contains('ac_')) {
-      return Icons.thermostat_outlined;
-    }
-    if (id.contains('fan.')) {
-      return Icons.wind_power_rounded;
-    }
-    if (id.contains('cover.') ||
-        id.contains('curtain') ||
-        id.contains('blind')) {
-      return Icons.blinds_outlined;
-    }
-    if (device.controlType == 'sensor') {
-      return Icons.sensors_rounded;
-    }
-    if (device.controlType == 'button') {
-      return Icons.smart_button_rounded;
-    }
-    return Icons.power_settings_new_rounded;
-  }
-
-  String _friendlyToggleState(ConnectedDevice device) {
-    final String s = device.state.trim().toLowerCase();
-    if (s == 'locked') {
-      return 'Đã khóa';
-    }
-    if (s == 'unlocked') {
-      return 'Đã mở khóa';
-    }
-    return device.isToggleOn ? 'Đang bật' : 'Đang tắt';
   }
 
   String _formatScheduleRepeat(DeviceSchedule schedule) {
@@ -367,7 +321,6 @@ class _ConnectedDeviceDetailSheetState
             crossAxisAlignment: CrossAxisAlignment.stretch,
             mainAxisSize: MainAxisSize.min,
             children: <Widget>[
-              // Header: Icon badge, Name, Group label, Risk Tier pill, Favorite toggle
               Row(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: <Widget>[
@@ -381,7 +334,7 @@ class _ConnectedDeviceDetailSheetState
                           : scheme.primaryContainer,
                     ),
                     child: Icon(
-                      _deviceIcon(device),
+                      deviceVisualIcon(device),
                       size: 24,
                       color: isHighRisk
                           ? semantic.onDangerContainer
@@ -437,9 +390,7 @@ class _ConnectedDeviceDetailSheetState
                 ],
               ),
               const SizedBox(height: AegisSpacing.lg),
-              // Control Section
               _buildControlSection(context, device),
-              // Device Schedule Section
               _buildScheduleSection(context, device),
             ],
           ),
@@ -469,7 +420,7 @@ class _ConnectedDeviceDetailSheetState
                       ),
                       const SizedBox(height: 2),
                       Text(
-                        _friendlyToggleState(device),
+                        deviceFriendlyStateLabel(device),
                         style: Theme.of(context).textTheme.bodyMedium?.copyWith(
                           color: device.isToggleOn
                               ? scheme.primary

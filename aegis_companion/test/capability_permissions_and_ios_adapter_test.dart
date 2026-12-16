@@ -371,7 +371,12 @@ void main() {
             },
           );
       expect(mapResult['ok'], isTrue);
-      expect(iosNativeActionCalls, hasLength(1));
+      expect(
+        iosNativeActionCalls.where(
+          (Map<String, Object?> c) => c['action'] == 'apps.launch',
+        ),
+        hasLength(1),
+      );
       expect(
         (mapResult['result'] as Map<String, Object?>)['resolved_url'],
         contains('maps.apple.com'),

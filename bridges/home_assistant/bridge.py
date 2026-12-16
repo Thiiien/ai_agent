@@ -1,13 +1,13 @@
 from __future__ import annotations
 
-import hmac
 import json
+from collections.abc import Iterable
 from typing import Any
-
 from urllib.parse import urlparse
 
 import httpx
 from fastapi import Depends, HTTPException, Request, status
+from pydantic import BaseModel
 
 from bridges.sdk import (
     AegisDeviceBridge,
@@ -19,12 +19,13 @@ from bridges.sdk import (
     DeviceState,
     ExecuteCommand,
     RiskTier,
+    validate_device_command,
     validate_external_id,
+    verify_secret,
 )
 from bridges.sdk.models import (
     EXTERNAL_ID_PATTERN,
     VALID_ALERT_SEVERITIES,
-    coerce_finite_number,
     is_real_number,
 )
 
@@ -33,6 +34,20 @@ _SLIDER_DOMAINS: frozenset[str] = frozenset({"climate", "cover", "number", "inpu
 _SENSOR_DOMAINS: frozenset[str] = frozenset({"sensor", "binary_sensor"})
 _BUTTON_DOMAINS: frozenset[str] = frozenset({"scene", "script", "button"})
 _SECURITY_TOGGLE_DOMAINS: frozenset[str] = frozenset({"lock", "alarm_control_panel"})
+_DEFAULT_SPEC_DOMAINS: frozenset[str] = frozenset(
+    {
+        "light",
+        "switch",
+        "fan",
+        "climate",
+        "cover",
+        "sensor",
+        "binary_sensor",
+        "scene",
+        "lock",
+        "alarm_control_panel",
+    }
+)
 _SUPPORTED_DOMAINS: frozenset[str] = (
     _TOGGLE_DOMAINS
     | _SLIDER_DOMAINS
@@ -44,12 +59,6 @@ _HIGH_RISK_COVER_CLASSES: frozenset[str] = frozenset({"garage", "gate", "door", 
 _HIGH_RISK_SWITCH_CLASSES: frozenset[str] = frozenset(
     {"lock", "garage", "gate", "garage_door", "alarm"}
 )
-_ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
-    "sensor": frozenset(),
-    "toggle": frozenset({"turn_on", "turn_off"}),
-    "slider": frozenset({"set_value", "turn_on", "turn_off"}),
-    "button": frozenset({"trigger", "turn_on"}),
-}
 _REDACTED_EVENT_ATTR_KEYS: frozenset[str] = frozenset(
     {
         "token",
@@ -67,6 +76,17 @@ _REDACTED_EVENT_ATTR_KEYS: frozenset[str] = frozenset(
 _CRITICAL_EVENT_CLASSES: frozenset[str] = frozenset(
     {"moisture", "smoke", "gas", "carbon_monoxide", "safety", "tamper"}
 )
+
+
+class HAEventPayload(BaseModel):
+    entity_id: str = ""
+    device_id: str = ""
+    friendly_name: str = ""
+    state: Any = None
+    severity: str | None = None
+    title: str = ""
+    message: str = ""
+    attributes: dict[str, Any] | None = None
 
 
 def _clamp_number(val: int | float, low: float, high: float) -> int | float:
@@ -108,8 +128,12 @@ class HomeAssistantBridge(AegisDeviceBridge):
         ha_event_secret: str = "",
         alarm_code: str = "",
         area_overrides: dict[str, str] | None = None,
+        include_domains: Iterable[str] | None = None,
+        include_entities: Iterable[str] | None = None,
         base_url: str = "http://127.0.0.1:9120",
         core_url: str = "",
+        owner_token: str = "",
+        heartbeat_interval_seconds: float = 30.0,
         ha_transport: httpx.AsyncBaseTransport | None = None,
         core_transport: httpx.AsyncBaseTransport | None = None,
         ha_timeout: float = 6.0,
@@ -130,9 +154,25 @@ class HomeAssistantBridge(AegisDeviceBridge):
             for k, v in (area_overrides or {}).items()
             if str(k).strip() and str(v).strip()
         }
+        extra_domains: set[str] = set()
+        for raw_dom in include_domains or ():
+            dom = str(raw_dom or "").strip().lower()
+            if not dom:
+                continue
+            if dom not in _SUPPORTED_DOMAINS:
+                raise ValueError(
+                    f"Unsupported Home Assistant domain '{raw_dom}' in include_domains"
+                )
+            extra_domains.add(dom)
+        self._enabled_domains: frozenset[str] = _DEFAULT_SPEC_DOMAINS | frozenset(extra_domains)
+        self._include_entities: frozenset[str] = frozenset(
+            validate_external_id(str(eid))
+            for eid in (include_entities or ())
+            if str(eid or "").strip()
+        )
         self._ha_transport = ha_transport
-        self._core_transport = core_transport
         self._ha_timeout = float(ha_timeout)
+        self._last_device_count = 0
 
         super().__init__(
             bridge_id=bridge_id,
@@ -141,6 +181,9 @@ class HomeAssistantBridge(AegisDeviceBridge):
             webhook_secret=webhook_secret,
             base_url=base_url,
             core_url=core_url,
+            owner_token=owner_token,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            core_transport=core_transport,
             catalog_provider=self._discover_catalog,
             execute_handler=self._execute_ha_command,
             health_provider=self._check_ha_health,
@@ -151,11 +194,13 @@ class HomeAssistantBridge(AegisDeviceBridge):
         wh_flag = "'***REDACTED***'" if self._webhook_secret else "None"
         ev_flag = "'***REDACTED***'" if self._ha_event_secret else "None"
         code_flag = "'***REDACTED***'" if self._alarm_code else "None"
+        ow_flag = "'***REDACTED***'" if self._owner_token else "None"
         return (
             f"HomeAssistantBridge(bridge_id={self.bridge_id!r}, display_name={self.display_name!r}, "
             f"ha_url={self.ha_url!r}, base_url={self.base_url!r}, "
             f"ha_token='***REDACTED***', bridge_token='***REDACTED***', "
-            f"webhook_secret={wh_flag}, ha_event_secret={ev_flag}, alarm_code={code_flag})"
+            f"webhook_secret={wh_flag}, ha_event_secret={ev_flag}, "
+            f"alarm_code={code_flag}, owner_token={ow_flag})"
         )
 
     def _scrub_secrets(self, text: str) -> str:
@@ -166,10 +211,19 @@ class HomeAssistantBridge(AegisDeviceBridge):
             self._webhook_secret,
             self._ha_event_secret,
             self._alarm_code,
+            self._owner_token,
         ):
             if secret:
                 scrubbed = scrubbed.replace(secret, "***REDACTED***")
         return scrubbed
+
+    def _is_entity_enabled(self, entity_id: str) -> bool:
+        domain, dot, obj_id = entity_id.partition(".")
+        if not dot or not obj_id or domain not in _SUPPORTED_DOMAINS:
+            return False
+        if not EXTERNAL_ID_PATTERN.fullmatch(entity_id):
+            return False
+        return domain in self._enabled_domains or entity_id in self._include_entities
 
     def _ha_headers(self) -> dict[str, str]:
         return {
@@ -213,15 +267,14 @@ class HomeAssistantBridge(AegisDeviceBridge):
 
     async def _check_ha_health(self) -> dict[str, Any]:
         if not self.online:
-            return {"online": False, "device_count": 0}
+            return {"online": False, "device_count": self._last_device_count}
         try:
             ping = await self._ha_request("GET", "/api/")
             if ping.status_code >= 400:
-                return {"online": False, "device_count": 0}
-            devices = await self._discover_catalog()
-            return {"online": True, "device_count": len(devices)}
+                return {"online": False, "device_count": self._last_device_count}
+            return {"online": True, "device_count": self._last_device_count}
         except Exception:
-            return {"online": False, "device_count": 0}
+            return {"online": False, "device_count": self._last_device_count}
 
     async def _fetch_template_areas(self, entity_ids: list[str]) -> dict[str, str]:
         if not entity_ids:
@@ -275,10 +328,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
             if not isinstance(raw, dict):
                 continue
             eid = str(raw.get("entity_id") or "").strip()
-            domain, dot, obj_id = eid.partition(".")
-            if not dot or not obj_id or domain not in _SUPPORTED_DOMAINS:
-                continue
-            if not EXTERNAL_ID_PATTERN.fullmatch(eid):
+            if not self._is_entity_enabled(eid):
                 continue
             candidates.append(raw)
             attrs = raw.get("attributes") if isinstance(raw.get("attributes"), dict) else {}
@@ -295,6 +345,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
             mapped = self._map_ha_entity(raw, template_areas=resolved_areas)
             if mapped is not None:
                 devices.append(mapped)
+        self._last_device_count = len(devices)
         return devices
 
     def _map_ha_entity(
@@ -304,11 +355,9 @@ class HomeAssistantBridge(AegisDeviceBridge):
         template_areas: dict[str, str] | None = None,
     ) -> DeviceDefinition | None:
         eid = str(raw.get("entity_id") or "").strip()
-        domain, dot, obj_id = eid.partition(".")
-        if not dot or not obj_id or domain not in _SUPPORTED_DOMAINS:
+        if not self._is_entity_enabled(eid):
             return None
-        if not EXTERNAL_ID_PATTERN.fullmatch(eid):
-            return None
+        domain, _, obj_id = eid.partition(".")
 
         ha_attrs = raw.get("attributes")
         attrs_in: dict[str, Any] = ha_attrs if isinstance(ha_attrs, dict) else {}
@@ -340,6 +389,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
 
         elif domain == "climate":
             control_type = "slider"
+            # shortcut: defaults missing HA min_temp/max_temp to 16..30, upgrade when per-unit HVAC profiles are needed
             min_raw = _parse_optional_number(attrs_in.get("min_temp"))
             max_raw = _parse_optional_number(attrs_in.get("max_temp"))
             step_raw = _parse_optional_number(attrs_in.get("target_temp_step"))
@@ -422,11 +472,15 @@ class HomeAssistantBridge(AegisDeviceBridge):
 
         elif domain == "lock":
             control_type = "toggle"
-            out_attrs["locked"] = clean_state == "locked"
+            is_locked = clean_state == "locked"
+            out_attrs["value"] = is_locked
+            out_attrs["locked"] = is_locked
 
         elif domain == "alarm_control_panel":
             control_type = "toggle"
-            out_attrs["armed"] = clean_state != "disarmed"
+            is_armed = clean_state not in {"disarmed", "unknown", "unavailable"}
+            out_attrs["value"] = is_armed
+            out_attrs["armed"] = is_armed
 
         else:
             return None
@@ -453,9 +507,9 @@ class HomeAssistantBridge(AegisDeviceBridge):
 
     async def _execute_ha_command(self, cmd: ExecuteCommand) -> DeviceState:
         ext_id = cmd.external_id
-        domain, dot, obj_id = ext_id.partition(".")
-        if not dot or not obj_id or domain not in _SUPPORTED_DOMAINS:
+        if not self._is_entity_enabled(ext_id):
             raise DeviceNotFoundError(f"Home Assistant entity '{ext_id}' not found")
+        domain, _, _ = ext_id.partition(".")
 
         cur_resp = await self._ha_request("GET", f"/api/states/{ext_id}")
         if cur_resp.status_code == 404:
@@ -481,25 +535,8 @@ class HomeAssistantBridge(AegisDeviceBridge):
         if cur_def is None:
             raise DeviceNotFoundError(f"Home Assistant entity '{ext_id}' is not supported")
 
-        ctrl = cur_def.control_type
-        if ctrl == "sensor":
-            raise BridgeActionError(
-                f"Read-only Home Assistant sensor '{ext_id}' does not accept control actions"
-            )
-        if cmd.action not in _ALLOWED_ACTIONS_BY_CONTROL[ctrl]:
-            raise BridgeActionError(
-                f"Action '{cmd.action}' is not valid for control_type='{ctrl}' on '{ext_id}'"
-            )
-
-        num_val: int | float | None = None
-        if cmd.action == "set_value":
-            num_val = coerce_finite_number(cmd.value)
-            min_v = float(cur_def.attributes["min"])
-            max_v = float(cur_def.attributes["max"])
-            if not (min_v <= float(num_val) <= max_v):
-                raise BridgeActionError(
-                    f"Value {num_val} outside slider bounds [{min_v}, {max_v}] for '{ext_id}'"
-                )
+        validated_val = validate_device_command(cur_def, cmd.action, cmd.value)
+        num_val: int | float | None = validated_val if cmd.action == "set_value" else None
 
         svc_domain, svc_name, svc_payload = self._translate_service_call(
             domain=domain,
@@ -596,6 +633,7 @@ class HomeAssistantBridge(AegisDeviceBridge):
             payload: dict[str, Any] = {"entity_id": ext_id}
             if self._alarm_code:
                 payload["code"] = self._alarm_code
+            # shortcut: maps toggle turn_on to alarm_arm_away only, upgrade when multi-mode arming cards are added
             svc = "alarm_arm_away" if action == "turn_on" else "alarm_disarm"
             return "alarm_control_panel", svc, payload
 
@@ -604,28 +642,14 @@ class HomeAssistantBridge(AegisDeviceBridge):
     def _verify_ha_event_auth(self, request: Request) -> None:
         ev_hdr = request.headers.get("X-HA-Event-Secret")
         if ev_hdr is not None:
-            if self._ha_event_secret and hmac.compare_digest(
-                ev_hdr.encode("utf-8"),
-                self._ha_event_secret.encode("utf-8"),
-            ):
+            if verify_secret(ev_hdr, self._ha_event_secret):
                 return
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid X-HA-Event-Secret header",
             )
-
-        auth_hdr = request.headers.get("Authorization") or ""
-        scheme, _, candidate = auth_hdr.partition(" ")
-        if (
-            scheme.lower() == "bearer"
-            and candidate
-            and hmac.compare_digest(
-                candidate.encode("utf-8"),
-                self._bridge_token.encode("utf-8"),
-            )
-        ):
+        if self.has_valid_bearer_token(request):
             return
-
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Missing or invalid Home Assistant event credentials",
@@ -716,26 +740,10 @@ class HomeAssistantBridge(AegisDeviceBridge):
         ev_auth = Depends(self._verify_ha_event_auth)
 
         @self.app.post("/ha/events", dependencies=[ev_auth])
-        async def _receive_ha_event(request: Request) -> dict[str, Any]:
-            if not self.online:
-                raise HTTPException(
-                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail="Home Assistant Bridge is currently offline",
-                )
+        async def _receive_ha_event(payload: HAEventPayload) -> dict[str, Any]:
+            self._require_online()
             try:
-                body = await request.json()
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid JSON payload",
-                ) from exc
-            if not isinstance(body, dict):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Event payload must be a JSON object",
-                )
-            try:
-                forwarded = await self.forward_ha_event(body)
+                forwarded = await self.forward_ha_event(payload.model_dump())
             except ValueError as exc:
                 raise HTTPException(
                     status_code=status.HTTP_400_BAD_REQUEST,
@@ -747,38 +755,3 @@ class HomeAssistantBridge(AegisDeviceBridge):
                     detail=self._scrub_secrets(str(exc)),
                 ) from exc
             return {"status": "ok", "forwarded": forwarded}
-
-
-def create_home_assistant_bridge(
-    *,
-    bridge_id: str = "home_assistant",
-    display_name: str = "Cầu nối Home Assistant",
-    bridge_token: str,
-    ha_url: str = "http://127.0.0.1:8123",
-    ha_token: str,
-    webhook_secret: str = "",
-    ha_event_secret: str = "",
-    alarm_code: str = "",
-    area_overrides: dict[str, str] | None = None,
-    base_url: str = "http://127.0.0.1:9120",
-    core_url: str = "",
-    ha_transport: httpx.AsyncBaseTransport | None = None,
-    core_transport: httpx.AsyncBaseTransport | None = None,
-    ha_timeout: float = 6.0,
-) -> HomeAssistantBridge:
-    return HomeAssistantBridge(
-        bridge_id=bridge_id,
-        display_name=display_name,
-        bridge_token=bridge_token,
-        ha_url=ha_url,
-        ha_token=ha_token,
-        webhook_secret=webhook_secret,
-        ha_event_secret=ha_event_secret,
-        alarm_code=alarm_code,
-        area_overrides=area_overrides,
-        base_url=base_url,
-        core_url=core_url,
-        ha_transport=ha_transport,
-        core_transport=core_transport,
-        ha_timeout=ha_timeout,
-    )

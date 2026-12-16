@@ -33,6 +33,9 @@ class ReferenceCustomBridge(AegisDeviceBridge):
         webhook_secret: str = "",
         base_url: str = "http://127.0.0.1:9110",
         core_url: str = "",
+        owner_token: str = "",
+        heartbeat_interval_seconds: float = 30.0,
+        core_transport: httpx.AsyncBaseTransport | None = None,
         board: WorkbenchHardwareBoard | None = None,
     ) -> None:
         super().__init__(
@@ -42,6 +45,9 @@ class ReferenceCustomBridge(AegisDeviceBridge):
             webhook_secret=webhook_secret,
             base_url=base_url,
             core_url=core_url,
+            owner_token=owner_token,
+            heartbeat_interval_seconds=heartbeat_interval_seconds,
+            core_transport=core_transport,
         )
         self.board = board if board is not None else WorkbenchHardwareBoard()
         self._register_hardware_devices()
@@ -128,29 +134,40 @@ class ReferenceCustomBridge(AegisDeviceBridge):
             control_type="toggle",
             risk_tier="high",
             state="locked" if board.vault_locked else "unlocked",
-            attributes={"locked": board.vault_locked, "tamper": board.vault_tampered},
+            attributes={
+                "value": board.vault_locked,
+                "locked": board.vault_locked,
+                "tamper": board.vault_tampered,
+            },
             read_state=lambda: DeviceState(
                 state=(
                     "tamper"
                     if board.vault_tampered
                     else ("locked" if board.vault_locked else "unlocked")
                 ),
-                attributes={"locked": board.vault_locked, "tamper": board.vault_tampered},
+                attributes={
+                    "value": board.vault_locked,
+                    "locked": board.vault_locked,
+                    "tamper": board.vault_tampered,
+                },
             ),
         )
         def _control_vault(action: str, _value: Any) -> DeviceState:
             board.vault_tampered = False
-            board.vault_locked = action != "turn_on"
+            board.vault_locked = action == "turn_on"
             return DeviceState(
                 state="locked" if board.vault_locked else "unlocked",
-                attributes={"locked": board.vault_locked, "tamper": False},
+                attributes={
+                    "value": board.vault_locked,
+                    "locked": board.vault_locked,
+                    "tamper": False,
+                },
             )
 
     async def update_co2_ppm(
         self,
         ppm: int,
         *,
-        emit_threshold_alert: bool = True,
         core_url: str | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> dict[str, Any] | None:
@@ -158,7 +175,7 @@ class ReferenceCustomBridge(AegisDeviceBridge):
             raise ValueError("CO2 ppm reading must be a non-negative integer")
         self.board.co2_ppm = int(ppm)
         target_core = (core_url if core_url is not None else self.core_url).strip()
-        if not emit_threshold_alert or self.board.co2_ppm < self.board.co2_warning_ppm or not target_core:
+        if self.board.co2_ppm < self.board.co2_warning_ppm or not target_core:
             return None
         severity = (
             "critical" if self.board.co2_ppm >= self.board.co2_critical_ppm else "warning"
@@ -188,28 +205,11 @@ class ReferenceCustomBridge(AegisDeviceBridge):
             title="Cảnh báo xâm nhập tủ tài liệu mật",
             message=message,
             state="tamper",
-            attributes={"locked": self.board.vault_locked, "tamper": True},
+            attributes={
+                "value": self.board.vault_locked,
+                "locked": self.board.vault_locked,
+                "tamper": True,
+            },
             core_url=core_url,
             transport=transport,
         )
-
-
-def create_reference_custom_bridge(
-    *,
-    bridge_id: str = "custom_workbench",
-    display_name: str = "Cầu nối Thiết bị Bàn Kỹ thuật Tự phát triển",
-    bridge_token: str,
-    webhook_secret: str = "",
-    base_url: str = "http://127.0.0.1:9110",
-    core_url: str = "",
-    board: WorkbenchHardwareBoard | None = None,
-) -> ReferenceCustomBridge:
-    return ReferenceCustomBridge(
-        bridge_id=bridge_id,
-        display_name=display_name,
-        bridge_token=bridge_token,
-        webhook_secret=webhook_secret,
-        base_url=base_url,
-        core_url=core_url,
-        board=board,
-    )

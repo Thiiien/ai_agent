@@ -12,13 +12,21 @@ EXTERNAL_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]{1,120}$")
 
 ControlType = Literal["toggle", "slider", "sensor", "button"]
 RiskTier = Literal["low", "medium", "high"]
-DeviceAction = Literal["turn_on", "turn_off", "set_value", "trigger"]
+ConnectedDeviceAction = Literal["turn_on", "turn_off", "set_value", "trigger"]
 AlertSeverity = Literal["info", "warning", "critical"]
 
 VALID_CONTROL_TYPES: frozenset[str] = frozenset({"toggle", "slider", "sensor", "button"})
 VALID_RISK_TIERS: frozenset[str] = frozenset({"low", "medium", "high"})
-VALID_DEVICE_ACTIONS: frozenset[str] = frozenset({"turn_on", "turn_off", "set_value", "trigger"})
+VALID_CONNECTED_DEVICE_ACTIONS: frozenset[str] = frozenset(
+    {"turn_on", "turn_off", "set_value", "trigger"}
+)
 VALID_ALERT_SEVERITIES: frozenset[str] = frozenset({"info", "warning", "critical"})
+ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
+    "sensor": frozenset(),
+    "toggle": frozenset({"turn_on", "turn_off"}),
+    "slider": frozenset({"set_value", "turn_on", "turn_off"}),
+    "button": frozenset({"trigger", "turn_on"}),
+}
 
 
 class DeviceNotFoundError(LookupError):
@@ -34,7 +42,15 @@ class ExecuteCommand:
     bridge_id: str
     device_id: str
     external_id: str
-    action: DeviceAction
+    action: ConnectedDeviceAction
+    value: Any = None
+
+
+class ExecuteRequest(BaseModel):
+    bridge_id: str | None = None
+    device_id: str | None = None
+    external_id: str = ""
+    action: str = ""
     value: Any = None
 
 
@@ -196,3 +212,32 @@ class DeviceDefinition(BaseModel):
             "attributes": merged_attrs,
             "risk_tier": self.risk_tier,
         }
+
+
+def validate_device_command(
+    definition: DeviceDefinition,
+    action: str,
+    value: Any = None,
+) -> Any:
+    clean_action = str(action or "").strip()
+    if clean_action not in VALID_CONNECTED_DEVICE_ACTIONS:
+        raise BridgeActionError(f"Unsupported action '{action}'")
+    ctrl = definition.control_type
+    if ctrl == "sensor":
+        raise BridgeActionError(
+            f"Read-only sensor '{definition.external_id}' does not accept control actions"
+        )
+    if clean_action not in ALLOWED_ACTIONS_BY_CONTROL[ctrl]:
+        raise BridgeActionError(
+            f"Action '{clean_action}' is not valid for control_type='{ctrl}' on '{definition.external_id}'"
+        )
+    if clean_action == "set_value":
+        num_val = coerce_finite_number(value)
+        min_v = float(definition.attributes["min"])
+        max_v = float(definition.attributes["max"])
+        if not (min_v <= float(num_val) <= max_v):
+            raise BridgeActionError(
+                f"Value {num_val} outside slider bounds [{min_v}, {max_v}] for '{definition.external_id}'"
+            )
+        return num_val
+    return value

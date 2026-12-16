@@ -1,6 +1,5 @@
-from bridges.home_assistant.bridge import HomeAssistantBridge, create_home_assistant_bridge
+from bridges.home_assistant.bridge import HomeAssistantBridge
 
 __all__ = [
     "HomeAssistantBridge",
-    "create_home_assistant_bridge",
 ]

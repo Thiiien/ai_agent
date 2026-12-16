@@ -1,29 +1,32 @@
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import hmac
 import inspect
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
 from bridges.sdk.models import (
     VALID_ALERT_SEVERITIES,
-    VALID_DEVICE_ACTIONS,
+    VALID_CONNECTED_DEVICE_ACTIONS,
     AlertSeverity,
     BridgeActionError,
     ControlType,
-    DeviceAction,
     DeviceDefinition,
     DeviceNotFoundError,
     DeviceState,
     ExecuteCommand,
+    ExecuteRequest,
     RiskTier,
-    coerce_finite_number,
     validate_bridge_id,
+    validate_device_command,
     validate_external_id,
 )
 
@@ -46,12 +49,16 @@ HealthProvider = Callable[
     bool | dict[str, Any] | Awaitable[bool | dict[str, Any]],
 ]
 
-_ALLOWED_ACTIONS_BY_CONTROL: dict[str, frozenset[str]] = {
-    "sensor": frozenset(),
-    "toggle": frozenset({"turn_on", "turn_off"}),
-    "slider": frozenset({"set_value", "turn_on", "turn_off"}),
-    "button": frozenset({"trigger", "turn_on"}),
-}
+
+def verify_secret(candidate: str | None, expected: str) -> bool:
+    if not candidate or not expected:
+        return False
+    return hmac.compare_digest(candidate.encode("utf-8"), expected.encode("utf-8"))
+
+
+def extract_bearer_token(auth_header: str | None) -> str | None:
+    scheme, _, candidate = (auth_header or "").partition(" ")
+    return candidate if scheme.lower() == "bearer" and candidate else None
 
 
 def _coerce_device_state(raw: DeviceState | dict[str, Any]) -> DeviceState:
@@ -83,6 +90,9 @@ class AegisDeviceBridge:
         webhook_secret: str = "",
         base_url: str = "http://127.0.0.1:9100",
         core_url: str = "",
+        owner_token: str = "",
+        heartbeat_interval_seconds: float = 30.0,
+        core_transport: httpx.AsyncBaseTransport | None = None,
         catalog_provider: CatalogProvider | None = None,
         execute_handler: DynamicExecuteHandler | None = None,
         health_provider: HealthProvider | None = None,
@@ -93,9 +103,12 @@ class AegisDeviceBridge:
             raise ValueError("bridge_token must be a non-empty secret string")
         self._bridge_token = clean_token
         self._webhook_secret = (webhook_secret or "").strip()
+        self._owner_token = (owner_token or "").strip()
         self.display_name = display_name.strip() or self.bridge_id
         self.base_url = base_url.strip().rstrip("/")
         self.core_url = core_url.strip().rstrip("/")
+        self.heartbeat_interval_seconds = float(heartbeat_interval_seconds)
+        self._core_transport = core_transport
         self._online = True
         self._devices: dict[str, _RegisteredDevice] = {}
         self._catalog_provider = catalog_provider
@@ -104,10 +117,12 @@ class AegisDeviceBridge:
         self.app = self._build_app()
 
     def __repr__(self) -> str:
-        wh_flag = "***REDACTED***" if self._webhook_secret else "None"
+        wh_flag = "'***REDACTED***'" if self._webhook_secret else "None"
+        ow_flag = "'***REDACTED***'" if self._owner_token else "None"
         return (
             f"AegisDeviceBridge(bridge_id={self.bridge_id!r}, display_name={self.display_name!r}, "
-            f"base_url={self.base_url!r}, bridge_token='***REDACTED***', webhook_secret={wh_flag})"
+            f"base_url={self.base_url!r}, bridge_token='***REDACTED***', "
+            f"webhook_secret={wh_flag}, owner_token={ow_flag})"
         )
 
     @property
@@ -116,6 +131,13 @@ class AegisDeviceBridge:
 
     def set_online(self, is_online: bool) -> None:
         self._online = bool(is_online)
+
+    def _require_online(self) -> None:
+        if not self._online:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Device Bridge '{self.bridge_id}' is currently offline",
+            )
 
     def add_device(
         self,
@@ -186,21 +208,17 @@ class AegisDeviceBridge:
 
         return _decorator
 
+    def has_valid_bearer_token(self, request: Request) -> bool:
+        return verify_secret(
+            extract_bearer_token(request.headers.get("Authorization")),
+            self._bridge_token,
+        )
+
     def _verify_bearer_token(self, request: Request) -> None:
-        auth_header = request.headers.get("Authorization") or ""
-        scheme, _, candidate = auth_header.partition(" ")
-        if scheme.lower() != "bearer" or not candidate:
+        if not self.has_valid_bearer_token(request):
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Missing or invalid Authorization Bearer header",
-            )
-        if not hmac.compare_digest(
-            candidate.encode("utf-8"),
-            self._bridge_token.encode("utf-8"),
-        ):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="Invalid bridge token",
             )
 
     async def list_devices(self) -> list[dict[str, Any]]:
@@ -248,33 +266,14 @@ class AegisDeviceBridge:
             )
         clean_ext = validate_external_id(str(external_id or ""))
         clean_action = str(action or "").strip()
-        if clean_action not in VALID_DEVICE_ACTIONS:
+        if clean_action not in VALID_CONNECTED_DEVICE_ACTIONS:
             raise BridgeActionError(f"Unsupported action '{action}'")
         if clean_action == "set_value" and (value is None or isinstance(value, bool)):
             raise BridgeActionError("Action 'set_value' requires a non-null non-boolean value")
 
         if clean_ext in self._devices:
             entry = self._devices[clean_ext]
-            ctrl = entry.definition.control_type
-            if ctrl == "sensor":
-                raise BridgeActionError(
-                    f"Read-only sensor '{clean_ext}' does not accept control actions"
-                )
-            if clean_action not in _ALLOWED_ACTIONS_BY_CONTROL[ctrl]:
-                raise BridgeActionError(
-                    f"Action '{clean_action}' is not valid for control_type='{ctrl}'"
-                )
-            exec_value: Any = value
-            if ctrl == "slider" and clean_action == "set_value":
-                num_val = coerce_finite_number(value)
-                min_v = float(entry.definition.attributes["min"])
-                max_v = float(entry.definition.attributes["max"])
-                if not (min_v <= float(num_val) <= max_v):
-                    raise BridgeActionError(
-                        f"Value {num_val} outside slider bounds [{min_v}, {max_v}]"
-                    )
-                exec_value = num_val
-
+            exec_value = validate_device_command(entry.definition, clean_action, value)
             if entry.execute is None:
                 raise BridgeActionError(f"Device '{clean_ext}' has no execute handler configured")
             raw_res = entry.execute(clean_action, exec_value)
@@ -325,15 +324,14 @@ class AegisDeviceBridge:
     async def register_with_core(
         self,
         *,
-        owner_token: str,
+        owner_token: str | None = None,
         core_url: str | None = None,
         base_url: str | None = None,
-        include_devices: bool = True,
         sync: bool = True,
         transport: httpx.AsyncBaseTransport | None = None,
         timeout: float = 6.0,
     ) -> dict[str, Any]:
-        clean_owner = (owner_token or "").strip()
+        clean_owner = (owner_token if owner_token is not None else self._owner_token).strip()
         if not clean_owner:
             raise ValueError("owner_token must be a non-empty Bearer token")
         clean_core = self._resolve_core_url(core_url)
@@ -348,13 +346,13 @@ class AegisDeviceBridge:
             "bridge_token": self._bridge_token,
             "webhook_secret": self._webhook_secret or None,
             "is_enabled": True,
+            "devices": await self.list_devices(),
         }
-        if include_devices:
-            payload["devices"] = await self.list_devices()
 
         headers = {"Authorization": f"Bearer {clean_owner}"}
+        tx = transport if transport is not None else self._core_transport
         try:
-            async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
+            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
                 reg_resp = await client.post(
                     f"{clean_core}/api/v1/owner/bridges",
                     headers=headers,
@@ -383,6 +381,46 @@ class AegisDeviceBridge:
             raise RuntimeError(
                 f"Failed to register bridge '{self.bridge_id}' with Assistant Core"
             ) from exc
+
+    async def heartbeat_once(
+        self,
+        *,
+        owner_token: str | None = None,
+        core_url: str | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+        timeout: float = 6.0,
+    ) -> dict[str, Any]:
+        clean_owner = (owner_token if owner_token is not None else self._owner_token).strip()
+        if not clean_owner:
+            raise ValueError("owner_token must be a non-empty Bearer token")
+        clean_core = self._resolve_core_url(core_url)
+        tx = transport if transport is not None else self._core_transport
+        try:
+            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
+                resp = await client.post(
+                    f"{clean_core}/api/v1/owner/bridges/{self.bridge_id}/health",
+                    headers={"Authorization": f"Bearer {clean_owner}"},
+                )
+                if resp.status_code >= 400:
+                    raise RuntimeError(
+                        f"Assistant Core bridge heartbeat rejected with HTTP {resp.status_code}"
+                    )
+                return resp.json() if resp.content else {"status": "ok"}
+        except httpx.HTTPError as exc:
+            raise RuntimeError(
+                f"Failed to report heartbeat for bridge '{self.bridge_id}' to Assistant Core"
+            ) from exc
+
+    async def _run_heartbeat_loop(self) -> None:
+        # shortcut: fixed-interval retry without backoff, upgrade to jittered backoff on lossy WAN links
+        while True:
+            try:
+                await self.heartbeat_once()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                pass
+            await asyncio.sleep(self.heartbeat_interval_seconds)
 
     async def emit_alert(
         self,
@@ -431,8 +469,9 @@ class AegisDeviceBridge:
             "state": state.strip() if isinstance(state, str) and state.strip() else None,
             "attributes": dict(attributes) if attributes is not None else {},
         }
+        tx = transport if transport is not None else self._core_transport
         try:
-            async with httpx.AsyncClient(transport=transport, timeout=timeout) as client:
+            async with httpx.AsyncClient(transport=tx, timeout=timeout) as client:
                 resp = await client.post(
                     f"{clean_core}/api/v1/bridges/{self.bridge_id}/webhook",
                     headers={"X-Bridge-Webhook-Secret": secret},
@@ -449,7 +488,36 @@ class AegisDeviceBridge:
             ) from exc
 
     def _build_app(self) -> FastAPI:
-        app = FastAPI(title=f"Aegis Device Bridge ({self.bridge_id})", docs_url=None, redoc_url=None)
+        @contextlib.asynccontextmanager
+        async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
+            hb_task: asyncio.Task[None] | None = None
+            if self.core_url and self._owner_token and self.heartbeat_interval_seconds > 0:
+                hb_task = asyncio.create_task(self._run_heartbeat_loop())
+            try:
+                yield
+            finally:
+                if hb_task is not None:
+                    hb_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await hb_task
+
+        app = FastAPI(
+            title=f"Aegis Device Bridge ({self.bridge_id})",
+            docs_url=None,
+            redoc_url=None,
+            lifespan=_lifespan,
+        )
+
+        @app.exception_handler(RequestValidationError)
+        async def _handle_validation_error(
+            _request: Request,
+            _exc: RequestValidationError,
+        ) -> JSONResponse:
+            return JSONResponse(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                content={"detail": "Invalid request payload"},
+            )
+
         auth_dep = Depends(self._verify_bearer_token)
 
         @app.get("/health", dependencies=[auth_dep])
@@ -491,29 +559,19 @@ class AegisDeviceBridge:
 
         @app.get("/devices", dependencies=[auth_dep])
         async def _devices() -> dict[str, Any]:
+            self._require_online()
             return {"devices": await self.list_devices()}
 
         @app.post("/execute", dependencies=[auth_dep])
-        async def _execute(request: Request) -> dict[str, Any]:
-            try:
-                body = await request.json()
-            except Exception as exc:
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Invalid JSON payload",
-                ) from exc
-            if not isinstance(body, dict):
-                raise HTTPException(
-                    status_code=status.HTTP_400_BAD_REQUEST,
-                    detail="Execute payload must be a JSON object",
-                )
+        async def _execute(payload: ExecuteRequest) -> dict[str, Any]:
+            self._require_online()
             try:
                 device_result = await self.execute_action(
-                    external_id=str(body.get("external_id") or ""),
-                    action=str(body.get("action") or ""),
-                    value=body.get("value"),
-                    bridge_id=body.get("bridge_id"),
-                    device_id=body.get("device_id"),
+                    external_id=payload.external_id,
+                    action=payload.action,
+                    value=payload.value,
+                    bridge_id=payload.bridge_id,
+                    device_id=payload.device_id,
                 )
             except DeviceNotFoundError as exc:
                 raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc

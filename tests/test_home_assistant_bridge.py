@@ -7,7 +7,18 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 
-from bridges.home_assistant import HomeAssistantBridge, create_home_assistant_bridge
+import bridges.home_assistant as ha_pkg
+from bridges.home_assistant import HomeAssistantBridge
+from tests._bridge_test_helpers import (
+    LateBoundTransport,
+    assert_zero_core_imports_in_bridges,
+    build_test_core_app,
+    chat_completion_response,
+    collect_trailing_tool_output,
+    make_tool_call,
+    register_test_companion_devices,
+    tool_calls_response,
+)
 
 
 class MockHomeAssistantServer:
@@ -59,15 +70,7 @@ class MockHomeAssistantServer:
                 "state": "off",
                 "attributes": {
                     "friendly_name": "Quạt trần phòng ngủ",
-                    "area_name": "Phòng ngủ",
                     "percentage": 0,
-                },
-            },
-            {
-                "entity_id": "input_boolean.guest_mode",
-                "state": "off",
-                "attributes": {
-                    "friendly_name": "Chế độ đón khách",
                 },
             },
             {
@@ -131,14 +134,6 @@ class MockHomeAssistantServer:
                 },
             },
             {
-                "entity_id": "button.doorbell_chime",
-                "state": "unknown",
-                "attributes": {
-                    "friendly_name": "Chuông báo cửa",
-                    "area_name": "Sảnh chính",
-                },
-            },
-            {
                 "entity_id": "lock.front_door",
                 "state": "locked",
                 "attributes": {
@@ -154,6 +149,32 @@ class MockHomeAssistantServer:
                     "area_name": "An ninh",
                     "code_format": "number",
                 },
+            },
+            # Internal HA helper/maintenance domains excluded from default auto-discovery
+            {
+                "entity_id": "input_boolean.guest_mode",
+                "state": "off",
+                "attributes": {"friendly_name": "Chế độ đón khách"},
+            },
+            {
+                "entity_id": "number.boiler_target",
+                "state": "50",
+                "attributes": {"friendly_name": "Ngưỡng nồi hơi", "min": 30, "max": 70, "step": 1},
+            },
+            {
+                "entity_id": "input_number.irrigation_minutes",
+                "state": "15",
+                "attributes": {"friendly_name": "Phút tưới cây", "min": 0, "max": 60, "step": 5},
+            },
+            {
+                "entity_id": "script.reboot_modem",
+                "state": "off",
+                "attributes": {"friendly_name": "Khởi động lại modem"},
+            },
+            {
+                "entity_id": "button.doorbell_chime",
+                "state": "unknown",
+                "attributes": {"friendly_name": "Chuông báo cửa", "area_name": "Sảnh chính"},
             },
             # Internal unsupported Home Assistant entities that must be safely ignored
             {
@@ -264,26 +285,27 @@ class MockHomeAssistantServer:
 
 
 def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_catalog() -> None:
+    assert not hasattr(ha_pkg, "create_home_assistant_bridge")
     ha_server = MockHomeAssistantServer(
         expected_token="ha_llat_secret_998877",
-        template_areas={"input_boolean.guest_mode": " Sảnh đón khách "},
+        template_areas={"fan.bedroom_ceiling": " Phòng ngủ "},
     )
 
     with pytest.raises(ValueError, match="ha_token"):
-        create_home_assistant_bridge(
+        HomeAssistantBridge(
             bridge_token="br_ha_secret_112233",
             ha_url="http://ha.local:8123",
             ha_token="   ",
         )
 
     with pytest.raises(ValueError, match="ha_url"):
-        create_home_assistant_bridge(
+        HomeAssistantBridge(
             bridge_token="br_ha_secret_112233",
             ha_url="ftp://ha.local:8123",
             ha_token="ha_llat_secret_998877",
         )
 
-    bridge = create_home_assistant_bridge(
+    bridge = HomeAssistantBridge(
         bridge_id="home_assistant",
         display_name="Home Assistant Gia đình",
         bridge_token="br_ha_secret_112233",
@@ -296,7 +318,6 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
     )
     assert isinstance(bridge, HomeAssistantBridge)
 
-    # Zero secret leakage in repr()
     bridge_repr = repr(bridge)
     for secret in (
         "br_ha_secret_112233",
@@ -310,22 +331,22 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
     auth_hdr = {"Authorization": "Bearer br_ha_secret_112233"}
 
     with TestClient(bridge.app) as client:
-        # Unauthenticated requests fail with 401 and leak zero secrets
         unauth = client.get("/devices")
         assert unauth.status_code == 401
         assert "ha_llat_secret_998877" not in unauth.text
         assert "br_ha_secret_112233" not in unauth.text
 
-        # Health endpoint verifies GET /api/ + discovered entity count
+        # Lightweight health probe hits ONLY GET /api/ (no /api/states or /api/template scan)
+        ha_server.requests.clear()
         health = client.get("/health", headers=auth_hdr)
         assert health.status_code == 200
         assert health.json() == {
             "status": "ok",
             "bridge_id": "home_assistant",
             "online": True,
-            "device_count": 13,
+            "device_count": 0,
         }
-        assert ("GET", "/api/") in ha_server.requests
+        assert ha_server.requests == [("GET", "/api/")]
 
         # When Home Assistant goes down, /health reports 503 offline without leaking ha_token
         ha_server.available = False
@@ -335,7 +356,7 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         assert "ha_llat_secret_998877" not in down_health.text
         ha_server.available = True
 
-        # GET /devices discovers all 13 supported entities (skipping sun.sun and person.owner)
+        # GET /devices discovers ONLY the 11 entities across the 10 spec domains by default
         cat_resp = client.get("/devices", headers=auth_hdr)
         assert cat_resp.status_code == 200
         for secret in (
@@ -348,11 +369,19 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
             assert secret not in cat_resp.text
 
         devices = {d["external_id"]: d for d in cat_resp.json()["devices"]}
-        assert "sun.sun" not in devices
-        assert "person.owner" not in devices
-        assert len(devices) == 13
+        for excluded_id in (
+            "sun.sun",
+            "person.owner",
+            "input_boolean.guest_mode",
+            "number.boiler_target",
+            "input_number.irrigation_minutes",
+            "script.reboot_modem",
+            "button.doorbell_chime",
+        ):
+            assert excluded_id not in devices
+        assert len(devices) == 11
 
-        # Toggle LOW domains: light, switch, fan, input_boolean (with template area enrichment)
+        # Toggle LOW domains: light, switch, fan (with template area enrichment)
         assert devices["light.living_room"]["control_type"] == "toggle"
         assert devices["light.living_room"]["risk_tier"] == "low"
         assert devices["light.living_room"]["area"] == "Phòng khách"
@@ -366,10 +395,7 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
 
         assert devices["fan.bedroom_ceiling"]["control_type"] == "toggle"
         assert devices["fan.bedroom_ceiling"]["risk_tier"] == "low"
-
-        assert devices["input_boolean.guest_mode"]["control_type"] == "toggle"
-        assert devices["input_boolean.guest_mode"]["risk_tier"] == "low"
-        assert devices["input_boolean.guest_mode"]["area"] == "Sảnh đón khách"
+        assert devices["fan.bedroom_ceiling"]["area"] == "Phòng ngủ"
 
         # Climate -> slider LOW with min/max/step/unit/value
         ac = devices["climate.living_room_ac"]
@@ -405,27 +431,63 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         assert door_s["control_type"] == "sensor"
         assert door_s["risk_tier"] == "low"
 
-        # Scene & Button -> button LOW
+        # Scene -> button LOW
         assert devices["scene.movie_night"]["control_type"] == "button"
         assert devices["scene.movie_night"]["risk_tier"] == "low"
-        assert devices["button.doorbell_chime"]["control_type"] == "button"
-        assert devices["button.doorbell_chime"]["risk_tier"] == "low"
 
-        # Lock & Alarm Control Panel -> mandatory HIGH risk_tier!
+        # Lock & Alarm Control Panel -> mandatory HIGH risk_tier with mobile toggle value bools!
         lock = devices["lock.front_door"]
         assert lock["control_type"] == "toggle"
         assert lock["risk_tier"] == "high"
         assert lock["state"] == "locked"
+        assert lock["attributes"]["value"] is True
+        assert lock["attributes"]["locked"] is True
 
         alarm = devices["alarm_control_panel.home_security"]
         assert alarm["control_type"] == "toggle"
         assert alarm["risk_tier"] == "high"
         assert alarm["state"] == "disarmed"
+        assert alarm["attributes"]["value"] is False
+        assert alarm["attributes"]["armed"] is False
+
+        ha_server.requests.clear()
+        post_sync_health = client.get("/health", headers=auth_hdr)
+        assert post_sync_health.status_code == 200
+        assert post_sync_health.json()["device_count"] == 11
+        assert ha_server.requests == [("GET", "/api/")]
+
+    # Explicit caller opt-in via include_domains / include_entities enables chosen HA helpers
+    optin_bridge = HomeAssistantBridge(
+        bridge_id="ha_optin",
+        bridge_token="br_ha_optin_112233",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_llat_secret_998877",
+        include_domains=("input_boolean",),
+        include_entities=("button.doorbell_chime",),
+        ha_transport=ha_server.transport(),
+    )
+    with TestClient(optin_bridge.app) as optin_client:
+        optin_devs = {
+            d["external_id"]: d
+            for d in optin_client.get(
+                "/devices",
+                headers={"Authorization": "Bearer br_ha_optin_112233"},
+            ).json()["devices"]
+        }
+        assert "input_boolean.guest_mode" in optin_devs
+        assert "button.doorbell_chime" in optin_devs
+        assert "script.reboot_modem" not in optin_devs
+        r_opt_btn = optin_client.post(
+            "/execute",
+            headers={"Authorization": "Bearer br_ha_optin_112233"},
+            json={"external_id": "button.doorbell_chime", "action": "trigger"},
+        )
+        assert r_opt_btn.status_code == 200
 
 
 def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validation() -> None:
     ha_server = MockHomeAssistantServer(expected_token="ha_llat_exec_secret_555")
-    bridge = create_home_assistant_bridge(
+    bridge = HomeAssistantBridge(
         bridge_id="home_assistant",
         bridge_token="br_exec_secret_111",
         ha_url="http://ha.local:8123",
@@ -436,8 +498,8 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
     hdr = {"Authorization": "Bearer br_exec_secret_111"}
 
     with TestClient(bridge.app) as client:
-        # Unknown entity and unsupported internal HA domain return 404
-        for missing_id in ("light.missing_room", "sun.sun"):
+        # Unknown entity, unsupported internal HA domain, and un-opted-in HA helper domains return 404
+        for missing_id in ("light.missing_room", "sun.sun", "button.doorbell_chime", "script.reboot_modem"):
             r404 = client.post(
                 "/execute",
                 headers=hdr,
@@ -564,7 +626,7 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
             {"entity_id": "cover.main_garage_door"},
         )
 
-        # 4. Scene & Button trigger
+        # 4. Scene trigger
         r_scene = client.post(
             "/execute",
             headers=hdr,
@@ -577,19 +639,7 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
             {"entity_id": "scene.movie_night"},
         )
 
-        r_btn = client.post(
-            "/execute",
-            headers=hdr,
-            json={"external_id": "button.doorbell_chime", "action": "trigger"},
-        )
-        assert r_btn.status_code == 200
-        assert ha_server.service_calls[-1] == (
-            "button",
-            "press",
-            {"entity_id": "button.doorbell_chime"},
-        )
-
-        # 5. HIGH security domains: lock (turn_off->unlock, turn_on->lock) & alarm_control_panel
+        # 5. HIGH security domains: lock & alarm_control_panel round-trip mobile toggle cycling
         r_unlock = client.post(
             "/execute",
             headers=hdr,
@@ -597,6 +647,7 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
         )
         assert r_unlock.status_code == 200
         assert r_unlock.json()["device"]["state"] == "unlocked"
+        assert r_unlock.json()["device"]["attributes"]["value"] is False
         assert r_unlock.json()["device"]["attributes"]["locked"] is False
         assert ha_server.service_calls[-1] == (
             "lock",
@@ -611,6 +662,8 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
         )
         assert r_lock.status_code == 200
         assert r_lock.json()["device"]["state"] == "locked"
+        assert r_lock.json()["device"]["attributes"]["value"] is True
+        assert r_lock.json()["device"]["attributes"]["locked"] is True
         assert ha_server.service_calls[-1] == (
             "lock",
             "lock",
@@ -624,6 +677,8 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
         )
         assert r_arm.status_code == 200
         assert r_arm.json()["device"]["state"] == "armed_away"
+        assert r_arm.json()["device"]["attributes"]["value"] is True
+        assert r_arm.json()["device"]["attributes"]["armed"] is True
         assert "8462" not in r_arm.text
         assert ha_server.service_calls[-1] == (
             "alarm_control_panel",
@@ -638,6 +693,8 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
         )
         assert r_disarm.status_code == 200
         assert r_disarm.json()["device"]["state"] == "disarmed"
+        assert r_disarm.json()["device"]["attributes"]["value"] is False
+        assert r_disarm.json()["device"]["attributes"]["armed"] is False
         assert "8462" not in r_disarm.text
         assert ha_server.service_calls[-1] == (
             "alarm_control_panel",
@@ -658,7 +715,6 @@ def test_ha_bridge_translates_bidirectional_service_calls_and_enforces_validatio
 
 
 def test_ha_bridge_forwards_automation_events_runs_cli_and_maintains_zero_core_imports() -> None:
-    import ast
     import os
     import subprocess
     import sys
@@ -687,7 +743,7 @@ def test_ha_bridge_forwards_automation_events_runs_cli_and_maintains_zero_core_i
             },
         )
 
-    bridge = create_home_assistant_bridge(
+    bridge = HomeAssistantBridge(
         bridge_id="home_assistant",
         bridge_token="br_evt_secret_111",
         webhook_secret="wh_core_evt_secret_222",
@@ -853,21 +909,8 @@ def test_ha_bridge_forwards_automation_events_runs_cli_and_maintains_zero_core_i
         httpd.shutdown()
         httpd.server_close()
 
-    # 4. Static zero-coupling architecture check across ALL files in bridges/
-    bridges_dir = repo_root / "bridges"
-    ha_py_files = sorted((bridges_dir / "home_assistant").rglob("*.py"))
-    assert len(ha_py_files) >= 3
-    forbidden_roots = {"app", "aegis_companion", "ui"}
-    for py_file in sorted(bridges_dir.rglob("*.py")):
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".", 1)[0]
-                    assert top not in forbidden_roots, f"Forbidden import '{alias.name}' in {py_file}"
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                top = node.module.split(".", 1)[0]
-                assert top not in forbidden_roots, f"Forbidden import from '{node.module}' in {py_file}"
+    assert len(sorted((repo_root / "bridges" / "home_assistant").rglob("*.py"))) >= 3
+    assert_zero_core_imports_in_bridges(repo_root)
 
 
 def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_core(
@@ -876,27 +919,12 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
     import functools
     from pathlib import Path
 
-    from agent_framework.openai import OpenAIChatCompletionClient
-    from openai import AsyncOpenAI
-
-    from app.core.config import Settings
-    from app.main import create_app
-    from bridges.reference_custom_bridge import create_reference_custom_bridge
-
-    async def _const_embed(texts: list[str]) -> list[list[float]]:
-        return [[0.1, 0.2, 0.3] for _ in texts]
+    from bridges.reference_custom_bridge import ReferenceCustomBridge
 
     ha_server = MockHomeAssistantServer(expected_token="ha_e2e_llat_secret_9001")
+    late_core_tx = LateBoundTransport()
 
-    # We'll bind core_asgi_transport into ha_bridge after creating core_app so POST /ha/events
-    # forwards straight into Assistant Core's real ASGI app!
-    core_transport_holder: dict[str, httpx.AsyncBaseTransport] = {}
-
-    class _LateCoreTransport(httpx.AsyncBaseTransport):
-        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
-            return await core_transport_holder["core"].handle_async_request(request)
-
-    ha_bridge = create_home_assistant_bridge(
+    ha_bridge = HomeAssistantBridge(
         bridge_id="home_assistant",
         display_name="Home Assistant Nhà Chính",
         bridge_token="br_e2e_ha_tok_8001",
@@ -908,10 +936,10 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
         base_url="http://ha-bridge.local:9120",
         core_url="http://aegis-core.local",
         ha_transport=ha_server.transport(),
-        core_transport=_LateCoreTransport(),
+        core_transport=late_core_tx,
     )
 
-    custom_bridge = create_reference_custom_bridge(
+    custom_bridge = ReferenceCustomBridge(
         bridge_id="custom_lab",
         display_name="Cầu nối Phần cứng Tự chế Phòng Kỹ thuật",
         bridge_token="br_e2e_custom_tok_7001",
@@ -934,186 +962,80 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
             return httpx.Response(404, json={"detail": f"Unknown bridge host '{host}'"})
 
     def _mock_ollama(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content.decode("utf-8"))
-        messages = payload["messages"]
+        messages = json.loads(request.content.decode("utf-8"))["messages"]
         last = messages[-1]
-        role = last.get("role")
         last_text = str(last.get("content") or "")
 
-        if role == "tool":
-            trailing_tools: list[str] = []
-            for m in reversed(messages):
-                if m.get("role") == "tool":
-                    trailing_tools.append(str(m.get("content") or ""))
-                else:
-                    break
-            tool_blob = "\n".join(reversed(trailing_tools))
-            if "light.living_room" in tool_blob and "workbench_lamp" in tool_blob:
-                reply = (
-                    "Đã bật đèn phòng khách, chỉnh điều hòa 24°C qua Home Assistant "
-                    "và bật đèn bàn kỹ thuật tự chế trong cùng một lượt."
-                )
-            else:
-                reply = "Đã thực hiện yêu cầu điều khiển thiết bị."
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-multi-tool",
-                    "object": "chat.completion",
-                    "created": 1700020001,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": reply},
-                        }
-                    ],
-                },
+        if last.get("role") == "tool":
+            tool_blob = collect_trailing_tool_output(messages)
+            reply = (
+                "Đã bật đèn phòng khách, chỉnh điều hòa 24°C qua Home Assistant "
+                "và bật đèn bàn kỹ thuật tự chế trong cùng một lượt."
+                if ("light.living_room" in tool_blob and "workbench_lamp" in tool_blob)
+                else "Đã thực hiện yêu cầu điều khiển thiết bị."
             )
+            return chat_completion_response(reply, cmpl_id="cmpl-multi-tool")
 
         if "CHẤP THUẬN" in last_text:
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-multi-appr",
-                    "object": "chat.completion",
-                    "created": 1700020002,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {
-                                "role": "assistant",
-                                "content": "Đã mở khóa thông minh cửa chính sau khi bạn phê duyệt.",
-                            },
-                        }
-                    ],
-                },
+            return chat_completion_response(
+                "Đã mở khóa thông minh cửa chính sau khi bạn phê duyệt.",
+                cmpl_id="cmpl-multi-appr",
             )
 
         low_u = last_text.lower()
         if "đồng thời" in low_u:
             tcalls = [
-                {
-                    "id": "call_ha_light",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "home_assistant:light.living_room",
-                                "action": "turn_on",
-                            }
-                        ),
+                make_tool_call(
+                    "call_ha_light",
+                    "control_connected_device",
+                    {"device_id": "home_assistant:light.living_room", "action": "turn_on"},
+                ),
+                make_tool_call(
+                    "call_ha_ac",
+                    "control_connected_device",
+                    {
+                        "device_id": "home_assistant:climate.living_room_ac",
+                        "action": "set_value",
+                        "value": 24,
                     },
-                },
-                {
-                    "id": "call_ha_ac",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "home_assistant:climate.living_room_ac",
-                                "action": "set_value",
-                                "value": 24,
-                            }
-                        ),
-                    },
-                },
-                {
-                    "id": "call_custom_lamp",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "custom_lab:workbench_lamp",
-                                "action": "turn_on",
-                            }
-                        ),
-                    },
-                },
+                ),
+                make_tool_call(
+                    "call_custom_lamp",
+                    "control_connected_device",
+                    {"device_id": "custom_lab:workbench_lamp", "action": "turn_on"},
+                ),
             ]
         elif "mở khóa cửa chính" in low_u:
             tcalls = [
-                {
-                    "id": "call_ha_front_lock",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "home_assistant:lock.front_door",
-                                "action": "turn_off",
-                            }
-                        ),
-                    },
-                }
+                make_tool_call(
+                    "call_ha_front_lock",
+                    "control_connected_device",
+                    {"device_id": "home_assistant:lock.front_door", "action": "turn_off"},
+                )
             ]
         elif "quạt hút" in low_u:
             tcalls = [
-                {
-                    "id": "call_custom_fan_while_ha_down",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "custom_lab:exhaust_fan_pwm",
-                                "action": "set_value",
-                                "value": 60,
-                            }
-                        ),
+                make_tool_call(
+                    "call_custom_fan_while_ha_down",
+                    "control_connected_device",
+                    {
+                        "device_id": "custom_lab:exhaust_fan_pwm",
+                        "action": "set_value",
+                        "value": 60,
                     },
-                }
+                )
             ]
         else:
             tcalls = []
+        return tool_calls_response(tcalls, cmpl_id="cmpl-multi-req")
 
-        return httpx.Response(
-            200,
-            json={
-                "id": "cmpl-multi-req",
-                "object": "chat.completion",
-                "created": 1700020000,
-                "model": "ai-agent-llm",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "tool_calls",
-                        "message": {"role": "assistant", "content": None, "tool_calls": tcalls},
-                    }
-                ],
-            },
-        )
-
-    maf_client = OpenAIChatCompletionClient(
-        model="ai-agent-llm",
-        async_client=AsyncOpenAI(
-            api_key="local",
-            base_url="http://ollama.local/v1",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_ollama)),
-            max_retries=0,
-        ),
-    )
-    base_dir = Path(tmp_path)
-    settings = Settings(
-        _env_file=None,
-        data_dir=base_dir / "data",
-        sandbox_dir=base_dir / "data" / "workspace_sandbox",
-        API_TOKENS="tok_owner:owner,tok_alice:alice,tok_bob:bob",
-    )
-    core_app = create_app(
-        settings=settings,
-        chat_client=maf_client,
-        embed_fn=_const_embed,
+    core_app = build_test_core_app(
+        Path(tmp_path),
         bridge_transport=_MultiBridgeRouterTransport(),
+        llm_handler=_mock_ollama,
     )
     core_asgi_transport = httpx.ASGITransport(app=core_app)
-    core_transport_holder["core"] = core_asgi_transport
+    late_core_tx.target = core_asgi_transport
 
     owner_hdr = {"Authorization": "Bearer tok_owner"}
     alice_hdr = {"Authorization": "Bearer tok_alice"}
@@ -1137,7 +1059,7 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
                 transport=core_asgi_transport,
             )
         )
-        assert ha_reg["synced_count"] == 13
+        assert ha_reg["synced_count"] == 11
         assert custom_reg["synced_count"] == 4
 
         # Verify Owner Console lists both bridges with zero leaked tokens/codes
@@ -1253,24 +1175,13 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
         )
         assert ha_server.entities["cover.main_garage_door"]["state"] == "open"
 
-        # 5. HA Automation HTTP push -> HomeAssistantBridge (/ha/events) -> Assistant Core -> Companion WS!
-        for hdr, did, name in (
-            (alice_hdr, "phone_alice_ha", "Alice Aegis Phone"),
-            (bob_hdr, "phone_bob_ha", "Bob Aegis Phone"),
-        ):
-            assert (
-                client.post(
-                    "/api/v1/companion/devices/register",
-                    headers=hdr,
-                    json={
-                        "device_id": did,
-                        "device_name": name,
-                        "platform": "android",
-                        "capabilities": ["notifications.read"],
-                    },
-                ).status_code
-                == 200
-            )
+        register_test_companion_devices(
+            client,
+            (
+                (alice_hdr, "phone_alice_ha", "Alice Aegis Phone"),
+                (bob_hdr, "phone_bob_ha", "Bob Aegis Phone"),
+            ),
+        )
 
         with (
             client.websocket_connect(

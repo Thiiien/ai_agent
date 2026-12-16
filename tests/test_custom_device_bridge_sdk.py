@@ -5,17 +5,31 @@ from pathlib import Path
 import pytest
 from fastapi.testclient import TestClient
 
+import bridges.sdk as bridge_sdk
 from bridges.sdk import (
     AegisDeviceBridge,
     BridgeActionError,
+    ConnectedDeviceAction,
     DeviceDefinition,
     DeviceNotFoundError,
     DeviceState,
     ExecuteCommand,
 )
+from tests._bridge_test_helpers import (
+    LateBoundTransport,
+    assert_zero_core_imports_in_bridges,
+    build_test_core_app,
+    chat_completion_response,
+    collect_trailing_tool_output,
+    make_tool_call,
+    register_test_companion_devices,
+    tool_calls_response,
+)
 
 
 def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_and_catalog() -> None:
+    assert ConnectedDeviceAction is not None
+    assert not hasattr(bridge_sdk, "DeviceAction")
     with pytest.raises(ValueError, match="bridge_token"):
         AegisDeviceBridge(bridge_id="lab_node", bridge_token="   ")
 
@@ -32,7 +46,6 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
     assert "br_tok_ultra_secret_901" not in repr(bridge)
     assert "wh_sec_ultra_secret_902" not in repr(bridge)
 
-    # Invalid external_id, control_type, risk_tier, slider bounds, and executable sensor fail fast
     with pytest.raises(ValueError, match="external_id"):
         DeviceDefinition(
             external_id="bad/id with spaces",
@@ -85,7 +98,6 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
             execute=lambda _action, _val: DeviceState(state="25"),
         )
 
-    # Register all 4 supported control types declaratively
     @bridge.device(
         external_id="air_sensor",
         name="Cảm biến không khí",
@@ -139,7 +151,6 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
     def _exec_buzzer(_action: str, _value: object) -> DeviceState:
         return DeviceState(state="triggered", attributes={"pulsed": True})
 
-    # Duplicate external_id is rejected
     with pytest.raises(ValueError, match="already registered"):
         bridge.add_device(
             DeviceDefinition(
@@ -184,11 +195,20 @@ def test_sdk_validates_device_schemas_redacts_secrets_and_authenticates_health_a
         assert "br_tok_ultra_secret_901" not in health.text
         assert "wh_sec_ultra_secret_902" not in health.text
 
-        # Hardware link offline state surfaces via /health cleanly
+        # Hardware link offline state surfaces 503 across /health, /devices, and /execute
         bridge.set_online(False)
         offline_health = client.get("/health", headers=auth_hdr)
         assert offline_health.status_code == 503
         assert offline_health.json()["online"] is False
+        assert client.get("/devices", headers=auth_hdr).status_code == 503
+        assert (
+            client.post(
+                "/execute",
+                headers=auth_hdr,
+                json={"external_id": "bench_lamp", "action": "turn_on"},
+            ).status_code
+            == 503
+        )
         bridge.set_online(True)
 
         catalog_resp = client.get("/devices", headers=auth_hdr)
@@ -472,11 +492,11 @@ async def test_sdk_outbound_register_with_core_and_emit_alert_contracts() -> Non
             control_type="toggle",
             risk_tier="high",
             state="locked",
-            attributes={"locked": True},
+            attributes={"value": True, "locked": True},
         ),
         execute=lambda act, _v: DeviceState(
-            state="unlocked" if act == "turn_on" else "locked",
-            attributes={"locked": act != "turn_on"},
+            state="locked" if act == "turn_on" else "unlocked",
+            attributes={"value": act == "turn_on", "locked": act == "turn_on"},
         ),
     )
 
@@ -561,17 +581,96 @@ async def test_sdk_outbound_register_with_core_and_emit_alert_contracts() -> Non
     assert "wh_custom_secret_666" not in str(exc_info.value)
 
 
+def test_sdk_heartbeat_once_and_lifespan_background_loop_update_core_health_status(
+    tmp_path: Path,
+) -> None:
+    import functools
+    import time
+    import httpx
+
+    late_core_tx = LateBoundTransport()
+    bridge = AegisDeviceBridge(
+        bridge_id="hb_node",
+        display_name="Heartbeat Bridge Node",
+        bridge_token="br_hb_secret_101",
+        owner_token="tok_owner_hb_secret",
+        base_url="http://hb-node.local:9105",
+        core_url="http://aegis-core.local",
+        heartbeat_interval_seconds=0.05,
+        core_transport=late_core_tx,
+    )
+    assert "tok_owner_hb_secret" not in repr(bridge)
+
+    @bridge.device(
+        external_id="status_led",
+        name="Status LED",
+        control_type="toggle",
+        risk_tier="low",
+        state="off",
+        attributes={"value": False},
+    )
+    def _exec_led(action: str, _val: object) -> DeviceState:
+        on = action == "turn_on"
+        return DeviceState(state="on" if on else "off", attributes={"value": on})
+
+    core_app = build_test_core_app(
+        tmp_path,
+        bridge_transport=httpx.ASGITransport(app=bridge.app),
+        api_tokens="tok_owner_hb_secret:owner",
+    )
+    late_core_tx.target = httpx.ASGITransport(app=core_app)
+    owner_hdr = {"Authorization": "Bearer tok_owner_hb_secret"}
+
+    with TestClient(core_app) as core_client:
+        assert core_client.portal is not None
+        core_client.portal.call(functools.partial(bridge.register_with_core, sync=False))
+        initial_bridges = core_client.get("/api/v1/owner/bridges", headers=owner_hdr).json()["bridges"]
+        assert initial_bridges[0]["last_health_status"] == "unknown"
+
+        with TestClient(bridge.app):
+            deadline = time.monotonic() + 2.0
+            status_now = "unknown"
+            while time.monotonic() < deadline:
+                status_now = (
+                    core_client.get("/api/v1/owner/bridges", headers=owner_hdr)
+                    .json()["bridges"][0]["last_health_status"]
+                )
+                if status_now == "ok":
+                    break
+                time.sleep(0.03)
+            assert status_now == "ok"
+
+        bridge.set_online(False)
+        hb_off = core_client.portal.call(bridge.heartbeat_once)
+        assert hb_off["reachable"] is False
+        assert (
+            core_client.get("/api/v1/owner/bridges", headers=owner_hdr)
+            .json()["bridges"][0]["last_health_status"]
+            == "unreachable"
+        )
+
+        bridge.set_online(True)
+        hb_on = core_client.portal.call(bridge.heartbeat_once)
+        assert hb_on["reachable"] is True
+        assert (
+            core_client.get("/api/v1/owner/bridges", headers=owner_hdr)
+            .json()["bridges"][0]["last_health_status"]
+            == "ok"
+        )
+
+
 @pytest.mark.asyncio
 async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core_imports() -> None:
-    import ast
     import json
     import os
     import subprocess
     import sys
-    from pathlib import Path
     import httpx
 
-    from bridges.reference_custom_bridge import create_reference_custom_bridge
+    import bridges.reference_custom_bridge as ref_pkg
+    from bridges.reference_custom_bridge import ReferenceCustomBridge
+
+    assert not hasattr(ref_pkg, "create_reference_custom_bridge")
 
     webhook_calls: list[dict[str, object]] = []
 
@@ -581,7 +680,7 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         webhook_calls.append(body)
         return httpx.Response(200, json={"status": "ok", "alert_id": f"alrt_{len(webhook_calls)}"})
 
-    ref = create_reference_custom_bridge(
+    ref = ReferenceCustomBridge(
         bridge_id="ref_workbench",
         bridge_token="br_ref_secret_123",
         webhook_secret="wh_ref_secret_321",
@@ -614,6 +713,8 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         assert devs["document_vault_lock"]["control_type"] == "toggle"
         assert devs["document_vault_lock"]["risk_tier"] == "high"
         assert devs["document_vault_lock"]["state"] == "locked"
+        assert devs["document_vault_lock"]["attributes"]["value"] is True
+        assert devs["document_vault_lock"]["attributes"]["locked"] is True
 
         # Sensor rejects control actions with 400
         assert (
@@ -643,13 +744,25 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         assert r_fan.json()["device"]["state"] == "80"
         assert r_fan.json()["device"]["attributes"]["value"] == 80
 
-        r_vault = client.post(
+        r_vault_unlock = client.post(
+            "/execute",
+            headers=hdr,
+            json={"external_id": "document_vault_lock", "action": "turn_off"},
+        )
+        assert r_vault_unlock.status_code == 200
+        assert r_vault_unlock.json()["device"]["state"] == "unlocked"
+        assert r_vault_unlock.json()["device"]["attributes"]["value"] is False
+        assert r_vault_unlock.json()["device"]["attributes"]["locked"] is False
+
+        r_vault_lock = client.post(
             "/execute",
             headers=hdr,
             json={"external_id": "document_vault_lock", "action": "turn_on"},
         )
-        assert r_vault.status_code == 200
-        assert r_vault.json()["device"]["state"] == "unlocked"
+        assert r_vault_lock.status_code == 200
+        assert r_vault_lock.json()["device"]["state"] == "locked"
+        assert r_vault_lock.json()["device"]["attributes"]["value"] is True
+        assert r_vault_lock.json()["device"]["attributes"]["locked"] is True
 
         # Update CO2 reading above warning threshold + trigger vault tamper alert
         core_tx = httpx.MockTransport(_mock_core_webhook)
@@ -667,7 +780,6 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         assert refreshed["co2_air_sensor"]["state"] == "1450"
         assert refreshed["document_vault_lock"]["state"] == "tamper"
 
-    # Runnable CLI entrypoint: python -m bridges.reference_custom_bridge --print-catalog
     repo_root = Path(__file__).resolve().parents[1]
     env = dict(os.environ)
     env["PYTHONPATH"] = str(repo_root)
@@ -679,6 +791,7 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         env=env,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
         timeout=15,
     )
@@ -693,21 +806,7 @@ async def test_reference_custom_bridge_hardware_catalog_alerts_cli_and_zero_core
         "document_vault_lock",
     }
 
-    # Static zero-coupling architecture boundary check across ALL .py files in bridges/
-    bridges_dir = repo_root / "bridges"
-    py_files = sorted(bridges_dir.rglob("*.py"))
-    assert len(py_files) >= 5
-    forbidden_roots = {"app", "aegis_companion", "ui"}
-    for py_file in py_files:
-        tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Import):
-                for alias in node.names:
-                    top = alias.name.split(".", 1)[0]
-                    assert top not in forbidden_roots, f"Forbidden import '{alias.name}' in {py_file}"
-            elif isinstance(node, ast.ImportFrom) and node.module:
-                top = node.module.split(".", 1)[0]
-                assert top not in forbidden_roots, f"Forbidden import from '{node.module}' in {py_file}"
+    assert_zero_core_imports_in_bridges(repo_root)
 
 
 def test_end_to_end_reference_bridge_with_assistant_core_chat_approvals_and_companion_ws_alerts(
@@ -716,17 +815,10 @@ def test_end_to_end_reference_bridge_with_assistant_core_chat_approvals_and_comp
     import functools
     import json
     import httpx
-    from agent_framework.openai import OpenAIChatCompletionClient
-    from openai import AsyncOpenAI
 
-    from app.core.config import Settings
-    from app.main import create_app
-    from bridges.reference_custom_bridge import create_reference_custom_bridge
+    from bridges.reference_custom_bridge import ReferenceCustomBridge
 
-    async def _const_embed(texts: list[str]) -> list[list[float]]:
-        return [[0.1, 0.2, 0.3] for _ in texts]
-
-    ref_bridge = create_reference_custom_bridge(
+    ref_bridge = ReferenceCustomBridge(
         bridge_id="custom_workbench",
         display_name="Bàn Kỹ thuật Tự chế ESP32",
         bridge_token="br_e2e_workbench_tok_701",
@@ -736,140 +828,51 @@ def test_end_to_end_reference_bridge_with_assistant_core_chat_approvals_and_comp
     )
 
     def _mock_ollama(request: httpx.Request) -> httpx.Response:
-        payload = json.loads(request.content.decode("utf-8"))
-        messages = payload["messages"]
+        messages = json.loads(request.content.decode("utf-8"))["messages"]
         last = messages[-1]
-        role = last.get("role")
         last_text = str(last.get("content") or "")
 
-        if role == "tool":
-            trailing_tools: list[str] = []
-            for m in reversed(messages):
-                if m.get("role") == "tool":
-                    trailing_tools.append(str(m.get("content") or ""))
-                else:
-                    break
-            tool_blob = "\n".join(reversed(trailing_tools))
-            if "415" in tool_blob:
-                reply = "Nồng độ CO2 bàn kỹ thuật là 415 ppm và đèn bàn kỹ thuật đã được bật."
-            else:
-                reply = "Đã thực hiện thao tác trên thiết bị tự chế."
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-ref-tool",
-                    "object": "chat.completion",
-                    "created": 1700010001,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {"role": "assistant", "content": reply},
-                        }
-                    ],
-                },
+        if last.get("role") == "tool":
+            tool_blob = collect_trailing_tool_output(messages)
+            reply = (
+                "Nồng độ CO2 bàn kỹ thuật là 415 ppm và đèn bàn kỹ thuật đã được bật."
+                if "415" in tool_blob
+                else "Đã thực hiện thao tác trên thiết bị tự chế."
             )
+            return chat_completion_response(reply, cmpl_id="cmpl-ref-tool")
 
         if "CHẤP THUẬN" in last_text:
-            return httpx.Response(
-                200,
-                json={
-                    "id": "cmpl-ref-appr",
-                    "object": "chat.completion",
-                    "created": 1700010002,
-                    "model": "ai-agent-llm",
-                    "choices": [
-                        {
-                            "index": 0,
-                            "finish_reason": "stop",
-                            "message": {
-                                "role": "assistant",
-                                "content": "Đã mở chốt khóa tủ tài liệu mật sau khi bạn phê duyệt.",
-                            },
-                        }
-                    ],
-                },
+            return chat_completion_response(
+                "Đã mở chốt khóa tủ tài liệu mật sau khi bạn phê duyệt.",
+                cmpl_id="cmpl-ref-appr",
             )
 
         low_u = last_text.lower()
         if "co2" in low_u:
             tcalls = [
-                {
-                    "id": "call_ref_list",
-                    "type": "function",
-                    "function": {"name": "list_connected_devices", "arguments": "{}"},
-                },
-                {
-                    "id": "call_ref_lamp",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "custom_workbench:workbench_lamp",
-                                "action": "turn_on",
-                            }
-                        ),
-                    },
-                },
+                make_tool_call("call_ref_list", "list_connected_devices", {}),
+                make_tool_call(
+                    "call_ref_lamp",
+                    "control_connected_device",
+                    {"device_id": "custom_workbench:workbench_lamp", "action": "turn_on"},
+                ),
             ]
         elif "tủ tài liệu" in low_u:
             tcalls = [
-                {
-                    "id": "call_ref_vault",
-                    "type": "function",
-                    "function": {
-                        "name": "control_connected_device",
-                        "arguments": json.dumps(
-                            {
-                                "device_id": "custom_workbench:document_vault_lock",
-                                "action": "turn_on",
-                            }
-                        ),
-                    },
-                }
+                make_tool_call(
+                    "call_ref_vault",
+                    "control_connected_device",
+                    {"device_id": "custom_workbench:document_vault_lock", "action": "turn_off"},
+                )
             ]
         else:
             tcalls = []
+        return tool_calls_response(tcalls, cmpl_id="cmpl-ref-req")
 
-        return httpx.Response(
-            200,
-            json={
-                "id": "cmpl-ref-req",
-                "object": "chat.completion",
-                "created": 1700010000,
-                "model": "ai-agent-llm",
-                "choices": [
-                    {
-                        "index": 0,
-                        "finish_reason": "tool_calls",
-                        "message": {"role": "assistant", "content": None, "tool_calls": tcalls},
-                    }
-                ],
-            },
-        )
-
-    maf_client = OpenAIChatCompletionClient(
-        model="ai-agent-llm",
-        async_client=AsyncOpenAI(
-            api_key="local",
-            base_url="http://ollama.local/v1",
-            http_client=httpx.AsyncClient(transport=httpx.MockTransport(_mock_ollama)),
-            max_retries=0,
-        ),
-    )
-    settings = Settings(
-        _env_file=None,
-        data_dir=tmp_path / "data",
-        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
-        API_TOKENS="tok_owner:owner,tok_alice:alice,tok_bob:bob",
-    )
-    core_app = create_app(
-        settings=settings,
-        chat_client=maf_client,
-        embed_fn=_const_embed,
+    core_app = build_test_core_app(
+        tmp_path,
         bridge_transport=httpx.ASGITransport(app=ref_bridge.app),
+        llm_handler=_mock_ollama,
     )
 
     owner_hdr = {"Authorization": "Bearer tok_owner"}
@@ -990,22 +993,13 @@ def test_end_to_end_reference_bridge_with_assistant_core_chat_approvals_and_comp
             == "unlocked"
         )
 
-        # 7. Pair Companion Devices for Alice & Bob; emit hardware tamper & CO2 alerts live over WS!
-        for hdr, did, name in (
-            (alice_hdr, "phone_alice", "Alice Aegis Phone"),
-            (bob_hdr, "phone_bob", "Bob Aegis Phone"),
-        ):
-            r_comp = client.post(
-                "/api/v1/companion/devices/register",
-                headers=hdr,
-                json={
-                    "device_id": did,
-                    "device_name": name,
-                    "platform": "android",
-                    "capabilities": ["calendar.read"],
-                },
-            )
-            assert r_comp.status_code == 200
+        register_test_companion_devices(
+            client,
+            (
+                (alice_hdr, "phone_alice", "Alice Aegis Phone"),
+                (bob_hdr, "phone_bob", "Bob Aegis Phone"),
+            ),
+        )
 
         with (
             client.websocket_connect(

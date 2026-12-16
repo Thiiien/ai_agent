@@ -103,6 +103,24 @@ class HttpAssistantTransport implements AssistantTransportPort {
   final HttpClient Function() _clientFactory;
   final Duration requestTimeout;
   final Duration? wsHeartbeatInterval;
+  HttpClient? _sharedClient;
+
+  HttpClient _acquireSharedClient() {
+    final HttpClient? existing = _sharedClient;
+    if (existing != null) {
+      return existing;
+    }
+    final HttpClient client = _clientFactory()
+      ..connectionTimeout = requestTimeout;
+    _sharedClient = client;
+    return client;
+  }
+
+  void close({bool force = false}) {
+    final HttpClient? client = _sharedClient;
+    _sharedClient = null;
+    client?.close(force: force);
+  }
 
   Uri _resolve(String baseUrl, String path) {
     final String cleanBase = QrPairingPayload.normalizeBaseUrl(baseUrl);
@@ -163,8 +181,7 @@ class HttpAssistantTransport implements AssistantTransportPort {
     String? companionDeviceId,
     Map<String, Object?>? body,
   }) async {
-    final HttpClient client = _clientFactory();
-    client.connectionTimeout = requestTimeout;
+    final HttpClient client = _acquireSharedClient();
     try {
       final HttpClientRequest request = await client
           .openUrl(method, uri)
@@ -235,8 +252,6 @@ class HttpAssistantTransport implements AssistantTransportPort {
       throw const AssistantOfflineException(
         'Quá thời gian chờ phản hồi từ Assistant Core.',
       );
-    } finally {
-      client.close(force: false);
     }
   }
 

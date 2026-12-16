@@ -70,6 +70,9 @@ class CompanionController {
   List<DeviceCapabilityDescriptor> _supportedCapabilities =
       const <DeviceCapabilityDescriptor>[];
   List<ConnectedDevice> _connectedDevices = const <ConnectedDevice>[];
+  final Map<String, int> _deviceActionSeq = <String, int>{};
+  final Map<String, ConnectedDevice> _optimisticRollbackByDevice =
+      <String, ConnectedDevice>{};
   final Map<String, List<DeviceSchedule>> _schedulesByDevice =
       <String, List<DeviceSchedule>>{};
   final Set<String> _loadingScheduleDeviceIds = <String>{};
@@ -472,7 +475,6 @@ class CompanionController {
     switch (type) {
       case 'pong':
         _lastPongAt = DateTime.now().toUtc();
-        notifyListeners();
       case 'action.invoke':
         await _handleActionInvoke(session, frame);
       case 'bridge.alert.v1':
@@ -935,6 +937,15 @@ class CompanionController {
     return completed;
   }
 
+  void _replaceConnectedDevice(ConnectedDevice updated) {
+    _connectedDevices = List<ConnectedDevice>.unmodifiable(
+      _connectedDevices.map(
+        (ConnectedDevice item) =>
+            item.deviceId == updated.deviceId ? updated : item,
+      ),
+    );
+  }
+
   Future<ConnectedDeviceActionResult?> controlConnectedDevice(
     ConnectedDevice device, {
     required String action,
@@ -944,31 +955,85 @@ class CompanionController {
     if (creds == null || device.controlType == 'sensor') {
       return null;
     }
+
+    final String deviceId = device.deviceId;
+    final int requestSeq = (_deviceActionSeq[deviceId] ?? 0) + 1;
+    _deviceActionSeq[deviceId] = requestSeq;
+
+    final bool canOptimisticToggle =
+        device.controlType == 'toggle' &&
+        device.riskTier.toLowerCase() != 'high' &&
+        (action == 'turn_on' || action == 'turn_off');
+
+    if (canOptimisticToggle) {
+      final int existingIdx = _connectedDevices.indexWhere(
+        (ConnectedDevice item) => item.deviceId == deviceId,
+      );
+      if (existingIdx >= 0) {
+        final ConnectedDevice current = _connectedDevices[existingIdx];
+        _optimisticRollbackByDevice.putIfAbsent(deviceId, () => current);
+        final bool nextOn = action == 'turn_on';
+        final Map<String, Object?> nextAttrs = Map<String, Object?>.from(
+          current.attributes,
+        );
+        if (nextAttrs['value'] is bool) {
+          nextAttrs['value'] = nextOn;
+        }
+        _replaceConnectedDevice(
+          current.copyWith(
+            state: nextOn ? 'on' : 'off',
+            attributes: Map<String, Object?>.unmodifiable(nextAttrs),
+          ),
+        );
+        notifyListeners();
+      }
+    }
+
+    void rollbackIfLatest() {
+      if (_deviceActionSeq[deviceId] != requestSeq) {
+        return;
+      }
+      final ConnectedDevice? rollback = _optimisticRollbackByDevice.remove(
+        deviceId,
+      );
+      if (rollback != null) {
+        _replaceConnectedDevice(rollback);
+      }
+    }
+
     try {
       final ConnectedDeviceActionResult result = await transport
           .executeConnectedDeviceAction(
             creds,
-            deviceId: device.deviceId,
+            deviceId: deviceId,
             action: action,
             value: value,
             sessionId: _activeSessionId,
             companionDeviceId: _registeredDeviceId,
           );
       _isCoreOnline = true;
-      if (result.isPendingApproval && result.approvalRequest != null) {
-        _upsertPendingApproval(result.approvalRequest!);
+      final bool isLatest = _deviceActionSeq[deviceId] == requestSeq;
+      if (result.isPendingApproval) {
+        rollbackIfLatest();
+        if (result.approvalRequest != null) {
+          _upsertPendingApproval(result.approvalRequest!);
+        }
       } else if (result.device != null) {
-        _connectedDevices = List<ConnectedDevice>.unmodifiable(
-          _connectedDevices.map(
-            (ConnectedDevice item) =>
-                item.deviceId == result.device!.deviceId ? result.device! : item,
-          ),
-        );
+        if (isLatest) {
+          _optimisticRollbackByDevice.remove(deviceId);
+          _replaceConnectedDevice(result.device!);
+        } else if (_optimisticRollbackByDevice.containsKey(deviceId)) {
+          // Preserve server-confirmed state as rollback baseline for the newer in-flight toggle.
+          _optimisticRollbackByDevice[deviceId] = result.device!;
+        }
+      } else if (isLatest) {
+        _optimisticRollbackByDevice.remove(deviceId);
       }
       notifyListeners();
       return result;
     } on AssistantOfflineException {
       _isCoreOnline = false;
+      rollbackIfLatest();
       notifyListeners();
       return null;
     } on AssistantAuthException catch (e) {
@@ -977,10 +1042,12 @@ class CompanionController {
         return null;
       }
       _chatError = e.message;
+      rollbackIfLatest();
       notifyListeners();
       return null;
     } on AssistantApiException catch (e) {
       _chatError = e.message;
+      rollbackIfLatest();
       notifyListeners();
       return null;
     }
@@ -1230,29 +1297,34 @@ class CompanionController {
     if (creds == null) {
       return;
     }
-    final bool healthy = await transport.checkHealth(creds.baseUrl);
-    if (!healthy) {
-      _isCoreOnline = false;
-      notifyListeners();
-      return;
-    }
     try {
-      final List<SessionSummary> loadedSessions = await transport.listSessions(
-        creds,
-      );
-      final List<TaskItem> loadedTasks = await transport.listTasks(creds);
-      final List<ConnectedDevice> loadedDevices = await transport
+      final Future<List<SessionSummary>> sessionsFuture = transport
+          .listSessions(creds);
+      final Future<List<TaskItem>> tasksFuture = transport.listTasks(creds);
+      final Future<List<ConnectedDevice>> devicesFuture = transport
           .listConnectedDevices(creds);
-      final List<BridgeAlertEvent> loadedAlerts = await transport
+      final Future<List<BridgeAlertEvent>> alertsFuture = transport
           .listDeviceAlerts(creds);
-      final List<ApprovalRequestInfo> loadedApprovals = await transport
+      final Future<List<ApprovalRequestInfo>> approvalsFuture = transport
           .listPendingApprovals(creds);
-      _sessions = loadedSessions;
-      _tasks = loadedTasks;
-      _connectedDevices = List<ConnectedDevice>.unmodifiable(loadedDevices);
-      _bridgeAlerts = _mergeBridgeAlerts(_bridgeAlerts, loadedAlerts);
+      await Future.wait<void>(<Future<void>>[
+        sessionsFuture,
+        tasksFuture,
+        devicesFuture,
+        alertsFuture,
+        approvalsFuture,
+      ]);
+      if (_disposed || _credentials == null) {
+        return;
+      }
+      _sessions = await sessionsFuture;
+      _tasks = await tasksFuture;
+      _connectedDevices = List<ConnectedDevice>.unmodifiable(
+        await devicesFuture,
+      );
+      _bridgeAlerts = _mergeBridgeAlerts(_bridgeAlerts, await alertsFuture);
       _pendingApprovals = List<ApprovalRequestInfo>.unmodifiable(
-        loadedApprovals,
+        await approvalsFuture,
       );
       _isCoreOnline = true;
       _chatError = null;
@@ -1679,6 +1751,8 @@ class CompanionController {
     _tasks = const <TaskItem>[];
     _upcomingCalendarEvents = const <Map<String, Object?>>[];
     _connectedDevices = const <ConnectedDevice>[];
+    _deviceActionSeq.clear();
+    _optimisticRollbackByDevice.clear();
     _schedulesByDevice.clear();
     _loadingScheduleDeviceIds.clear();
     _scheduleErrorsByDevice.clear();

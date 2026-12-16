@@ -141,20 +141,24 @@ class AndroidCapabilityHandler(private val activity: Activity) {
 
     fun onRequestPermissionsResult(requestCode: Int): Boolean {
         if (requestCode == REQ_POST_NOTIFICATIONS) {
-            val pending = pendingCollectorResult
-            pendingCollectorResult = null
-            val granted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                hasRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
-            val running = AegisNotificationCollectorService.setCollectorRunning(activity, granted)
-            pending?.success(running)
+            if (pendingCollectorResult != null &&
+                (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                    hasRuntimePermission(Manifest.permission.POST_NOTIFICATIONS))
+            ) {
+                completePendingCollectorPermission(
+                    AegisNotificationCollectorService.setCollectorRunning(activity, true)
+                )
+            } else {
+                completePendingCollectorPermission(false)
+            }
             return true
         }
         if (requestCode != REQ_CAPABILITY_PERMISSION) return false
-        disposePendingPermissions()
+        completePendingCapabilityPermission()
         return true
     }
 
-    fun disposePendingPermissions() {
+    private fun completePendingCapabilityPermission() {
         val capId = pendingPermissionCapabilityId
         val pending = pendingPermissionResult
         pendingPermissionCapabilityId = null
@@ -171,17 +175,23 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                 // Ignore if the Flutter reply channel already detached during activity teardown.
             }
         }
-        val collectorPending = pendingCollectorResult
+    }
+
+    private fun completePendingCollectorPermission(enabled: Boolean) {
+        val pending = pendingCollectorResult
         pendingCollectorResult = null
-        if (collectorPending != null) {
+        if (pending != null) {
             try {
-                collectorPending.success(
-                    AegisNotificationCollectorService.isCollectorEnabled(activity)
-                )
+                pending.success(enabled)
             } catch (_: Exception) {
                 // Ignore if the Flutter reply channel already detached during activity teardown.
             }
         }
+    }
+
+    fun disposePendingPermissions() {
+        completePendingCapabilityPermission()
+        completePendingCollectorPermission(false)
     }
 
     private fun setBackgroundNotificationCollectorEnabled(
@@ -189,15 +199,14 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         result: MethodChannel.Result
     ) {
         if (!enabled) {
-            pendingCollectorResult?.success(false)
-            pendingCollectorResult = null
+            completePendingCollectorPermission(false)
             result.success(AegisNotificationCollectorService.setCollectorRunning(activity, false))
             return
         }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
             !hasRuntimePermission(Manifest.permission.POST_NOTIFICATIONS)
         ) {
-            pendingCollectorResult?.success(
+            completePendingCollectorPermission(
                 AegisNotificationCollectorService.isCollectorEnabled(activity)
             )
             pendingCollectorResult = result
@@ -208,12 +217,15 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                     REQ_POST_NOTIFICATIONS
                 )
             } catch (_: Exception) {
-                pendingCollectorResult = null
-                result.success(AegisNotificationCollectorService.setCollectorRunning(activity, false))
+                completePendingCollectorPermission(
+                    AegisNotificationCollectorService.setCollectorRunning(activity, false)
+                )
             }
             return
         }
-        result.success(AegisNotificationCollectorService.setCollectorRunning(activity, true))
+        val running = AegisNotificationCollectorService.setCollectorRunning(activity, true)
+        completePendingCollectorPermission(running)
+        result.success(running)
     }
 
     private fun prefs() =
@@ -295,7 +307,11 @@ class AndroidCapabilityHandler(private val activity: Activity) {
                 val settingsIntent = Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 }
-                activity.startActivity(settingsIntent)
+                try {
+                    activity.startActivity(settingsIntent)
+                } catch (_: ActivityNotFoundException) {
+                    // Device lacks a Notification Listener Settings screen; return current descriptor safely.
+                }
                 result.success(buildDescriptorMap(spec))
             }
             "calendar.read" -> requestRuntimePermissions(
@@ -322,7 +338,7 @@ class AndroidCapabilityHandler(private val activity: Activity) {
         permissions: Array<String>,
         result: MethodChannel.Result
     ) {
-        disposePendingPermissions()
+        completePendingCapabilityPermission()
         pendingPermissionCapabilityId = capId
         pendingPermissionResult = result
         try {

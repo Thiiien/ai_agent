@@ -176,6 +176,28 @@ void main() {
       expect(secondText, isNot(contains('7391')));
       expect(secondText, contains('[REDACTED-OTP]'));
       expect(secondText, contains('10:30'));
+
+      // Unaccented Vietnamese & activation OTP phrases stay in sync with OtpRedactor.kt
+      expect(
+        redactOtpCodes('MA DANG NHAP: 778899'),
+        'MA DANG NHAP: [REDACTED-OTP]',
+      );
+      expect(
+        redactOtpCodes('Ma kich hoat cua ban la 654321'),
+        'Ma kich hoat cua ban la [REDACTED-OTP]',
+      );
+      expect(
+        redactOtpCodes('112233 la ma xac thuc cua ban'),
+        '[REDACTED-OTP] la ma xac thuc cua ban',
+      );
+      expect(
+        redactOtpCodes('223344 là mã kích hoạt'),
+        '[REDACTED-OTP] là mã kích hoạt',
+      );
+      expect(
+        redactOtpCodes('445566 (ma xac thuc)'),
+        '[REDACTED-OTP] (ma xac thuc)',
+      );
     },
   );
 
@@ -367,6 +389,45 @@ void main() {
       expect(phoneItems, hasLength(1));
       expect(
         (phoneItems.single as Map<String, Object?>)['display_name'],
+        'Nguyễn Văn An',
+      );
+
+      // Vietnamese E.164 (+84) <-> local (0) phone matching in both directions
+      final Map<String, Object?> localToE164Match = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_vn_e164_local',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{
+              'query': '0909998877',
+              'limit': 5,
+            },
+          );
+      expect(localToE164Match['ok'], isTrue);
+      final List<Object?> e164Items =
+          (localToE164Match['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(e164Items, hasLength(1));
+      expect(
+        (e164Items.single as Map<String, Object?>)['display_name'],
+        'Trần Đức Bình',
+      );
+
+      final Map<String, Object?> e164ToLocalMatch = await transport
+          .simulateServerActionInvoke(
+            requestId: 'req_cnt_vn_local_e164',
+            action: 'contacts.search',
+            arguments: const <String, Object?>{
+              'query': '+84 901 112 233',
+              'limit': 5,
+            },
+          );
+      expect(e164ToLocalMatch['ok'], isTrue);
+      final List<Object?> localItems =
+          (e164ToLocalMatch['result'] as Map<String, Object?>)['contacts']
+              as List<Object?>;
+      expect(localItems, hasLength(1));
+      expect(
+        (localItems.single as Map<String, Object?>)['display_name'],
         'Nguyễn Văn An',
       );
 

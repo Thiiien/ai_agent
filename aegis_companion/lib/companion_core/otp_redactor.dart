@@ -1,13 +1,13 @@
 const String redactedOtpToken = '[REDACTED-OTP]';
 
 final RegExp _otpAfterKeywordPattern = RegExp(
-  r'((?:^|[^\p{L}\p{N}])(?:mã\s*(?:xác\s*(?:thực|nhận|minh)|otp|bảo\s*mật|đăng\s*nhập|kích\s*hoạt)|ma\s*(?:xac\s*(?:thuc|nhan|minh)|otp|bao\s*mat)|otp(?:\s*code)?|verification\s*code|verify\s*code|security\s*code|auth(?:entication)?\s*code|login\s*code|one[-\s]?time\s*(?:password|code)|passcode|2fa\s*code|pin(?:\s*code)?)[^\p{N}\n]{0,36})(?<!\d)\d{4,8}(?!\d)',
+  r'((?:^|[^\p{L}\p{N}])(?:mã\s*(?:xác\s*(?:thực|nhận|minh)|otp|bảo\s*mật|đăng\s*nhập|kích\s*hoạt)|ma\s*(?:xac\s*(?:thuc|nhan|minh)|otp|bao\s*mat|dang\s*nhap|kich\s*hoat)|otp(?:\s*code)?|verification\s*code|verify\s*code|security\s*code|auth(?:entication)?\s*code|login\s*code|one[-\s]?time\s*(?:password|code)|passcode|2fa\s*code|pin(?:\s*code)?)[^\p{N}\n]{0,36})(?<!\d)\d{4,8}(?!\d)',
   caseSensitive: false,
   unicode: true,
 );
 
 final RegExp _otpBeforeKeywordPattern = RegExp(
-  r'(?<!\d)\d{4,8}(?!\d)([^\p{N}\n]{0,28}(?:is\s+your\s+(?:[\p{L}\s]{0,16}\s+)?(?:otp|verification\s+code|security\s+code|login\s+code|passcode|code)|là\s+mã\s+(?:otp|xác\s*(?:thực|nhận|minh)|bảo\s*mật|đăng\s*nhập)|\((?:otp|mã\s*xác\s*thực)\)))(?=$|[^\p{L}\p{N}])',
+  r'(?<!\d)\d{4,8}(?!\d)([^\p{N}\n]{0,28}(?:is\s+your\s+(?:[\p{L}\s]{0,16}\s+)?(?:otp|verification\s+code|security\s+code|login\s+code|passcode|code)|là\s+mã\s+(?:otp|xác\s*(?:thực|nhận|minh)|bảo\s*mật|đăng\s*nhập|kích\s*hoạt)|la\s+ma\s+(?:otp|xac\s*(?:thuc|nhan|minh)|bao\s*mat|dang\s*nhap|kich\s*hoat)|\((?:otp|mã\s*xác\s*thực|ma\s*xac\s*thuc)\)))(?=$|[^\p{L}\p{N}])',
   caseSensitive: false,
   unicode: true,
 );
@@ -53,6 +53,13 @@ Map<String, Object?> redactNotificationsPayload(Map<String, Object?> payload) {
 final RegExp _nonDigitPattern = RegExp(r'\D+');
 final RegExp _unicodeLetterPattern = RegExp(r'\p{L}', unicode: true);
 
+String _normalizeVnPhoneDigits(String digits) {
+  if (digits.startsWith('84') && digits.length >= 3) {
+    return '0${digits.substring(2)}';
+  }
+  return digits;
+}
+
 bool _matchesContactPhone(
   Object? rawPhones,
   String needle,
@@ -61,6 +68,7 @@ bool _matchesContactPhone(
   if (rawPhones is! List<Object?>) {
     return false;
   }
+  final String normalizedQuery = _normalizeVnPhoneDigits(queryDigits);
   for (final Object? rawPhone in rawPhones) {
     if (rawPhone is! String) {
       continue;
@@ -68,9 +76,12 @@ bool _matchesContactPhone(
     if (rawPhone.toLowerCase().contains(needle)) {
       return true;
     }
-    if (queryDigits.isNotEmpty &&
-        rawPhone.replaceAll(_nonDigitPattern, '').contains(queryDigits)) {
-      return true;
+    if (queryDigits.isNotEmpty) {
+      final String phoneDigits = rawPhone.replaceAll(_nonDigitPattern, '');
+      if (phoneDigits.contains(queryDigits) ||
+          _normalizeVnPhoneDigits(phoneDigits).startsWith(normalizedQuery)) {
+        return true;
+      }
     }
   }
   return false;

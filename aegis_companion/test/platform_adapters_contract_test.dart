@@ -482,20 +482,57 @@ void main() {
         'android/app/src/main/kotlin/vn/aegis/aegis_companion/MainActivity.kt',
       ).readAsStringSync();
 
-      // AndroidCapabilityHandler exposes disposePendingPermissions() and clears/completes prior pending result before re-requesting
+      // AndroidCapabilityHandler decouples capability vs collector permission flows and cleans up both on teardown
       expect(capKt, contains('fun disposePendingPermissions()'));
+      expect(capKt, contains('private fun completePendingCapabilityPermission()'));
+      expect(
+        capKt,
+        contains('private fun completePendingCollectorPermission(enabled: Boolean)'),
+      );
+      final RegExp disposeBody = RegExp(
+        r'fun disposePendingPermissions\(\) \{[\s\S]*?\n    \}',
+      );
+      final String? disposeMatch = disposeBody.stringMatch(capKt);
+      expect(disposeMatch, isNotNull);
+      expect(disposeMatch, contains('completePendingCapabilityPermission()'));
+      expect(
+        disposeMatch,
+        contains('completePendingCollectorPermission(false)'),
+      );
+
+      final RegExp onReqPermBody = RegExp(
+        r'fun onRequestPermissionsResult\([\s\S]*?\n    \}',
+      );
+      final String? onReqPermMatch = onReqPermBody.stringMatch(capKt);
+      expect(onReqPermMatch, isNotNull);
+      expect(onReqPermMatch, contains('pendingCollectorResult != null'));
+      expect(onReqPermMatch, contains('completePendingCapabilityPermission()'));
+      expect(onReqPermMatch, isNot(contains('disposePendingPermissions()')));
+
       final RegExp reqRuntimeBody = RegExp(
         r'private fun requestRuntimePermissions\([\s\S]*?\n    \}',
       );
       final String? reqRuntimeMatch = reqRuntimeBody.stringMatch(capKt);
       expect(reqRuntimeMatch, isNotNull);
       expect(
-        reqRuntimeMatch!.indexOf('disposePendingPermissions()'),
+        reqRuntimeMatch!.indexOf('completePendingCapabilityPermission()'),
         lessThan(reqRuntimeMatch.indexOf('pendingPermissionResult = result')),
       );
-      expect(reqRuntimeMatch.indexOf('disposePendingPermissions()'), isNonNegative);
+      expect(
+        reqRuntimeMatch.indexOf('completePendingCapabilityPermission()'),
+        isNonNegative,
+      );
+      expect(reqRuntimeMatch, isNot(contains('disposePendingPermissions()')));
 
-      // MainActivity completes prior pendingMicPermissionResult before overwriting and cleans up both in onDestroy()
+      // notifications.read Settings intent launch is guarded against ActivityNotFoundException
+      final RegExp notifSettingsBranch = RegExp(
+        r'"notifications\.read" -> \{[\s\S]*?ACTION_NOTIFICATION_LISTENER_SETTINGS[\s\S]*?result\.success\(',
+      );
+      final String? notifSettingsMatch = notifSettingsBranch.stringMatch(capKt);
+      expect(notifSettingsMatch, isNotNull);
+      expect(notifSettingsMatch, contains('catch (_: ActivityNotFoundException)'));
+
+      // MainActivity completes prior pendingMicPermissionResult before overwriting and guards all teardown completions in onDestroy()
       final RegExp micBranch = RegExp(
         r'"requestMicrophonePermission" -> \{[\s\S]*?REQ_RECORD_AUDIO[\s\S]*?\}',
       );
@@ -511,6 +548,18 @@ void main() {
       );
       final String? onDestroyMatch = onDestroyBody.stringMatch(mainActivityKt);
       expect(onDestroyMatch, isNotNull);
+      expect(
+        RegExp(
+          r'pendingBiometricResult = null[\s\S]*?try \{[\s\S]*?pendingBio\.success\(false\)[\s\S]*?catch \(_: Exception\)',
+        ).hasMatch(onDestroyMatch!),
+        isTrue,
+      );
+      expect(
+        RegExp(
+          r'pendingQrScanResult = null[\s\S]*?try \{[\s\S]*?pendingQr\.success\(null\)[\s\S]*?catch \(_: Exception\)',
+        ).hasMatch(onDestroyMatch),
+        isTrue,
+      );
       expect(
         onDestroyMatch,
         contains('completePendingMicPermission("denied")'),
@@ -581,11 +630,22 @@ void main() {
           'minute': 0,
         }),
         throwsA(
-          isA<PlatformException>().having(
-            (PlatformException e) => e.message,
-            'message',
-            contains('không có ứng dụng đồng hồ'),
-          ),
+          isA<DeviceActionException>()
+              .having(
+                (DeviceActionException e) => e.message,
+                'message',
+                'Thiết bị không có ứng dụng đồng hồ hỗ trợ đặt báo thức.',
+              )
+              .having(
+                (DeviceActionException e) => e.toString(),
+                'toString',
+                'Thiết bị không có ứng dụng đồng hồ hỗ trợ đặt báo thức.',
+              )
+              .having(
+                (DeviceActionException e) => e.code,
+                'code',
+                'ACTION_FAILED',
+              ),
         ),
       );
     },

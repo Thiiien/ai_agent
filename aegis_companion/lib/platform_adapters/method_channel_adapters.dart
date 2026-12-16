@@ -247,6 +247,16 @@ class MethodChannelQrScanner implements QrScannerPort {
   }
 }
 
+class DeviceActionException implements Exception {
+  const DeviceActionException(this.message, {this.code});
+
+  final String message;
+  final String? code;
+
+  @override
+  String toString() => message;
+}
+
 class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
   MethodChannelDeviceCapabilityAdapter({MethodChannel? channel})
     : _channel = channel ?? PlatformChannelNames.capabilities;
@@ -362,15 +372,25 @@ class MethodChannelDeviceCapabilityAdapter implements DeviceCapabilityPort {
         );
       }
     }
-    final Map<Object?, Object?>? raw = await _channel
-        .invokeMethod<Map<Object?, Object?>>(
-          'executeAction',
-          <String, Object?>{'action': action, 'arguments': arguments},
-        );
-    if (raw == null) {
-      return const <String, Object?>{};
+    try {
+      final Map<Object?, Object?>? raw = await _channel
+          .invokeMethod<Map<Object?, Object?>>(
+            'executeAction',
+            <String, Object?>{'action': action, 'arguments': arguments},
+          );
+      if (raw == null) {
+        return const <String, Object?>{};
+      }
+      return normalizePlatformMap(raw);
+    } on PlatformException catch (error) {
+      final String message = (error.message ?? '').trim();
+      throw DeviceActionException(
+        message.isNotEmpty
+            ? message
+            : 'Không thể thực thi thao tác thiết bị ($action).',
+        code: error.code,
+      );
     }
-    return normalizePlatformMap(raw);
   }
 }
 

@@ -513,10 +513,24 @@ class MainActivity : FlutterActivity() {
         isForegroundActive = false
         biometricCancelSignal?.cancel()
         biometricCancelSignal = null
-        pendingBiometricResult?.success(false)
+        val pendingBio = pendingBiometricResult
         pendingBiometricResult = null
-        pendingQrScanResult?.success(null)
+        if (pendingBio != null) {
+            try {
+                pendingBio.success(false)
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached during activity teardown.
+            }
+        }
+        val pendingQr = pendingQrScanResult
         pendingQrScanResult = null
+        if (pendingQr != null) {
+            try {
+                pendingQr.success(null)
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached during activity teardown.
+            }
+        }
         completePendingMicPermission("denied")
         if (::capabilityHandler.isInitialized) {
             capabilityHandler.disposePendingPermissions()

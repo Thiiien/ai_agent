@@ -41,6 +41,7 @@ from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
+from app.voice_station.proactive import ProactiveAnnouncementEngine
 from app.voice_station.store import VoiceStationHub
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,22 @@ def ensure_lan_bind_allowed(
         )
 
 
+def _latest_weather_summary_from_state(state: Any) -> str:
+    cache = getattr(state, "weather_cache", None)
+    if not cache:
+        return ""
+    try:
+        latest = next(reversed(cache.values()))
+        snap = latest.snapshot
+        loc = f" tại {snap.location_name}" if snap.location_name else ""
+        return (
+            f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
+            f"độ ẩm {snap.humidity_percent}%"
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def create_app(
     settings: Settings | None = None,
     chat_client: Any | None = None,
@@ -73,6 +90,7 @@ def create_app(
     weather_transport: Any | None = None,
     weather_clock: Callable[[], float] | None = None,
     voice_station_clock: Callable[[], float] | None = None,
+    proactive_clock: Callable[[], Any] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -119,11 +137,30 @@ def create_app(
         if companion_hub.push_bridge_alert not in existing_listeners:
             existing_listeners.append(companion_hub.push_bridge_alert)
         app.state.bridge_store = BridgeStore(db_path)
-        app.state.bridge_alert_listeners = existing_listeners
         app.state.receipt_ledger = ReceiptLedger(
             resolved_settings.data_dir / "audit_receipts.jsonl",
             resolved_settings.data_dir / "keys",
         )
+        proactive_engine = getattr(app.state, "proactive_engine", None)
+        if not isinstance(proactive_engine, ProactiveAnnouncementEngine):
+            proactive_engine = ProactiveAnnouncementEngine(
+                db_path=db_path,
+                hub=app.state.voice_station_hub,
+                bridge_store=app.state.bridge_store,
+                receipt_ledger=app.state.receipt_ledger,
+                user_store=app.state.user_store,
+                weather_summary_provider=lambda: _latest_weather_summary_from_state(app.state),
+                clock=proactive_clock if proactive_clock is not None else voice_station_clock,
+            )
+            app.state.proactive_engine = proactive_engine
+        else:
+            proactive_engine.bridge_store = app.state.bridge_store
+            proactive_engine.receipt_ledger = app.state.receipt_ledger
+            proactive_engine.user_store = app.state.user_store
+            proactive_engine.hub = app.state.voice_station_hub
+        if proactive_engine.handle_bridge_alert not in existing_listeners:
+            existing_listeners.append(proactive_engine.handle_bridge_alert)
+        app.state.bridge_alert_listeners = existing_listeners
         if getattr(app.state, "knowledge_ingestor", None) is None:
             ingestor = await run_db(
                 lambda: KnowledgeIngestor(
@@ -195,11 +232,24 @@ def create_app(
     initial_companion_hub = CompanionRealtimeHub()
     application.state.companion_hub = initial_companion_hub
     application.state.bridge_store = BridgeStore(db_file)
-    application.state.bridge_alert_listeners = [initial_companion_hub.push_bridge_alert]
     application.state.receipt_ledger = ReceiptLedger(
         resolved_settings.data_dir / "audit_receipts.jsonl",
         resolved_settings.data_dir / "keys",
     )
+    initial_proactive_engine = ProactiveAnnouncementEngine(
+        db_path=db_file,
+        hub=application.state.voice_station_hub,
+        bridge_store=application.state.bridge_store,
+        receipt_ledger=application.state.receipt_ledger,
+        user_store=application.state.user_store,
+        weather_summary_provider=lambda: _latest_weather_summary_from_state(application.state),
+        clock=proactive_clock if proactive_clock is not None else voice_station_clock,
+    )
+    application.state.proactive_engine = initial_proactive_engine
+    application.state.bridge_alert_listeners = [
+        initial_companion_hub.push_bridge_alert,
+        initial_proactive_engine.handle_bridge_alert,
+    ]
     if chroma_client is not None or embed_fn is not None:
         ingestor = KnowledgeIngestor(
             resolved_settings,

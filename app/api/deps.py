@@ -20,6 +20,7 @@ from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
+from app.voice_station.proactive import ProactiveAnnouncementEngine
 from app.voice_station.store import VoiceStationHub
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
@@ -425,3 +426,25 @@ def get_chat_client(
     client = build_local_chat_client(settings)
     request.app.state.chat_client = client
     return client
+
+
+def get_proactive_engine(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    user_store: UserStore = Depends(get_user_store),
+) -> ProactiveAnnouncementEngine:
+    engine = getattr(request.app.state, "proactive_engine", None)
+    if isinstance(engine, ProactiveAnnouncementEngine):
+        return engine
+    engine = ProactiveAnnouncementEngine(
+        db_path=settings.data_dir / "ai_agent.db",
+        hub=hub,
+        bridge_store=bridge_store,
+        receipt_ledger=ledger,
+        user_store=user_store,
+    )
+    request.app.state.proactive_engine = engine
+    return engine

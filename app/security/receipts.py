@@ -21,6 +21,11 @@ ReceiptOutcome = Literal[
     "approved",
     "rejected",
     "error",
+    "spoken",
+    "suppressed_quiet_hours",
+    "suppressed_cooldown",
+    "suppressed_disabled",
+    "suppressed_non_arrival",
 ]
 
 

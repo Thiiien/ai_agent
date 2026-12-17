@@ -45,7 +45,7 @@ from bridges.sdk.models import (
 
 _TOGGLE_DOMAINS: frozenset[str] = frozenset({"light", "switch", "fan", "input_boolean"})
 _SLIDER_DOMAINS: frozenset[str] = frozenset({"climate", "cover", "number", "input_number"})
-_SENSOR_DOMAINS: frozenset[str] = frozenset({"sensor", "binary_sensor"})
+_SENSOR_DOMAINS: frozenset[str] = frozenset({"sensor", "binary_sensor", "person"})
 _BUTTON_DOMAINS: frozenset[str] = frozenset({"scene", "script", "button"})
 _SECURITY_TOGGLE_DOMAINS: frozenset[str] = frozenset({"lock", "alarm_control_panel"})
 _DEFAULT_SPEC_DOMAINS: frozenset[str] = frozenset(
@@ -235,6 +235,9 @@ class HAEventPayload(BaseModel):
     device_id: str = ""
     friendly_name: str = ""
     state: Any = None
+    previous_state: Any = None
+    old_state: Any = None
+    area: str = ""
     severity: str | None = None
     title: str = ""
     message: str = ""
@@ -1894,6 +1897,24 @@ class HomeAssistantBridge(AegisDeviceBridge):
                 if not key_str or key_str.lower() in _REDACTED_EVENT_ATTR_KEYS:
                     continue
                 safe_attrs[key_str] = self._scrub_secrets(v) if isinstance(v, str) else v
+
+        raw_prev = event.get("previous_state")
+        if raw_prev is None or not str(raw_prev).strip():
+            raw_prev = event.get("old_state")
+        if raw_prev is None or not str(raw_prev).strip():
+            raw_prev = safe_attrs.get("previous_state") or safe_attrs.get("old_state")
+        if raw_prev is not None and str(raw_prev).strip():
+            safe_attrs["previous_state"] = self._scrub_secrets(str(raw_prev).strip())
+
+        raw_area = (
+            event.get("area")
+            or safe_attrs.get("area")
+            or safe_attrs.get("area_name")
+            or ""
+        )
+        clean_area = self._scrub_secrets(str(raw_area).strip())[:120]
+        if clean_area:
+            safe_attrs["area"] = clean_area
 
         friendly = str(
             event.get("friendly_name")

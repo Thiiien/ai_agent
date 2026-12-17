@@ -1900,6 +1900,11 @@ class BridgeStore:
                     "SELECT * FROM connected_devices WHERE device_id = ? AND bridge_id = ?",
                     (canonical_did, clean_bid),
                 ).fetchone()
+                db_prev_state: str | None = (
+                    str(dev_row["state"]).strip()
+                    if dev_row is not None and str(dev_row["state"] or "").strip()
+                    else None
+                )
                 if dev_row is not None and (state is not None or attributes is not None):
                     next_state = (
                         state.strip()
@@ -1931,6 +1936,33 @@ class BridgeStore:
                         "device_id": canonical_did,
                         "area": "",
                     }
+                )
+                if attributes is not None:
+                    effective_attrs: dict[str, Any] = dict(attributes)
+                else:
+                    try:
+                        parsed_attrs = json.loads(str(target_row.get("attributes_json") or "{}"))
+                        effective_attrs = parsed_attrs if isinstance(parsed_attrs, dict) else {}
+                    except json.JSONDecodeError:
+                        effective_attrs = {}
+                explicit_prev = str(
+                    effective_attrs.get("previous_state")
+                    or effective_attrs.get("old_state")
+                    or ""
+                ).strip()
+                effective_prev: str | None = explicit_prev or db_prev_state
+                if effective_prev and "previous_state" not in effective_attrs:
+                    effective_attrs["previous_state"] = effective_prev
+                effective_state: str | None = (
+                    state.strip()
+                    if state is not None and state.strip()
+                    else (
+                        str(target_row.get("state") or "").strip() or None
+                    )
+                )
+                effective_area = (
+                    str(target_row.get("area") or "").strip()
+                    or str(effective_attrs.get("area") or effective_attrs.get("area_name") or "").strip()
                 )
                 disabled_uids = {
                     str(r["user_id"])
@@ -1980,6 +2012,11 @@ class BridgeStore:
                     "alert_id": alert_id,
                     "bridge_id": clean_bid,
                     "device_id": canonical_did,
+                    "device_name": str(target_row.get("name") or ""),
+                    "area": effective_area,
+                    "state": effective_state,
+                    "previous_state": effective_prev,
+                    "attributes": effective_attrs,
                     "severity": severity,
                     "title": title.strip(),
                     "message": message.strip(),

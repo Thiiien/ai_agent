@@ -11,6 +11,7 @@ from app.api.deps import (
     get_bridge_store,
     get_chat_client,
     get_knowledge_retriever,
+    get_proactive_engine,
     get_receipt_ledger,
     get_settings,
     get_voice_station_hub,
@@ -23,6 +24,11 @@ from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
+from app.voice_station.proactive import (
+    ProactiveAnnouncementEngine,
+    get_proactive_announcement_settings,
+    save_proactive_announcement_settings,
+)
 from app.voice_station.shared_room import run_shared_room_turn
 from app.voice_station.store import (
     DEFAULT_PLAYBACK_TTL_SECONDS,
@@ -48,6 +54,18 @@ class VoiceStationSettingsUpdateRequest(BaseModel):
     output_device: str | None = None
     vad_threshold: float | None = None
     barge_in_enabled: bool | None = None
+
+
+class ProactiveSettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    proactive_enabled: bool | None = None
+    quiet_hours_start: str | None = None
+    quiet_hours_end: str | None = None
+    announcement_cooldown_seconds: int | None = None
+    arrival_trigger_device_ids: list[str] | None = None
+    person_user_mappings: dict[str, str] | None = None
+    allow_spoken_briefing_on_arrival: dict[str, bool] | None = None
 
 
 class StationHeartbeatRequest(BaseModel):
@@ -77,6 +95,17 @@ class TestSpeakRequest(BaseModel):
         max_length=2000,
     )
     ttl_seconds: float = Field(default=DEFAULT_PLAYBACK_TTL_SECONDS, ge=5.0, le=600.0)
+
+
+class TestAnnouncementRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str | None = Field(default=None, max_length=160)
+    station_id: str | None = Field(default=None, max_length=64)
+    room_area: str = Field(default="", max_length=120)
+    person_user_id: str | None = Field(default=None, max_length=64)
+    ttl_seconds: float = Field(default=DEFAULT_PLAYBACK_TTL_SECONDS, ge=5.0, le=600.0)
+    respect_rules: bool = False
 
 
 class PlaybackAckRequest(BaseModel):
@@ -143,6 +172,47 @@ async def update_settings_endpoint(
         user_id=owner.user_id,
         session_id="owner-console",
         tool_name="update_voice_station_settings",
+        risk_tier="high",
+        outcome="executed",
+        args_obj=updates,
+        result_obj=saved.to_dict(),
+    )
+    return saved.to_dict()
+
+
+@router.get("/proactive-settings")
+async def get_proactive_settings_endpoint(
+    _owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    ps = await get_proactive_announcement_settings(settings.data_dir / "ai_agent.db")
+    return ps.to_dict()
+
+
+@router.put("/proactive-settings")
+async def update_proactive_settings_endpoint(
+    req: ProactiveSettingsUpdateRequest,
+    owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    updates = req.model_dump(exclude_none=True)
+    try:
+        saved = await save_proactive_announcement_settings(
+            settings.data_dir / "ai_agent.db",
+            updates,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=owner.user_id,
+        session_id="owner-console",
+        tool_name="update_proactive_announcement_settings",
         risk_tier="high",
         outcome="executed",
         args_obj=updates,
@@ -238,6 +308,60 @@ async def test_speak(
         metadata={"station_id": item["station_id"], "item_id": item["item_id"]},
     )
     return {"status": "queued", "item": item}
+
+
+@router.post("/test-announcement")
+async def test_announcement(
+    req: TestAnnouncementRequest | None = None,
+    _owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+    engine: ProactiveAnnouncementEngine = Depends(get_proactive_engine),
+) -> dict[str, Any]:
+    body = req or TestAnnouncementRequest()
+    ps = await get_proactive_announcement_settings(settings.data_dir / "ai_agent.db")
+    device_id = (
+        body.device_id.strip()
+        if body.device_id and body.device_id.strip()
+        else (
+            ps.arrival_trigger_device_ids[0]
+            if ps.arrival_trigger_device_ids
+            else "ha:binary_sensor.front_door"
+        )
+    )
+    ext = device_id.partition(":")[2].lower() if ":" in device_id else device_id.lower()
+    sim_state = "home" if ext.startswith("person.") else "on"
+    sim_prev = "not_home" if ext.startswith("person.") else "off"
+
+    try:
+        result = await engine.evaluate_arrival(
+            device_id=device_id,
+            state=sim_state,
+            previous_state=sim_prev,
+            area=body.room_area,
+            station_id=body.station_id,
+            explicit_user_id=body.person_user_id,
+            bypass_rules=not body.respect_rules,
+            ttl_seconds=body.ttl_seconds,
+            is_test=True,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    if result is None:
+        return {
+            "status": "suppressed",
+            "outcome": "suppressed_non_arrival",
+            "privacy_scope": "shared_room",
+            "station_id": body.station_id or "",
+            "target_user_id": None,
+            "text": "",
+            "item": None,
+            "receipt_seq": None,
+        }
+    return result
 
 
 @router.get("/stations/{station_id}/playback")

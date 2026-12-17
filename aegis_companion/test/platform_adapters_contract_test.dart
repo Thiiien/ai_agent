@@ -143,6 +143,71 @@ void main() {
       final String? scanned = await qr.scanQrCode();
       expect(QrPairingPayload.parse(scanned!).userId, 'alice');
 
+      // Canceling the camera scanner returns null cleanly without throwing
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.qr,
+        (MethodCall call) async => null,
+      );
+      expect(await qr.scanQrCode(), isNull);
+
+      // Camera permission denial maps PlatformException to QrScannerException with clean Vietnamese text (no raw PlatformException)
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.qr,
+        (MethodCall call) async {
+          throw PlatformException(
+            code: 'CAMERA_PERMISSION_DENIED',
+            message:
+                'Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.',
+          );
+        },
+      );
+      await expectLater(
+        () => qr.scanQrCode(),
+        throwsA(
+          isA<QrScannerException>()
+              .having(
+                (QrScannerException e) => e.code,
+                'code',
+                'CAMERA_PERMISSION_DENIED',
+              )
+              .having(
+                (QrScannerException e) => e.message,
+                'message',
+                'Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.',
+              )
+              .having(
+                (QrScannerException e) => e.toString(),
+                'toString',
+                allOf(
+                  equals(
+                    'Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.',
+                  ),
+                  isNot(contains('PlatformException')),
+                ),
+              ),
+        ),
+      );
+
+      // MissingPluginException maps to a friendly QrScannerException
+      messenger.setMockMethodCallHandler(
+        PlatformChannelNames.qr,
+        null,
+      );
+      await expectLater(
+        () => qr.scanQrCode(),
+        throwsA(
+          isA<QrScannerException>().having(
+            (QrScannerException e) => e.toString(),
+            'toString',
+            allOf(
+              isNotEmpty,
+              isNot(contains('MissingPluginException')),
+              isNot(contains('PlatformException')),
+            ),
+          ),
+        ),
+      );
+
       final MethodChannelBiometricAdapter bio = MethodChannelBiometricAdapter();
       expect(await bio.isAvailable(), isTrue);
       expect(await bio.authenticate(reason: 'Duyệt lệnh nhạy cảm'), isTrue);
@@ -328,7 +393,9 @@ void main() {
       expect(manifest, contains('@xml/aegis_quick_assist_widget_info'));
       expect(manifest, contains('android:host="assist"'));
       expect(manifest, isNot(contains('android:host="pair"')));
-      expect(manifest, contains('com.google.zxing.client.android.SCAN'));
+      expect(manifest, isNot(contains('com.google.zxing.client.android.SCAN')));
+      expect(manifest, contains('.AegisQrCaptureActivity'));
+      expect(manifest, contains('android.permission.CAMERA'));
       expect(
         manifest,
         contains('android.service.notification.NotificationListenerService'),
@@ -370,8 +437,12 @@ void main() {
       expect(mainActivityKt, contains('vn.aegis.companion/biometric'));
       expect(mainActivityKt, contains('BiometricPrompt'));
       expect(mainActivityKt, contains('KeyguardManager'));
-      expect(mainActivityKt, contains('com.google.zxing.client.android.SCAN'));
-      expect(mainActivityKt, contains('QR_CODE_MODE'));
+      expect(
+        mainActivityKt,
+        isNot(contains('com.google.zxing.client.android.SCAN')),
+      );
+      expect(mainActivityKt, contains('AegisQrCaptureActivity'));
+      expect(mainActivityKt, contains('REQ_CAMERA_QR'));
       expect(mainActivityKt, contains('isForegroundActive'));
 
       // Background notification buffering is gated by foreground state OR explicit collector toggle
@@ -680,6 +751,86 @@ void main() {
               ),
         ),
       );
+    },
+  );
+
+  test(
+    'Android built-in offline QR scanner embeds zxing-android-embedded with portrait AegisQrCaptureActivity, on-demand CAMERA permission, and zero external ZXing intent shortcut',
+    () {
+      final String gradleKts = File(
+        'android/app/build.gradle.kts',
+      ).readAsStringSync();
+      expect(
+        gradleKts,
+        contains('com.journeyapps:zxing-android-embedded:4.3.0'),
+      );
+
+      final File captureActivityFile = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/AegisQrCaptureActivity.kt',
+      );
+      expect(captureActivityFile.existsSync(), isTrue);
+      final String captureKt = captureActivityFile.readAsStringSync();
+      expect(
+        captureKt,
+        contains('import com.journeyapps.barcodescanner.CaptureActivity'),
+      );
+      expect(captureKt, contains('class AegisQrCaptureActivity : CaptureActivity()'));
+
+      final String manifest = File(
+        'android/app/src/main/AndroidManifest.xml',
+      ).readAsStringSync();
+      expect(manifest, contains('android.permission.CAMERA'));
+      expect(manifest, isNot(contains('com.google.zxing.client.android.SCAN')));
+      final RegExp captureActivityTag = RegExp(
+        r'<activity[^>]*android:name="\.AegisQrCaptureActivity"[^>]*/>',
+      );
+      final String? activityDecl = captureActivityTag.stringMatch(manifest);
+      expect(activityDecl, isNotNull);
+      expect(activityDecl, contains('android:screenOrientation="portrait"'));
+      expect(activityDecl, contains('android:exported="false"'));
+      expect(activityDecl, contains('android:stateNotNeeded="true"'));
+      expect(activityDecl, contains('android:theme="@style/zxing_CaptureTheme"'));
+      expect(
+        activityDecl,
+        contains('android:windowSoftInputMode="stateAlwaysHidden"'),
+      );
+
+      final String mainActivityKt = File(
+        'android/app/src/main/kotlin/vn/aegis/aegis_companion/MainActivity.kt',
+      ).readAsStringSync();
+      expect(
+        mainActivityKt,
+        isNot(contains('com.google.zxing.client.android.SCAN')),
+      );
+      expect(mainActivityKt, contains('private const val REQ_CAMERA_QR = 4104'));
+
+      // Never requests CAMERA permission at app boot in onCreate
+      final RegExp onCreateBody = RegExp(
+        r'override fun onCreate\([\s\S]*?\n    \}',
+      );
+      final String? onCreateMatch = onCreateBody.stringMatch(mainActivityKt);
+      expect(onCreateMatch, isNotNull);
+      expect(onCreateMatch, isNot(contains('CAMERA')));
+
+      // launchQrCodeScanner checks CAMERA permission on demand and completes prior pending result before overwriting
+      final RegExp launchQrBody = RegExp(
+        r'private fun launchQrCodeScanner\([\s\S]*?\n    \}',
+      );
+      final String? launchQrMatch = launchQrBody.stringMatch(mainActivityKt);
+      expect(launchQrMatch, isNotNull);
+      expect(launchQrMatch, contains('Manifest.permission.CAMERA'));
+      expect(launchQrMatch, contains('REQ_CAMERA_QR'));
+      expect(launchQrMatch, contains('startEmbeddedQrCapture()'));
+
+      // onRequestPermissionsResult handles REQ_CAMERA_QR grant vs CAMERA_PERMISSION_DENIED
+      final RegExp onReqPermBody = RegExp(
+        r'override fun onRequestPermissionsResult\([\s\S]*?\n    \}',
+      );
+      final String? onReqPermMatch = onReqPermBody.stringMatch(mainActivityKt);
+      expect(onReqPermMatch, isNotNull);
+      expect(onReqPermMatch, contains('REQ_CAMERA_QR'));
+      expect(onReqPermMatch, contains('startEmbeddedQrCapture()'));
+      expect(onReqPermMatch, contains('CAMERA_PERMISSION_DENIED'));
     },
   );
 }

@@ -52,6 +52,16 @@ abstract class DeviceCapabilityPort {
   );
 }
 
+class QrScannerException implements Exception {
+  const QrScannerException(this.message, {this.code});
+
+  final String message;
+  final String? code;
+
+  @override
+  String toString() => message;
+}
+
 abstract class QrScannerPort {
   Future<String?> scanQrCode();
 }

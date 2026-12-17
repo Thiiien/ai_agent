@@ -18,6 +18,8 @@ import android.speech.tts.TextToSpeech
 import android.util.Base64
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import com.journeyapps.barcodescanner.ScanIntentResult
+import com.journeyapps.barcodescanner.ScanOptions
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.EventChannel
@@ -52,6 +54,7 @@ class MainActivity : FlutterActivity() {
         private const val REQ_RECORD_AUDIO = 4101
         private const val REQ_CONFIRM_CREDENTIAL = 4102
         private const val REQ_SCAN_QR = 4103
+        private const val REQ_CAMERA_QR = 4104
 
         @Volatile
         var isForegroundActive: Boolean = false
@@ -381,22 +384,70 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun launchQrCodeScanner(result: MethodChannel.Result) {
-        val scanIntent = Intent("com.google.zxing.client.android.SCAN").apply {
-            putExtra("SCAN_MODE", "QR_CODE_MODE")
+        val previous = pendingQrScanResult
+        pendingQrScanResult = null
+        if (previous != null) {
+            try {
+                previous.success(null)
+            } catch (_: Exception) {
+                // Ignore detached reply channel from a prior scan request.
+            }
         }
-        if (scanIntent.resolveActivity(packageManager) != null) {
-            pendingQrScanResult?.success(null)
-            pendingQrScanResult = result
-            @Suppress("DEPRECATION")
-            startActivityForResult(scanIntent, REQ_SCAN_QR)
+        pendingQrScanResult = result
+
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            try {
+                ActivityCompat.requestPermissions(
+                    this,
+                    arrayOf(Manifest.permission.CAMERA),
+                    REQ_CAMERA_QR
+                )
+            } catch (e: Exception) {
+                val pending = pendingQrScanResult
+                pendingQrScanResult = null
+                try {
+                    pending?.error(
+                        "CAMERA_PERMISSION_ERROR",
+                        "Không thể yêu cầu quyền Camera. Vui lòng dán mã thủ công.",
+                        e.message
+                    )
+                } catch (_: Exception) {
+                    // Ignore if reply channel detached.
+                }
+            }
             return
         }
-        // shortcut: delegates QR camera capture to an installed ZXing-compatible scanner Intent without external SDKs, upgrade to bundled CameraX/MLKit analyzer when offline Maven cache is provisioned
-        result.error(
-            "CAMERA_SCANNER_UNAVAILABLE",
-            "Vui lòng dán gói Mã QR hoặc nhập thông tin ghép nối dự phòng.",
-            null
-        )
+        startEmbeddedQrCapture()
+    }
+
+    private fun startEmbeddedQrCapture() {
+        try {
+            val scanIntent = ScanOptions()
+                .setCaptureActivity(AegisQrCaptureActivity::class.java)
+                .setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+                .setPrompt("Đưa Mã QR Ghép nối vào khung hình")
+                .setBeepEnabled(false)
+                .setOrientationLocked(true)
+                .createScanIntent(this)
+            @Suppress("DEPRECATION")
+            startActivityForResult(scanIntent, REQ_SCAN_QR)
+        } catch (e: Exception) {
+            val pending = pendingQrScanResult
+            pendingQrScanResult = null
+            try {
+                pending?.error(
+                    "CAMERA_SCANNER_ERROR",
+                    "Không thể mở máy quét Mã QR. Vui lòng dán mã thủ công.",
+                    e.message
+                )
+            } catch (_: Exception) {
+                // Ignore if reply channel detached.
+            }
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -406,7 +457,9 @@ class MainActivity : FlutterActivity() {
             val pending = pendingQrScanResult
             pendingQrScanResult = null
             if (resultCode == Activity.RESULT_OK) {
-                pending?.success(data?.getStringExtra("SCAN_RESULT"))
+                val contents = ScanIntentResult.parseActivityResult(resultCode, data)?.contents
+                    ?: data?.getStringExtra("SCAN_RESULT")
+                pending?.success(contents?.trim()?.takeIf { it.isNotEmpty() })
             } else {
                 pending?.success(null)
             }
@@ -493,6 +546,28 @@ class MainActivity : FlutterActivity() {
             val granted =
                 grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
             completePendingMicPermission(if (granted) "granted" else "denied")
+            return
+        }
+        if (requestCode == REQ_CAMERA_QR) {
+            val granted =
+                grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                if (pendingQrScanResult != null) {
+                    startEmbeddedQrCapture()
+                }
+            } else {
+                val pending = pendingQrScanResult
+                pendingQrScanResult = null
+                try {
+                    pending?.error(
+                        "CAMERA_PERMISSION_DENIED",
+                        "Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.",
+                        null
+                    )
+                } catch (_: Exception) {
+                    // Ignore if reply channel detached.
+                }
+            }
             return
         }
         if (::nearbyScanner.isInitialized && nearbyScanner.onRequestPermissionsResult(requestCode)) {

@@ -2044,6 +2044,10 @@ class CompanionController {
         return false;
       }
       return await pairWithRawPayload(rawQr);
+    } on QrScannerException catch (e) {
+      _pairingError = e.message;
+      notifyListeners();
+      return false;
     } on Object catch (e) {
       _pairingError = 'Không thể quét Mã QR: $e';
       notifyListeners();

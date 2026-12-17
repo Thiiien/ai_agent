@@ -254,8 +254,23 @@ class MethodChannelQrScanner implements QrScannerPort {
 
   @override
   Future<String?> scanQrCode() async {
-    final String? scanned = await _channel.invokeMethod<String>('scanQrCode');
-    return scanned;
+    try {
+      final String? scanned = await _channel.invokeMethod<String>('scanQrCode');
+      return scanned;
+    } on PlatformException catch (error) {
+      final String message = (error.message ?? '').trim();
+      throw QrScannerException(
+        message.isNotEmpty
+            ? message
+            : 'Không thể mở máy quét Mã QR. Vui lòng dán mã thủ công.',
+        code: error.code,
+      );
+    } on MissingPluginException {
+      throw const QrScannerException(
+        'Máy quét Mã QR không khả dụng trên thiết bị này. Vui lòng dán mã thủ công.',
+        code: 'SCANNER_UNAVAILABLE',
+      );
+    }
   }
 }
 

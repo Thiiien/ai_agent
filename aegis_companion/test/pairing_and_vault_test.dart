@@ -187,4 +187,71 @@ void main() {
       expect(saved.userId, 'alice');
     },
   );
+
+  testWidgets(
+    'scanAndPair surfaces friendly Vietnamese QrScannerException message without raw PlatformException and leaves zero error banner on cancel',
+    (WidgetTester tester) async {
+      const String deniedMsg =
+          'Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.';
+      final _ControllableQrScanner qrScanner = _ControllableQrScanner();
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(),
+        transport: FakeAssistantTransport(),
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: qrScanner,
+      );
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // 1. User cancels camera scanner (returns null) -> zero error banner
+      qrScanner.nextResult = null;
+      qrScanner.nextError = null;
+      await tester.tap(find.byKey(const Key('pairing_scan_qr_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.isPaired, isFalse);
+      expect(controller.pairingError, isNull);
+      expect(find.byKey(const Key('pairing_error_banner')), findsNothing);
+
+      // 2. Camera permission denied -> clean Vietnamese message, no double prefix, no raw PlatformException
+      qrScanner.nextError = const QrScannerException(
+        deniedMsg,
+        code: 'CAMERA_PERMISSION_DENIED',
+      );
+      await tester.tap(find.byKey(const Key('pairing_scan_qr_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.isPaired, isFalse);
+      expect(controller.pairingError, equals(deniedMsg));
+      expect(controller.pairingError, isNot(contains('PlatformException')));
+      expect(controller.pairingError, isNot(startsWith('Không thể quét Mã QR:')));
+      expect(find.byKey(const Key('pairing_error_banner')), findsOneWidget);
+      expect(find.text(deniedMsg), findsOneWidget);
+
+      // 3. Re-opening and canceling clears the previous error banner
+      qrScanner.nextError = null;
+      qrScanner.nextResult = null;
+      await tester.tap(find.byKey(const Key('pairing_scan_qr_button')));
+      await tester.pumpAndSettle();
+
+      expect(controller.pairingError, isNull);
+      expect(find.byKey(const Key('pairing_error_banner')), findsNothing);
+    },
+  );
+}
+
+class _ControllableQrScanner implements QrScannerPort {
+  String? nextResult;
+  Object? nextError;
+
+  @override
+  Future<String?> scanQrCode() async {
+    if (nextError != null) {
+      throw nextError!;
+    }
+    return nextResult;
+  }
 }

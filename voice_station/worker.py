@@ -1,0 +1,585 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from voice_station.client import PlaybackItem, StationConfig, VoiceStationCoreClient
+from voice_station.port import AudioDeviceInfo, AudioFrame, AudioSpeechPort
+from voice_station.wake import WakeMatch, is_probable_self_echo, match_wake_name
+
+logger = logging.getLogger("voice_station.worker")
+
+
+@dataclass(frozen=True, slots=True)
+class WorkerOptions:
+    station_id: str = "living_room"
+    room_area: str = "Phòng khách"
+    heartbeat_interval_seconds: float = 15.0
+    playback_poll_interval_seconds: float = 1.0
+    frame_timeout_seconds: float = 0.05
+    end_of_speech_silence_frames: int = 4
+    max_utterance_frames: int = 250
+    follow_up_timeout_frames: int = 60
+    echo_cooldown_frames: int = 3
+    barge_in_vad_floor: float = 0.5
+    idle_sleep_seconds: float = 0.02
+
+
+@dataclass(slots=True)
+class _ActivePlayback:
+    task: asyncio.Task[bool]
+    cancel_event: asyncio.Event
+    text: str
+    item: PlaybackItem | None
+    is_conversation_reply: bool
+
+
+class VoiceStationWorker:
+    """Cross-platform local Voice Station state machine."""
+
+    def __init__(
+        self,
+        *,
+        port: AudioSpeechPort,
+        client: VoiceStationCoreClient,
+        options: WorkerOptions | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.port = port
+        self.client = client
+        self.options = options or WorkerOptions()
+        self._clock: Callable[[], float] = clock if callable(clock) else time.time
+
+        self.config: StationConfig = StationConfig()
+        self.mic_available: bool = False
+        self.speaker_available: bool = False
+        self.input_devices: list[AudioDeviceInfo] = []
+        self.output_devices: list[AudioDeviceInfo] = []
+        self.listening_state: str = "idle"
+        self.active_conversation: bool = False
+        self.last_error: str = ""
+
+        self._opened_input_device: str | None = None
+        self._opened_output_device: str | None = None
+        self._last_heartbeat_epoch: float = 0.0
+        self._last_poll_epoch: float = 0.0
+        self._stop_event = asyncio.Event()
+
+        # Utterance framing state
+        self._speech_buffer: bytearray = bytearray()
+        self._speech_sample_rate: int = 16000
+        self._speech_frame_count: int = 0
+        self._trailing_silence_frames: int = 0
+        self._awaiting_follow_up: bool = False
+        self._follow_up_idle_frames: int = 0
+        self._echo_cooldown_remaining: int = 0
+
+        # Active playback & queued proactive announcements
+        self._active_playback: _ActivePlayback | None = None
+        self._pending_announcements: list[PlaybackItem] = []
+        self._pending_announcement_ids: set[str] = set()
+
+    def now(self) -> float:
+        return float(self._clock())
+
+    def request_stop(self) -> None:
+        self._stop_event.set()
+        if self._active_playback is not None:
+            self._active_playback.cancel_event.set()
+        try:
+            self.port.stop_playback()
+        except Exception:  # noqa: BLE001
+            pass
+
+    async def aclose(self) -> None:
+        self.request_stop()
+        if self._active_playback is not None:
+            task = self._active_playback.task
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                    pass
+            self._active_playback = None
+        try:
+            self.port.close()
+        except Exception:  # noqa: BLE001
+            pass
+        await self.client.aclose()
+
+    def _compute_idle_state(self) -> str:
+        if not self.mic_available or not self.speaker_available:
+            return "degraded"
+        if not self.config.enabled:
+            return "muted"
+        return "idle"
+
+    def _reset_speech_buffer(self) -> None:
+        self._speech_buffer.clear()
+        self._speech_frame_count = 0
+        self._trailing_silence_frames = 0
+
+    def _probe_and_open_hardware(self, *, force_reopen: bool = False) -> None:
+        errors: list[str] = []
+        try:
+            self.input_devices = self.port.list_input_devices()
+        except Exception as exc:  # noqa: BLE001
+            self.input_devices = []
+            errors.append(f"Input device scan failed: {exc}")
+
+        try:
+            self.output_devices = self.port.list_output_devices()
+        except Exception as exc:  # noqa: BLE001
+            self.output_devices = []
+            errors.append(f"Output device scan failed: {exc}")
+
+        want_in = self.config.input_device
+        if force_reopen or not self.mic_available or self._opened_input_device != want_in:
+            try:
+                self.port.open_input(want_in)
+                self.mic_available = True
+                self._opened_input_device = want_in
+            except Exception as exc:  # noqa: BLE001
+                self.mic_available = False
+                self._opened_input_device = None
+                errors.append(f"Mic unavailable: {exc}")
+
+        want_out = self.config.output_device
+        if force_reopen or not self.speaker_available or self._opened_output_device != want_out:
+            try:
+                self.port.open_output(want_out)
+                self.speaker_available = True
+                self._opened_output_device = want_out
+            except Exception as exc:  # noqa: BLE001
+                self.speaker_available = False
+                self._opened_output_device = None
+                errors.append(f"Speaker unavailable: {exc}")
+
+        self.last_error = "; ".join(errors)[:300]
+        if not self.active_conversation and self._active_playback is None:
+            self.listening_state = self._compute_idle_state()
+
+    async def refresh_config(self) -> StationConfig:
+        prev = self.config
+        try:
+            cfg = await self.client.fetch_config(self.options.station_id)
+            self.config = cfg
+            devices_changed = (
+                cfg.input_device != prev.input_device
+                or cfg.output_device != prev.output_device
+            )
+            if devices_changed:
+                self._probe_and_open_hardware(force_reopen=True)
+            elif not self.active_conversation and self._active_playback is None:
+                self.listening_state = self._compute_idle_state()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to refresh Voice Station config: %s", exc)
+            if not self.last_error:
+                self.last_error = f"Config fetch failed: {exc}"[:300]
+        return self.config
+
+    def _build_heartbeat_payload(self) -> dict[str, Any]:
+        stt_label = f"faster-whisper:{self.config.stt_model}(int8)"
+        if getattr(self.port, "active_stt_engine", ""):
+            stt_label = str(self.port.active_stt_engine)
+        tts_label = self.config.tts_engine
+        if self.config.tts_voice:
+            tts_label = f"{self.config.tts_engine}:{self.config.tts_voice}"
+        return {
+            "station_id": self.options.station_id,
+            "room_area": self.options.room_area,
+            "listening_state": self.listening_state,
+            "mic_available": self.mic_available,
+            "speaker_available": self.speaker_available,
+            "active_wake_name": self.config.wake_name,
+            "active_stt_engine": stt_label[:80],
+            "active_tts_engine": tts_label[:80],
+            "input_devices": [d.to_dict() for d in self.input_devices],
+            "output_devices": [d.to_dict() for d in self.output_devices],
+            "active_conversation": self.active_conversation,
+            "last_error": self.last_error[:300],
+        }
+
+    async def send_heartbeat_and_sync(self) -> dict[str, Any] | None:
+        self._last_heartbeat_epoch = self.now()
+        try:
+            resp = await self.client.send_heartbeat(self._build_heartbeat_payload())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Voice Station heartbeat failed: %s", exc)
+            return None
+
+        remote_updated = str(resp.get("config_updated_at") or "")
+        if remote_updated and remote_updated != self.config.updated_at:
+            await self.refresh_config()
+        return resp
+
+    async def initialize(self) -> None:
+        await self.refresh_config()
+        self._probe_and_open_hardware(force_reopen=True)
+        await self.send_heartbeat_and_sync()
+
+    def _consume_vad_frame(self, frame: AudioFrame, threshold: float) -> tuple[bytes, int] | None:
+        """Feed one mic frame into the VAD segmenter. Returns (pcm16, sr) on end-of-speech."""
+        prob = float(self.port.speech_probability(frame))
+        is_speech = prob >= threshold
+
+        if is_speech:
+            if self._speech_frame_count == 0:
+                self._speech_sample_rate = frame.sample_rate
+            self._speech_buffer.extend(frame.pcm16)
+            self._speech_frame_count += 1
+            self._trailing_silence_frames = 0
+            if self._speech_frame_count >= self.options.max_utterance_frames:
+                pcm = bytes(self._speech_buffer)
+                sr = self._speech_sample_rate
+                self._reset_speech_buffer()
+                return pcm, sr
+            return None
+
+        if self._speech_frame_count > 0:
+            self._speech_buffer.extend(frame.pcm16)
+            self._trailing_silence_frames += 1
+            if self._trailing_silence_frames >= self.options.end_of_speech_silence_frames:
+                pcm = bytes(self._speech_buffer)
+                sr = self._speech_sample_rate
+                self._reset_speech_buffer()
+                return pcm, sr
+        return None
+
+    async def _finalize_playback(self, *, apply_echo_cooldown: bool = True) -> None:
+        active = self._active_playback
+        if active is None:
+            return
+        completed = False
+        try:
+            completed = bool(active.task.result())
+        except (asyncio.CancelledError, Exception) as exc:  # noqa: BLE001
+            if not isinstance(exc, asyncio.CancelledError):
+                self.last_error = f"TTS playback failed: {exc}"[:300]
+                logger.warning("Voice Station TTS playback failed: %s", exc)
+            completed = False
+        finally:
+            self._active_playback = None
+            if active.is_conversation_reply:
+                self.active_conversation = False
+            if apply_echo_cooldown:
+                self._echo_cooldown_remaining = max(0, self.options.echo_cooldown_frames)
+            else:
+                self._echo_cooldown_remaining = 0
+            if not self._awaiting_follow_up:
+                self.listening_state = self._compute_idle_state()
+
+        if active.item is not None:
+            ack_status = "played" if completed else "cancelled"
+            try:
+                await self.client.ack_playback(
+                    self.options.station_id,
+                    active.item.item_id,
+                    status=ack_status,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to ack playback item %s: %s", active.item.item_id, exc)
+
+    async def _cancel_active_playback(self) -> None:
+        active = self._active_playback
+        if active is None:
+            return
+        active.cancel_event.set()
+        try:
+            self.port.stop_playback()
+        except Exception:  # noqa: BLE001
+            pass
+        if not active.task.done():
+            try:
+                await active.task
+            except (asyncio.CancelledError, Exception):  # noqa: BLE001
+                pass
+        await self._finalize_playback(apply_echo_cooldown=False)
+
+    async def _start_playback(
+        self,
+        text: str,
+        *,
+        item: PlaybackItem | None = None,
+        is_conversation_reply: bool = True,
+    ) -> None:
+        clean_text = text.strip()
+        if not clean_text or not self.speaker_available:
+            if is_conversation_reply:
+                self.active_conversation = False
+            self.listening_state = self._compute_idle_state()
+            return
+
+        self.listening_state = "speaking"
+        if is_conversation_reply:
+            self.active_conversation = True
+        self._reset_speech_buffer()
+
+        cancel_event = asyncio.Event()
+        try:
+            audio = await self.port.synthesize(
+                clean_text,
+                engine=self.config.tts_engine,
+                voice=self.config.tts_voice,
+                language=self.config.language,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"TTS synthesis failed: {exc}"[:300]
+            logger.warning("Voice Station TTS synthesis failed: %s", exc)
+            if is_conversation_reply:
+                self.active_conversation = False
+            self.listening_state = self._compute_idle_state()
+            return
+
+        task = asyncio.create_task(
+            self.port.play_audio(
+                audio,
+                cancel_event=cancel_event,
+                output_device=self.config.output_device,
+            )
+        )
+        self._active_playback = _ActivePlayback(
+            task=task,
+            cancel_event=cancel_event,
+            text=clean_text,
+            item=item,
+            is_conversation_reply=is_conversation_reply,
+        )
+        # Let playback task begin executing (and finish immediately if non-blocking)
+        await asyncio.sleep(0)
+        if self._active_playback is not None and self._active_playback.task.done():
+            await self._finalize_playback(apply_echo_cooldown=True)
+
+    async def _execute_command_turn(self, command_text: str) -> None:
+        clean_cmd = command_text.strip()
+        if not clean_cmd:
+            return
+        self.active_conversation = True
+        self.listening_state = "processing"
+        try:
+            turn = await self.client.submit_turn(
+                station_id=self.options.station_id,
+                room_area=self.options.room_area,
+                transcript=clean_cmd,
+            )
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = f"Turn failed: {exc}"[:300]
+            logger.warning("Voice Station turn failed: %s", exc)
+            self.active_conversation = False
+            self.listening_state = self._compute_idle_state()
+            return
+
+        if turn.reply and self.speaker_available:
+            await self._start_playback(turn.reply, is_conversation_reply=True)
+        else:
+            self.active_conversation = False
+            self.listening_state = self._compute_idle_state()
+
+    async def _begin_wake_match(self, match: WakeMatch) -> None:
+        if self.speaker_available:
+            try:
+                await self.port.play_cue("wake", output_device=self.config.output_device)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to play wake cue: %s", exc)
+
+        if match.command:
+            await self._execute_command_turn(match.command)
+        else:
+            self._awaiting_follow_up = True
+            self._follow_up_idle_frames = 0
+            self.active_conversation = True
+            self.listening_state = "listening"
+
+    async def _handle_utterance(self, pcm16: bytes, sample_rate: int) -> None:
+        transcript = (
+            await self.port.transcribe(
+                pcm16,
+                sample_rate,
+                language=self.config.language,
+                model=self.config.stt_model,
+            )
+        ).strip()
+        if not transcript:
+            if self._awaiting_follow_up:
+                self._awaiting_follow_up = False
+                self.active_conversation = False
+                self.listening_state = self._compute_idle_state()
+            return
+
+        if self._awaiting_follow_up:
+            self._awaiting_follow_up = False
+            self._follow_up_idle_frames = 0
+            wake_check = match_wake_name(
+                transcript,
+                self.config.wake_name,
+                self.config.wake_aliases,
+            )
+            command = wake_check.command if (wake_check.matched and wake_check.command) else transcript
+            await self._execute_command_turn(command)
+            return
+
+        match = match_wake_name(
+            transcript,
+            self.config.wake_name,
+            self.config.wake_aliases,
+        )
+        if not match.matched:
+            return
+        await self._begin_wake_match(match)
+
+    async def _handle_playback_mic_frame(self, frame: AudioFrame) -> None:
+        active = self._active_playback
+        if active is None:
+            return
+        # Hard echo suppression when barge-in is disabled or frame is flagged as acoustic echo
+        if not self.config.barge_in_enabled or frame.is_echo:
+            self._reset_speech_buffer()
+            return
+
+        threshold = max(self.config.vad_threshold, self.options.barge_in_vad_floor)
+        utterance = self._consume_vad_frame(frame, threshold)
+        if utterance is None:
+            return
+
+        pcm16, sr = utterance
+        transcript = (
+            await self.port.transcribe(
+                pcm16,
+                sr,
+                language=self.config.language,
+                model=self.config.stt_model,
+            )
+        ).strip()
+        if not transcript:
+            return
+        if is_probable_self_echo(transcript, active.text):
+            return
+
+        match = match_wake_name(
+            transcript,
+            self.config.wake_name,
+            self.config.wake_aliases,
+        )
+        if not match.matched:
+            return
+
+        # Valid wake-name barge-in! Stop active playback immediately and start the new turn.
+        await self._cancel_active_playback()
+        await self._begin_wake_match(match)
+
+    async def _poll_playback_queue_if_due(self) -> None:
+        now = self.now()
+        if (now - self._last_poll_epoch) < self.options.playback_poll_interval_seconds:
+            return
+        self._last_poll_epoch = now
+        try:
+            items = await self.client.poll_playback(self.options.station_id, limit=10)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Playback queue poll failed: %s", exc)
+            return
+
+        for item in items:
+            if item.item_id and item.item_id not in self._pending_announcement_ids:
+                self._pending_announcements.append(item)
+                self._pending_announcement_ids.add(item.item_id)
+
+    async def _dispatch_next_announcement_if_idle(self) -> None:
+        if (
+            self.active_conversation
+            or self._awaiting_follow_up
+            or self._active_playback is not None
+            or self._speech_frame_count > 0
+        ):
+            return
+        if not self.speaker_available or not self._pending_announcements:
+            return
+
+        while self._pending_announcements:
+            item = self._pending_announcements.pop(0)
+            self._pending_announcement_ids.discard(item.item_id)
+            if item.expires_epoch is not None and item.expires_epoch <= self.now():
+                try:
+                    await self.client.ack_playback(
+                        self.options.station_id,
+                        item.item_id,
+                        status="dropped_expired",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Failed to ack expired playback item %s: %s", item.item_id, exc)
+                continue
+            await self._start_playback(
+                item.text,
+                item=item,
+                is_conversation_reply=False,
+            )
+            return
+
+    async def step_once(self) -> None:
+        now = self.now()
+        if (now - self._last_heartbeat_epoch) >= self.options.heartbeat_interval_seconds:
+            await self.send_heartbeat_and_sync()
+
+        if self._active_playback is not None and self._active_playback.task.done():
+            await self._finalize_playback(apply_echo_cooldown=True)
+
+        await self._poll_playback_queue_if_due()
+
+        # While actively speaking, handle mic echo gating / barge-in monitoring
+        if self._active_playback is not None:
+            if self.mic_available and self.config.enabled:
+                frame = await self.port.read_mic_frame(self.options.frame_timeout_seconds)
+                if frame is not None:
+                    await self._handle_playback_mic_frame(frame)
+            else:
+                await asyncio.sleep(0)
+            if self._active_playback is not None and self._active_playback.task.done():
+                await self._finalize_playback(apply_echo_cooldown=True)
+            return
+
+        # Idle (not speaking): dispatch queued proactive announcements if no active turn
+        await self._dispatch_next_announcement_if_idle()
+        if self._active_playback is not None:
+            return
+
+        if not self.mic_available or not self.config.enabled:
+            self._reset_speech_buffer()
+            self._awaiting_follow_up = False
+            return
+
+        frame = await self.port.read_mic_frame(self.options.frame_timeout_seconds)
+        if frame is None:
+            return
+
+        if self._echo_cooldown_remaining > 0:
+            self._echo_cooldown_remaining -= 1
+            return
+
+        if self._awaiting_follow_up and self._speech_frame_count == 0:
+            if float(self.port.speech_probability(frame)) < self.config.vad_threshold:
+                self._follow_up_idle_frames += 1
+                if self._follow_up_idle_frames >= self.options.follow_up_timeout_frames:
+                    self._awaiting_follow_up = False
+                    self._follow_up_idle_frames = 0
+                    self.active_conversation = False
+                    self.listening_state = self._compute_idle_state()
+                return
+
+        utterance = self._consume_vad_frame(frame, self.config.vad_threshold)
+        if utterance is not None:
+            pcm16, sr = utterance
+            await self._handle_utterance(pcm16, sr)
+
+    async def run_forever(self) -> None:
+        await self.initialize()
+        try:
+            while not self._stop_event.is_set():
+                await self.step_once()
+                if not self.mic_available or not self.config.enabled:
+                    await asyncio.sleep(self.options.idle_sleep_seconds)
+        finally:
+            await self.aclose()

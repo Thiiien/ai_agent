@@ -687,4 +687,276 @@ void main() {
       );
     },
   );
+
+  testWidgets(
+    'BottomAppBar is slim (<=56dp content height, icon-only), 48x48 center + FAB, >=48dp touch targets, tooltips, semantics, alert badge, and no double SafeArea stacking with OS bottom inset',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.padding = const FakeViewPadding(bottom: 32.0);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 32.0);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      transport.deviceAlerts.add(
+        const BridgeAlertEvent(
+          alertId: 'alrt_slim_1',
+          bridgeId: 'home_bridge',
+          deviceId: 'home_bridge:door_1',
+          severity: 'warning',
+          title: 'Cửa mở lâu',
+          message: 'Cửa chính mở hơn 5 phút',
+          timestamp: '2026-12-16T10:00:00Z',
+        ),
+      );
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      // Verify simulated OS bottom inset is active in MediaQuery
+      final BuildContext scaffoldContext = tester.element(
+        find.byType(Scaffold),
+      );
+      expect(MediaQuery.paddingOf(scaffoldContext).bottom, 32.0);
+
+      // Slim BottomAppBar: content height <= 56dp (targeting 52dp) and total height with 32dp OS inset <= 88dp (no double SafeArea stacking)
+      final Finder barFinder = find.byType(BottomAppBar);
+      final BottomAppBar bar = tester.widget<BottomAppBar>(barFinder);
+      expect(bar.height, isNotNull);
+      expect(bar.height!, lessThanOrEqualTo(56));
+      final Size barRenderedSize = tester.getSize(barFinder);
+      expect(barRenderedSize.height, lessThanOrEqualTo(56 + 32));
+      expect(barRenderedSize.height, greaterThanOrEqualTo(48 + 32));
+
+      // Center + FAB is a compact 48x48 circle
+      final Size fabSize = tester.getSize(
+        find.byKey(const Key('nav_assistant_fab')),
+      );
+      expect(fabSize, const Size(48, 48));
+
+      final SemanticsHandle semanticsHandle = tester.ensureSemantics();
+      try {
+        // Icon-only: no duplicate visible text labels inside BottomAppBar
+        const Map<String, String> tabLabels = <String, String>{
+          'nav_tab_home': 'Trang chủ',
+          'nav_tab_workspace': 'Công việc & Phiên',
+          'nav_tab_alerts': 'Thông báo & Phê duyệt',
+          'nav_tab_profile': 'Cá nhân & Thiết bị',
+        };
+        for (final MapEntry<String, String> entry in tabLabels.entries) {
+          final Finder tabFinder = find.byKey(Key(entry.key));
+          expect(tabFinder, findsOneWidget);
+
+          // >= 48x48 accessible touch target
+          final Size itemSize = tester.getSize(tabFinder);
+          expect(itemSize.width, greaterThanOrEqualTo(48));
+          expect(itemSize.height, greaterThanOrEqualTo(48));
+
+          // No visible Text label inside BottomAppBar for tab name
+          expect(
+            find.descendant(of: barFinder, matching: find.text(entry.value)),
+            findsNothing,
+          );
+
+          // Full Tooltip present inside BottomAppBar
+          expect(
+            find.descendant(of: barFinder, matching: find.byTooltip(entry.value)),
+            findsOneWidget,
+          );
+
+          // Full Semantics label preserved
+          expect(
+            tester.getSemantics(tabFinder).label,
+            contains(entry.value),
+          );
+        }
+      } finally {
+        semanticsHandle.dispose();
+      }
+
+      // Alert badge count renders on Alerts icon
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('nav_tab_alerts')),
+          matching: find.text('1'),
+        ),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'All 4 scrollable tabs clear the docked BottomAppBar, protruding center + FAB, and 32dp OS bottom inset when scrolled to maxScrollExtent',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.padding = const FakeViewPadding(bottom: 32.0);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 32.0);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      for (int i = 1; i <= 22; i++) {
+        transport.connectedDevices.add(
+          ConnectedDevice(
+            bridgeId: 'b1',
+            deviceId: 'b1:dev_$i',
+            externalId: 'switch.dev_$i',
+            name: 'Thiết bị số $i',
+            area: 'Phòng khách',
+            controlType: 'toggle',
+            state: i.isEven ? 'on' : 'off',
+            attributes: <String, Object?>{'value': i.isEven},
+            riskTier: 'low',
+          ),
+        );
+      }
+      for (int i = 1; i <= 12; i++) {
+        transport.tasks.add(
+          TaskItem(
+            id: i,
+            title: 'Công việc số $i',
+            status: 'pending',
+            dueDate: '2026-12-20',
+          ),
+        );
+        transport.sessions.add(
+          SessionDetail(
+            summary: SessionSummary(
+              sessionId: 'sess_clear_$i',
+              title: 'Phiên hội thoại số $i',
+              summary: 'Tóm tắt phiên $i',
+              turnCount: i,
+              createdAt: '2026-12-16T09:00:00Z',
+              updatedAt: '2026-12-16T10:00:00Z',
+            ),
+            messages: const <ChatMessage>[],
+          ),
+        );
+        transport.deviceAlerts.add(
+          BridgeAlertEvent(
+            alertId: 'alrt_clear_$i',
+            bridgeId: 'b1',
+            deviceId: 'b1:dev_$i',
+            severity: 'warning',
+            title: 'Cảnh báo thiết bị #$i',
+            message: 'Chi tiết cảnh báo số $i',
+            timestamp: '2026-12-16T10:00:00Z',
+          ),
+        );
+      }
+
+      final List<DeviceCapabilityDescriptor> manyCapabilities =
+          List<DeviceCapabilityDescriptor>.generate(
+            10,
+            (int index) => DeviceCapabilityDescriptor(
+              id: 'cap_${index + 1}',
+              title: 'Năng lực thiết bị #${index + 1}',
+              description: 'Mô tả năng lực thử nghiệm số ${index + 1}.',
+              supportedOnPlatform: true,
+              enabled: index.isEven,
+              permissionGranted: true,
+              riskTier: 'low',
+            ),
+          );
+
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(
+          initialCapabilities: manyCapabilities,
+        ),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      Future<void> scrollActiveVerticalViewToEnd() async {
+        final Finder scrollableFinder = find
+            .byWidgetPredicate(
+              (Widget w) =>
+                  w is Scrollable && w.axisDirection == AxisDirection.down,
+            )
+            .first;
+        final ScrollableState scrollable = tester.state<ScrollableState>(
+          scrollableFinder,
+        );
+        scrollable.position.jumpTo(scrollable.position.maxScrollExtent);
+        await tester.pumpAndSettle();
+      }
+
+      double fabTopDy() =>
+          tester.getTopLeft(find.byKey(const Key('nav_assistant_fab'))).dy;
+
+      // 1. Home Bento (22 devices)
+      await scrollActiveVerticalViewToEnd();
+      final Finder lastDeviceCard = find.byKey(
+        const Key('connected_device_card_b1:dev_22'),
+      );
+      expect(lastDeviceCard, findsOneWidget);
+      expect(
+        tester.getBottomLeft(lastDeviceCard).dy,
+        lessThan(fabTopDy()),
+        reason: 'Last Home Bento card must scroll completely above the + FAB',
+      );
+
+      // 2. Workspace (12 tasks + 12 sessions)
+      await tester.tap(find.byKey(const Key('nav_tab_workspace')));
+      await tester.pumpAndSettle();
+      await scrollActiveVerticalViewToEnd();
+      final Finder lastSessionItem = find.byKey(
+        const Key('session_delete_sess_clear_12'),
+      );
+      expect(lastSessionItem, findsOneWidget);
+      expect(
+        tester.getBottomLeft(lastSessionItem).dy,
+        lessThan(fabTopDy()),
+        reason: 'Last Workspace session must scroll completely above the + FAB',
+      );
+
+      // 3. Alerts (12 alerts)
+      await tester.tap(find.byKey(const Key('nav_tab_alerts')));
+      await tester.pumpAndSettle();
+      await scrollActiveVerticalViewToEnd();
+      final Finder lastAlertItem = find.text('Cảnh báo thiết bị #12');
+      expect(lastAlertItem, findsOneWidget);
+      expect(
+        tester.getBottomLeft(lastAlertItem).dy,
+        lessThan(fabTopDy()),
+        reason: 'Last Alerts card must scroll completely above the + FAB',
+      );
+
+      // 4. Profile & Devices (10 capabilities)
+      await tester.tap(find.byKey(const Key('nav_tab_profile')));
+      await tester.pumpAndSettle();
+      await scrollActiveVerticalViewToEnd();
+      final Finder lastCapSwitch = find.byKey(
+        const Key('capability_switch_cap_10'),
+      );
+      expect(lastCapSwitch, findsOneWidget);
+      expect(
+        tester.getBottomLeft(lastCapSwitch).dy,
+        lessThan(fabTopDy()),
+        reason: 'Last Profile capability switch must scroll completely above the + FAB',
+      );
+    },
+  );
 }

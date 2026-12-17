@@ -431,92 +431,86 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
               child: GestureDetector(
                 onLongPress: () =>
                     unawaited(controller.triggerQuickAssistVoice()),
-                child: FloatingActionButton(
-                  key: const Key('nav_assistant_fab'),
-                  onPressed: controller.openAssistant,
-                  elevation: 3,
-                  backgroundColor: scheme.primary,
-                  foregroundColor: scheme.onPrimary,
-                  shape: const CircleBorder(),
-                  child: const Icon(Icons.add_rounded, size: 28),
+                child: SizedBox(
+                  width: 48,
+                  height: 48,
+                  child: FloatingActionButton(
+                    key: const Key('nav_assistant_fab'),
+                    onPressed: controller.openAssistant,
+                    elevation: 3,
+                    backgroundColor: scheme.primary,
+                    foregroundColor: scheme.onPrimary,
+                    shape: const CircleBorder(),
+                    child: const Icon(Icons.add_rounded, size: 24),
+                  ),
                 ),
               ),
             ),
       bottomNavigationBar: isAssistantOpen
           ? null
-          : MediaQuery(
-              data: MediaQuery.of(context).copyWith(
-                textScaler: MediaQuery.textScalerOf(
-                  context,
-                ).clamp(minScaleFactor: 0.9, maxScaleFactor: 1.05),
+          : BottomAppBar(
+              shape: const CircularNotchedRectangle(),
+              notchMargin: 6,
+              color: scheme.surfaceContainer,
+              surfaceTintColor: Colors.transparent,
+              elevation: 0,
+              height: 52,
+              padding: const EdgeInsets.symmetric(
+                horizontal: AegisSpacing.xs,
               ),
-              child: BottomAppBar(
-                shape: const CircularNotchedRectangle(),
-                notchMargin: 8,
-                color: scheme.surfaceContainer,
-                surfaceTintColor: Colors.transparent,
-                elevation: 0,
-                height: 68,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: AegisSpacing.xs,
-                ),
-                child: SafeArea(
-                  top: false,
-                  child: Row(
-                    children: <Widget>[
-                      Expanded(
-                        child: _NotchedNavItem(
-                          itemKey: const Key('nav_tab_home'),
-                          icon: Icons.home_outlined,
-                          selectedIcon: Icons.home_rounded,
-                          label: 'Trang chủ',
-                          selected: tab == CompanionController.tabHome,
-                          onTap: () => controller.selectTab(
-                            CompanionController.tabHome,
-                          ),
-                        ),
+              child: Row(
+                children: <Widget>[
+                  Expanded(
+                    child: _NotchedNavItem(
+                      itemKey: const Key('nav_tab_home'),
+                      icon: Icons.home_outlined,
+                      selectedIcon: Icons.home_rounded,
+                      label: 'Trang chủ',
+                      selected: tab == CompanionController.tabHome,
+                      onTap: () => controller.selectTab(
+                        CompanionController.tabHome,
                       ),
-                      Expanded(
-                        child: _NotchedNavItem(
-                          itemKey: const Key('nav_tab_workspace'),
-                          icon: Icons.checklist_outlined,
-                          selectedIcon: Icons.checklist_rounded,
-                          label: 'Công việc & Phiên',
-                          selected: tab == CompanionController.tabWorkspace,
-                          onTap: () => controller.selectTab(
-                            CompanionController.tabWorkspace,
-                          ),
-                        ),
-                      ),
-                      const SizedBox(width: 68),
-                      Expanded(
-                        child: _NotchedNavItem(
-                          itemKey: const Key('nav_tab_alerts'),
-                          icon: Icons.notifications_outlined,
-                          selectedIcon: Icons.notifications_rounded,
-                          label: 'Thông báo & Phê duyệt',
-                          selected: tab == CompanionController.tabAlerts,
-                          badgeCount: alertsBadgeCount,
-                          onTap: () => controller.selectTab(
-                            CompanionController.tabAlerts,
-                          ),
-                        ),
-                      ),
-                      Expanded(
-                        child: _NotchedNavItem(
-                          itemKey: const Key('nav_tab_profile'),
-                          icon: Icons.person_outline_rounded,
-                          selectedIcon: Icons.person_rounded,
-                          label: 'Cá nhân & Thiết bị',
-                          selected: tab == CompanionController.tabProfile,
-                          onTap: () => controller.selectTab(
-                            CompanionController.tabProfile,
-                          ),
-                        ),
-                      ),
-                    ],
+                    ),
                   ),
-                ),
+                  Expanded(
+                    child: _NotchedNavItem(
+                      itemKey: const Key('nav_tab_workspace'),
+                      icon: Icons.checklist_outlined,
+                      selectedIcon: Icons.checklist_rounded,
+                      label: 'Công việc & Phiên',
+                      selected: tab == CompanionController.tabWorkspace,
+                      onTap: () => controller.selectTab(
+                        CompanionController.tabWorkspace,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 56),
+                  Expanded(
+                    child: _NotchedNavItem(
+                      itemKey: const Key('nav_tab_alerts'),
+                      icon: Icons.notifications_outlined,
+                      selectedIcon: Icons.notifications_rounded,
+                      label: 'Thông báo & Phê duyệt',
+                      selected: tab == CompanionController.tabAlerts,
+                      badgeCount: alertsBadgeCount,
+                      onTap: () => controller.selectTab(
+                        CompanionController.tabAlerts,
+                      ),
+                    ),
+                  ),
+                  Expanded(
+                    child: _NotchedNavItem(
+                      itemKey: const Key('nav_tab_profile'),
+                      icon: Icons.person_outline_rounded,
+                      selectedIcon: Icons.person_rounded,
+                      label: 'Cá nhân & Thiết bị',
+                      selected: tab == CompanionController.tabProfile,
+                      onTap: () => controller.selectTab(
+                        CompanionController.tabProfile,
+                      ),
+                    ),
+                  ),
+                ],
               ),
             ),
     );
@@ -538,13 +532,21 @@ class _ActiveTabGate extends StatefulWidget {
 
 class _ActiveTabGateState extends State<_ActiveTabGate> {
   Widget? _cachedChild;
+  MediaQueryData? _cachedMediaQuery;
 
   @override
   Widget build(BuildContext context) {
     if (widget.active) {
+      _cachedMediaQuery = MediaQuery.of(context);
       _cachedChild = widget.builder(context);
     }
-    return _cachedChild ?? const SizedBox.shrink();
+    if (_cachedChild == null) {
+      return const SizedBox.shrink();
+    }
+    return MediaQuery(
+      data: _cachedMediaQuery!,
+      child: _cachedChild!,
+    );
   }
 }
 
@@ -572,11 +574,10 @@ class _NotchedNavItem extends StatelessWidget {
     final ColorScheme scheme = Theme.of(context).colorScheme;
     final AegisSemanticColors semantic = AegisSemanticColors.of(context);
     final Color iconColor = selected ? scheme.primary : semantic.mutedText;
-    final Color labelColor = selected ? scheme.onSurface : semantic.mutedText;
 
     Widget iconWidget = Icon(
       selected ? selectedIcon : icon,
-      size: 22,
+      size: 24,
       color: iconColor,
     );
     if (badgeCount > 0) {
@@ -586,37 +587,33 @@ class _NotchedNavItem extends StatelessWidget {
       );
     }
 
-    return Semantics(
-      button: true,
-      selected: selected,
-      label: label,
-      child: InkWell(
-        key: itemKey,
-        onTap: onTap,
-        borderRadius: BorderRadius.circular(AegisRadius.md),
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: 2,
-              vertical: 4,
-            ),
+    return Tooltip(
+      message: label,
+      excludeFromSemantics: true,
+      child: Semantics(
+        button: true,
+        selected: selected,
+        label: label,
+        child: InkWell(
+          key: itemKey,
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(AegisRadius.md),
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(minHeight: 48, minWidth: 48),
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               mainAxisSize: MainAxisSize.min,
               children: <Widget>[
                 iconWidget,
-                const SizedBox(height: 2),
-                Text(
-                  label,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.center,
-                  style: Theme.of(context).textTheme.labelSmall?.copyWith(
-                    fontSize: 10,
-                    height: 1.1,
-                    fontWeight: selected ? FontWeight.w700 : FontWeight.w500,
-                    color: labelColor,
+                const SizedBox(height: 4),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  curve: Curves.easeOutCubic,
+                  width: selected ? 16 : 0,
+                  height: 3,
+                  decoration: BoxDecoration(
+                    color: selected ? scheme.primary : Colors.transparent,
+                    borderRadius: BorderRadius.circular(AegisRadius.pill),
                   ),
                 ),
               ],

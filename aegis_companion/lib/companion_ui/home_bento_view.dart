@@ -296,7 +296,7 @@ class _HomeBentoViewState extends State<HomeBentoView> {
     );
 
     const double maxContentWidth = 880;
-    const double bottomPadding = AegisSpacing.xxl + 48;
+    final double bottomPadding = AegisSpacing.navBarScrollClearance(context);
 
     return LayoutBuilder(
       builder: (BuildContext context, BoxConstraints constraints) {

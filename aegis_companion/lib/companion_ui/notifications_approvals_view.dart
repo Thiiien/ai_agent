@@ -23,11 +23,11 @@ class NotificationsApprovalsView extends StatelessWidget {
       onRefresh: () => controller.refreshWorkspace(),
       child: ListView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
+        padding: EdgeInsets.fromLTRB(
           AegisSpacing.lg,
           AegisSpacing.lg,
           AegisSpacing.lg,
-          AegisSpacing.xxl + 32,
+          AegisSpacing.navBarScrollClearance(context),
         ),
         children: <Widget>[
           AegisResponsiveBody(

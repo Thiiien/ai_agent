@@ -48,11 +48,11 @@ class ConnectionsExtensionsView extends StatelessWidget {
       onRefresh: () => controller.refreshWorkspace(),
       child: SingleChildScrollView(
         physics: const AlwaysScrollableScrollPhysics(),
-        padding: const EdgeInsets.fromLTRB(
+        padding: EdgeInsets.fromLTRB(
           AegisSpacing.lg,
           AegisSpacing.lg,
           AegisSpacing.lg,
-          AegisSpacing.xxl + 32,
+          AegisSpacing.navBarScrollClearance(context),
         ),
         child: AegisResponsiveBody(
           child: Column(

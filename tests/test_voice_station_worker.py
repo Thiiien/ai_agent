@@ -1,0 +1,960 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from agent_framework.openai import OpenAIChatCompletionClient
+from openai import AsyncOpenAI
+
+from app.core.config import Settings
+from app.main import create_app
+from voice_station.client import VoiceStationCoreClient
+from voice_station.port import AudioDeviceInfo, AudioFrame, SynthesizedAudio
+from voice_station.worker import VoiceStationWorker, WorkerOptions
+
+
+async def _const_embed(texts: list[str]) -> list[list[float]]:
+    return [[0.1, 0.2, 0.3] for _ in texts]
+
+
+def _make_fake_chat_client(reply_text: str = "Đã bật đèn phòng khách.") -> OpenAIChatCompletionClient:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-vs-test",
+                    "object": "chat.completion",
+                    "created": 1700000000,
+                    "model": "fake-local-llm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {
+                                "role": "assistant",
+                                "content": reply_text,
+                            },
+                            "finish_reason": "stop",
+                        }
+                    ],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 12, "total_tokens": 22},
+                },
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    async_openai = AsyncOpenAI(
+        api_key="test-key",
+        base_url="http://fake-llm.local/v1",
+        http_client=http_client,
+    )
+    return OpenAIChatCompletionClient(model="fake-local-llm", async_client=async_openai)
+
+
+@dataclass
+class FakeAudioSpeechPort:
+    input_devices: list[AudioDeviceInfo] = field(default_factory=list)
+    output_devices: list[AudioDeviceInfo] = field(default_factory=list)
+    mic_open_error: str | None = None
+    speaker_open_error: str | None = None
+    mic_frames: list[AudioFrame] = field(default_factory=list)
+    transcriptions: list[str] = field(default_factory=list)
+    transcribe_calls: list[dict[str, Any]] = field(default_factory=list)
+    cues_played: list[str] = field(default_factory=list)
+    synthesized_calls: list[dict[str, Any]] = field(default_factory=list)
+    played_texts: list[str] = field(default_factory=list)
+    cancelled_playbacks: list[str] = field(default_factory=list)
+    opened_input_device: str | None = None
+    opened_output_device: str | None = None
+    active_stt_engine: str = "faster-whisper:base(int8)"
+    active_tts_engine: str = "piper"
+    playback_gate: asyncio.Event | None = None
+    stop_playback_calls: int = 0
+    playback_started: asyncio.Event = field(default_factory=asyncio.Event)
+    playback_finished: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def list_input_devices(self) -> list[AudioDeviceInfo]:
+        return list(self.input_devices)
+
+    def list_output_devices(self) -> list[AudioDeviceInfo]:
+        return list(self.output_devices)
+
+    def open_input(self, device_id: str = "") -> None:
+        if self.mic_open_error:
+            raise RuntimeError(self.mic_open_error)
+        if not self.input_devices:
+            raise RuntimeError("No audio input devices available")
+        self.opened_input_device = device_id
+
+    def open_output(self, device_id: str = "") -> None:
+        if self.speaker_open_error:
+            raise RuntimeError(self.speaker_open_error)
+        if not self.output_devices:
+            raise RuntimeError("No audio output devices available")
+        self.opened_output_device = device_id
+
+    def close(self) -> None:
+        return None
+
+    async def read_mic_frame(self, timeout_seconds: float = 0.05) -> AudioFrame | None:
+        _ = timeout_seconds
+        if self.mic_frames:
+            return self.mic_frames.pop(0)
+        return None
+
+    def speech_probability(self, frame: AudioFrame) -> float:
+        return frame.vad_hint if frame.vad_hint is not None else 0.0
+
+    async def transcribe(
+        self,
+        pcm16: bytes,
+        sample_rate: int,
+        *,
+        language: str = "vi",
+        model: str = "base",
+    ) -> str:
+        self.transcribe_calls.append(
+            {"bytes": len(pcm16), "sample_rate": sample_rate, "language": language, "model": model}
+        )
+        if self.transcriptions:
+            return self.transcriptions.pop(0)
+        return ""
+
+    async def play_cue(self, cue_name: str, *, output_device: str = "") -> None:
+        _ = output_device
+        self.cues_played.append(cue_name)
+
+    async def synthesize(
+        self,
+        text: str,
+        *,
+        engine: str = "piper",
+        voice: str = "",
+        language: str = "vi",
+    ) -> SynthesizedAudio:
+        self.synthesized_calls.append(
+            {"text": text, "engine": engine, "voice": voice, "language": language}
+        )
+        return SynthesizedAudio(
+            pcm16=text.encode("utf-8"),
+            sample_rate=22050,
+            engine=engine,
+            text=text,
+        )
+
+    async def play_audio(
+        self,
+        audio: SynthesizedAudio,
+        *,
+        cancel_event: Any,
+        output_device: str = "",
+    ) -> bool:
+        _ = output_device
+        self.playback_finished.clear()
+        self.playback_started.set()
+        try:
+            if self.playback_gate is not None:
+                gate_task = asyncio.create_task(self.playback_gate.wait())
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                _, pending = await asyncio.wait(
+                    {gate_task, cancel_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+            if cancel_event.is_set():
+                self.cancelled_playbacks.append(audio.text)
+                return False
+            self.played_texts.append(audio.text)
+            return True
+        finally:
+            self.playback_finished.set()
+
+    def stop_playback(self) -> None:
+        self.stop_playback_calls += 1
+
+
+@pytest.mark.asyncio
+async def test_missing_audio_hardware_degrades_gracefully_and_reports_health(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[],
+        output_devices=[],
+        mic_open_error="PortAudio: no microphone detected",
+        speaker_open_error="PortAudio: no speaker detected",
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(station_id="living_room", room_area="Phòng khách"),
+    )
+
+    try:
+        await worker.initialize()
+        await worker.step_once()
+
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            res = await owner_http.get(
+                "/api/v1/voice-station/stations",
+                headers={"Authorization": "Bearer tok_owner"},
+            )
+            assert res.status_code == 200
+            stations = res.json()["stations"]
+            assert len(stations) == 1
+            st = stations[0]
+            assert st["station_id"] == "living_room"
+            assert st["room_area"] == "Phòng khách"
+            assert st["online"] is True
+            assert st["listening_state"] == "degraded"
+            assert st["mic_available"] is False
+            assert st["speaker_available"] is False
+            assert "microphone" in st["last_error"].lower() or "speaker" in st["last_error"].lower()
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_worker_reports_devices_and_hot_reloads_settings_without_restart(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[
+            AudioDeviceInfo(id="mic-0", name="USB Conference Mic", is_default=True),
+        ],
+        output_devices=[
+            AudioDeviceInfo(id="spk-0", name="Living Room Speaker", is_default=True),
+        ],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            room_area="Phòng khách",
+            heartbeat_interval_seconds=0.0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+        assert worker.config.wake_name == "Aegis"
+        assert worker.listening_state == "idle"
+
+        # Owner updates wake_name, aliases, mute, and TTS engine live in Owner Console
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            upd = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={
+                    "enabled": False,
+                    "wake_name": "Trợ lý nhà",
+                    "wake_aliases": ["tro ly nha", "jarvis"],
+                    "tts_engine": "edge_tts",
+                    "input_device": "mic-0",
+                    "output_device": "spk-0",
+                },
+            )
+            assert upd.status_code == 200
+
+            # Next heartbeat notices config_updated_at change and hot-reloads config
+            await worker.send_heartbeat_and_sync()
+            assert worker.config.wake_name == "Trợ lý nhà"
+            assert worker.config.wake_aliases == ("tro ly nha", "jarvis")
+            assert worker.config.enabled is False
+            assert worker.config.tts_engine == "edge_tts"
+            assert worker.listening_state == "muted"
+            assert port.opened_input_device == "mic-0"
+            assert port.opened_output_device == "spk-0"
+
+            # Subsequent heartbeat reflects updated state & enumerated devices
+            await worker.send_heartbeat_and_sync()
+            res = await owner_http.get(
+                "/api/v1/voice-station/stations",
+                headers={"Authorization": "Bearer tok_owner"},
+            )
+            st = res.json()["stations"][0]
+            assert st["listening_state"] == "muted"
+            assert st["active_wake_name"] == "Trợ lý nhà"
+            assert st["input_devices"][0]["name"] == "USB Conference Mic"
+            assert st["output_devices"][0]["name"] == "Living Room Speaker"
+    finally:
+        await worker.aclose()
+
+
+def _speech_frames(count: int = 3, vad: float = 0.9, *, is_echo: bool = False) -> list[AudioFrame]:
+    return [AudioFrame(pcm16=b"\x01\x02" * 512, sample_rate=16000, vad_hint=vad, is_echo=is_echo) for _ in range(count)]
+
+
+def _silence_frames(count: int = 4, vad: float = 0.05) -> list[AudioFrame]:
+    return [AudioFrame(pcm16=b"\x00\x00" * 512, sample_rate=16000, vad_hint=vad) for _ in range(count)]
+
+
+def _make_tracking_chat_client(
+    seen_messages: list[str],
+    reply_factory: Any = None,
+) -> OpenAIChatCompletionClient:
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/chat/completions"):
+            import json
+
+            payload = json.loads(request.content.decode("utf-8"))
+            msgs = payload.get("messages") or []
+            user_text = ""
+            for m in reversed(msgs):
+                if m.get("role") == "user":
+                    user_text = str(m.get("content") or "")
+                    break
+            seen_messages.append(user_text)
+            reply = (
+                reply_factory(user_text)
+                if callable(reply_factory)
+                else f"Đã nhận: {user_text}"
+            )
+            return httpx.Response(
+                200,
+                json={
+                    "id": "chatcmpl-vs-track",
+                    "object": "chat.completion",
+                    "created": 1700000001,
+                    "model": "fake-local-llm",
+                    "choices": [
+                        {
+                            "index": 0,
+                            "message": {"role": "assistant", "content": reply},
+                            "finish_reason": "stop",
+                        }
+                    ],
+                },
+            )
+        return httpx.Response(404, json={"detail": "not found"})
+
+    http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+    async_openai = AsyncOpenAI(
+        api_key="test-key",
+        base_url="http://fake-llm.local/v1",
+        http_client=http_client,
+    )
+    return OpenAIChatCompletionClient(model="fake-local-llm", async_client=async_openai)
+
+
+@pytest.mark.asyncio
+async def test_silence_never_invokes_stt_and_non_wake_speech_is_discarded(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(seen_llm),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        mic_frames=_silence_frames(10, vad=0.1),
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            end_of_speech_silence_frames=2,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+        for _ in range(10):
+            await worker.step_once()
+        # Pure silence / low-VAD TV background never touches STT or Assistant Core
+        assert port.transcribe_calls == []
+        assert seen_llm == []
+        assert port.played_texts == []
+
+        # Casual conversation without wake name invokes local STT but discards without calling Assistant Core
+        port.mic_frames.extend(_speech_frames(3, vad=0.85) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Hôm nay thời tiết đẹp quá cả nhà ơi")
+        for _ in range(6):
+            await worker.step_once()
+
+        assert len(port.transcribe_calls) == 1
+        assert seen_llm == []
+        assert port.cues_played == []
+        assert port.played_texts == []
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_custom_vietnamese_and_english_wake_names_single_utterance_and_wake_then_speak(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda msg: f"Đã xử lý lệnh: {msg}",
+        ),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+
+        # 1) Default wake name "Aegis": single-utterance Vietnamese with "ơi" strips wake prefix
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi, bật đèn phòng khách giúp tôi")
+        for _ in range(6):
+            await worker.step_once()
+
+        assert len(seen_llm) == 1
+        assert "bật đèn phòng khách giúp tôi" in seen_llm[0]
+        assert "aegis" not in seen_llm[0].lower()
+        assert port.cues_played == ["wake"]
+        assert len(port.synthesized_calls) == 1
+        assert port.synthesized_calls[0]["engine"] == "piper"  # offline Piper default
+        assert len(port.played_texts) == 1
+        assert "bật đèn phòng khách giúp tôi" in port.played_texts[0]
+
+        # 2) Owner hot-reloads custom Vietnamese wake name, English alias, and optional edge_tts
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            upd = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={
+                    "wake_name": "Bác quản gia",
+                    "wake_aliases": ["bac quan gia", "Jarvis"],
+                    "tts_engine": "edge_tts",
+                    "tts_voice": "vi-VN-HoaiMyNeural",
+                },
+            )
+            assert upd.status_code == 200
+
+        await worker.send_heartbeat_and_sync()
+        assert worker.config.wake_name == "Bác quản gia"
+
+        # 3) Diacritic-insensitive / fuzzy match on Vietnamese custom wake name (single-utterance)
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Bac quan gia ơi mở quạt phòng khách")
+        for _ in range(6):
+            await worker.step_once()
+
+        assert len(seen_llm) == 2
+        assert "mở quạt phòng khách" in seen_llm[1]
+        assert port.synthesized_calls[1]["engine"] == "edge_tts"
+        assert port.synthesized_calls[1]["voice"] == "vi-VN-HoaiMyNeural"
+
+        # 4) Wake-only English alias ("Jarvis") plays cue and captures follow-up utterance
+        port.mic_frames.extend(
+            _speech_frames(2, vad=0.9)
+            + _silence_frames(2, vad=0.05)  # wake-only utterance ends
+            + _silence_frames(1, vad=0.05)  # brief pause after chime
+            + _speech_frames(3, vad=0.9)
+            + _silence_frames(2, vad=0.05)  # follow-up command ends
+        )
+        port.transcriptions.extend(["Hey Jarvis!", "What time is it right now?"])
+        for _ in range(12):
+            await worker.step_once()
+
+        assert len(seen_llm) == 3
+        assert "What time is it right now?" in seen_llm[2]
+        assert len(port.cues_played) >= 3
+        assert len(port.played_texts) == 3
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_echo_suppression_gates_self_playback_when_barge_in_disabled_and_enabled(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda _msg: "Xin chào, tôi là Aegis, nhiệt độ phòng khách đang là 26 độ.",
+        ),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    gate = asyncio.Event()
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        playback_gate=gate,
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=2,
+        ),
+    )
+
+    try:
+        # Disable barge-in -> strict mic gating while speaking + echo cooldown tail
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            upd = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"barge_in_enabled": False},
+            )
+            assert upd.status_code == 200
+
+        await worker.initialize()
+        assert worker.config.barge_in_enabled is False
+
+        # Trigger first turn -> playback starts and stays active behind `gate`
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi phòng khách bao nhiêu độ")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert len(seen_llm) == 1
+        assert len(port.transcribe_calls) == 1
+
+        # While speaking with barge_in_enabled=False, speaker feedback frames MUST NOT invoke STT
+        port.mic_frames.extend(_speech_frames(3, vad=0.95) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi bật đèn")
+        for _ in range(5):
+            await worker.step_once()
+        assert len(port.transcribe_calls) == 1  # gated before STT!
+        assert len(seen_llm) == 1
+        assert port.cancelled_playbacks == []
+
+        # Let playback finish -> cooldown tail (2 frames) also ignored
+        gate.set()
+        await port.playback_finished.wait()
+        await worker.step_once()
+        assert len(port.played_texts) == 1
+        assert worker.listening_state == "idle"
+
+        # Now enable barge-in and verify self-echo containing the wake name is STILL suppressed!
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"barge_in_enabled": True},
+            )
+        await worker.send_heartbeat_and_sync()
+        assert worker.config.barge_in_enabled is True
+
+        gate2 = asyncio.Event()
+        port.playback_gate = gate2
+        port.transcriptions.clear()
+        # Drain the 2 echo cooldown frames first
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(2):
+            await worker.step_once()
+
+        # Start second turn
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi kiểm tra nhiệt độ")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert len(seen_llm) == 2
+
+        # Mic picks up self-echo of our own reply ("Aegis, nhiệt độ phòng khách đang là 26 độ")
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis nhiệt độ phòng khách đang là 26 độ")
+        for _ in range(5):
+            await worker.step_once()
+
+        # Must NOT cancel playback or start a feedback loop turn!
+        assert port.cancelled_playbacks == []
+        assert len(seen_llm) == 2
+        assert worker.listening_state == "speaking"
+
+        gate2.set()
+        await port.playback_finished.wait()
+        await worker.step_once()
+        assert len(port.played_texts) == 2
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_barge_in_cancels_active_playback_and_starts_new_command_turn(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda msg: f"Trả lời dài cho yêu cầu: {msg}",
+        ),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    gate = asyncio.Event()
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        playback_gate=gate,
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+
+        # First turn starts long reply playback
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi đọc tin tức hôm nay")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert len(seen_llm) == 1
+
+        # User interrupts mid-speech with a fresh wake-name command!
+        # Let the second reply complete immediately once barge-in fires
+        port.playback_gate = None
+        port.mic_frames.extend(_speech_frames(3, vad=0.95) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi tắt đèn hành lang")
+        for _ in range(6):
+            await worker.step_once()
+
+        assert port.stop_playback_calls >= 1
+        assert len(port.cancelled_playbacks) == 1
+        assert "đọc tin tức hôm nay" in port.cancelled_playbacks[0]
+        assert len(seen_llm) == 2
+        assert "tắt đèn hành lang" in seen_llm[1]
+        assert any("tắt đèn hành lang" in txt for txt in port.played_texts)
+
+        # Also verify barge-in during a queued Proactive Announcement cancels & acks it,
+        # and fuzzy STT typo ("Egiz ơi") still matches wake_name="Aegis"
+        gate_ann = asyncio.Event()
+        port.playback_gate = gate_ann
+        ann = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Thông báo dài chào mừng về nhà",
+            kind="proactive_announcement",
+            ttl_seconds=90.0,
+        )
+        worker._last_poll_epoch = 0.0
+        await worker.step_once()
+        assert worker.listening_state == "speaking"
+
+        port.playback_gate = None
+        port.mic_frames.extend(_speech_frames(3, vad=0.95) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Egis ơi mở điều hòa")
+        for _ in range(6):
+            await worker.step_once()
+
+        assert ann["text"] in port.cancelled_playbacks
+        assert len(seen_llm) == 3
+        assert "mở điều hòa" in seen_llm[2]
+        remaining, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert remaining == []
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_proactive_announcement_yields_during_active_turn_and_drops_expired_ttl(
+    tmp_path: Path,
+) -> None:
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda msg: f"Đang trả lời: {msg}",
+        ),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    gate = asyncio.Event()
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        playback_gate=gate,
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+            playback_poll_interval_seconds=0.5,
+        ),
+        clock=_clock,
+    )
+
+    try:
+        await worker.initialize()
+
+        # 1) Start an active voice conversation (currently speaking reply, held by `gate`)
+        port.mic_frames.extend(_speech_frames(3, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi mấy giờ rồi")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert worker.active_conversation is True
+
+        # 2) While conversation is active, enqueue two Proactive Announcements:
+        #    - Short TTL (10s): will expire while conversation is still busy
+        #    - Longer TTL (120s): will still be valid when conversation ends
+        stale_item = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Chào mừng về nhà (thông báo cũ sẽ hết hạn)",
+            kind="proactive_announcement",
+            ttl_seconds=10.0,
+            priority=1,
+        )
+        fresh_item = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Chào mừng bạn về nhà, phòng khách đang 25 độ.",
+            kind="proactive_announcement",
+            ttl_seconds=120.0,
+            priority=0,
+        )
+
+        # Worker polls queue while busy -> MUST yield and NOT cut off active reply!
+        now[0] += 1.0
+        await worker.step_once()
+        assert port.cancelled_playbacks == []
+        assert port.played_texts == []
+
+        # Advance clock past the short-TTL announcement while conversation is still active
+        now[0] += 15.0
+        await worker.step_once()
+        assert port.played_texts == []
+
+        # Now active conversation finishes!
+        port.playback_gate = None
+        gate.set()
+        await port.playback_finished.wait()
+        # Next step finalizes active reply, drops expired stale announcement, and plays fresh announcement
+        now[0] += 1.0
+        for _ in range(3):
+            await worker.step_once()
+            await asyncio.sleep(0)
+
+        assert len(port.played_texts) == 2
+        assert "mấy giờ rồi" in port.played_texts[0]
+        assert port.played_texts[1] == fresh_item["text"]
+        assert all(stale_item["text"] not in txt for txt in port.played_texts)
+
+        # Server queue is now empty (fresh item acked as played, stale expired/dropped)
+        remaining, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert remaining == []
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_degrades_gracefully_without_optional_deps_and_cli_check_config(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import json
+
+    from voice_station.__main__ import main as cli_main
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    # CLI --check-config works cleanly on core .venv without optional [voice] packages
+    rc = cli_main(
+        [
+            "--core-url",
+            "http://127.0.0.1:8001",
+            "--station-id",
+            "living_room",
+            "--room-area",
+            "Phòng khách",
+            "--cpu-threads",
+            "3",
+            "--check-config",
+        ]
+    )
+    assert rc == 0
+    captured = json.loads(capsys.readouterr().out)
+    assert captured["status"] == "ok"
+    assert captured["station_id"] == "living_room"
+    assert captured["capabilities"]["cpu_threads"] == 3
+
+    # Invalid URL rejected deterministically with exit code 2
+    assert cli_main(["--core-url", "ftp://invalid", "--check-config"]) == 2
+
+    # LocalAudioSpeechAdapter degrades cleanly inside VoiceStationWorker when optional deps/hardware are absent
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    adapter = LocalAudioSpeechAdapter(
+        cpu_threads=2,
+        piper_models_dir=tmp_path / "piper",
+        whisper_cache_dir=tmp_path / "whisper",
+    )
+    worker = VoiceStationWorker(
+        port=adapter,
+        client=client,
+        options=WorkerOptions(station_id="living_room", room_area="Phòng khách"),
+    )
+    try:
+        await worker.initialize()
+        await worker.step_once()
+        # Regardless of host sounddevice presence, initialize() + step_once() MUST NEVER crash
+        assert worker.listening_state in ("idle", "degraded")
+    finally:
+        await worker.aclose()
+
+
+

@@ -466,4 +466,154 @@ void main() {
       expect(find.byKey(const Key('assistant_modal_sheet')), findsOneWidget);
     },
   );
+
+  testWidgets(
+    'dragging sheet header mid-close animation does not deadlock modal sheet and keeps reopen interactive',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final CompanionController controller = createController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final Finder bubbleFinder = find.byKey(const Key('nav_assistant_fab'));
+      final Finder sheetFinder = find.byKey(const Key('assistant_modal_sheet'));
+      final Finder headerFinder = find.byKey(
+        const Key('assistant_sheet_header'),
+      );
+
+      await tester.tap(bubbleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(sheetFinder, findsOneWidget);
+
+      // Start closing and drag the header halfway through the 220ms close animation
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pump(const Duration(milliseconds: 80));
+      expect(controller.isAssistantOpen, isFalse);
+      expect(sheetFinder, findsOneWidget);
+
+      final TestGesture midCloseDrag = await tester.startGesture(
+        tester.getCenter(headerFinder),
+      );
+      await midCloseDrag.moveBy(const Offset(0, -60));
+      await tester.pump(const Duration(milliseconds: 20));
+      await midCloseDrag.up();
+
+      // Close animation must complete cleanly without deadlocking the overlay
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isFalse);
+      expect(sheetFinder, findsNothing);
+      expect(bubbleFinder, findsOneWidget);
+
+      // Reopening must remain fully interactive
+      await tester.tap(bubbleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(sheetFinder, findsOneWidget);
+      await tester.enterText(
+        find.byKey(const Key('chat_input_field')),
+        'Kiểm tra mở lại',
+      );
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      expect(find.text('Chào bạn: Kiểm tra mở lại'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'keeps floating bubble hidden during the 220ms close animation and restores exact dropped coordinates after close completes',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final CompanionController controller = createController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final Finder bubbleFinder = find.byKey(const Key('nav_assistant_fab'));
+      final Finder sheetFinder = find.byKey(const Key('assistant_modal_sheet'));
+
+      await tester.drag(bubbleFinder, const Offset(-110, -210));
+      await tester.pumpAndSettle();
+      final Offset droppedTopLeft = tester.getTopLeft(bubbleFinder);
+
+      await tester.tap(bubbleFinder);
+      await tester.pumpAndSettle();
+      expect(sheetFinder, findsOneWidget);
+      expect(bubbleFinder, findsNothing);
+
+      // Dismiss and check mid-animation (~100ms into 220ms close)
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pump(const Duration(milliseconds: 100));
+      expect(controller.isAssistantOpen, isFalse);
+      expect(sheetFinder, findsOneWidget);
+      expect(bubbleFinder, findsNothing);
+
+      // Once close animation finishes, bubble reappears at exact dropped coordinates
+      await tester.pumpAndSettle();
+      expect(sheetFinder, findsNothing);
+      expect(bubbleFinder, findsOneWidget);
+      expect(tester.getTopLeft(bubbleFinder), droppedTopLeft);
+    },
+  );
+
+  testWidgets(
+    'handles landscape short viewport with soft keyboard without RenderFlex overflow while keeping composer usable',
+    (WidgetTester tester) async {
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.padding = const FakeViewPadding(top: 24, bottom: 0);
+      tester.view.viewPadding = const FakeViewPadding(top: 24, bottom: 0);
+      tester.view.viewInsets = FakeViewPadding.zero;
+      addTearDown(() {
+        tester.view.resetPhysicalSize();
+        tester.view.resetDevicePixelRatio();
+        tester.view.resetPadding();
+        tester.view.resetViewPadding();
+        tester.view.resetViewInsets();
+      });
+
+      final CompanionController controller = createController();
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.byKey(const Key('nav_assistant_fab')));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('assistant_modal_sheet')), findsOneWidget);
+
+      // Open 240px keyboard on 390px-tall landscape viewport
+      tester.view.viewInsets = const FakeViewPadding(bottom: 240);
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+
+      final Rect inputRect = tester.getRect(
+        find.byKey(const Key('chat_input_field')),
+      );
+      final Rect sendRect = tester.getRect(
+        find.byKey(const Key('chat_send_button')),
+      );
+      expect(inputRect.bottom, lessThanOrEqualTo(390.0 - 240.0));
+      expect(sendRect.bottom, lessThanOrEqualTo(390.0 - 240.0));
+
+      await tester.enterText(
+        find.byKey(const Key('chat_input_field')),
+        'Tin nhắn ngang',
+      );
+      await tester.tap(find.byKey(const Key('chat_send_button')));
+      await tester.pumpAndSettle();
+      expect(tester.takeException(), isNull);
+      expect(
+        controller.messages.any((ChatMessage m) => m.text == 'Tin nhắn ngang'),
+        isTrue,
+      );
+    },
+  );
 }

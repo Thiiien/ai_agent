@@ -648,10 +648,7 @@ class CompanionController {
           VoicePort.supportedLocales.contains(requestedLocale)) {
         _voiceLocale = requestedLocale;
       }
-      if (_selectedTabIndex != tabAssistant) {
-        _lastNonAssistantTabIndex = _selectedTabIndex;
-      }
-      _selectedTabIndex = tabAssistant;
+      _enterAssistantTab();
       if (!isPaired) {
         _pendingQuickAssist = assistRoute;
         notifyListeners();
@@ -800,12 +797,18 @@ class CompanionController {
     notifyListeners();
   }
 
+  void _enterAssistantTab() {
+    if (_selectedTabIndex != tabAssistant) {
+      _lastNonAssistantTabIndex = _selectedTabIndex;
+    }
+    _selectedTabIndex = tabAssistant;
+  }
+
   void openAssistant() {
     if (_selectedTabIndex == tabAssistant) {
       return;
     }
-    _lastNonAssistantTabIndex = _selectedTabIndex;
-    _selectedTabIndex = tabAssistant;
+    _enterAssistantTab();
     notifyListeners();
   }
 
@@ -2130,10 +2133,7 @@ class CompanionController {
     if (pairedOk && _pendingQuickAssist != null) {
       final QuickAssistRoute pending = _pendingQuickAssist!;
       _pendingQuickAssist = null;
-      if (_selectedTabIndex != tabAssistant) {
-        _lastNonAssistantTabIndex = _selectedTabIndex;
-      }
-      _selectedTabIndex = tabAssistant;
+      _enterAssistantTab();
       notifyListeners();
       if (pending.autoStartVoice) {
         await startVoiceListening();
@@ -2346,10 +2346,7 @@ class CompanionController {
       _activeSessionTitle = detail.summary.title;
       _messages = detail.messages;
       _isCoreOnline = true;
-      if (_selectedTabIndex != tabAssistant) {
-        _lastNonAssistantTabIndex = _selectedTabIndex;
-      }
-      _selectedTabIndex = tabAssistant;
+      _enterAssistantTab();
       notifyListeners();
     } on AssistantOfflineException {
       _isCoreOnline = false;

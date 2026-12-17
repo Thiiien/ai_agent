@@ -13,6 +13,7 @@ import 'package:aegis_companion/companion_ui/pairing_screen.dart';
 import 'package:aegis_companion/companion_ui/personal_workspace_view.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/scheduler.dart';
 
 class AegisCompanionApp extends StatefulWidget {
   const AegisCompanionApp({
@@ -105,9 +106,12 @@ class _AegisHomeShell extends StatefulWidget {
 }
 
 class _AegisHomeShellState extends State<_AegisHomeShell> {
+  bool _isAssistantSheetVisible = false;
+
   @override
   void initState() {
     super.initState();
+    _isAssistantSheetVisible = widget.controller.isAssistantOpen;
     widget.controller.addListener(_onChanged);
   }
 
@@ -117,6 +121,7 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_onChanged);
       widget.controller.addListener(_onChanged);
+      _isAssistantSheetVisible = widget.controller.isAssistantOpen;
     }
   }
 
@@ -128,8 +133,21 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
 
   void _onChanged() {
     if (mounted) {
-      setState(() {});
+      setState(() {
+        if (widget.controller.isAssistantOpen) {
+          _isAssistantSheetVisible = true;
+        }
+      });
     }
+  }
+
+  void _handleAssistantSheetVisibilityChanged(bool visible) {
+    if (_isAssistantSheetVisible == visible || !mounted) {
+      return;
+    }
+    setState(() {
+      _isAssistantSheetVisible = visible;
+    });
   }
 
   String _subtitleForTab(int tab) {
@@ -192,6 +210,9 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
 
     final int mainTab = controller.activeMainTabIndex;
     final bool isAssistantOpen = controller.isAssistantOpen;
+    final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
+    final bool isBubbleVisible =
+        !isAssistantOpen && (reduceMotion || !_isAssistantSheetVisible);
     final bool online = controller.isCoreOnline;
     final bool liveWs = controller.isRealtimeConnected;
     final int alertsBadgeCount =
@@ -430,7 +451,7 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
                       ),
                       Positioned.fill(
                         child: _DraggableAssistantBubbleOverlay(
-                          visible: !isAssistantOpen,
+                          visible: isBubbleVisible,
                           onTap: controller.openAssistant,
                           onLongPress: () =>
                               unawaited(controller.triggerQuickAssistVoice()),
@@ -509,6 +530,7 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
               isOpen: isAssistantOpen,
               controller: controller,
               onDismiss: controller.closeAssistant,
+              onVisibilityChanged: _handleAssistantSheetVisibilityChanged,
             ),
           ),
         ],
@@ -570,6 +592,14 @@ class _DraggableAssistantBubbleOverlayState
     );
   }
 
+  void _finishDrag() {
+    if (_isDragging) {
+      setState(() {
+        _isDragging = false;
+      });
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     if (!widget.visible) {
@@ -615,20 +645,8 @@ class _DraggableAssistantBubbleOverlayState
                       );
                     });
                   },
-                  onPanEnd: (_) {
-                    if (_isDragging) {
-                      setState(() {
-                        _isDragging = false;
-                      });
-                    }
-                  },
-                  onPanCancel: () {
-                    if (_isDragging) {
-                      setState(() {
-                        _isDragging = false;
-                      });
-                    }
-                  },
+                  onPanEnd: (_) => _finishDrag(),
+                  onPanCancel: _finishDrag,
                   child: SizedBox(
                     width: _bubbleSize,
                     height: _bubbleSize,
@@ -661,11 +679,13 @@ class _AssistantModalBottomSheetOverlay extends StatefulWidget {
     required this.isOpen,
     required this.controller,
     required this.onDismiss,
+    required this.onVisibilityChanged,
   });
 
   final bool isOpen;
   final CompanionController controller;
   final VoidCallback onDismiss;
+  final ValueChanged<bool> onVisibilityChanged;
 
   @override
   State<_AssistantModalBottomSheetOverlay> createState() =>
@@ -678,27 +698,50 @@ class _AssistantModalBottomSheetOverlayState
   static const double _sheetHeightFraction = 0.88;
   static const double _scrimMaxAlpha = 0.48;
   static const double _dismissFlingVelocity = 700;
+  static const double _minInteractiveSheetHeight = 150;
   static const Duration _openDuration = Duration(milliseconds: 260);
   static const Duration _closeDuration = Duration(milliseconds: 220);
 
   late final AnimationController _animController;
+  bool _notifiedVisible = false;
 
   @override
   void initState() {
     super.initState();
+    _notifiedVisible = widget.isOpen;
     _animController = AnimationController(
       vsync: this,
       value: widget.isOpen ? 1.0 : 0.0,
     )..addStatusListener(_handleAnimationStatus);
   }
 
+  void _syncVisibility(bool visible) {
+    if (_notifiedVisible == visible) {
+      return;
+    }
+    _notifiedVisible = visible;
+    if (SchedulerBinding.instance.schedulerPhase ==
+        SchedulerPhase.persistentCallbacks) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _notifiedVisible == visible) {
+          widget.onVisibilityChanged(visible);
+        }
+      });
+    } else {
+      widget.onVisibilityChanged(visible);
+    }
+  }
+
   void _handleAnimationStatus(AnimationStatus status) {
-    if ((status == AnimationStatus.dismissed ||
-            status == AnimationStatus.completed) &&
+    if (status == AnimationStatus.dismissed &&
         !widget.isOpen &&
         _animController.value == 0.0 &&
         mounted) {
-      setState(() {});
+      _syncVisibility(false);
+      if (SchedulerBinding.instance.schedulerPhase !=
+          SchedulerPhase.persistentCallbacks) {
+        setState(() {});
+      }
     }
   }
 
@@ -710,6 +753,7 @@ class _AssistantModalBottomSheetOverlayState
     }
     final bool reduceMotion = MediaQuery.disableAnimationsOf(context);
     if (widget.isOpen) {
+      _syncVisibility(true);
       if (reduceMotion) {
         _animController.value = 1.0;
       } else {
@@ -723,8 +767,9 @@ class _AssistantModalBottomSheetOverlayState
       }
     } else {
       FocusManager.instance.primaryFocus?.unfocus();
-      if (reduceMotion) {
+      if (reduceMotion || _animController.value == 0.0) {
         _animController.value = 0.0;
+        _syncVisibility(false);
       } else {
         unawaited(
           _animController.animateBack(
@@ -788,153 +833,166 @@ class _AssistantModalBottomSheetOverlayState
                   ? maxAllowedHeight
                   : baseHeight;
           final double sheetHeight = math.min(desiredHeight, maxAllowedHeight);
+          final double availableContentHeight = math.max(
+            0.0,
+            sheetHeight - keyboardInset,
+          );
 
-          final Widget sheetContent = Material(
-            color: scheme.surface,
-            surfaceTintColor: Colors.transparent,
-            elevation: 16,
-            shadowColor: scheme.shadow.withValues(alpha: 0.25),
-            clipBehavior: Clip.antiAlias,
-            shape: const RoundedRectangleBorder(
-              borderRadius: BorderRadius.vertical(
-                top: Radius.circular(24),
-              ),
-            ),
-            child: Padding(
-              padding: EdgeInsets.only(bottom: keyboardInset),
-              child: MediaQuery.removePadding(
-                context: context,
-                removeBottom: keyboardInset > 0,
-                child: MediaQuery.removeViewInsets(
-                  context: context,
-                  removeBottom: true,
+          final Widget sheetBody = Column(
+            children: <Widget>[
+              GestureDetector(
+                key: const Key('assistant_sheet_header'),
+                behavior: HitTestBehavior.opaque,
+                onVerticalDragUpdate: (DragUpdateDetails details) {
+                  if (!widget.isOpen || sheetHeight <= 0) {
+                    return;
+                  }
+                  final double delta =
+                      (details.primaryDelta ?? 0.0) / sheetHeight;
+                  _animController.value = (_animController.value - delta).clamp(
+                    0.0,
+                    1.0,
+                  );
+                },
+                onVerticalDragEnd: (DragEndDetails details) {
+                  if (!widget.isOpen) {
+                    return;
+                  }
+                  final double draggedPx =
+                      (1.0 - _animController.value) * sheetHeight;
+                  final double dismissThreshold = math.min(
+                    sheetHeight * 0.25,
+                    160.0,
+                  );
+                  final double velocity = details.velocity.pixelsPerSecond.dy;
+                  if (draggedPx >= dismissThreshold ||
+                      velocity > _dismissFlingVelocity) {
+                    widget.onDismiss();
+                  } else {
+                    _snapBackOpen(reduceMotion);
+                  }
+                },
+                onVerticalDragCancel: () => _snapBackOpen(reduceMotion),
+                child: Container(
+                  decoration: BoxDecoration(
+                    color: scheme.surface,
+                    border: Border(
+                      bottom: BorderSide(color: semantic.cardBorder, width: 1),
+                    ),
+                  ),
+                  padding: const EdgeInsets.fromLTRB(
+                    AegisSpacing.lg,
+                    AegisSpacing.sm,
+                    AegisSpacing.xs,
+                    AegisSpacing.xs,
+                  ),
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
                     children: <Widget>[
-                      GestureDetector(
-                        key: const Key('assistant_sheet_header'),
-                        behavior: HitTestBehavior.opaque,
-                        onVerticalDragUpdate: (DragUpdateDetails details) {
-                          if (sheetHeight <= 0) {
-                            return;
-                          }
-                          final double delta =
-                              (details.primaryDelta ?? 0.0) / sheetHeight;
-                          _animController.value = (_animController.value - delta)
-                              .clamp(0.0, 1.0);
-                        },
-                        onVerticalDragEnd: (DragEndDetails details) {
-                          final double draggedPx =
-                              (1.0 - _animController.value) * sheetHeight;
-                          final double dismissThreshold = math.min(
-                            sheetHeight * 0.25,
-                            160.0,
-                          );
-                          final double velocity =
-                              details.velocity.pixelsPerSecond.dy;
-                          if (draggedPx >= dismissThreshold ||
-                              velocity > _dismissFlingVelocity) {
-                            widget.onDismiss();
-                          } else {
-                            _snapBackOpen(reduceMotion);
-                          }
-                        },
-                        onVerticalDragCancel: () => _snapBackOpen(reduceMotion),
+                      Center(
                         child: Container(
+                          key: const Key('assistant_sheet_drag_handle'),
+                          width: 36,
+                          height: 4,
+                          margin: const EdgeInsets.only(
+                            bottom: AegisSpacing.xs,
+                          ),
                           decoration: BoxDecoration(
-                            color: scheme.surface,
-                            border: Border(
-                              bottom: BorderSide(
-                                color: semantic.cardBorder,
-                                width: 1,
-                              ),
+                            color: scheme.outline,
+                            borderRadius: BorderRadius.circular(
+                              AegisRadius.pill,
                             ),
-                          ),
-                          padding: const EdgeInsets.fromLTRB(
-                            AegisSpacing.lg,
-                            AegisSpacing.sm,
-                            AegisSpacing.xs,
-                            AegisSpacing.xs,
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: <Widget>[
-                              Center(
-                                child: Container(
-                                  key: const Key('assistant_sheet_drag_handle'),
-                                  width: 36,
-                                  height: 4,
-                                  margin: const EdgeInsets.only(
-                                    bottom: AegisSpacing.xs,
-                                  ),
-                                  decoration: BoxDecoration(
-                                    color: scheme.outline,
-                                    borderRadius: BorderRadius.circular(
-                                      AegisRadius.pill,
-                                    ),
-                                  ),
-                                ),
-                              ),
-                              Row(
-                                children: <Widget>[
-                                  Container(
-                                    width: 28,
-                                    height: 28,
-                                    decoration: BoxDecoration(
-                                      color: scheme.primaryContainer,
-                                      borderRadius: BorderRadius.circular(
-                                        AegisRadius.sm,
-                                      ),
-                                    ),
-                                    child: Icon(
-                                      Icons.auto_awesome_rounded,
-                                      size: 16,
-                                      color: scheme.onPrimaryContainer,
-                                    ),
-                                  ),
-                                  const SizedBox(width: AegisSpacing.sm),
-                                  Expanded(
-                                    child: Text(
-                                      'Trợ lý Aegis',
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style: Theme.of(context)
-                                          .textTheme
-                                          .titleMedium
-                                          ?.copyWith(
-                                            fontWeight: FontWeight.w700,
-                                          ),
-                                    ),
-                                  ),
-                                  if (!widget.controller.isCoreOnline)
-                                    Padding(
-                                      padding: const EdgeInsets.only(
-                                        right: AegisSpacing.xs,
-                                      ),
-                                      child: AegisStatusPill(
-                                        label: 'Ngoại tuyến',
-                                        icon: Icons.cloud_off_rounded,
-                                        backgroundColor:
-                                            semantic.warningContainer,
-                                        foregroundColor:
-                                            semantic.onWarningContainer,
-                                      ),
-                                    ),
-                                  IconButton(
-                                    key: const Key('assistant_back_button'),
-                                    tooltip: 'Đóng Trợ lý',
-                                    onPressed: widget.onDismiss,
-                                    icon: const Icon(Icons.close_rounded),
-                                  ),
-                                ],
-                              ),
-                            ],
                           ),
                         ),
                       ),
-                      Expanded(
-                        child: AssistantChatView(controller: widget.controller),
+                      Row(
+                        children: <Widget>[
+                          Container(
+                            width: 28,
+                            height: 28,
+                            decoration: BoxDecoration(
+                              color: scheme.primaryContainer,
+                              borderRadius: BorderRadius.circular(
+                                AegisRadius.sm,
+                              ),
+                            ),
+                            child: Icon(
+                              Icons.auto_awesome_rounded,
+                              size: 16,
+                              color: scheme.onPrimaryContainer,
+                            ),
+                          ),
+                          const SizedBox(width: AegisSpacing.sm),
+                          Expanded(
+                            child: Text(
+                              'Trợ lý Aegis',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: Theme.of(context).textTheme.titleMedium
+                                  ?.copyWith(fontWeight: FontWeight.w700),
+                            ),
+                          ),
+                          if (!widget.controller.isCoreOnline)
+                            Padding(
+                              padding: const EdgeInsets.only(
+                                right: AegisSpacing.xs,
+                              ),
+                              child: AegisStatusPill(
+                                label: 'Ngoại tuyến',
+                                icon: Icons.cloud_off_rounded,
+                                backgroundColor: semantic.warningContainer,
+                                foregroundColor: semantic.onWarningContainer,
+                              ),
+                            ),
+                          IconButton(
+                            key: const Key('assistant_back_button'),
+                            tooltip: 'Đóng Trợ lý',
+                            onPressed: widget.onDismiss,
+                            icon: const Icon(Icons.close_rounded),
+                          ),
+                        ],
                       ),
                     ],
+                  ),
+                ),
+              ),
+              Expanded(
+                child: AssistantChatView(controller: widget.controller),
+              ),
+            ],
+          );
+
+          final Widget sheetContent = IgnorePointer(
+            ignoring: !widget.isOpen,
+            child: Material(
+              color: scheme.surface,
+              surfaceTintColor: Colors.transparent,
+              elevation: 16,
+              shadowColor: scheme.shadow.withValues(alpha: 0.25),
+              clipBehavior: Clip.antiAlias,
+              shape: const RoundedRectangleBorder(
+                borderRadius: BorderRadius.vertical(
+                  top: Radius.circular(AegisRadius.lg),
+                ),
+              ),
+              child: Padding(
+                padding: EdgeInsets.only(bottom: keyboardInset),
+                child: MediaQuery.removePadding(
+                  context: context,
+                  removeBottom: keyboardInset > 0,
+                  child: MediaQuery.removeViewInsets(
+                    context: context,
+                    removeBottom: true,
+                    child: availableContentHeight < _minInteractiveSheetHeight
+                        // Keep composer anchored above keyboard on very short landscape viewports without overflow.
+                        ? SingleChildScrollView(
+                            reverse: true,
+                            child: SizedBox(
+                              height: _minInteractiveSheetHeight,
+                              child: sheetBody,
+                            ),
+                          )
+                        : sheetBody,
                   ),
                 ),
               ),
@@ -955,9 +1013,7 @@ class _AssistantModalBottomSheetOverlayState
               return Stack(
                 children: <Widget>[
                   Positioned.fill(
-                    child: GestureDetector(
-                      behavior: HitTestBehavior.opaque,
-                      onTap: widget.isOpen ? widget.onDismiss : null,
+                    child: AbsorbPointer(
                       child: ColoredBox(
                         color: scheme.scrim.withValues(
                           alpha: _scrimMaxAlpha * progress,

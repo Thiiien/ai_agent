@@ -104,67 +104,67 @@ class _AssistantChatViewState extends State<AssistantChatView> {
         ? 'VI (vi-VN)'
         : 'EN (en-US)';
 
-    return Column(
-      children: <Widget>[
-        Container(
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainerLow,
-            border: Border(
-              bottom: BorderSide(color: semantic.cardBorder, width: 1),
-            ),
-          ),
-          padding: const EdgeInsets.symmetric(
-            horizontal: AegisSpacing.lg,
-            vertical: AegisSpacing.xs,
-          ),
-          child: AegisResponsiveBody(
-            child: Row(
-              children: <Widget>[
-                Expanded(
-                  child: Text(
-                    headerTitle,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: Theme.of(context).textTheme.titleSmall,
-                  ),
-                ),
-                const SizedBox(width: AegisSpacing.xs),
-                TextButton.icon(
-                  key: const Key('voice_locale_toggle'),
-                  onPressed: controller.toggleVoiceLocale,
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AegisSpacing.sm,
-                      vertical: AegisSpacing.xs,
-                    ),
-                    textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  icon: const Icon(Icons.language_rounded, size: 15),
-                  label: Text(localeBadge),
-                ),
-                TextButton.icon(
-                  key: const Key('new_session_button'),
-                  onPressed: controller.startNewSession,
-                  style: TextButton.styleFrom(
-                    padding: const EdgeInsets.symmetric(
-                      horizontal: AegisSpacing.sm,
-                      vertical: AegisSpacing.xs,
-                    ),
-                    textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  icon: const Icon(Icons.add_comment_outlined, size: 15),
-                  label: const Text('Phiên mới'),
-                ),
-              ],
-            ),
-          ),
+    final Widget sessionBar = Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        border: Border(
+          bottom: BorderSide(color: semantic.cardBorder, width: 1),
         ),
-        if (controller.voiceNotice != null)
-          Container(
+      ),
+      padding: const EdgeInsets.symmetric(
+        horizontal: AegisSpacing.lg,
+        vertical: AegisSpacing.xs,
+      ),
+      child: AegisResponsiveBody(
+        child: Row(
+          children: <Widget>[
+            Expanded(
+              child: Text(
+                headerTitle,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+            ),
+            const SizedBox(width: AegisSpacing.xs),
+            TextButton.icon(
+              key: const Key('voice_locale_toggle'),
+              onPressed: controller.toggleVoiceLocale,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AegisSpacing.sm,
+                  vertical: AegisSpacing.xs,
+                ),
+                textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              icon: const Icon(Icons.language_rounded, size: 15),
+              label: Text(localeBadge),
+            ),
+            TextButton.icon(
+              key: const Key('new_session_button'),
+              onPressed: controller.startNewSession,
+              style: TextButton.styleFrom(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: AegisSpacing.sm,
+                  vertical: AegisSpacing.xs,
+                ),
+                textStyle: Theme.of(context).textTheme.labelSmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+              icon: const Icon(Icons.add_comment_outlined, size: 15),
+              label: const Text('Phiên mới'),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final Widget? voiceNoticeBanner = controller.voiceNotice == null
+        ? null
+        : Container(
             key: const Key('voice_permission_banner'),
             width: double.infinity,
             color: semantic.dangerContainer,
@@ -191,9 +191,11 @@ class _AssistantChatViewState extends State<AssistantChatView> {
                 ),
               ],
             ),
-          ),
-        if (controller.isVoiceListening)
-          Container(
+          );
+
+    final Widget? voiceListeningBanner = !controller.isVoiceListening
+        ? null
+        : Container(
             key: const Key('voice_listening_banner'),
             width: double.infinity,
             decoration: BoxDecoration(
@@ -229,135 +231,161 @@ class _AssistantChatViewState extends State<AssistantChatView> {
                 ),
               ],
             ),
-          ),
-        Expanded(
-          child: messages.isEmpty
-              ? _ChatEmptyState(
-                  onSelectPrompt: controller.isStreamingChat
-                      ? null
-                      : _submitText,
-                  prompts: _starterPrompts,
-                )
-              : AegisResponsiveBody(
-                  child: ListView.builder(
-                    controller: _scrollController,
-                    padding: const EdgeInsets.fromLTRB(
-                      AegisSpacing.lg,
-                      AegisSpacing.lg,
-                      AegisSpacing.lg,
-                      AegisSpacing.md,
-                    ),
-                    itemCount: messages.length,
-                    itemBuilder: (BuildContext context, int index) {
-                      final ChatMessage msg = messages[index];
-                      return _ChatMessageTile(
-                        message: msg,
-                        controller: controller,
-                        onSpeak: msg.role == 'assistant' && msg.text.isNotEmpty
-                            ? () => controller.speakText(msg.text)
-                            : null,
-                      );
-                    },
-                  ),
-                ),
-        ),
-        Container(
-          decoration: BoxDecoration(
-            color: scheme.surfaceContainer,
-            border: Border(
-              top: BorderSide(color: semantic.cardBorder, width: 1),
+          );
+
+    final Widget composerBar = Container(
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        border: Border(top: BorderSide(color: semantic.cardBorder, width: 1)),
+      ),
+      child: SafeArea(
+        top: false,
+        child: AegisResponsiveBody(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(
+              AegisSpacing.md,
+              AegisSpacing.sm,
+              AegisSpacing.md,
+              AegisSpacing.md,
             ),
-          ),
-          child: SafeArea(
-            top: false,
-            child: AegisResponsiveBody(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(
-                  AegisSpacing.md,
-                  AegisSpacing.sm,
-                  AegisSpacing.md,
-                  AegisSpacing.md,
+            child: Row(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: <Widget>[
+                IconButton.filledTonal(
+                  key: const Key('voice_mic_button'),
+                  onPressed: controller.toggleVoiceListening,
+                  style: controller.isVoiceListening
+                      ? IconButton.styleFrom(
+                          backgroundColor: semantic.dangerContainer,
+                          foregroundColor: semantic.onDangerContainer,
+                        )
+                      : null,
+                  icon: Icon(
+                    controller.isVoiceListening
+                        ? Icons.stop_rounded
+                        : Icons.mic_none_rounded,
+                  ),
+                  tooltip: controller.isVoiceListening
+                      ? 'Dừng nghe'
+                      : 'Nói yêu cầu',
                 ),
-                child: Row(
-                  crossAxisAlignment: CrossAxisAlignment.end,
-                  children: <Widget>[
-                    IconButton.filledTonal(
-                      key: const Key('voice_mic_button'),
-                      onPressed: controller.toggleVoiceListening,
-                      style: controller.isVoiceListening
-                          ? IconButton.styleFrom(
-                              backgroundColor: semantic.dangerContainer,
-                              foregroundColor: semantic.onDangerContainer,
-                            )
-                          : null,
-                      icon: Icon(
-                        controller.isVoiceListening
-                            ? Icons.stop_rounded
-                            : Icons.mic_none_rounded,
+                const SizedBox(width: AegisSpacing.sm),
+                Expanded(
+                  child: TextField(
+                    key: const Key('chat_input_field'),
+                    controller: _inputController,
+                    minLines: 1,
+                    maxLines: 4,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _submitText(),
+                    decoration: InputDecoration(
+                      hintText: 'Nhập tin nhắn cho Aegis...',
+                      hintMaxLines: 1,
+                      isDense: true,
+                      contentPadding: const EdgeInsets.symmetric(
+                        horizontal: AegisSpacing.lg,
+                        vertical: AegisSpacing.md,
                       ),
-                      tooltip: controller.isVoiceListening
-                          ? 'Dừng nghe'
-                          : 'Nói yêu cầu',
-                    ),
-                    const SizedBox(width: AegisSpacing.sm),
-                    Expanded(
-                      child: TextField(
-                        key: const Key('chat_input_field'),
-                        controller: _inputController,
-                        minLines: 1,
-                        maxLines: 4,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => _submitText(),
-                        decoration: InputDecoration(
-                          hintText: 'Nhập tin nhắn cho Aegis...',
-                          hintMaxLines: 1,
-                          isDense: true,
-                          contentPadding: const EdgeInsets.symmetric(
-                            horizontal: AegisSpacing.lg,
-                            vertical: AegisSpacing.md,
-                          ),
-                          border: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(24),
-                            borderSide: BorderSide(color: semantic.cardBorder),
-                          ),
-                          enabledBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(24),
-                            borderSide: BorderSide(color: semantic.cardBorder),
-                          ),
-                          focusedBorder: OutlineInputBorder(
-                            borderRadius: BorderRadius.circular(24),
-                            borderSide: BorderSide(
-                              color: scheme.primary,
-                              width: 1.6,
-                            ),
-                          ),
+                      border: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide(color: semantic.cardBorder),
+                      ),
+                      enabledBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide(color: semantic.cardBorder),
+                      ),
+                      focusedBorder: OutlineInputBorder(
+                        borderRadius: BorderRadius.circular(24),
+                        borderSide: BorderSide(
+                          color: scheme.primary,
+                          width: 1.6,
                         ),
                       ),
                     ),
-                    const SizedBox(width: AegisSpacing.sm),
-                    IconButton.filled(
-                      key: const Key('chat_send_button'),
-                      onPressed: controller.isStreamingChat
-                          ? null
-                          : _submitText,
-                      icon: controller.isStreamingChat
-                          ? const SizedBox(
-                              width: 18,
-                              height: 18,
-                              child: CircularProgressIndicator(
-                                strokeWidth: 2,
-                              ),
-                            )
-                          : const Icon(Icons.arrow_upward_rounded),
-                      tooltip: 'Gửi',
-                    ),
-                  ],
+                  ),
                 ),
-              ),
+                const SizedBox(width: AegisSpacing.sm),
+                IconButton.filled(
+                  key: const Key('chat_send_button'),
+                  onPressed: controller.isStreamingChat ? null : _submitText,
+                  icon: controller.isStreamingChat
+                      ? const SizedBox(
+                          width: 18,
+                          height: 18,
+                          child: CircularProgressIndicator(strokeWidth: 2),
+                        )
+                      : const Icon(Icons.arrow_upward_rounded),
+                  tooltip: 'Gửi',
+                ),
+              ],
             ),
           ),
         ),
-      ],
+      ),
+    );
+
+    final double minNormalHeight =
+        160 +
+        (voiceNoticeBanner != null ? 52 : 0) +
+        (voiceListeningBanner != null ? 60 : 0);
+
+    return LayoutBuilder(
+      builder: (BuildContext context, BoxConstraints constraints) {
+        if (constraints.maxHeight < minNormalHeight) {
+          return SingleChildScrollView(
+            reverse: true,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: <Widget>[
+                sessionBar,
+                if (voiceNoticeBanner != null) voiceNoticeBanner,
+                if (voiceListeningBanner != null) voiceListeningBanner,
+                composerBar,
+              ],
+            ),
+          );
+        }
+        return Column(
+          children: <Widget>[
+            sessionBar,
+            if (voiceNoticeBanner != null) voiceNoticeBanner,
+            if (voiceListeningBanner != null) voiceListeningBanner,
+            Expanded(
+              child: messages.isEmpty
+                  ? _ChatEmptyState(
+                      onSelectPrompt: controller.isStreamingChat
+                          ? null
+                          : _submitText,
+                      prompts: _starterPrompts,
+                    )
+                  : AegisResponsiveBody(
+                      child: ListView.builder(
+                        controller: _scrollController,
+                        padding: const EdgeInsets.fromLTRB(
+                          AegisSpacing.lg,
+                          AegisSpacing.lg,
+                          AegisSpacing.lg,
+                          AegisSpacing.md,
+                        ),
+                        itemCount: messages.length,
+                        itemBuilder: (BuildContext context, int index) {
+                          final ChatMessage msg = messages[index];
+                          return _ChatMessageTile(
+                            message: msg,
+                            controller: controller,
+                            onSpeak:
+                                msg.role == 'assistant' && msg.text.isNotEmpty
+                                ? () => controller.speakText(msg.text)
+                                : null,
+                          );
+                        },
+                      ),
+                    ),
+            ),
+            composerBar,
+          ],
+        );
+      },
     );
   }
 }

@@ -1,0 +1,135 @@
+# Hướng Dẫn Chạy Aegis Trên Máy Local (PC Windows + Android)
+
+Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Assistant Core** (`127.0.0.1:8001`), **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
+
+---
+
+## 1. Yêu cầu môi trường (cài 1 lần)
+
+1. **Python 3.13 + virtualenv `.venv`** tại thư mục gốc repo:
+   ```powershell
+   python -m venv .venv
+   .\.venv\Scripts\pip.exe install -r requirements.txt
+   ```
+2. **Ollama** chạy trên `127.0.0.1:11434` kèm model chat (`ai-agent-llm`) và embedding (`bge-m3`).
+3. **Docker Desktop** (chạy Home Assistant cục bộ).
+4. **Flutter SDK + Android Platform Tools (`adb`)** (nếu build/chạy ứng dụng di động).
+5. Điện thoại Android đã bật **Gỡ lỗi USB (USB Debugging)** và cắm cáp vào PC.
+
+---
+
+## 2. Cấu hình ban đầu (làm 1 lần)
+
+### Bước 2.1 — Kiểm tra file `.env` của `Assistant Core`
+Sao chép từ `.env.example` (nếu chưa có `.env`) và đảm bảo các giá trị cơ bản:
+```env
+LOCAL_LLM_BASE_URL="http://localhost:11434/v1"
+LOCAL_EMBEDDING_MODEL_ID="bge-m3"
+LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11434/v1"
+BACKEND_HOST="127.0.0.1"
+BACKEND_PORT=8001
+```
+*(Nếu bạn chạy server embedding tách riêng ở cổng `11435`, giữ `LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1"` và khởi chạy dịch vụ đó trước.)*
+
+### Bước 2.2 — Tạo container Docker Home Assistant (nếu chưa có)
+```powershell
+docker volume create aegis_ha_test_config
+docker run -d --name aegis-home-assistant --restart unless-stopped `
+  -p 127.0.0.1:8123:8123 `
+  -v aegis_ha_test_config:/config `
+  ghcr.io/home-assistant/home-assistant:stable
+```
+Mở `http://127.0.0.1:8123`, hoàn tất tạo tài khoản lần đầu, sau đó vào **Hồ sơ (Profile) → Bảo mật → Mã truy cập dài hạn (Long-Lived Access Token)** để tạo `HA_ACCESS_TOKEN`.
+
+### Bước 2.3 — Tạo file `.env.ha.local` (đã được `.gitignore` bỏ qua, tuyệt đối không commit)
+```env
+AEGIS_CORE_URL=http://127.0.0.1:8001
+AEGIS_OWNER_TOKEN=<OWNER_API_KEY_CUA_BAN>
+AEGIS_BRIDGE_ID=home_assistant
+AEGIS_BRIDGE_HOST=127.0.0.1
+AEGIS_BRIDGE_PORT=9120
+AEGIS_BRIDGE_TOKEN=<CHUOI_BI_MAT_TU_DAT>
+AEGIS_BRIDGE_WEBHOOK_SECRET=<CHUOI_BI_MAT_TU_DAT>
+HA_BASE_URL=http://127.0.0.1:8123
+HA_EVENT_SECRET=<CHUOI_BI_MAT_TU_DAT>
+HA_ACCESS_TOKEN=<HA_LONG_LIVED_ACCESS_TOKEN>
+```
+
+---
+
+## 3. Khởi chạy nhanh hàng ngày bằng 1 lệnh (Khuyến nghị)
+
+Sử dụng script [run_local.ps1](../scripts/run_local.ps1) tại thư mục gốc repo:
+
+```powershell
+# Khởi chạy toàn bộ (Docker HA -> Assistant Core -> HA Bridge -> adb reverse -> mở app trên Android)
+.\scripts\run_local.ps1
+
+# Khi có thay đổi code Flutter: build lại Release AOT APK, cài lên máy và mở app
+.\scripts\run_local.ps1 -BuildApk
+
+# Chỉ chạy Assistant Core + Android (bỏ qua Docker HA & Bridge)
+.\scripts\run_local.ps1 -SkipBridge
+
+# Tắt Assistant Core & HA Bridge khi xong việc
+.\scripts\run_local.ps1 -Stop
+
+# Tắt luôn cả container Docker Home Assistant (giữ nguyên volume cấu hình)
+.\scripts\run_local.ps1 -Stop -StopDocker
+```
+
+Log chạy nền được ghi tại `data/logs/assistant_core.*.log` và `data/logs/ha_bridge.*.log`.
+
+---
+
+## 4. Chạy thủ công từng bước (khi cần xem log trực tiếp trên từng terminal)
+
+1. **Bật Docker Home Assistant**:
+   ```powershell
+   docker start aegis-home-assistant
+   ```
+2. **Terminal 1 — Chạy `Assistant Core` (`127.0.0.1:8001`)**:
+   ```powershell
+   .\.venv\Scripts\python.exe -m app.main
+   ```
+3. **Terminal 2 — Chạy Home Assistant `Device Bridge` (`127.0.0.1:9120`)** *(chạy sau khi Terminal 1 đã mở cổng 8001)*:
+   ```powershell
+   Get-Content .env.ha.local | ForEach-Object {
+     if ($_ -match '^\s*([A-Za-z_][A-Za-z0-9_]*)=(.*)$') {
+       [Environment]::SetEnvironmentVariable($matches[1], $matches[2].Trim(), 'Process')
+     }
+   }
+   .\.venv\Scripts\python.exe -m bridges.home_assistant
+   ```
+4. **Terminal 3 — Nối USB `adb reverse` & mở (hoặc build mới) App Android**:
+   ```powershell
+   adb devices
+   adb reverse tcp:8001 tcp:8001
+
+   # (Chỉ cần chạy khi sửa code Flutter)
+   cd aegis_companion
+   flutter build apk --release --target-platform android-arm64
+   adb install -r build\app\outputs\flutter-apk\app-release.apk
+   cd ..
+
+   # Mở app trên điện thoại
+   adb shell am start -W -n vn.aegis.aegis_companion/.MainActivity
+   ```
+5. **Ghép nối lần đầu trên điện thoại** *(chỉ làm 1 lần, máy sẽ tự lưu vào Secure Vault)*:
+   - Mở **Owner Console** tại `http://127.0.0.1:8001/owner` hoặc nhập thủ công trên app:
+     - **Máy chủ**: `http://127.0.0.1:8001` (khi nối qua USB `adb reverse`)
+     - **User**: `owner`
+     - **Token**: `<OWNER_API_KEY_CUA_BAN>`
+6. **Thêm thiết bị thật (`Device Onboarding`)**:
+   - Trên màn hình **Trang chủ** hoặc **Cá nhân & Thiết bị**, bấm **"+ Thêm thiết bị"** để tự quét Wi-Fi LAN & Bluetooth LE xung quanh, hoặc tìm tích hợp thủ công.
+
+---
+
+## 5. Xử lý nhanh lỗi thường gặp
+
+| Triệu chứng | Nguyên nhân & Cách khắc phục |
+|---|---|
+| App báo **"Assistant Core tạm thời ngoại tuyến"** dù PC đang chạy | Rút/cắm lại cáp USB làm mất `adb reverse`. Chạy lại `adb reverse tcp:8001 tcp:8001` hoặc chạy lại `.\scripts\run_local.ps1`. |
+| `HA Bridge` báo `ConnectError` lúc khởi động | `Assistant Core` chưa mở cổng `8001` kịp. Đợi `8001` mở rồi chạy lại `bridges.home_assistant` (script `run_local.ps1` đã tự chờ sẵn). |
+| Bấm **"+ Thêm thiết bị"** không thấy thiết bị Bluetooth | Kiểm tra Bluetooth trên điện thoại đã bật và đã cấp quyền *Thiết bị lân cận* (`BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT`). Lưu ý: thiết bị BLE thuần cần cầu nối hỗ trợ Bluetooth (ví dụ custom bridge Python dùng `bleak` trên Windows hoặc Bluetooth Proxy). |
+| Không tìm thấy `flutter` hoặc `adb` | Kiểm tra đã thêm thư mục `flutter\bin` và Android `platform-tools` vào biến môi trường `PATH` của Windows. |

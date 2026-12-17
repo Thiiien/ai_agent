@@ -1,0 +1,63 @@
+# Aegis Home Node — Linux Appliance Deployment Bundle
+
+This directory packages all four **Home Node** services for always-on Ubuntu/Debian hardware:
+
+1. **Home Assistant** (`homeassistant`, `network_mode: host` for mDNS, Matter, and Bluetooth LE discovery)
+2. **Home Assistant Device Bridge** (`ha-bridge`, port `9120`)
+3. **Assistant Core** (`assistant-core`, port `8001` + **Owner Console** at `/ui/`)
+4. **Voice Station** (`voice-station`, with `/dev/snd` ALSA + PipeWire/PulseAudio passthrough)
+5. Optional **Ollama** container (`--profile local-llm`) if you do not run Ollama directly on the host.
+
+## Prerequisites (Ubuntu 22.04 / 24.04 or Debian 12)
+
+- Docker Engine + Docker Compose v2 plugin (`docker compose version`)
+- Audio subsystem (PipeWire or PulseAudio) with your service user in the `audio` group (`sudo usermod -aG audio $USER`)
+- Repository cloned to `/opt/aegis` (adjust paths in `systemd/aegis-home-node.service` if installed elsewhere)
+
+## 1. Configure Environment Secrets
+
+```bash
+cd /opt/aegis/deploy/home-node
+cp .env.home-node.example .env.home-node
+chmod 600 .env.home-node
+```
+
+Edit `.env.home-node` and replace every `<CHANGE_ME_...>` placeholder with strong random secrets (at least 16–32 chars). Keep `VOICE_STATION_CPU_THREADS=2` on CPU-only mini-PCs and verify `AUDIO_UID=$(id -u)`.
+
+> **Security Note:** `Assistant Core` refuses to bind `BACKEND_HOST=0.0.0.0` until an **Owner** token is configured (via `API_TOKENS=owner:...` in `.env.home-node` or `python -m app.security.reset_owner_key`).
+
+## 2. Place Offline Piper Vietnamese Voice Model
+
+Copy your Piper `.onnx` + `.onnx.json` model pair into the `aegis_voice_models` volume under `piper/` (see [docs/HOME_NODE_GUIDE.md](../../docs/HOME_NODE_GUIDE.md) for download instructions):
+
+```bash
+docker compose --env-file .env.home-node build
+docker compose --env-file .env.home-node up -d
+```
+
+To also run Ollama inside Docker:
+
+```bash
+docker compose --env-file .env.home-node --profile local-llm up -d
+```
+
+## 3. Verify Health & Audio Passthrough
+
+```bash
+docker compose --env-file .env.home-node ps
+docker compose --env-file .env.home-node exec voice-station python -m voice_station --check-config
+docker compose --env-file .env.home-node exec voice-station python -m voice_station --list-devices
+```
+
+Open the **Owner Console** at `http://<home-node-lan-ip>:8001/ui/` → **Home Node & Giọng nói** to verify microphone/speaker detection, set your custom wake name, and test voice playback.
+
+## 4. Enable Auto-Start & Power-Loss Recovery (systemd)
+
+```bash
+sudo cp /opt/aegis/deploy/home-node/systemd/aegis-home-node.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now aegis-home-node.service
+sudo systemctl status aegis-home-node.service
+```
+
+After a crash or power outage, `systemd` and Docker's `restart: unless-stopped` policy bring all four **Home Node** services back up in dependency order (`homeassistant` → `ha-bridge` → `assistant-core` → `voice-station`).

@@ -1,0 +1,144 @@
+# Hướng Dẫn Cài Đặt & Vận Hành Aegis Home Node (Windows & Linux Appliance)
+
+Tài liệu này hướng dẫn đầy đủ cách vận hành **Home Node** gồm đủ 4 dịch vụ theo thứ tự phụ thuộc:
+**Home Assistant** → **Home Assistant Device Bridge** → **Assistant Core** → **Voice Station** cục bộ, hỗ trợ kiểm thử ngay trên PC Windows (kể cả máy CPU-only như `Intel Core i7-6700`) và triển khai sản xuất 24/7 trên thiết bị Linux appliance bằng Docker Compose + `systemd`.
+
+> Để xem hướng dẫn cơ bản cho PC Windows + Android Companion (chưa bao gồm Voice Station & Linux appliance), xem thêm [docs/LOCAL_RUN_GUIDE.md](./LOCAL_RUN_GUIDE.md).
+
+---
+
+## 1. Cài đặt thành phần giọng nói tùy chọn (`[voice]`)
+
+Mặc định **Assistant Core** và bộ kiểm thử chạy nhẹ không cần phần cứng âm thanh hay thư viện ML nặng. Để bật nghe-nói cục bộ 100% offline trên **Voice Station** (Silero VAD, `faster-whisper`, `piper-tts`, `sounddevice`, tùy chọn `edge-tts`), cài thêm nhóm phụ thuộc `[voice]`:
+
+```powershell
+# Trên Windows (trong thư mục gốc repo)
+.\.venv\Scripts\pip.exe install -e ".[voice]"
+```
+
+```bash
+# Trên Linux
+.venv/bin/pip install -e ".[voice]"
+```
+
+Kiểm tra nhanh cấu hình, thư viện và danh sách Mic/Loa đã nhận:
+
+```powershell
+.\.venv\Scripts\python.exe -m voice_station --check-config
+.\.venv\Scripts\python.exe -m voice_station --list-devices
+```
+
+*(Nếu chưa cài `[voice]` hoặc tạm thời rút Mic/Loa, `--check-config` vẫn trả về mã thoát `0` cùng thông báo trạng thái `degraded-no-audio` để **Assistant Core**, **Home Assistant** và **Companion Device** tiếp tục hoạt động bình thường.)*
+
+---
+
+## 2. Tải mô hình giọng đọc tiếng Việt offline (Piper TTS)
+
+**Voice Station** dùng **Piper TTS** hoàn toàn offline làm mặc định để bảo toàn quyền riêng tư và không phụ thuộc Internet.
+
+1. Tạo thư mục chứa mô hình Piper (mặc định `./data/voice_models/piper`):
+   ```powershell
+   New-Item -ItemType Directory -Path .\data\voice_models\piper -Force
+   ```
+2. Tải cặp tệp `.onnx` và `.onnx.json` của giọng tiếng Việt (ví dụ `vi_VN-vais1000-medium`) từ kho `rhasspy/piper-voices` trên Hugging Face và đặt cả 2 tệp vào `./data/voice_models/piper`:
+   - `data/voice_models/piper/vi_VN-vais1000-medium.onnx`
+   - `data/voice_models/piper/vi_VN-vais1000-medium.onnx.json`
+3. Tùy chọn: nếu muốn chất lượng giọng tiếng Việt tự nhiên hơn và chấp nhận gọi dịch vụ trực tuyến, **Owner** có thể bật công tắc chuyển TTS sang `edge_tts` ngay trong **Owner Console** (không cần sửa code).
+
+---
+
+## 3. Khởi chạy & kiểm thử Home Node trên Windows (`scripts/run_local.ps1`)
+
+### Bước 3.1 — Cấu hình `VOICE_STATION_TOKEN` trong `.env`
+
+Trong tệp `.env` ở thư mục gốc repo (tham khảo `.env.example`), đặt chuỗi bí mật dùng chung giữa **Assistant Core** và **Voice Station**:
+
+```env
+BACKEND_HOST="127.0.0.1"
+BACKEND_PORT=8001
+VOICE_STATION_TOKEN="<CHUOI_BI_MAT_NG_NHIEN_IT_NHAT_16_KY_TU>"
+VOICE_STATION_ID="living_room"
+VOICE_STATION_ROOM_AREA="Phòng khách"
+VOICE_STATION_CPU_THREADS=2
+```
+
+*(Nếu chưa đặt `VOICE_STATION_TOKEN` trong `.env`, script `run_local.ps1` sẽ cảnh báo rõ và tạo token tạm cho phiên khởi chạy mới của cả `Assistant Core` và `Voice Station`.)*
+
+### Bước 3.2 — Các lệnh vận hành nhanh
+
+```powershell
+# Khởi chạy trọn bộ 4 dịch vụ Home Node theo thứ tự phụ thuộc + nối Android Companion:
+# Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station
+.\scripts\run_local.ps1
+
+# Chạy chế độ headless không dùng âm thanh (bỏ qua Voice Station)
+.\scripts\run_local.ps1 -SkipVoiceStation
+
+# Kiểm tra cấu hình, thứ tự khởi động & trạng thái thiết bị âm thanh mà KHÔNG khởi động/tắt tiến trình nào
+.\scripts\run_local.ps1 -DryRun -SkipDevice
+
+# Dừng sạch toàn bộ tiến trình Home Node (Voice Station -> Assistant Core -> HA Bridge)
+.\scripts\run_local.ps1 -Stop
+
+# Dừng luôn cả container Docker Home Assistant (giữ nguyên volume dữ liệu)
+.\scripts\run_local.ps1 -Stop -StopDocker
+```
+
+Log của từng dịch vụ được lưu tại `data/logs/`:
+- `data/logs/ha_bridge.{out,err}.log`
+- `data/logs/assistant_core.{out,err}.log`
+- `data/logs/voice_station.{out,err}.log`
+
+---
+
+## 4. Cấu hình trong Owner Console (Tên đánh thức, Mic/Loa & Proactive Announcement)
+
+Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home Node & Giọng nói**:
+
+1. **Tên đánh thức tự do (`wake_name`) & bí danh phiên âm (`wake_aliases`)**:
+   - **Owner** có thể gõ bất kỳ tên tiếng Việt hoặc tiếng Anh nào (ví dụ `"Aegis ơi"`, `"Jarvis"`, `"Trợ lý ơi"`) cùng các biến thể phiên âm hay gặp (ví dụ `"ê gít"`, `"e git"`, `"a gít"`).
+   - Lưu xong sẽ có hiệu lực ngay trên **Voice Station** đang chạy mà không cần khởi động lại **Home Node**.
+2. **Chọn Micro & Loa (`input_device`, `output_device`)**:
+   - Chọn đúng thiết bị thu/phát đã được **Voice Station** báo cáo qua heartbeat (ví dụ loa hội nghị USB cắm trên máy), hoặc gạt công tắc tắt Micro khi cần riêng tư.
+3. **Chọn STT / TTS**:
+   - Mặc định: `faster-whisper` (`base` hoặc `tiny` lượng tử hóa `int8`) + **Piper TTS** offline.
+   - Tùy chọn: chuyển `tts_engine` sang `edge_tts` để dùng giọng đọc trực tuyến tự nhiên hơn.
+4. **Quy tắc Proactive Announcement**:
+   - Chọn các **Connected Device** kích hoạt khi về nhà (cảm biến cửa, cảm biến chuyển động/mmWave hoặc thực thể `person.*` từ **Home Assistant**).
+   - Thiết lập **Quiet Hours** (khung giờ yên tĩnh ban đêm) và **Cooldown** chống lặp.
+   - Mặc định mọi tương tác và thông báo ở không gian chung chạy trong phạm vi **Shared Room** (chỉ đọc thông tin chung và điều khiển thiết bị `LOW`/`MEDIUM`; lệnh `HIGH` **Risk Tier** tạo **Approval Request** gửi về **Companion Device**). Chỉ khi **Owner** ánh xạ `person.*` → **User** và **User** đó bật tường minh `allow_spoken_briefing_on_arrival` thì lời chào mới bổ sung **Home Briefing** cá nhân.
+5. **Kiểm thử 1 chạm**:
+   - Dùng nút **Thử đọc giọng nói (Test Voice)** và **Thử thông báo chủ động (Test Announcement)** ngay trên **Owner Console** để kiểm tra loa và quy tắc mà không cần mở cửa thật.
+
+---
+
+## 5. Tối ưu CPU cho PC không có GPU rời (ví dụ `Intel Core i7-6700`, 32GB RAM)
+
+- **Giới hạn luồng CPU cho STT**: luôn đặt `VOICE_STATION_CPU_THREADS=2` (mặc định an toàn trong khoảng `1..4`) để `faster-whisper` (`int8`) không chiếm hết nhân CPU của Ollama khi đang suy luận LLM cục bộ.
+- **Chọn mô hình STT hợp lý**:
+  - `tiny` (`int8`): phản hồi cực nhanh (<1 giây), phù hợp khi ưu tiên độ trễ thấp và dùng bí danh phiên âm (`wake_aliases`).
+  - `base` (`int8`): cân bằng tốt nhất giữa độ chính xác tiếng Việt/Anh và tải CPU trên `i7-6700`.
+- **Cổng Silero VAD trực nền 24/7**: chỉ tiêu tốn ~1–2% CPU khi phòng yên tĩnh; tiếng TV nhỏ hoặc tạp âm nền không gọi STT và không gọi LLM. Nếu phòng ồn, nâng nhẹ `vad_threshold` (ví dụ `0.55`–`0.65`) trong **Owner Console**.
+
+---
+
+## 6. Khuyến nghị phần cứng chống vọng âm (AEC) cho ngắt lời (Barge-in)
+
+Khi **Voice Station** đang phát câu trả lời dài:
+
+- **Micro rời + loa ngoài thông thường (không có AEC phần cứng)**:
+  - Mặc định phần mềm sẽ tự triệt vọng / lọc hồi âm trong lúc loa phát để tránh vòng lặp tự kích hoạt. Tuy nhiên, việc ngắt lời giữa câu (`barge-in`) khi loa đang mở to sẽ kém nhạy hơn do micro thu lại chính tiếng loa.
+- **Khuyến nghị cho phòng khách (Barge-in mượt)**:
+  - Sử dụng **USB Conference Speakerphone có sẵn Acoustic Echo Cancellation (AEC) phần cứng** (ví dụ: *Jabra Speak 510/710*, *Anker PowerConf S3/S330*, *Poly Sync 20*, hoặc micro đa hướng USB có DSP AEC tích hợp).
+  - Cắm trực tiếp qua USB vào **Home Node**, chọn thiết bị đó làm cả **Input** và **Output** trong **Owner Console**, rồi bật `barge_in_enabled`. Khi đó thành viên trong nhà chỉ cần gọi lại tên đánh thức là loa ngắt tức thì và lắng nghe lệnh mới.
+
+---
+
+## 7. Triển khai sản xuất trên Linux Appliance (`deploy/home-node/`)
+
+Khi chuyển từ PC Windows thử nghiệm sang máy tính mini-PC chạy Ubuntu/Debian đặt cố định 24/7 tại nhà, toàn bộ cấu hình sản xuất đã được đóng gói sẵn tại [deploy/home-node/](../deploy/home-node/README.md):
+
+- [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy đủ 4 dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `ha-bridge`, `assistant-core`, `voice-station` có passthrough `/dev/snd` + PipeWire/PulseAudio) cùng profile tùy chọn `local-llm` cho Ollama.
+- [deploy/home-node/.env.home-node.example](../deploy/home-node/.env.home-node.example): mẫu biến môi trường an toàn (không chứa bí mật thật).
+- [deploy/home-node/systemd/aegis-home-node.service](../deploy/home-node/systemd/aegis-home-node.service): unit `systemd` tự động khởi động lại sau sự cố hoặc mất điện (`Restart=on-failure`, `WantedBy=multi-user.target`).
+- [deploy/home-node/README.md](../deploy/home-node/README.md): hướng dẫn cài đặt từng bước trên Ubuntu/Debian.

@@ -227,6 +227,7 @@ class AegisDeviceBridge:
         self.heartbeat_interval_seconds = float(heartbeat_interval_seconds)
         self._core_transport = core_transport
         self._online = True
+        self._registered_with_core = False
         self._devices: dict[str, _RegisteredDevice] = {}
         self._catalog_provider = catalog_provider
         self._execute_handler = execute_handler
@@ -717,6 +718,7 @@ class AegisDeviceBridge:
                         sync_data = sync_resp.json()
                         if isinstance(sync_data, dict):
                             result.update(sync_data)
+                self._registered_with_core = True
                 return result
         except httpx.HTTPError as exc:
             raise RuntimeError(
@@ -760,6 +762,8 @@ class AegisDeviceBridge:
         # shortcut: fixed-interval retry without backoff, upgrade to jittered backoff on lossy WAN links
         while True:
             try:
+                if not self._registered_with_core:
+                    await self.register_with_core(sync=False)
                 await self.heartbeat_once()
             except asyncio.CancelledError:
                 raise

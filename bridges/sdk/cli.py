@@ -79,13 +79,19 @@ def run_bridge_cli(
         return 0
 
     if args.core_url.strip() and args.owner_token.strip():
-        asyncio.run(
-            built.register_with_core(
-                owner_token=args.owner_token,
-                core_url=args.core_url,
-                sync=False,
+        try:
+            asyncio.run(
+                built.register_with_core(
+                    owner_token=args.owner_token,
+                    core_url=args.core_url,
+                    sync=False,
+                )
             )
-        )
+        except RuntimeError as exc:
+            print(
+                f"Warning: {exc}; will retry registration once Assistant Core is reachable.",
+                file=sys.stderr,
+            )
 
     uvicorn.run(built.app, host=args.host, port=args.port)
     return 0

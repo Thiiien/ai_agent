@@ -1,0 +1,162 @@
+name: aegis-home-node
+
+services:
+  homeassistant:
+    image: ghcr.io/home-assistant/home-assistant:stable
+    container_name: aegis-home-assistant
+    # Host networking is required on Linux for mDNS, Matter/Thread, and Bluetooth LE discovery.
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      TZ: ${TZ:-Asia/Ho_Chi_Minh}
+    volumes:
+      - ha_config:/config
+      - /etc/localtime:/etc/localtime:ro
+      - /run/dbus:/run/dbus:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8123/manifest.json', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aegis-ollama
+    profiles: ["local-llm"]
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:11434:11434"
+    volumes:
+      - ollama_models:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  ha-bridge:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: runtime
+    container_name: aegis-ha-bridge
+    command: ["python", "-m", "bridges.home_assistant"]
+    restart: unless-stopped
+    depends_on:
+      homeassistant:
+        condition: service_healthy
+    env_file:
+      - path: ${HOME_NODE_ENV_FILE:-.env.home-node}
+        required: false
+    environment:
+      AEGIS_BRIDGE_HOST: 0.0.0.0
+      AEGIS_BRIDGE_PORT: ${AEGIS_BRIDGE_PORT:-9120}
+      AEGIS_BRIDGE_BASE_URL: http://ha-bridge:${AEGIS_BRIDGE_PORT:-9120}
+      AEGIS_CORE_URL: http://assistant-core:${BACKEND_PORT:-8001}
+      HA_BASE_URL: ${HA_BASE_URL:-http://host.docker.internal:8123}
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port=os.environ.get('AEGIS_BRIDGE_PORT','9120'); req=urllib.request.Request(f'http://127.0.0.1:{port}/health', headers={'Authorization': 'Bearer ' + os.environ.get('AEGIS_BRIDGE_TOKEN','')}); urllib.request.urlopen(req, timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  assistant-core:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: runtime
+    container_name: aegis-assistant-core
+    command: ["python", "-m", "app.main"]
+    restart: unless-stopped
+    depends_on:
+      homeassistant:
+        condition: service_healthy
+      ha-bridge:
+        condition: service_healthy
+    env_file:
+      - path: ${HOME_NODE_ENV_FILE:-.env.home-node}
+        required: false
+    environment:
+      BACKEND_HOST: ${BACKEND_HOST:-0.0.0.0}
+      BACKEND_PORT: ${BACKEND_PORT:-8001}
+      DATA_DIR: /app/data
+      SANDBOX_DIR: /app/data/workspace_sandbox
+      ALLOWED_INGEST_DIRS: /app/data/knowledge_uploads
+      LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+    ports:
+      - "${BACKEND_BIND_ADDR:-0.0.0.0}:${BACKEND_PORT:-8001}:${BACKEND_PORT:-8001}"
+    volumes:
+      - aegis_data:/app/data
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import os, urllib.request; port=os.environ.get('BACKEND_PORT','8001'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  voice-station:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: voice-station
+    container_name: aegis-voice-station
+    command: ["python", "-m", "voice_station"]
+    restart: unless-stopped
+    depends_on:
+      assistant-core:
+        condition: service_healthy
+    env_file:
+      - path: ${HOME_NODE_ENV_FILE:-.env.home-node}
+        required: false
+    environment:
+      VOICE_STATION_CORE_URL: http://assistant-core:${BACKEND_PORT:-8001}
+      VOICE_STATION_ID: ${VOICE_STATION_ID:-living_room}
+      VOICE_STATION_ROOM_AREA: ${VOICE_STATION_ROOM_AREA:-Phòng khách}
+      VOICE_STATION_CPU_THREADS: ${VOICE_STATION_CPU_THREADS:-2}
+      VOICE_STATION_PIPER_MODELS_DIR: /app/data/voice_models/piper
+      VOICE_STATION_WHISPER_CACHE_DIR: /app/data/voice_models/whisper
+      PULSE_SERVER: unix:/run/user/${AUDIO_UID:-1000}/pulse/native
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
+    volumes:
+      - aegis_voice_models:/app/data/voice_models
+      - /run/user/${AUDIO_UID:-1000}/pulse:/run/user/${AUDIO_UID:-1000}/pulse:ro
+    healthcheck:
+      test: ["CMD", "python", "-m", "voice_station", "--check-config"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  ha_config:
+  aegis_data:
+  aegis_voice_models:
+  ollama_models:

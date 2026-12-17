@@ -1,6 +1,8 @@
 # Hướng Dẫn Chạy Aegis Trên Máy Local (PC Windows + Android)
 
-Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Assistant Core** (`127.0.0.1:8001`), **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
+Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống **Home Node** cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), **Assistant Core** (`127.0.0.1:8001`), **Voice Station** cục bộ (`python -m voice_station`) và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
+
+> **Mới — Hướng dẫn đầy đủ cho Home Node, Voice Station & Linux Appliance:** xem [docs/HOME_NODE_GUIDE.md](./HOME_NODE_GUIDE.md) để cài `[voice]` (Silero VAD, `faster-whisper`, Piper TTS tiếng Việt), cấu hình tên đánh thức/Mic/Loa trong **Owner Console**, tối ưu CPU (`VOICE_STATION_CPU_THREADS=2`), chọn loa hội nghị có AEC cho barge-in, và triển khai Ubuntu/Debian bằng Docker Compose + `systemd` tại [deploy/home-node/](../deploy/home-node/README.md).
 
 ---
 
@@ -62,23 +64,29 @@ HA_ACCESS_TOKEN=<HA_LONG_LIVED_ACCESS_TOKEN>
 Sử dụng script [run_local.ps1](../scripts/run_local.ps1) tại thư mục gốc repo:
 
 ```powershell
-# Khởi chạy toàn bộ (Docker HA -> Assistant Core -> HA Bridge -> adb reverse -> mở app trên Android)
+# Khởi chạy toàn bộ 4 dịch vụ Home Node (Docker HA -> HA Bridge -> Assistant Core -> Voice Station) + Android
 .\scripts\run_local.ps1
+
+# Chạy không có Voice Station (chế độ headless khi chưa cắm Mic/Loa)
+.\scripts\run_local.ps1 -SkipVoiceStation
+
+# Kiểm tra cấu hình, thứ tự phụ thuộc & thiết bị âm thanh mà không chạm vào tiến trình đang chạy
+.\scripts\run_local.ps1 -DryRun -SkipDevice
 
 # Khi có thay đổi code Flutter: build lại Release AOT APK, cài lên máy và mở app
 .\scripts\run_local.ps1 -BuildApk
 
-# Chỉ chạy Assistant Core + Android (bỏ qua Docker HA & Bridge)
+# Chỉ chạy Assistant Core + Voice Station + Android (bỏ qua Docker HA & Bridge)
 .\scripts\run_local.ps1 -SkipBridge
 
-# Tắt Assistant Core & HA Bridge khi xong việc
+# Tắt Voice Station, Assistant Core & HA Bridge khi xong việc
 .\scripts\run_local.ps1 -Stop
 
 # Tắt luôn cả container Docker Home Assistant (giữ nguyên volume cấu hình)
 .\scripts\run_local.ps1 -Stop -StopDocker
 ```
 
-Log chạy nền được ghi tại `data/logs/assistant_core.*.log` và `data/logs/ha_bridge.*.log`.
+Log chạy nền được ghi tại `data/logs/ha_bridge.*.log`, `data/logs/assistant_core.*.log` và `data/logs/voice_station.*.log`.
 
 ---
 

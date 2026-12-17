@@ -1,0 +1,368 @@
+from __future__ import annotations
+
+import asyncio
+import configparser
+import json
+import os
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from bridges.sdk.bridge import AegisDeviceBridge
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_DIR = REPO_ROOT / "deploy" / "home-node"
+COMPOSE_PATH = DEPLOY_DIR / "docker-compose.yml"
+ENV_EXAMPLE_PATH = DEPLOY_DIR / ".env.home-node.example"
+DOCKERFILE_PATH = DEPLOY_DIR / "Dockerfile"
+SYSTEMD_UNIT_PATH = DEPLOY_DIR / "systemd" / "aegis-home-node.service"
+DEPLOY_README_PATH = DEPLOY_DIR / "README.md"
+LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_local.ps1"
+HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
+LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
+
+
+def _normalize_depends_on(raw: Any) -> dict[str, dict[str, Any]]:
+    if isinstance(raw, dict):
+        return {str(k): (v if isinstance(v, dict) else {}) for k, v in raw.items()}
+    if isinstance(raw, list):
+        return {str(item): {} for item in raw}
+    return {}
+
+
+def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> None:
+    assert COMPOSE_PATH.is_file(), f"Missing Linux Compose blueprint: {COMPOSE_PATH}"
+    assert DOCKERFILE_PATH.is_file(), f"Missing Home Node Dockerfile: {DOCKERFILE_PATH}"
+    assert DEPLOY_README_PATH.is_file(), f"Missing deploy README: {DEPLOY_README_PATH}"
+
+    data = yaml.safe_load(COMPOSE_PATH.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+    services = data.get("services")
+    assert isinstance(services, dict)
+
+    required_services = ("homeassistant", "ha-bridge", "assistant-core", "voice-station")
+    for svc in required_services:
+        assert svc in services, f"Missing service '{svc}' in docker-compose.yml"
+        cfg = services[svc]
+        assert cfg.get("restart") == "unless-stopped", f"Service '{svc}' must set restart: unless-stopped"
+        assert "healthcheck" in cfg and isinstance(cfg["healthcheck"], dict), (
+            f"Service '{svc}' must define a healthcheck"
+        )
+        assert cfg["healthcheck"].get("test"), f"Service '{svc}' healthcheck must define test"
+
+    # Dependency ordering: Home Assistant -> HA Bridge -> Assistant Core -> Voice Station
+    bridge_deps = _normalize_depends_on(services["ha-bridge"].get("depends_on"))
+    assert "homeassistant" in bridge_deps
+    assert bridge_deps["homeassistant"].get("condition") == "service_healthy"
+
+    core_deps = _normalize_depends_on(services["assistant-core"].get("depends_on"))
+    assert "ha-bridge" in core_deps
+    assert core_deps["ha-bridge"].get("condition") == "service_healthy"
+
+    vs_deps = _normalize_depends_on(services["voice-station"].get("depends_on"))
+    assert "assistant-core" in vs_deps
+    assert vs_deps["assistant-core"].get("condition") == "service_healthy"
+
+    # Home Assistant requires host networking for mDNS / Bluetooth LE discovery
+    assert services["homeassistant"].get("network_mode") == "host"
+
+    # Voice Station requires Linux audio hardware (/dev/snd) and PulseAudio/PipeWire socket passthrough
+    vs_devices = [str(d) for d in (services["voice-station"].get("devices") or [])]
+    assert any("/dev/snd" in d for d in vs_devices), "voice-station must pass through /dev/snd"
+
+    vs_volumes = [str(v) for v in (services["voice-station"].get("volumes") or [])]
+    assert any("pulse" in v for v in vs_volumes), (
+        "voice-station must mount PulseAudio/PipeWire runtime socket for Linux audio"
+    )
+    assert any("voice_models" in v for v in vs_volumes), (
+        "voice-station must persist voice models volume"
+    )
+
+    # Named volumes must be declared
+    volumes = data.get("volumes")
+    assert isinstance(volumes, dict) and len(volumes) >= 2
+
+    # Dockerfile targets referenced by compose must exist
+    dockerfile_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
+    for svc in ("ha-bridge", "assistant-core", "voice-station"):
+        build_cfg = services[svc].get("build")
+        if isinstance(build_cfg, dict) and build_cfg.get("target"):
+            target = str(build_cfg["target"])
+            assert f"AS {target}" in dockerfile_text or f"as {target}" in dockerfile_text, (
+                f"Dockerfile missing build target '{target}' referenced by service '{svc}'"
+            )
+
+
+def test_linux_env_example_template_complete_and_secret_free() -> None:
+    assert ENV_EXAMPLE_PATH.is_file(), f"Missing env template: {ENV_EXAMPLE_PATH}"
+    text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
+
+    env_keys: dict[str, str] = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env_keys[k.strip()] = v.strip().strip('"').strip("'")
+
+    required_keys = (
+        "BACKEND_HOST",
+        "BACKEND_PORT",
+        "VOICE_STATION_TOKEN",
+        "VOICE_STATION_ID",
+        "VOICE_STATION_ROOM_AREA",
+        "VOICE_STATION_CPU_THREADS",
+        "HA_BASE_URL",
+        "HA_ACCESS_TOKEN",
+        "AEGIS_BRIDGE_TOKEN",
+        "AEGIS_BRIDGE_WEBHOOK_SECRET",
+        "AEGIS_OWNER_TOKEN",
+    )
+    for key in required_keys:
+        assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
+
+    # Secret fields must only hold safe placeholders, never real tokens
+    for secret_key in (
+        "VOICE_STATION_TOKEN",
+        "HA_ACCESS_TOKEN",
+        "AEGIS_BRIDGE_TOKEN",
+        "AEGIS_BRIDGE_WEBHOOK_SECRET",
+        "AEGIS_OWNER_TOKEN",
+    ):
+        val = env_keys[secret_key]
+        assert val == "" or "CHANGE_ME" in val.upper() or val.startswith("<"), (
+            f"Secret template key '{secret_key}' must use a placeholder value, got '{val}'"
+        )
+
+
+def test_linux_systemd_unit_directives() -> None:
+    assert SYSTEMD_UNIT_PATH.is_file(), f"Missing systemd unit: {SYSTEMD_UNIT_PATH}"
+
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.optionxform = str  # preserve systemd directive casing
+    parser.read_string(SYSTEMD_UNIT_PATH.read_text(encoding="utf-8"))
+
+    for section in ("Unit", "Service", "Install"):
+        assert parser.has_section(section), f"Missing [{section}] in systemd unit"
+
+    after_val = parser.get("Unit", "After", fallback="")
+    assert "docker.service" in after_val.split(), "Unit After= must include docker.service"
+
+    restart_val = parser.get("Service", "Restart", fallback="").strip()
+    assert restart_val in {"always", "on-failure"}, (
+        f"Service Restart= must be 'always' or 'on-failure', got '{restart_val}'"
+    )
+    service_type = parser.get("Service", "Type", fallback="simple").strip()
+    assert service_type != "oneshot", "Type=oneshot is incompatible with Restart= recovery"
+
+    exec_start = parser.get("Service", "ExecStart", fallback="")
+    assert "docker compose" in exec_start, "Service ExecStart= must run docker compose"
+
+    wanted_by = parser.get("Install", "WantedBy", fallback="")
+    assert "multi-user.target" in wanted_by.split(), "Install WantedBy= must include multi-user.target"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 syntax & dry-run check")
+def test_windows_launcher_powershell51_syntax_valid() -> None:
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+
+    parse_cmd = (
+        "$tokens = $null; $errors = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{LAUNCHER_PATH}', [ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
+        "Write-Output 'SYNTAX_OK'"
+    )
+    proc = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"PowerShell 5.1 syntax errors:\n{proc.stderr}\n{proc.stdout}"
+    assert "SYNTAX_OK" in proc.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 dry-run contract check")
+def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+
+    pid_file = REPO_ROOT / "data" / "local_pids.json"
+    pid_before = pid_file.read_bytes() if pid_file.exists() else None
+
+    # 1. Full 4-service Home Node DryRun
+    proc = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(LAUNCHER_PATH),
+            "-DryRun",
+            "-SkipDevice",
+            "-PythonExe",
+            sys.executable,
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, f"DryRun failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+
+    out = proc.stdout
+    idx_ha = out.find("Home Assistant")
+    idx_bridge = out.find("Home Assistant Bridge")
+    idx_core = out.find("Assistant Core")
+    idx_vs = out.find("Voice Station")
+
+    assert idx_ha != -1, f"Missing Home Assistant step in DryRun output:\n{out}"
+    assert idx_bridge != -1, f"Missing Home Assistant Bridge step in DryRun output:\n{out}"
+    assert idx_core != -1, f"Missing Assistant Core step in DryRun output:\n{out}"
+    assert idx_vs != -1, f"Missing Voice Station step in DryRun output:\n{out}"
+    assert idx_ha < idx_bridge < idx_core < idx_vs, (
+        f"Expected startup order Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station; "
+        f"got positions {(idx_ha, idx_bridge, idx_core, idx_vs)} in:\n{out}"
+    )
+
+    # DryRun must not mutate PID file
+    pid_after = pid_file.read_bytes() if pid_file.exists() else None
+    assert pid_after == pid_before
+
+    # 2. Headless DryRun with -SkipVoiceStation
+    proc_headless = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(LAUNCHER_PATH),
+            "-DryRun",
+            "-SkipDevice",
+            "-SkipVoiceStation",
+            "-PythonExe",
+            sys.executable,
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_headless.returncode == 0, (
+        f"Headless DryRun failed:\nSTDOUT:\n{proc_headless.stdout}\nSTDERR:\n{proc_headless.stderr}"
+    )
+    assert "SkipVoiceStation" in proc_headless.stdout
+    assert "Assistant Core" in proc_headless.stdout
+
+
+def test_voice_station_check_config_graceful_degradation_without_audio(tmp_path: Path) -> None:
+    env = dict(os.environ)
+    env["VOICE_STATION_CORE_URL"] = "http://127.0.0.1:8001"
+    env["VOICE_STATION_TOKEN"] = "test-home-node-token-1234"
+    env["VOICE_STATION_PIPER_MODELS_DIR"] = str(tmp_path / "piper")
+    env["VOICE_STATION_WHISPER_CACHE_DIR"] = str(tmp_path / "whisper")
+    env["VOICE_STATION_CPU_THREADS"] = "2"
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "voice_station", "--check-config"],
+        cwd=str(REPO_ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc.returncode == 0, f"--check-config failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    payload = json.loads(proc.stdout)
+    assert payload["status"] == "ok"
+    assert payload["token_configured"] is True
+    caps = payload["capabilities"]
+    assert caps["cpu_threads"] == 2
+    assert isinstance(caps["dependencies"], dict)
+    assert isinstance(caps["input_devices"], list)
+    assert isinstance(caps["output_devices"], list)
+    assert isinstance(caps["audio_error"], str)
+
+
+def test_home_node_setup_guides_document_required_topics() -> None:
+    assert HOME_NODE_GUIDE_PATH.is_file(), f"Missing setup guide: {HOME_NODE_GUIDE_PATH}"
+    guide = HOME_NODE_GUIDE_PATH.read_text(encoding="utf-8")
+    local_guide = LOCAL_RUN_GUIDE_PATH.read_text(encoding="utf-8")
+
+    # Cross-linked from LOCAL_RUN_GUIDE.md
+    assert "HOME_NODE_GUIDE.md" in local_guide
+
+    # Required operational guidance in HOME_NODE_GUIDE.md
+    for expected_snippet in (
+        ".[voice]",
+        "data/voice_models/piper",
+        ".onnx",
+        "VOICE_STATION_CPU_THREADS",
+        "VOICE_STATION_TOKEN",
+        "Owner Console",
+        "AEC",
+        "SkipVoiceStation",
+        "deploy/home-node",
+    ):
+        assert expected_snippet in guide, f"HOME_NODE_GUIDE.md must document '{expected_snippet}'"
+
+
+async def test_bridge_heartbeat_loop_registers_when_core_starts_after_bridge() -> None:
+    """Starting HA Bridge before Assistant Core must not lose registration once Core comes up."""
+    bridge = AegisDeviceBridge(
+        bridge_id="home_assistant",
+        bridge_token="bridge-secret-token",
+        core_url="http://127.0.0.1:8001",
+        owner_token="owner-secret-token",
+        heartbeat_interval_seconds=0.05,
+    )
+
+    events: list[str] = []
+    attempts = {"reg": 0}
+
+    async def _fake_register(**_kwargs: Any) -> dict[str, Any]:
+        attempts["reg"] += 1
+        if attempts["reg"] == 1:
+            raise RuntimeError("Assistant Core not listening yet")
+        bridge._registered_with_core = True
+        events.append("registered")
+        return {"status": "ok"}
+
+    async def _fake_heartbeat(**_kwargs: Any) -> dict[str, Any]:
+        events.append("heartbeat")
+        return {"status": "ok"}
+
+    bridge.register_with_core = _fake_register  # type: ignore[method-assign]
+    bridge.heartbeat_once = _fake_heartbeat  # type: ignore[method-assign]
+
+    task = asyncio.create_task(bridge._run_heartbeat_loop())
+    try:
+        for _ in range(20):
+            if "heartbeat" in events:
+                break
+            await asyncio.sleep(0.02)
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    assert events[:2] == ["registered", "heartbeat"]

@@ -320,12 +320,18 @@ void main() {
       expect(find.byKey(const Key('connected_devices_section')), findsNothing);
       expect(find.byKey(const Key('home_device_filter_bar')), findsNothing);
 
-      // No temperature sensor -> metric tile shows real status (Trực tuyến), never fake weather
+      // No temperature sensor & no alerts -> fallback metric shows real session count, never fake weather or redundant online labels
       expect(
         find.descendant(
           of: find.byKey(const Key('briefing_metric_environment')),
-          matching: find.text('Trực tuyến'),
+          matching: find.text('Phiên chat'),
         ),
+        findsOneWidget,
+      );
+      expect(find.text('Trực tuyến'), findsNothing);
+      expect(find.text('Trực tiếp'), findsNothing);
+      expect(
+        find.byKey(const Key('core_connection_indicator')),
         findsOneWidget,
       );
 

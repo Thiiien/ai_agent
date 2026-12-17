@@ -814,16 +814,12 @@ class _HomeBriefingCard extends StatelessWidget {
                 )
               : _BriefingMetricTile(
                   tileKey: const Key('briefing_metric_environment'),
-                  icon: controller.isCoreOnline
-                      ? Icons.bolt_rounded
-                      : Icons.cloud_off_rounded,
-                  label: 'Trạng thái',
-                  value: controller.isCoreOnline ? 'Trực tuyến' : 'Ngoại tuyến',
-                  accentColor: controller.isCoreOnline
-                      ? semantic.success
-                      : semantic.warning,
+                  icon: Icons.forum_outlined,
+                  label: 'Phiên chat',
+                  value: '${controller.sessions.length}',
+                  accentColor: scheme.secondary,
                   onTap: () =>
-                      controller.selectTab(CompanionController.tabProfile),
+                      controller.selectTab(CompanionController.tabWorkspace),
                 ));
 
     return Container(
@@ -849,10 +845,12 @@ class _HomeBriefingCard extends StatelessWidget {
         children: <Widget>[
           Row(
             children: <Widget>[
-              Icon(
-                Icons.auto_awesome_rounded,
-                size: 18,
-                color: scheme.secondary,
+              ExcludeSemantics(
+                child: Icon(
+                  Icons.auto_awesome_rounded,
+                  size: 18,
+                  color: scheme.secondary,
+                ),
               ),
               const SizedBox(width: AegisSpacing.sm),
               Expanded(
@@ -863,16 +861,6 @@ class _HomeBriefingCard extends StatelessWidget {
                   style: Theme.of(context).textTheme.titleMedium?.copyWith(
                     fontWeight: FontWeight.w700,
                   ),
-                ),
-              ),
-              const SizedBox(width: AegisSpacing.sm),
-              Flexible(
-                child: Text(
-                  controller.isCoreOnline ? 'Trực tiếp' : 'Ngoại tuyến',
-                  maxLines: 1,
-                  overflow: TextOverflow.ellipsis,
-                  textAlign: TextAlign.end,
-                  style: Theme.of(context).textTheme.labelSmall,
                 ),
               ),
             ],

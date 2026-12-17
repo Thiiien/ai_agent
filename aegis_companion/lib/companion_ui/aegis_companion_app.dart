@@ -212,18 +212,52 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
         title: Row(
           children: <Widget>[
             if (!isAssistantOpen) ...<Widget>[
-              ExcludeSemantics(
-                child: Container(
-                  width: 34,
-                  height: 34,
-                  decoration: BoxDecoration(
-                    color: scheme.primaryContainer,
-                    borderRadius: BorderRadius.circular(AegisRadius.sm),
-                  ),
-                  child: Icon(
-                    Icons.shield_outlined,
-                    size: 20,
-                    color: scheme.onPrimaryContainer,
+              Semantics(
+                key: const Key('core_connection_indicator'),
+                label: online
+                    ? (liveWs
+                          ? 'Assistant Core trực tuyến (kết nối thời gian thực)'
+                          : 'Assistant Core trực tuyến (đang chờ)')
+                    : 'Assistant Core ngoại tuyến',
+                child: Tooltip(
+                  message: online
+                      ? (liveWs ? 'Trực tuyến (thời gian thực)' : 'Trực tuyến (chờ)')
+                      : 'Ngoại tuyến',
+                  child: Stack(
+                    clipBehavior: Clip.none,
+                    children: <Widget>[
+                      Container(
+                        width: 34,
+                        height: 34,
+                        decoration: BoxDecoration(
+                          color: scheme.primaryContainer,
+                          borderRadius: BorderRadius.circular(AegisRadius.sm),
+                        ),
+                        child: Icon(
+                          Icons.shield_outlined,
+                          size: 20,
+                          color: scheme.onPrimaryContainer,
+                        ),
+                      ),
+                      Positioned(
+                        right: -2,
+                        bottom: -2,
+                        child: Container(
+                          width: 11,
+                          height: 11,
+                          decoration: BoxDecoration(
+                            color: online
+                                ? (liveWs ? semantic.success : scheme.outline)
+                                : semantic.warning,
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: scheme.surface,
+                              width: 2,
+                            ),
+                          ),
+                        ),
+                      ),
+                    ],
                   ),
                 ),
               ),
@@ -254,23 +288,16 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
           ],
         ),
         actions: <Widget>[
-          Padding(
-            padding: const EdgeInsets.only(right: AegisSpacing.xs),
-            child: AegisStatusPill(
-              label: online
-                  ? (liveWs ? 'Trực tuyến' : 'Chờ')
-                  : 'Ngoại tuyến',
-              icon: online
-                  ? (liveWs ? Icons.bolt_rounded : Icons.check_circle_outline)
-                  : Icons.cloud_off_rounded,
-              backgroundColor: online
-                  ? semantic.successContainer
-                  : semantic.warningContainer,
-              foregroundColor: online
-                  ? semantic.onSuccessContainer
-                  : semantic.onWarningContainer,
+          if (!online)
+            Padding(
+              padding: const EdgeInsets.only(right: AegisSpacing.xs),
+              child: AegisStatusPill(
+                label: 'Ngoại tuyến',
+                icon: Icons.cloud_off_rounded,
+                backgroundColor: semantic.warningContainer,
+                foregroundColor: semantic.onWarningContainer,
+              ),
             ),
-          ),
           IconButton(
             onPressed: controller.isBusy
                 ? null

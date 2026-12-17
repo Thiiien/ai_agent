@@ -183,13 +183,15 @@ void main() {
         expect(size.height, greaterThanOrEqualTo(48));
       }
 
-      // Tap center + FAB -> opens Assistant chat full-screen (bottom bar & FAB hidden, back button shown)
+      // Tap floating Assistant bubble -> opens Assistant chat modal Bottom Sheet (bottom bar stays mounted behind scrim, bubble hidden, close button shown)
       await tester.tap(find.byKey(const Key('nav_assistant_fab')));
       await tester.pumpAndSettle();
       expect(controller.isAssistantOpen, isTrue);
+      expect(find.byKey(const Key('assistant_modal_sheet')), findsOneWidget);
+      expect(find.byKey(const Key('assistant_sheet_scrim')), findsOneWidget);
       expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
       expect(find.byKey(const Key('assistant_back_button')), findsOneWidget);
-      expect(find.byType(BottomAppBar), findsNothing);
+      expect(find.byType(BottomAppBar), findsOneWidget);
       expect(find.byKey(const Key('nav_assistant_fab')), findsNothing);
 
       // Send a message, return via back button -> switch to Tab 2 (Alerts) -> return via + FAB -> Session preserved!

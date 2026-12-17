@@ -146,6 +146,7 @@ class CompanionController {
   String? get pendingPairingRawPayload => _pendingPairingRawPayload;
   String? get pairingError => _pairingError;
   int get selectedTabIndex => _selectedTabIndex;
+  int get activeMainTabIndex => _lastNonAssistantTabIndex;
   bool get isAssistantOpen => _selectedTabIndex == tabAssistant;
   Set<String> get favoriteDeviceIds =>
       Set<String>.unmodifiable(_favoriteDeviceIds);
@@ -646,6 +647,9 @@ class CompanionController {
       if (requestedLocale != null &&
           VoicePort.supportedLocales.contains(requestedLocale)) {
         _voiceLocale = requestedLocale;
+      }
+      if (_selectedTabIndex != tabAssistant) {
+        _lastNonAssistantTabIndex = _selectedTabIndex;
       }
       _selectedTabIndex = tabAssistant;
       if (!isPaired) {
@@ -2126,6 +2130,9 @@ class CompanionController {
     if (pairedOk && _pendingQuickAssist != null) {
       final QuickAssistRoute pending = _pendingQuickAssist!;
       _pendingQuickAssist = null;
+      if (_selectedTabIndex != tabAssistant) {
+        _lastNonAssistantTabIndex = _selectedTabIndex;
+      }
       _selectedTabIndex = tabAssistant;
       notifyListeners();
       if (pending.autoStartVoice) {
@@ -2339,6 +2346,9 @@ class CompanionController {
       _activeSessionTitle = detail.summary.title;
       _messages = detail.messages;
       _isCoreOnline = true;
+      if (_selectedTabIndex != tabAssistant) {
+        _lastNonAssistantTabIndex = _selectedTabIndex;
+      }
       _selectedTabIndex = tabAssistant;
       notifyListeners();
     } on AssistantOfflineException {

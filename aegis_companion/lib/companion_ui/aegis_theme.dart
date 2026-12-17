@@ -8,9 +8,9 @@ abstract final class AegisSpacing {
   static const double xl = 24;
   static const double xxl = 32;
 
-  // MediaQuery.paddingOf(context).bottom includes BottomAppBar + OS inset under extendBody; +36dp clears the protruding 48dp FAB.
+  // MediaQuery.paddingOf(context).bottom includes BottomAppBar + OS inset under extendBody; +16dp clears the flat bottom bar comfortably.
   static double navBarScrollClearance(BuildContext context) =>
-      MediaQuery.paddingOf(context).bottom + 36;
+      MediaQuery.paddingOf(context).bottom + lg;
 }
 
 abstract final class AegisRadius {

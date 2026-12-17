@@ -91,7 +91,7 @@ void main() {
   );
 
   testWidgets(
-    'renders notched 4-tab BottomAppBar + center + Assistant FAB (tap preserves Session, long-press triggers Quick-Assist voice) with alerts badge and split Tab 2/3 views',
+    'renders flat evenly-spaced 4-tab BottomAppBar + floating Assistant bubble (tap preserves Session, long-press triggers Quick-Assist voice) with alerts badge and split Tab 2/3 views',
     (WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(390, 844));
       addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -135,16 +135,27 @@ void main() {
       await tester.pumpWidget(AegisCompanionApp(controller: controller));
       await tester.pumpAndSettle();
 
-      // Notched BottomAppBar + 4 tabs + center + FAB
+      // Flat 4-tab BottomAppBar (no notch, no center gap, evenly distributed) + Assistant button
       final BottomAppBar bar = tester.widget<BottomAppBar>(
         find.byType(BottomAppBar),
       );
-      expect(bar.shape, isA<CircularNotchedRectangle>());
+      expect(bar.shape, isNull);
       expect(find.byKey(const Key('nav_tab_home')), findsOneWidget);
       expect(find.byKey(const Key('nav_tab_workspace')), findsOneWidget);
       expect(find.byKey(const Key('nav_tab_alerts')), findsOneWidget);
       expect(find.byKey(const Key('nav_tab_profile')), findsOneWidget);
       expect(find.byKey(const Key('nav_assistant_fab')), findsOneWidget);
+
+      // Even distribution across all 4 tabs (no center gap)
+      final double homeX = tester.getCenter(find.byKey(const Key('nav_tab_home'))).dx;
+      final double workspaceX = tester.getCenter(find.byKey(const Key('nav_tab_workspace'))).dx;
+      final double alertsX = tester.getCenter(find.byKey(const Key('nav_tab_alerts'))).dx;
+      final double profileX = tester.getCenter(find.byKey(const Key('nav_tab_profile'))).dx;
+      final double gap1 = workspaceX - homeX;
+      final double gap2 = alertsX - workspaceX;
+      final double gap3 = profileX - alertsX;
+      expect(gap2, closeTo(gap1, 1.0));
+      expect(gap3, closeTo(gap1, 1.0));
 
       // No Smart Home hardcoded tab labels
       expect(find.text('Nhà thông minh'), findsNothing);
@@ -689,7 +700,7 @@ void main() {
   );
 
   testWidgets(
-    'BottomAppBar is slim (<=56dp content height, icon-only), 48x48 center + FAB, >=48dp touch targets, tooltips, semantics, alert badge, and no double SafeArea stacking with OS bottom inset',
+    'BottomAppBar is slim (<=56dp content height, icon-only), 52x52 floating Assistant bubble starts bottom-right above bar with auto_awesome icon, >=48dp touch targets, tooltips, semantics, alert badge, and no double SafeArea stacking with OS bottom inset',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -740,11 +751,43 @@ void main() {
       expect(barRenderedSize.height, lessThanOrEqualTo(56 + 32));
       expect(barRenderedSize.height, greaterThanOrEqualTo(48 + 32));
 
-      // Center + FAB is a compact 48x48 circle
-      final Size fabSize = tester.getSize(
-        find.byKey(const Key('nav_assistant_fab')),
+      // Floating Assistant bubble is a 52x52 circle styled with primary color + auto_awesome icon,
+      // floating inside the shell body (not Scaffold.floatingActionButton) at bottom-right above BottomAppBar.
+      final Scaffold scaffold = tester.widget<Scaffold>(find.byType(Scaffold));
+      expect(scaffold.floatingActionButton, isNull);
+
+      final Finder bubbleFinder = find.byKey(const Key('nav_assistant_fab'));
+      final Size fabSize = tester.getSize(bubbleFinder);
+      expect(fabSize, const Size(52, 52));
+      expect(
+        find.descendant(
+          of: bubbleFinder,
+          matching: find.byIcon(Icons.auto_awesome_rounded),
+        ),
+        findsOneWidget,
       );
-      expect(fabSize, const Size(48, 48));
+      expect(
+        find.descendant(
+          of: bubbleFinder,
+          matching: find.byIcon(Icons.add_rounded),
+        ),
+        findsNothing,
+      );
+
+      final Rect bubbleRect = tester.getRect(bubbleFinder);
+      final Rect barRect = tester.getRect(barFinder);
+      expect(bubbleRect.right, closeTo(390.0 - 16.0, 1.0));
+      expect(bubbleRect.bottom, closeTo(barRect.top - 16.0, 1.0));
+
+      final Material bubbleMaterial = tester.widget<Material>(
+        find.descendant(of: bubbleFinder, matching: find.byType(Material)),
+      );
+      expect(
+        bubbleMaterial.color,
+        Theme.of(scaffoldContext).colorScheme.primary,
+      );
+      expect(bubbleMaterial.shape, isA<CircleBorder>());
+      expect(bubbleMaterial.elevation, greaterThan(0));
 
       final SemanticsHandle semanticsHandle = tester.ensureSemantics();
       try {
@@ -798,7 +841,7 @@ void main() {
   );
 
   testWidgets(
-    'All 4 scrollable tabs clear the docked BottomAppBar, protruding center + FAB, and 32dp OS bottom inset when scrolled to maxScrollExtent',
+    'All 4 scrollable tabs clear the flat BottomAppBar and 32dp OS bottom inset without excess dead space when scrolled to maxScrollExtent',
     (WidgetTester tester) async {
       tester.view.physicalSize = const Size(390, 844);
       tester.view.devicePixelRatio = 1.0;
@@ -903,8 +946,25 @@ void main() {
         await tester.pumpAndSettle();
       }
 
-      double fabTopDy() =>
-          tester.getTopLeft(find.byKey(const Key('nav_assistant_fab'))).dy;
+      double bottomBarTopDy() =>
+          tester.getTopLeft(find.byType(BottomAppBar)).dy;
+
+      void expectClearWithoutExcessDeadSpace(Finder lastCard, String label) {
+        final double cardBottom = tester.getBottomLeft(lastCard).dy;
+        final double barTop = bottomBarTopDy();
+        final double clearance = barTop - cardBottom;
+        expect(
+          cardBottom,
+          lessThan(barTop),
+          reason: '$label must scroll completely above the flat BottomAppBar',
+        );
+        expect(
+          clearance,
+          inInclusiveRange(12.0, 24.0),
+          reason:
+              '$label should keep comfortable clearance above the flat bar without excess dead space for a protruding center FAB',
+        );
+      }
 
       // 1. Home Bento (22 devices)
       await scrollActiveVerticalViewToEnd();
@@ -912,11 +972,7 @@ void main() {
         const Key('connected_device_card_b1:dev_22'),
       );
       expect(lastDeviceCard, findsOneWidget);
-      expect(
-        tester.getBottomLeft(lastDeviceCard).dy,
-        lessThan(fabTopDy()),
-        reason: 'Last Home Bento card must scroll completely above the + FAB',
-      );
+      expectClearWithoutExcessDeadSpace(lastDeviceCard, 'Last Home Bento card');
 
       // 2. Workspace (12 tasks + 12 sessions)
       await tester.tap(find.byKey(const Key('nav_tab_workspace')));
@@ -929,10 +985,9 @@ void main() {
           )
           .first;
       expect(lastSessionCard, findsOneWidget);
-      expect(
-        tester.getBottomLeft(lastSessionCard).dy,
-        lessThan(fabTopDy()),
-        reason: 'Last Workspace session card must scroll completely above the + FAB',
+      expectClearWithoutExcessDeadSpace(
+        lastSessionCard,
+        'Last Workspace session card',
       );
 
       // 3. Alerts (12 alerts)
@@ -946,11 +1001,7 @@ void main() {
           )
           .first;
       expect(lastAlertCard, findsOneWidget);
-      expect(
-        tester.getBottomLeft(lastAlertCard).dy,
-        lessThan(fabTopDy()),
-        reason: 'Last Alerts card must scroll completely above the + FAB',
-      );
+      expectClearWithoutExcessDeadSpace(lastAlertCard, 'Last Alerts card');
 
       // 4. Profile & Devices (10 capabilities)
       await tester.tap(find.byKey(const Key('nav_tab_profile')));
@@ -963,11 +1014,164 @@ void main() {
           )
           .first;
       expect(lastCapCard, findsOneWidget);
-      expect(
-        tester.getBottomLeft(lastCapCard).dy,
-        lessThan(fabTopDy()),
-        reason: 'Last Profile capability card must scroll completely above the + FAB',
+      expectClearWithoutExcessDeadSpace(
+        lastCapCard,
+        'Last Profile capability card',
       );
+    },
+  );
+
+  testWidgets(
+    'Floating Assistant bubble supports free-drop dragging without edge-snapping, safe-area and resize clamping, tap/long-press/drag gesture separation, tab/Assistant position retention, and hides when unpaired',
+    (WidgetTester tester) async {
+      tester.view.physicalSize = const Size(390, 844);
+      tester.view.devicePixelRatio = 1.0;
+      tester.view.padding = const FakeViewPadding(bottom: 32.0);
+      tester.view.viewPadding = const FakeViewPadding(bottom: 32.0);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPadding);
+      addTearDown(tester.view.resetViewPadding);
+
+      final FakeAssistantTransport transport = FakeAssistantTransport();
+      final InMemoryVoiceAdapter voice = InMemoryVoiceAdapter();
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: voice,
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(AegisCompanionApp(controller: controller));
+      await tester.pumpAndSettle();
+
+      final Finder bubbleFinder = find.byKey(const Key('nav_assistant_fab'));
+      final Offset initialCenter = tester.getCenter(bubbleFinder);
+
+      // 1. Drag freely to middle of screen: stays stationary where released (no edge-snapping),
+      // and does not accidentally open Assistant or trigger Quick-Assist voice.
+      await tester.drag(bubbleFinder, const Offset(-140, -260));
+      await tester.pumpAndSettle(const Duration(milliseconds: 500));
+
+      final Offset droppedCenter = tester.getCenter(bubbleFinder);
+      expect(droppedCenter.dx, closeTo(initialCenter.dx - 140, 2.0));
+      expect(droppedCenter.dy, closeTo(initialCenter.dy - 260, 2.0));
+      // Confirm strictly mid-screen (neither snapped to left nor right edge)
+      expect(droppedCenter.dx, greaterThan(120));
+      expect(droppedCenter.dx, lessThan(270));
+      expect(controller.isAssistantOpen, isFalse);
+      expect(voice.isListening, isFalse);
+
+      // 2. Slow drag that pauses beyond kLongPressTimeout before release still stays a drag (no voice/tap).
+      final TestGesture slowDrag = await tester.startGesture(droppedCenter);
+      await tester.pump(const Duration(milliseconds: 50));
+      await slowDrag.moveBy(const Offset(-30, -20));
+      await tester.pump(const Duration(milliseconds: 650));
+      await slowDrag.moveBy(const Offset(-20, -10));
+      await tester.pump(const Duration(milliseconds: 50));
+      await slowDrag.up();
+      await tester.pumpAndSettle();
+
+      final Offset afterSlowDrag = tester.getCenter(bubbleFinder);
+      expect(afterSlowDrag.dx, closeTo(droppedCenter.dx - 50, 2.0));
+      expect(afterSlowDrag.dy, closeTo(droppedCenter.dy - 30, 2.0));
+      expect(controller.isAssistantOpen, isFalse);
+      expect(voice.isListening, isFalse);
+
+      // 3. Position persists across all 4 main tabs during the session.
+      final Offset retainedTopLeft = tester.getTopLeft(bubbleFinder);
+      for (final String tabKey in const <String>[
+        'nav_tab_workspace',
+        'nav_tab_alerts',
+        'nav_tab_profile',
+        'nav_tab_home',
+      ]) {
+        await tester.tap(find.byKey(Key(tabKey)));
+        await tester.pumpAndSettle();
+        expect(tester.getTopLeft(bubbleFinder), retainedTopLeft);
+      }
+
+      // 4. Stationary tap opens Assistant (hides bubble, does not start voice); closing returns bubble to exact dropped position.
+      await tester.tap(bubbleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(voice.isListening, isFalse);
+      expect(bubbleFinder, findsNothing);
+
+      await tester.tap(find.byKey(const Key('assistant_back_button')));
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isFalse);
+      expect(bubbleFinder, findsOneWidget);
+      expect(tester.getTopLeft(bubbleFinder), retainedTopLeft);
+
+      // 5. Clamping inside safe viewport bounds (below AppBar, above BottomAppBar, inside 16dp horizontal margins).
+      final Rect appBarRect = tester.getRect(find.byType(AppBar));
+      final Rect barRect = tester.getRect(find.byType(BottomAppBar));
+
+      await tester.drag(bubbleFinder, const Offset(-600, -1000));
+      await tester.pumpAndSettle();
+      final Rect clampedTopLeft = tester.getRect(bubbleFinder);
+      expect(clampedTopLeft.left, closeTo(16.0, 0.5));
+      expect(clampedTopLeft.top, closeTo(appBarRect.bottom + 16.0, 0.5));
+
+      await tester.drag(bubbleFinder, const Offset(600, 1000));
+      await tester.pumpAndSettle();
+      final Rect clampedBottomRight = tester.getRect(bubbleFinder);
+      expect(clampedBottomRight.right, closeTo(390.0 - 16.0, 0.5));
+      expect(clampedBottomRight.bottom, closeTo(barRect.top - 16.0, 0.5));
+
+      // 6. Clamping stays below offline banner when Assistant Core is offline.
+      transport.isOffline = true;
+      await controller.refreshWorkspace();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('offline_status_banner')), findsOneWidget);
+      final Rect bannerRect = tester.getRect(
+        find.byKey(const Key('offline_status_banner')),
+      );
+
+      await tester.drag(bubbleFinder, const Offset(0, -1000));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getRect(bubbleFinder).top,
+        greaterThanOrEqualTo(bannerRect.bottom + 15.5),
+      );
+
+      // Recover online and move near bottom-right, then simulate rotation/resize to landscape 844x390.
+      transport.isOffline = false;
+      await controller.refreshWorkspace();
+      await tester.pumpAndSettle();
+      await tester.drag(bubbleFinder, const Offset(600, 1000));
+      await tester.pumpAndSettle();
+
+      tester.view.physicalSize = const Size(844, 390);
+      tester.view.padding = FakeViewPadding.zero;
+      tester.view.viewPadding = FakeViewPadding.zero;
+      await tester.pumpAndSettle();
+
+      final Rect landscapeAppBar = tester.getRect(find.byType(AppBar));
+      final Rect landscapeBottomBar = tester.getRect(find.byType(BottomAppBar));
+      final Rect landscapeBubble = tester.getRect(bubbleFinder);
+      expect(landscapeBubble.left, greaterThanOrEqualTo(16.0));
+      expect(landscapeBubble.right, lessThanOrEqualTo(844.0 - 16.0));
+      expect(landscapeBubble.top, greaterThanOrEqualTo(landscapeAppBar.bottom + 16.0));
+      expect(landscapeBubble.bottom, lessThanOrEqualTo(landscapeBottomBar.top - 16.0));
+
+      // 7. Stationary long-press triggers Quick-Assist voice and hides bubble.
+      await tester.longPress(bubbleFinder);
+      await tester.pumpAndSettle();
+      expect(controller.isAssistantOpen, isTrue);
+      expect(voice.isListening, isTrue);
+      expect(bubbleFinder, findsNothing);
+
+      // 8. Unpairing hides the floating Assistant bubble on the PairingScreen.
+      await controller.stopVoiceListening();
+      await controller.unpair();
+      await tester.pumpAndSettle();
+      expect(controller.isPaired, isFalse);
+      expect(bubbleFinder, findsNothing);
     },
   );
 }

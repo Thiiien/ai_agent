@@ -383,15 +383,39 @@ class MainActivity : FlutterActivity() {
         startActivityForResult(confirmIntent, REQ_CONFIRM_CREDENTIAL)
     }
 
-    private fun launchQrCodeScanner(result: MethodChannel.Result) {
-        val previous = pendingQrScanResult
+    private fun completePendingQrSuccess(value: String?) {
+        val pending = pendingQrScanResult
         pendingQrScanResult = null
-        if (previous != null) {
+        if (pending != null) {
             try {
-                previous.success(null)
+                pending.success(value)
             } catch (_: Exception) {
-                // Ignore detached reply channel from a prior scan request.
+                // Ignore if the Flutter reply channel already detached.
             }
+        }
+    }
+
+    private fun completePendingQrError(code: String, message: String, details: String? = null) {
+        val pending = pendingQrScanResult
+        pendingQrScanResult = null
+        if (pending != null) {
+            try {
+                pending.error(code, message, details)
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached.
+            }
+        }
+    }
+
+    private fun launchQrCodeScanner(result: MethodChannel.Result) {
+        // Ignore duplicate taps while permission dialog or capture activity is already in flight.
+        if (pendingQrScanResult != null) {
+            try {
+                result.success(null)
+            } catch (_: Exception) {
+                // Ignore if the Flutter reply channel already detached.
+            }
+            return
         }
         pendingQrScanResult = result
 
@@ -407,17 +431,11 @@ class MainActivity : FlutterActivity() {
                     REQ_CAMERA_QR
                 )
             } catch (e: Exception) {
-                val pending = pendingQrScanResult
-                pendingQrScanResult = null
-                try {
-                    pending?.error(
-                        "CAMERA_PERMISSION_ERROR",
-                        "Không thể yêu cầu quyền Camera. Vui lòng dán mã thủ công.",
-                        e.message
-                    )
-                } catch (_: Exception) {
-                    // Ignore if reply channel detached.
-                }
+                completePendingQrError(
+                    "CAMERA_PERMISSION_ERROR",
+                    "Không thể yêu cầu quyền Camera. Vui lòng dán mã thủ công.",
+                    e.message
+                )
             }
             return
         }
@@ -436,17 +454,11 @@ class MainActivity : FlutterActivity() {
             @Suppress("DEPRECATION")
             startActivityForResult(scanIntent, REQ_SCAN_QR)
         } catch (e: Exception) {
-            val pending = pendingQrScanResult
-            pendingQrScanResult = null
-            try {
-                pending?.error(
-                    "CAMERA_SCANNER_ERROR",
-                    "Không thể mở máy quét Mã QR. Vui lòng dán mã thủ công.",
-                    e.message
-                )
-            } catch (_: Exception) {
-                // Ignore if reply channel detached.
-            }
+            completePendingQrError(
+                "CAMERA_SCANNER_ERROR",
+                "Không thể mở máy quét Mã QR. Vui lòng dán mã thủ công.",
+                e.message
+            )
         }
     }
 
@@ -454,14 +466,11 @@ class MainActivity : FlutterActivity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (requestCode == REQ_SCAN_QR) {
-            val pending = pendingQrScanResult
-            pendingQrScanResult = null
             if (resultCode == Activity.RESULT_OK) {
                 val contents = ScanIntentResult.parseActivityResult(resultCode, data)?.contents
-                    ?: data?.getStringExtra("SCAN_RESULT")
-                pending?.success(contents?.trim()?.takeIf { it.isNotEmpty() })
+                completePendingQrSuccess(contents?.trim()?.takeIf { it.isNotEmpty() })
             } else {
-                pending?.success(null)
+                completePendingQrSuccess(null)
             }
             return
         }
@@ -556,17 +565,10 @@ class MainActivity : FlutterActivity() {
                     startEmbeddedQrCapture()
                 }
             } else {
-                val pending = pendingQrScanResult
-                pendingQrScanResult = null
-                try {
-                    pending?.error(
-                        "CAMERA_PERMISSION_DENIED",
-                        "Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công.",
-                        null
-                    )
-                } catch (_: Exception) {
-                    // Ignore if reply channel detached.
-                }
+                completePendingQrError(
+                    "CAMERA_PERMISSION_DENIED",
+                    "Chưa cấp quyền Camera — vui lòng cấp quyền để quét hoặc dán mã QR thủ công."
+                )
             }
             return
         }
@@ -638,15 +640,7 @@ class MainActivity : FlutterActivity() {
                 // Ignore if the Flutter reply channel already detached during activity teardown.
             }
         }
-        val pendingQr = pendingQrScanResult
-        pendingQrScanResult = null
-        if (pendingQr != null) {
-            try {
-                pendingQr.success(null)
-            } catch (_: Exception) {
-                // Ignore if the Flutter reply channel already detached during activity teardown.
-            }
-        }
+        completePendingQrSuccess(null)
         completePendingMicPermission("denied")
         if (::nearbyScanner.isInitialized) {
             nearbyScanner.dispose()

@@ -59,6 +59,7 @@ class CompanionController {
 
   bool _initialized = false;
   bool _isBusy = false;
+  bool _isScanningQr = false;
   bool _isAppInForeground = true;
   PairedCredentials? _credentials;
   QrPairingPayload? _pendingPairingDraft;
@@ -2036,6 +2037,10 @@ class CompanionController {
   }
 
   Future<bool> scanAndPair() async {
+    if (_isScanningQr || _isBusy) {
+      return false;
+    }
+    _isScanningQr = true;
     _pairingError = null;
     notifyListeners();
     try {
@@ -2052,6 +2057,8 @@ class CompanionController {
       _pairingError = 'Không thể quét Mã QR: $e';
       notifyListeners();
       return false;
+    } finally {
+      _isScanningQr = false;
     }
   }
 

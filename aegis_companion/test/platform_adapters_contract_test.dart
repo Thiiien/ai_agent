@@ -659,9 +659,13 @@ void main() {
       );
       expect(
         RegExp(
-          r'pendingQrScanResult = null[\s\S]*?try \{[\s\S]*?pendingQr\.success\(null\)[\s\S]*?catch \(_: Exception\)',
-        ).hasMatch(onDestroyMatch),
+          r'private fun completePendingQrSuccess[\s\S]*?pendingQrScanResult = null[\s\S]*?try \{[\s\S]*?pending\.success\(value\)[\s\S]*?catch \(_: Exception\)',
+        ).hasMatch(mainActivityKt),
         isTrue,
+      );
+      expect(
+        onDestroyMatch,
+        contains('completePendingQrSuccess(null)'),
       );
       expect(
         onDestroyMatch,

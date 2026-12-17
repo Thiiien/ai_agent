@@ -104,6 +104,22 @@ def _format_utc_iso(epoch_seconds: float) -> str:
     return datetime.fromtimestamp(epoch_seconds, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _cached_snapshot_response(
+    cache: OrderedDict[tuple[float, float], _WeatherCacheEntry],
+    cache_key: tuple[float, float],
+    cached_entry: _WeatherCacheEntry,
+    clean_location: str,
+) -> WeatherSnapshotResponse:
+    if cache_key in cache:
+        cache.move_to_end(cache_key)
+    return cached_entry.snapshot.model_copy(
+        update={
+            "location_name": clean_location or cached_entry.snapshot.location_name,
+            "cached": True,
+        }
+    )
+
+
 async def _fetch_open_meteo_snapshot(
     *,
     rounded_lat: float,
@@ -127,6 +143,7 @@ async def _fetch_open_meteo_snapshot(
         timeout=timeout,
         transport=transport,
         follow_redirects=False,
+        trust_env=transport is None,
     ) as client:
         response = await client.get(OPEN_METEO_FORECAST_URL, params=params)
         response.raise_for_status()
@@ -190,10 +207,7 @@ async def get_local_weather(
     if cached_entry is not None:
         age_seconds = max(0.0, now_epoch - cached_entry.fetched_at)
         if age_seconds < WEATHER_CACHE_TTL_SECONDS:
-            cache.move_to_end(cache_key)
-            return cached_entry.snapshot.model_copy(
-                update={"location_name": clean_location, "cached": True}
-            )
+            return _cached_snapshot_response(cache, cache_key, cached_entry, clean_location)
 
     transport = getattr(request.app.state, "weather_transport", None)
     try:
@@ -205,13 +219,11 @@ async def get_local_weather(
             transport=transport,
         )
     except (httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-        if cached_entry is not None:
-            age_seconds = max(0.0, now_epoch - cached_entry.fetched_at)
+        stale_entry = cache.get(cache_key)
+        if stale_entry is not None:
+            age_seconds = max(0.0, now_epoch - stale_entry.fetched_at)
             if age_seconds <= WEATHER_STALE_MAX_AGE_SECONDS:
-                cache.move_to_end(cache_key)
-                return cached_entry.snapshot.model_copy(
-                    update={"location_name": clean_location, "cached": True}
-                )
+                return _cached_snapshot_response(cache, cache_key, stale_entry, clean_location)
         raise HTTPException(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Dịch vụ thời tiết tạm thời không khả dụng. Vui lòng thử lại sau.",

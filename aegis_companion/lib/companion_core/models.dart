@@ -1476,13 +1476,6 @@ class DeviceLocationResult {
       latitude != null &&
       longitude != null;
 
-  Map<String, Object?> toJson() => <String, Object?>{
-    'status': status.wireValue,
-    if (latitude != null) 'latitude': latitude,
-    if (longitude != null) 'longitude': longitude,
-    if (localityName != null) 'locality_name': localityName,
-  };
-
   factory DeviceLocationResult.fromJson(Map<String, dynamic> json) {
     final DeviceLocationStatus parsedStatus = DeviceLocationStatus.parse(
       json['status'] as String?,
@@ -1511,8 +1504,7 @@ class DeviceLocationResult {
       );
     }
 
-    final String? rawLocality =
-        (json['locality_name'] as String?) ?? (json['localityName'] as String?);
+    final String? rawLocality = json['locality_name'] as String?;
     final String? cleanLocality =
         (rawLocality != null && rawLocality.trim().isNotEmpty)
         ? rawLocality.trim()
@@ -1618,41 +1610,4 @@ class WeatherSnapshot {
       cached: (json['cached'] as bool?) ?? false,
     );
   }
-
-  @override
-  bool operator ==(Object other) {
-    return other is WeatherSnapshot &&
-        other.temperatureC == temperatureC &&
-        other.apparentTemperatureC == apparentTemperatureC &&
-        other.humidityPercent == humidityPercent &&
-        other.windSpeedKmh == windSpeedKmh &&
-        other.pressureHpa == pressureHpa &&
-        other.weatherCode == weatherCode &&
-        other.isDay == isDay &&
-        other.conditionLabel == conditionLabel &&
-        other.iconKey == iconKey &&
-        other.locationName == locationName &&
-        other.latitude == latitude &&
-        other.longitude == longitude &&
-        other.updatedAt == updatedAt &&
-        other.cached == cached;
-  }
-
-  @override
-  int get hashCode => Object.hash(
-    temperatureC,
-    apparentTemperatureC,
-    humidityPercent,
-    windSpeedKmh,
-    pressureHpa,
-    weatherCode,
-    isDay,
-    conditionLabel,
-    iconKey,
-    locationName,
-    latitude,
-    longitude,
-    updatedAt,
-    cached,
-  );
 }

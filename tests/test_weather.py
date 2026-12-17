@@ -262,6 +262,17 @@ def test_weather_15_minute_cache_hit_location_override_expiry_and_lru_bound(
         assert r2.json()["location_name"] == "Hoàn Kiếm"
         assert upstream_calls == 1
 
+        # 2b. Empty/omitted location on cache hit preserves previously cached location_name
+        r2_empty = client.get(
+            "/api/v1/weather",
+            params={"lat": 21.031, "lon": 105.849, "location": "   "},
+            headers=alice_headers,
+        )
+        assert r2_empty.status_code == 200
+        assert r2_empty.json()["cached"] is True
+        assert r2_empty.json()["location_name"] == "Ba Đình"
+        assert upstream_calls == 1
+
         # 3. Expired after 15 min -> re-fetches upstream
         now[0] += 1.0  # total elapsed = 900.0s
         r3 = client.get(
@@ -369,3 +380,46 @@ def test_weather_upstream_outage_returns_503_and_serves_recent_stale_cache(
 
         # Sessions remain completely untouched
         assert client.get("/api/v1/sessions", headers=alice_headers).json() == []
+
+
+def test_weather_stale_cache_evicted_during_upstream_failure_returns_503(
+    tmp_path: Path,
+) -> None:
+    now = [1797476400.0]
+    mode = ["ok"]
+    app_ref: list[Any] = []
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if mode[0] == "ok":
+            return httpx.Response(200, json=_open_meteo_payload(temperature_2m=26.0))
+        # Simulate concurrent cache eviction while upstream call is in flight
+        app_ref[0].state.weather_cache.clear()
+        raise httpx.ReadTimeout("upstream timed out", request=request)
+
+    app = create_app(
+        settings=_make_settings(tmp_path),
+        chat_client=_MemoryAwareFakeChatClient(),
+        weather_transport=httpx.MockTransport(_handler),
+        weather_clock=lambda: now[0],
+    )
+    app_ref.append(app)
+    alice_headers = {"Authorization": "Bearer tok_alice"}
+
+    with TestClient(app) as client:
+        r_ok = client.get(
+            "/api/v1/weather",
+            params={"lat": 21.03, "lon": 105.85, "location": "Hà Nội"},
+            headers=alice_headers,
+        )
+        assert r_ok.status_code == 200
+
+        # Expire TTL (>15m) but stay within 60m stale window; evict cache mid-request on failure
+        now[0] += 1200.0
+        mode[0] = "fail"
+        r_evicted_fail = client.get(
+            "/api/v1/weather",
+            params={"lat": 21.03, "lon": 105.85},
+            headers=alice_headers,
+        )
+        assert r_evicted_fail.status_code == 503
+        assert "thời tiết" in r_evicted_fail.json()["detail"].lower()

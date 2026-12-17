@@ -127,6 +127,7 @@ class CompanionController {
   WeatherSnapshot? _weather;
   DeviceLocationStatus? _weatherLocationStatus;
   bool _isLoadingWeather = false;
+  bool _isRequestingWeatherPermission = false;
   int _weatherRequestSeq = 0;
 
   String _voiceLocale = VoicePort.localeViVn;
@@ -1984,8 +1985,14 @@ class CompanionController {
     if (_disposed || locationPort == null || creds == null) {
       return;
     }
+    if (!requestPermission && _isRequestingWeatherPermission) {
+      return;
+    }
     final int reqSeq = ++_weatherRequestSeq;
     _isLoadingWeather = true;
+    if (requestPermission) {
+      _isRequestingWeatherPermission = true;
+    }
     notifyListeners();
     try {
       final DeviceLocationResult loc = await locationPort.getCurrentLocation(
@@ -1994,10 +2001,14 @@ class CompanionController {
       if (_disposed || _credentials == null || reqSeq != _weatherRequestSeq) {
         return;
       }
+      if (requestPermission) {
+        _isRequestingWeatherPermission = false;
+      }
       _weatherLocationStatus = loc.status;
-      if (loc.status == DeviceLocationStatus.ok &&
-          loc.latitude != null &&
-          loc.longitude != null) {
+      if (loc.status == DeviceLocationStatus.permissionDenied ||
+          loc.status == DeviceLocationStatus.serviceDisabled) {
+        _weather = null;
+      } else if (loc.isOk) {
         final WeatherSnapshot? snapshot = await transport.getCurrentWeather(
           creds,
           latitude: loc.latitude!,
@@ -2014,6 +2025,9 @@ class CompanionController {
     } on Object {
       // Weather is read-only context; never disrupt Assistant Core online state.
     } finally {
+      if (requestPermission && reqSeq == _weatherRequestSeq) {
+        _isRequestingWeatherPermission = false;
+      }
       if (!_disposed && reqSeq == _weatherRequestSeq) {
         _isLoadingWeather = false;
         notifyListeners();
@@ -2431,6 +2445,7 @@ class CompanionController {
     _weather = null;
     _weatherLocationStatus = null;
     _isLoadingWeather = false;
+    _isRequestingWeatherPermission = false;
     _connectedDevices = const <ConnectedDevice>[];
     _canOnboardDevices = false;
     _isScanningNearby = false;
@@ -2485,6 +2500,7 @@ class CompanionController {
     _disposed = true;
     _onboardingEpoch += 1;
     _weatherRequestSeq += 1;
+    _isRequestingWeatherPermission = false;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     unawaited(_realtimeSub?.cancel());

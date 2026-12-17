@@ -1,5 +1,7 @@
 package vn.aegis.aegis_companion
 
+import android.location.LocationManager
+import android.os.Build
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -121,5 +123,34 @@ class DeviceLocationProviderTest {
 
         val denied = DeviceLocationProvider.buildPayload("permission_denied")
         assertEquals(mapOf("status" to "permission_denied"), denied)
+    }
+
+    @Test
+    fun candidateProvidersExcludesGpsForCoarseOnlyOnApi30AndBelow() {
+        assertEquals(
+            listOf(LocationManager.NETWORK_PROVIDER),
+            DeviceLocationProvider.candidateProviders(
+                sdkInt = Build.VERSION_CODES.R,
+                hasFineLocation = false
+            )
+        )
+        assertEquals(
+            listOf(LocationManager.NETWORK_PROVIDER, LocationManager.GPS_PROVIDER),
+            DeviceLocationProvider.candidateProviders(
+                sdkInt = Build.VERSION_CODES.R,
+                hasFineLocation = true
+            )
+        )
+        assertEquals(
+            listOf(
+                LocationManager.FUSED_PROVIDER,
+                LocationManager.NETWORK_PROVIDER,
+                LocationManager.GPS_PROVIDER
+            ),
+            DeviceLocationProvider.candidateProviders(
+                sdkInt = Build.VERSION_CODES.S,
+                hasFineLocation = false
+            )
+        )
     }
 }

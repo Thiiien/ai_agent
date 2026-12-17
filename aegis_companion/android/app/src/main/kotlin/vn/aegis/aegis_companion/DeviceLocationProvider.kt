@@ -85,6 +85,18 @@ class DeviceLocationProvider(private val activity: Activity) {
             return null
         }
 
+        internal fun candidateProviders(sdkInt: Int, hasFineLocation: Boolean): List<String> {
+            return buildList {
+                if (sdkInt >= Build.VERSION_CODES.S) {
+                    add(LocationManager.FUSED_PROVIDER)
+                }
+                add(LocationManager.NETWORK_PROVIDER)
+                if (sdkInt >= Build.VERSION_CODES.S || hasFineLocation) {
+                    add(LocationManager.GPS_PROVIDER)
+                }
+            }
+        }
+
         internal fun buildPayload(
             status: String,
             latitude: Double? = null,
@@ -148,7 +160,7 @@ class DeviceLocationProvider(private val activity: Activity) {
             return
         }
 
-        cancelActiveRequest(fallbackStatus = "unavailable")
+        cancelActiveRequest()
 
         if (!hasCoarseOrFineLocationPermission()) {
             if (!requestPermission) {
@@ -197,20 +209,22 @@ class DeviceLocationProvider(private val activity: Activity) {
 
     fun dispose() {
         isDisposed = true
-        cancelActiveRequest(fallbackStatus = "unavailable")
+        cancelActiveRequest()
         geocoderExecutor.shutdownNow()
     }
 
-    private fun hasCoarseOrFineLocationPermission(): Boolean {
-        val coarseGranted = ContextCompat.checkSelfPermission(
-            activity,
-            Manifest.permission.ACCESS_COARSE_LOCATION
-        ) == PackageManager.PERMISSION_GRANTED
-        if (coarseGranted) return true
+    private fun hasFineLocationPermission(): Boolean {
         return ContextCompat.checkSelfPermission(
             activity,
             Manifest.permission.ACCESS_FINE_LOCATION
         ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    private fun hasCoarseOrFineLocationPermission(): Boolean {
+        return ContextCompat.checkSelfPermission(
+            activity,
+            Manifest.permission.ACCESS_COARSE_LOCATION
+        ) == PackageManager.PERMISSION_GRANTED || hasFineLocationPermission()
     }
 
     @SuppressLint("MissingPermission")
@@ -238,13 +252,10 @@ class DeviceLocationProvider(private val activity: Activity) {
             }
         }
 
-        val candidateProviders = buildList {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(LocationManager.FUSED_PROVIDER)
-            }
-            add(LocationManager.NETWORK_PROVIDER)
-            add(LocationManager.GPS_PROVIDER)
-        }
+        val candidateProviders = candidateProviders(
+            sdkInt = Build.VERSION.SDK_INT,
+            hasFineLocation = hasFineLocationPermission()
+        )
 
         val enabledProviders = candidateProviders.filter { provider ->
             try {
@@ -276,7 +287,6 @@ class DeviceLocationProvider(private val activity: Activity) {
             } catch (_: SecurityException) {
                 sawSecurityException = true
             } catch (_: Exception) {
-                // Ignore provider-specific failures and inspect remaining providers.
             }
         }
 
@@ -479,11 +489,11 @@ class DeviceLocationProvider(private val activity: Activity) {
         request.locationManager = null
     }
 
-    private fun cancelActiveRequest(fallbackStatus: String) {
+    private fun cancelActiveRequest() {
         val previous = activeRequest
         activeRequest = null
         if (previous != null) {
-            completeRequest(previous, buildPayload(fallbackStatus))
+            completeRequest(previous, buildPayload("unavailable"))
         }
     }
 

@@ -550,4 +550,177 @@ void main() {
       expect(find.text('Phiên chat'), findsNothing);
     },
   );
+
+  testWidgets(
+    'Revoking location permission or disabling location after weather loaded clears stale weather and reveals permission card',
+    (WidgetTester tester) async {
+      await tester.binding.setSurfaceSize(const Size(390, 844));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+
+      final FakeAssistantTransport transport = FakeAssistantTransport()
+        ..weatherSnapshot = sampleWeather(locationName: 'Hà Nội');
+      final InMemoryLocationAdapter location = InMemoryLocationAdapter(
+        permissionGranted: true,
+        nextResult: const DeviceLocationResult(
+          status: DeviceLocationStatus.ok,
+          latitude: 21.0285,
+          longitude: 105.8542,
+          localityName: 'Hà Nội',
+        ),
+      );
+
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+        location: location,
+      );
+      addTearDown(controller.dispose);
+
+      await tester.pumpWidget(
+        AegisCompanionApp(
+          controller: controller,
+          clock: () => DateTime(2026, 12, 17, 9, 0),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(controller.weather, isNotNull);
+      expect(find.byKey(const Key('home_weather_card')), findsOneWidget);
+      expect(
+        find.byKey(const Key('home_weather_permission_card')),
+        findsNothing,
+      );
+
+      // 1. Revoking permission clears weather and shows permission CTA card
+      location.permissionGranted = false;
+      await controller.refreshWeather(requestPermission: false);
+      await tester.pumpAndSettle();
+
+      expect(controller.weather, isNull);
+      expect(
+        controller.weatherLocationStatus,
+        DeviceLocationStatus.permissionDenied,
+      );
+      expect(find.byKey(const Key('home_weather_card')), findsNothing);
+      expect(
+        find.byKey(const Key('home_weather_permission_card')),
+        findsOneWidget,
+      );
+
+      // Reload weather, then disable device location service
+      location.permissionGranted = true;
+      await controller.refreshWeather(requestPermission: false);
+      await tester.pumpAndSettle();
+      expect(controller.weather, isNotNull);
+      expect(find.byKey(const Key('home_weather_card')), findsOneWidget);
+
+      // 2. Disabling location service also clears weather and reveals CTA card
+      location.nextResult = const DeviceLocationResult(
+        status: DeviceLocationStatus.serviceDisabled,
+      );
+      await controller.refreshWeather(requestPermission: false);
+      await tester.pumpAndSettle();
+
+      expect(controller.weather, isNull);
+      expect(
+        controller.weatherLocationStatus,
+        DeviceLocationStatus.serviceDisabled,
+      );
+      expect(find.byKey(const Key('home_weather_card')), findsNothing);
+      expect(
+        find.byKey(const Key('home_weather_permission_card')),
+        findsOneWidget,
+      );
+    },
+  );
+
+  test(
+    'Concurrent refreshWorkspace while refreshWeather(requestPermission: true) is awaiting permission does not cancel or override permission request',
+    () async {
+      final Completer<DeviceLocationResult> permissionGate =
+          Completer<DeviceLocationResult>();
+      final List<bool> locationCalls = <bool>[];
+      final _QueueLocationAdapter location = _QueueLocationAdapter(
+        (bool requestPermission) {
+          locationCalls.add(requestPermission);
+          if (requestPermission) {
+            return permissionGate.future;
+          }
+          return Future<DeviceLocationResult>.value(
+            const DeviceLocationResult(
+              status: DeviceLocationStatus.permissionDenied,
+            ),
+          );
+        },
+      );
+      final FakeAssistantTransport transport = FakeAssistantTransport()
+        ..weatherSnapshot = sampleWeather(locationName: 'Huế');
+
+      final CompanionController controller = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+        location: location,
+      );
+      addTearDown(controller.dispose);
+
+      await controller.initialize();
+      await Future<void>.delayed(Duration.zero);
+      expect(locationCalls, <bool>[false]);
+      expect(
+        controller.weatherLocationStatus,
+        DeviceLocationStatus.permissionDenied,
+      );
+
+      // Start interactive permission request (OS dialog pending)
+      final Future<void> permissionRefresh = controller.refreshWeather(
+        requestPermission: true,
+      );
+      expect(locationCalls, <bool>[false, true]);
+      expect(controller.isLoadingWeather, isTrue);
+
+      // Background refreshWorkspace fires while OS permission dialog is open
+      await controller.refreshWorkspace();
+      await Future<void>.delayed(Duration.zero);
+
+      // Background refreshWeather(requestPermission: false) was ignored; no extra call
+      expect(locationCalls, <bool>[false, true]);
+      expect(controller.isLoadingWeather, isTrue);
+
+      // User grants permission -> original request completes and loads weather
+      permissionGate.complete(
+        const DeviceLocationResult(
+          status: DeviceLocationStatus.ok,
+          latitude: 16.4637,
+          longitude: 107.5909,
+          localityName: 'Huế',
+        ),
+      );
+      await permissionRefresh;
+
+      expect(controller.isLoadingWeather, isFalse);
+      expect(controller.weatherLocationStatus, DeviceLocationStatus.ok);
+      expect(controller.weather, isNotNull);
+      expect(controller.weather!.locationName, 'Huế');
+    },
+  );
+}
+
+class _QueueLocationAdapter implements LocationPort {
+  _QueueLocationAdapter(this._onGetCurrentLocation);
+
+  final Future<DeviceLocationResult> Function(bool requestPermission)
+  _onGetCurrentLocation;
+
+  @override
+  Future<DeviceLocationResult> getCurrentLocation({
+    bool requestPermission = false,
+  }) => _onGetCurrentLocation(requestPermission);
 }

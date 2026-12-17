@@ -284,7 +284,6 @@ class _HomeBentoViewState extends State<HomeBentoView> {
         break;
       }
     }
-    final Widget? weatherSection = _buildWeatherSection(controller);
 
     final List<_HomeFilterTab> filterTabs = _buildFilterTabs(allDevices);
     final String activeFilterId = filterTabs.any((t) => t.id == _selectedFilterId)
@@ -335,10 +334,6 @@ class _HomeBentoViewState extends State<HomeBentoView> {
                         avatarInitial: avatarInitial,
                       ),
                       const SizedBox(height: AegisSpacing.lg),
-                      if (weatherSection != null) ...<Widget>[
-                        weatherSection,
-                        const SizedBox(height: AegisSpacing.md),
-                      ],
                       _HomeBriefingCard(
                         controller: controller,
                         todayOrOverdueTaskCount: todayOrOverdueCount,
@@ -491,30 +486,6 @@ class _HomeBentoViewState extends State<HomeBentoView> {
       },
     );
   }
-
-  Widget? _buildWeatherSection(CompanionController controller) {
-    final WeatherSnapshot? weather = controller.weather;
-    if (weather != null) {
-      return _HomeWeatherHeroCard(weather: weather);
-    }
-    final DeviceLocationStatus? status = controller.weatherLocationStatus;
-    if (controller.location != null &&
-        (status == DeviceLocationStatus.permissionDenied ||
-            status == DeviceLocationStatus.serviceDisabled)) {
-      final bool shouldRequestPermission =
-          status == DeviceLocationStatus.permissionDenied;
-      return _HomeWeatherPermissionCard(
-        status: status!,
-        isLoading: controller.isLoadingWeather,
-        onAction: () => unawaited(
-          controller.refreshWeather(
-            requestPermission: shouldRequestPermission,
-          ),
-        ),
-      );
-    }
-    return null;
-  }
 }
 
 class _HomeGreetingHeader extends StatelessWidget {
@@ -589,10 +560,16 @@ class _HomeGreetingHeader extends StatelessWidget {
   }
 }
 
-class _HomeWeatherHeroCard extends StatelessWidget {
-  const _HomeWeatherHeroCard({required this.weather});
+class _HomeWeatherSection extends StatelessWidget {
+  const _HomeWeatherSection({
+    required this.weather,
+    required this.isLoading,
+    required this.onRefresh,
+  });
 
   final WeatherSnapshot weather;
+  final bool isLoading;
+  final VoidCallback onRefresh;
 
   static ({IconData icon, Color color}) _resolveVisual(
     String iconKey,
@@ -668,138 +645,132 @@ class _HomeWeatherHeroCard extends StatelessWidget {
       ),
     ];
 
-    return Container(
+    return Column(
       key: const Key('home_weather_card'),
-      decoration: BoxDecoration(
-        gradient: LinearGradient(
-          begin: Alignment.topLeft,
-          end: Alignment.bottomRight,
-          colors: <Color>[
-            scheme.surfaceContainer,
-            scheme.surfaceContainerHigh.withValues(alpha: 0.55),
-          ],
-        ),
-        borderRadius: BorderRadius.circular(AegisRadius.lg),
-        border: Border.all(color: semantic.cardBorder, width: 1.2),
-      ),
-      padding: const EdgeInsets.all(AegisSpacing.lg),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.center,
-            children: <Widget>[
-              Container(
-                width: 46,
-                height: 46,
-                decoration: BoxDecoration(
-                  color: visual.color.withValues(alpha: 0.14),
-                  borderRadius: BorderRadius.circular(AegisRadius.md),
-                ),
-                alignment: Alignment.center,
-                child: Icon(
-                  visual.icon,
-                  key: const Key('home_weather_condition_icon'),
-                  size: 24,
-                  color: visual.color,
-                ),
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: <Widget>[
+        Row(
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: <Widget>[
+            Container(
+              width: 42,
+              height: 42,
+              decoration: BoxDecoration(
+                color: visual.color.withValues(alpha: 0.14),
+                borderRadius: BorderRadius.circular(AegisRadius.md),
               ),
-              const SizedBox(width: AegisSpacing.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      conditionLabel,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Row(
-                      children: <Widget>[
-                        ExcludeSemantics(
-                          child: Icon(
-                            Icons.location_on_outlined,
-                            size: 14,
-                            color: semantic.mutedText,
-                          ),
-                        ),
-                        const SizedBox(width: 3),
-                        Expanded(
-                          child: Text(
-                            resolvedLocation,
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: Theme.of(context).textTheme.bodySmall,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+              alignment: Alignment.center,
+              child: Icon(
+                visual.icon,
+                key: const Key('home_weather_condition_icon'),
+                size: 22,
+                color: visual.color,
               ),
-              const SizedBox(width: AegisSpacing.sm),
-              ConstrainedBox(
-                constraints: const BoxConstraints(maxWidth: 120),
-                child: FittedBox(
-                  fit: BoxFit.scaleDown,
-                  alignment: Alignment.centerRight,
-                  child: Text(
-                    '${weather.temperatureC.round()}°C',
+            ),
+            const SizedBox(width: AegisSpacing.sm + 2),
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: <Widget>[
+                  Text(
+                    conditionLabel,
                     maxLines: 1,
-                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
                       fontWeight: FontWeight.w700,
-                      height: 1.0,
-                      letterSpacing: -0.6,
-                      color: scheme.onSurface,
                     ),
+                  ),
+                  const SizedBox(height: 2),
+                  Row(
+                    children: <Widget>[
+                      ExcludeSemantics(
+                        child: Icon(
+                          Icons.location_on_outlined,
+                          size: 14,
+                          color: semantic.mutedText,
+                        ),
+                      ),
+                      const SizedBox(width: 3),
+                      Expanded(
+                        child: Text(
+                          resolvedLocation,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: Theme.of(context).textTheme.bodySmall,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: AegisSpacing.xs),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxWidth: 84),
+              child: FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerRight,
+                child: Text(
+                  '${weather.temperatureC.round()}°C',
+                  maxLines: 1,
+                  style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                    fontWeight: FontWeight.w700,
+                    height: 1.0,
+                    letterSpacing: -0.6,
+                    color: scheme.onSurface,
                   ),
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: AegisSpacing.md),
-          LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              if (constraints.maxWidth >= 460) {
-                return Row(
+            ),
+            IconButton(
+              key: const Key('home_weather_refresh_button'),
+              onPressed: isLoading ? null : onRefresh,
+              tooltip: 'Làm mới thời tiết',
+              iconSize: 20,
+              constraints: const BoxConstraints(minWidth: 48, minHeight: 48),
+              padding: EdgeInsets.zero,
+              icon: Icon(Icons.refresh_rounded, color: semantic.mutedText),
+            ),
+          ],
+        ),
+        const SizedBox(height: AegisSpacing.sm + 2),
+        LayoutBuilder(
+          builder: (BuildContext context, BoxConstraints constraints) {
+            if (constraints.maxWidth >= 460) {
+              return Row(
+                children: <Widget>[
+                  Expanded(child: subMetrics[0]),
+                  const SizedBox(width: AegisSpacing.sm),
+                  Expanded(child: subMetrics[1]),
+                  const SizedBox(width: AegisSpacing.sm),
+                  Expanded(child: subMetrics[2]),
+                  const SizedBox(width: AegisSpacing.sm),
+                  Expanded(child: subMetrics[3]),
+                ],
+              );
+            }
+            return Column(
+              children: <Widget>[
+                Row(
                   children: <Widget>[
                     Expanded(child: subMetrics[0]),
                     const SizedBox(width: AegisSpacing.sm),
                     Expanded(child: subMetrics[1]),
-                    const SizedBox(width: AegisSpacing.sm),
+                  ],
+                ),
+                const SizedBox(height: AegisSpacing.sm),
+                Row(
+                  children: <Widget>[
                     Expanded(child: subMetrics[2]),
                     const SizedBox(width: AegisSpacing.sm),
                     Expanded(child: subMetrics[3]),
                   ],
-                );
-              }
-              return Column(
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Expanded(child: subMetrics[0]),
-                      const SizedBox(width: AegisSpacing.sm),
-                      Expanded(child: subMetrics[1]),
-                    ],
-                  ),
-                  const SizedBox(height: AegisSpacing.sm),
-                  Row(
-                    children: <Widget>[
-                      Expanded(child: subMetrics[2]),
-                      const SizedBox(width: AegisSpacing.sm),
-                      Expanded(child: subMetrics[3]),
-                    ],
-                  ),
-                ],
-              );
-            },
-          ),
-        ],
-      ),
+                ),
+              ],
+            );
+          },
+        ),
+      ],
     );
   }
 }
@@ -825,7 +796,7 @@ class _WeatherSubMetricTile extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(
         horizontal: AegisSpacing.sm + 2,
-        vertical: AegisSpacing.sm,
+        vertical: AegisSpacing.xs + 2,
       ),
       decoration: BoxDecoration(
         color: scheme.surfaceContainerLow,
@@ -865,8 +836,8 @@ class _WeatherSubMetricTile extends StatelessWidget {
   }
 }
 
-class _HomeWeatherPermissionCard extends StatelessWidget {
-  const _HomeWeatherPermissionCard({
+class _HomeWeatherPermissionStrip extends StatelessWidget {
+  const _HomeWeatherPermissionStrip({
     required this.status,
     required this.isLoading,
     required this.onAction,
@@ -883,83 +854,101 @@ class _HomeWeatherPermissionCard extends StatelessWidget {
     final bool isServiceDisabled =
         status == DeviceLocationStatus.serviceDisabled;
 
-    return Container(
-      key: const Key('home_weather_permission_card'),
+    final Widget iconBox = Container(
+      width: 36,
+      height: 36,
       decoration: BoxDecoration(
-        color: scheme.surfaceContainer,
-        borderRadius: BorderRadius.circular(AegisRadius.lg),
-        border: Border.all(color: semantic.cardBorder, width: 1.2),
+        color: isServiceDisabled
+            ? semantic.warningContainer
+            : scheme.primaryContainer,
+        borderRadius: BorderRadius.circular(AegisRadius.md),
       ),
-      padding: const EdgeInsets.all(AegisSpacing.lg),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: <Widget>[
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
+      alignment: Alignment.center,
+      child: Icon(
+        isServiceDisabled
+            ? Icons.location_off_outlined
+            : Icons.location_on_outlined,
+        size: 18,
+        color: isServiceDisabled
+            ? semantic.onWarningContainer
+            : scheme.onPrimaryContainer,
+      ),
+    );
+
+    final Widget copyColumn = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: <Widget>[
+        Text(
+          isServiceDisabled
+              ? 'Dịch vụ vị trí đang tắt'
+              : 'Thời tiết địa phương',
+          style: Theme.of(context).textTheme.titleSmall?.copyWith(
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+        const SizedBox(height: 2),
+        Text(
+          isServiceDisabled
+              ? 'Bật Định vị trên thiết bị rồi thử tải lại.'
+              : 'Bật vị trí gần đúng để xem thời tiết hiện tại.',
+          style: Theme.of(context).textTheme.bodySmall,
+        ),
+      ],
+    );
+
+    final Widget ctaButton = FilledButton.tonalIcon(
+      key: const Key('home_weather_enable_location_button'),
+      style: FilledButton.styleFrom(
+        minimumSize: const Size(48, 48),
+        padding: const EdgeInsets.symmetric(horizontal: AegisSpacing.md),
+      ),
+      onPressed: isLoading ? null : onAction,
+      icon: Icon(
+        isServiceDisabled
+            ? Icons.refresh_rounded
+            : Icons.my_location_rounded,
+        size: 18,
+      ),
+      label: Text(isServiceDisabled ? 'Thử lại' : 'Bật vị trí'),
+    );
+
+    return LayoutBuilder(
+      key: const Key('home_weather_permission_card'),
+      builder: (BuildContext context, BoxConstraints constraints) {
+        final bool inlineAction =
+            constraints.maxWidth >= 320 &&
+            MediaQuery.textScalerOf(context).scale(14) <= 16.5;
+        if (inlineAction) {
+          return Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
             children: <Widget>[
-              Container(
-                width: 40,
-                height: 40,
-                decoration: BoxDecoration(
-                  color: isServiceDisabled
-                      ? semantic.warningContainer
-                      : scheme.primaryContainer,
-                  borderRadius: BorderRadius.circular(AegisRadius.md),
-                ),
-                alignment: Alignment.center,
-                child: Icon(
-                  isServiceDisabled
-                      ? Icons.location_off_outlined
-                      : Icons.location_on_outlined,
-                  size: 20,
-                  color: isServiceDisabled
-                      ? semantic.onWarningContainer
-                      : scheme.onPrimaryContainer,
-                ),
-              ),
-              const SizedBox(width: AegisSpacing.md),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Text(
-                      isServiceDisabled
-                          ? 'Dịch vụ vị trí đang tắt'
-                          : 'Thời tiết địa phương',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.w700,
-                      ),
-                    ),
-                    const SizedBox(height: 2),
-                    Text(
-                      isServiceDisabled
-                          ? 'Bật Định vị trên thiết bị rồi thử tải lại thời tiết.'
-                          : 'Bật vị trí gần đúng để xem thời tiết hiện tại.',
-                      style: Theme.of(context).textTheme.bodySmall,
-                    ),
-                  ],
-                ),
-              ),
+              iconBox,
+              const SizedBox(width: AegisSpacing.sm + 2),
+              Expanded(child: copyColumn),
+              const SizedBox(width: AegisSpacing.sm),
+              ctaButton,
             ],
-          ),
-          const SizedBox(height: AegisSpacing.md),
-          Align(
-            alignment: AlignmentDirectional.centerEnd,
-            child: FilledButton.tonalIcon(
-              key: const Key('home_weather_enable_location_button'),
-              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
-              onPressed: isLoading ? null : onAction,
-              icon: Icon(
-                isServiceDisabled
-                    ? Icons.refresh_rounded
-                    : Icons.my_location_rounded,
-                size: 18,
-              ),
-              label: Text(isServiceDisabled ? 'Thử lại' : 'Bật vị trí'),
+          );
+        }
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: <Widget>[
+            Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: <Widget>[
+                iconBox,
+                const SizedBox(width: AegisSpacing.sm + 2),
+                Expanded(child: copyColumn),
+              ],
             ),
-          ),
-        ],
-      ),
+            const SizedBox(height: AegisSpacing.sm),
+            Align(
+              alignment: AlignmentDirectional.centerEnd,
+              child: ctaButton,
+            ),
+          ],
+        );
+      },
     );
   }
 }
@@ -1153,6 +1142,33 @@ class _HomeBriefingCard extends StatelessWidget {
                 )
               : null);
 
+    final WeatherSnapshot? weather = controller.weather;
+    final DeviceLocationStatus? locationStatus =
+        controller.weatherLocationStatus;
+    Widget? weatherSection;
+    if (weather != null) {
+      weatherSection = _HomeWeatherSection(
+        weather: weather,
+        isLoading: controller.isLoadingWeather,
+        onRefresh: () =>
+            unawaited(controller.refreshWeather(requestPermission: false)),
+      );
+    } else if (controller.location != null &&
+        (locationStatus == DeviceLocationStatus.permissionDenied ||
+            locationStatus == DeviceLocationStatus.serviceDisabled)) {
+      final bool shouldRequestPermission =
+          locationStatus == DeviceLocationStatus.permissionDenied;
+      weatherSection = _HomeWeatherPermissionStrip(
+        status: locationStatus!,
+        isLoading: controller.isLoadingWeather,
+        onAction: () => unawaited(
+          controller.refreshWeather(
+            requestPermission: shouldRequestPermission,
+          ),
+        ),
+      );
+    }
+
     return Container(
       key: const Key('home_briefing_card'),
       decoration: BoxDecoration(
@@ -1174,29 +1190,46 @@ class _HomeBriefingCard extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: <Widget>[
+          if (weatherSection != null) ...<Widget>[
+            weatherSection,
+            Divider(
+              key: const Key('home_weather_briefing_divider'),
+              height: AegisSpacing.lg * 1.25,
+              color: semantic.cardBorder,
+            ),
+          ],
           Row(
             children: <Widget>[
               ExcludeSemantics(
                 child: Icon(
                   Icons.auto_awesome_rounded,
-                  size: 18,
+                  size: weatherSection != null ? 14 : 18,
                   color: scheme.secondary,
                 ),
               ),
-              const SizedBox(width: AegisSpacing.sm),
+              SizedBox(
+                width: weatherSection != null
+                    ? AegisSpacing.xs
+                    : AegisSpacing.sm,
+              ),
               Expanded(
                 child: Text(
                   'Home Briefing',
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
-                  style: Theme.of(context).textTheme.titleMedium?.copyWith(
-                    fontWeight: FontWeight.w700,
-                  ),
+                  style:
+                      (weatherSection != null
+                              ? Theme.of(context).textTheme.labelMedium
+                                    ?.copyWith(color: semantic.mutedText)
+                              : Theme.of(context).textTheme.titleMedium)
+                          ?.copyWith(fontWeight: FontWeight.w700),
                 ),
               ),
             ],
           ),
-          const SizedBox(height: AegisSpacing.md),
+          SizedBox(
+            height: weatherSection != null ? AegisSpacing.sm : AegisSpacing.md,
+          ),
           Material(
             color: reminder.bg,
             borderRadius: BorderRadius.circular(AegisRadius.md),

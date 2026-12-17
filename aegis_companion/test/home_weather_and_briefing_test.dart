@@ -141,7 +141,7 @@ void main() {
   );
 
   testWidgets(
-    'Weather Hero Card renders below greeting header and above Home Briefing with all 4 sub-metrics, fallback location, all 10 icon keys, Light & Dark modes, and zero overflow at 360px @ 1.4x Dynamic Type',
+    'Unified Home Briefing panel integrates weather block at top above divider with >= 48dp refresh control, all 4 sub-metrics, fallback location, all 10 icon keys, Light & Dark modes, and zero overflow at 360px @ 1.4x Dynamic Type',
     (WidgetTester tester) async {
       await tester.binding.setSurfaceSize(const Size(360, 740));
       addTearDown(() {
@@ -223,16 +223,47 @@ void main() {
       final Finder briefingCardFinder = find.byKey(
         const Key('home_briefing_card'),
       );
+      final Finder dividerFinder = find.byKey(
+        const Key('home_weather_briefing_divider'),
+      );
+      final Finder actionTileFinder = find.byKey(
+        const Key('home_briefing_action_tile'),
+      );
       expect(greetingFinder, findsOneWidget);
-      expect(weatherCardFinder, findsOneWidget);
       expect(briefingCardFinder, findsOneWidget);
+      expect(
+        find.descendant(of: briefingCardFinder, matching: weatherCardFinder),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: briefingCardFinder, matching: dividerFinder),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: briefingCardFinder, matching: actionTileFinder),
+        findsOneWidget,
+      );
 
-      // Vertical order: Greeting Header -> Weather Hero Card -> Home Briefing
+      // Unified panel order: Greeting -> Briefing Card containing Weather -> Divider -> Briefing Action Tile
       final double greetingY = tester.getTopLeft(greetingFinder).dy;
-      final double weatherY = tester.getTopLeft(weatherCardFinder).dy;
       final double briefingY = tester.getTopLeft(briefingCardFinder).dy;
-      expect(weatherY, greaterThan(greetingY));
-      expect(briefingY, greaterThan(weatherY));
+      final double weatherY = tester.getTopLeft(weatherCardFinder).dy;
+      final double dividerY = tester.getTopLeft(dividerFinder).dy;
+      final double actionTileY = tester.getTopLeft(actionTileFinder).dy;
+      expect(briefingY, greaterThan(greetingY));
+      expect(weatherY, greaterThanOrEqualTo(briefingY));
+      expect(dividerY, greaterThan(weatherY));
+      expect(actionTileY, greaterThan(dividerY));
+
+      // >= 48dp refresh control inside weather block refreshes weather on tap
+      final Finder refreshButtonFinder = find.descendant(
+        of: weatherCardFinder,
+        matching: find.byKey(const Key('home_weather_refresh_button')),
+      );
+      expect(refreshButtonFinder, findsOneWidget);
+      final Size refreshSize = tester.getSize(refreshButtonFinder);
+      expect(refreshSize.width, greaterThanOrEqualTo(48));
+      expect(refreshSize.height, greaterThanOrEqualTo(48));
 
       // Weather Hero Card displays vector icon, Vietnamese condition, location, temp, and all 4 sub-metrics
       expect(
@@ -318,19 +349,28 @@ void main() {
         findsOneWidget,
       );
 
-      // Light Mode @ 360px & 1.4x Dynamic Type + fallback location name when empty
+      // Light Mode @ 360px & 1.4x Dynamic Type + refresh button tap loads updated weather with fallback location name
       transport.weatherSnapshot = sampleWeather(
         locationName: '',
         iconKey: 'sunny',
         conditionLabel: 'Trời quang',
+        temperatureC: 31.0,
       );
-      await controller.refreshWeather(requestPermission: false);
+      await tester.tap(refreshButtonFinder);
+      await tester.pumpAndSettle();
       await pumpForBrightness(Brightness.light);
       expect(tester.takeException(), isNull);
       expect(
         find.descendant(
           of: weatherCardFinder,
           matching: find.text('Vị trí hiện tại'),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: weatherCardFinder,
+          matching: find.text('31°C'),
         ),
         findsOneWidget,
       );
@@ -408,12 +448,23 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      // Permission denied on initial non-prompt refresh -> compact CTA card shown, Core stays online
+      // Permission denied on initial non-prompt refresh -> inline CTA strip inside unified briefing panel, Core stays online
       expect(tester.takeException(), isNull);
       expect(controller.isCoreOnline, isTrue);
       expect(location.lastRequestPermission, isFalse);
+      final Finder briefingCard = find.byKey(const Key('home_briefing_card'));
       expect(
-        find.byKey(const Key('home_weather_permission_card')),
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_permission_card')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_briefing_divider')),
+        ),
         findsOneWidget,
       );
       expect(find.byKey(const Key('home_weather_card')), findsNothing);
@@ -426,11 +477,24 @@ void main() {
       expect(ctaSize.width, greaterThanOrEqualTo(48));
       expect(ctaSize.height, greaterThanOrEqualTo(48));
 
-      // Tapping CTA requests permission (requestPermission: true) -> weather card loads
+      // Tapping CTA requests permission (requestPermission: true) -> weather block loads inside same unified panel
       await tester.tap(ctaButton);
       await tester.pumpAndSettle();
       expect(location.lastRequestPermission, isTrue);
-      expect(find.byKey(const Key('home_weather_card')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_card')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_briefing_divider')),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.byKey(const Key('home_weather_permission_card')),
         findsNothing,
@@ -464,12 +528,22 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(
-        find.byKey(const Key('home_weather_permission_card')),
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_permission_card')),
+        ),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_briefing_divider')),
+        ),
         findsOneWidget,
       );
       expect(find.byKey(const Key('home_weather_card')), findsNothing);
 
-      // User turns on location services and taps retry -> requestPermission: false -> weather loads
+      // User turns on location services and taps retry -> requestPermission: false -> weather loads inside unified panel
       disabledLocation.nextResult = const DeviceLocationResult(
         status: DeviceLocationStatus.ok,
         latitude: 16.0544,
@@ -481,7 +555,13 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(disabledLocation.lastRequestPermission, isFalse);
-      expect(find.byKey(const Key('home_weather_card')), findsOneWidget);
+      expect(
+        find.descendant(
+          of: briefingCard,
+          matching: find.byKey(const Key('home_weather_card')),
+        ),
+        findsOneWidget,
+      );
       expect(controller2.isCoreOnline, isTrue);
     },
   );
@@ -532,9 +612,14 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      expect(find.byKey(const Key('home_briefing_card')), findsOneWidget);
       expect(find.byKey(const Key('home_weather_card')), findsNothing);
       expect(
         find.byKey(const Key('home_weather_permission_card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('home_weather_briefing_divider')),
         findsNothing,
       );
       expect(find.byKey(const Key('briefing_metric_tasks')), findsOneWidget);
@@ -548,6 +633,36 @@ void main() {
       expect(find.text('Chờ duyệt'), findsNothing);
       expect(find.text('Thiết bị bật'), findsNothing);
       expect(find.text('Phiên chat'), findsNothing);
+
+      // Also verify location == null collapses weather & divider cleanly
+      final CompanionController nullLocationController = CompanionController(
+        vault: InMemorySecureVault(initialCredentials: aliceCreds()),
+        transport: transport,
+        voice: InMemoryVoiceAdapter(),
+        biometric: InMemoryBiometricAdapter(),
+        capabilities: InMemoryDeviceCapabilityAdapter(),
+        qrScanner: InMemoryQrScanner(),
+      );
+      addTearDown(nullLocationController.dispose);
+
+      await tester.pumpWidget(
+        AegisCompanionApp(
+          controller: nullLocationController,
+          clock: () => DateTime(2026, 12, 17, 9, 0),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.byKey(const Key('home_briefing_card')), findsOneWidget);
+      expect(find.byKey(const Key('home_weather_card')), findsNothing);
+      expect(
+        find.byKey(const Key('home_weather_permission_card')),
+        findsNothing,
+      );
+      expect(
+        find.byKey(const Key('home_weather_briefing_divider')),
+        findsNothing,
+      );
     },
   );
 

@@ -4,10 +4,10 @@
 
 **Blocked by:** None (Tickets 01–04 are resolved; can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The bottom navigation bar is slim (~52dp content height, icon-only without redundant double safe-area stacking), with a compact 48dp center `+` Assistant button, tight notch clearance, alert badge on the Alerts icon, >= 48dp touch targets, and full `Tooltip` + `Semantics` labels for every tab.
-- [ ] All 4 scrollable tabs (`Trang chủ`, `Công việc & Phiên`, `Thông báo & Phê duyệt`, `Cá nhân & Thiết bị`) apply dynamic bottom scroll clearance accounting for the docked bottom bar, OS bottom inset, and protruding center `+` button so the final item in each scrollable list can scroll completely above the bar and FAB.
-- [ ] Automated widget tests verify the slim bar height, >= 48dp touch targets/semantics, and geometric scroll clearance proving the last item scrolls fully above the bottom navigation bar and center `+` button even with simulated Android bottom system insets.
-- [ ] All existing Flutter tests, architecture boundary checks, and static analysis pass with zero issues.
-- [ ] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.
+- [x] The bottom navigation bar is slim (~52dp content height, icon-only without redundant double safe-area stacking), with a compact 48dp center `+` Assistant button, tight notch clearance, alert badge on the Alerts icon, >= 48dp touch targets, and full `Tooltip` + `Semantics` labels for every tab.
+- [x] All 4 scrollable tabs (`Trang chủ`, `Công việc & Phiên`, `Thông báo & Phê duyệt`, `Cá nhân & Thiết bị`) apply dynamic bottom scroll clearance accounting for the docked bottom bar, OS bottom inset, and protruding center `+` button so the final item in each scrollable list can scroll completely above the bar and FAB.
+- [x] Automated widget tests verify the slim bar height, >= 48dp touch targets/semantics, and geometric scroll clearance proving the last item scrolls fully above the bottom navigation bar and center `+` button even with simulated Android bottom system insets.
+- [x] All existing Flutter tests, architecture boundary checks, and static analysis pass with zero issues.
+- [x] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.

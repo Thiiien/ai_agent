@@ -41,7 +41,10 @@ from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
-from app.voice_station.proactive import ProactiveAnnouncementEngine
+from app.voice_station.proactive import (
+    ProactiveAnnouncementEngine,
+    latest_weather_summary_from_state,
+)
 from app.voice_station.store import VoiceStationHub
 
 logger = logging.getLogger(__name__)
@@ -60,22 +63,6 @@ def ensure_lan_bind_allowed(
             f"Refusing non-loopback BACKEND_HOST='{settings.backend_host}' without a configured Owner access key. "
             "Initialize an Owner key on 127.0.0.1 (/ui/) or run 'python -m app.security.reset_owner_key' first."
         )
-
-
-def _latest_weather_summary_from_state(state: Any) -> str:
-    cache = getattr(state, "weather_cache", None)
-    if not cache:
-        return ""
-    try:
-        latest = next(reversed(cache.values()))
-        snap = latest.snapshot
-        loc = f" tại {snap.location_name}" if snap.location_name else ""
-        return (
-            f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
-            f"độ ẩm {snap.humidity_percent}%"
-        )
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 def create_app(
@@ -149,7 +136,7 @@ def create_app(
                 bridge_store=app.state.bridge_store,
                 receipt_ledger=app.state.receipt_ledger,
                 user_store=app.state.user_store,
-                weather_summary_provider=lambda: _latest_weather_summary_from_state(app.state),
+                weather_summary_provider=lambda: latest_weather_summary_from_state(app.state),
                 clock=proactive_clock if proactive_clock is not None else voice_station_clock,
             )
             app.state.proactive_engine = proactive_engine
@@ -242,7 +229,7 @@ def create_app(
         bridge_store=application.state.bridge_store,
         receipt_ledger=application.state.receipt_ledger,
         user_store=application.state.user_store,
-        weather_summary_provider=lambda: _latest_weather_summary_from_state(application.state),
+        weather_summary_provider=lambda: latest_weather_summary_from_state(application.state),
         clock=proactive_clock if proactive_clock is not None else voice_station_clock,
     )
     application.state.proactive_engine = initial_proactive_engine

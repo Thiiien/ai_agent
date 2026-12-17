@@ -1,0 +1,15 @@
+# Linux audio hardware passthrough overlay for Aegis Voice Station.
+# Usage:
+#   docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml up -d
+# Omit this file on headless Linux hosts without /dev/snd so the stack starts gracefully in degraded-no-audio mode.
+services:
+  voice-station:
+    environment:
+      PULSE_SERVER: unix:/run/user/${AUDIO_UID:-1000}/pulse/native
+    devices:
+      - /dev/snd:/dev/snd
+    group_add:
+      - audio
+    volumes:
+      # Read-write mount is required so PortAudio/PulseAudio clients can connect to the host Unix socket.
+      - /run/user/${AUDIO_UID:-1000}/pulse:/run/user/${AUDIO_UID:-1000}/pulse

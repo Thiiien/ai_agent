@@ -138,7 +138,7 @@ def test_owner_console_serves_home_node_voice_station_ui_contract(tmp_path: Path
         ):
             assert f'id="{control_id}"' in html, f"Missing HTML control: {control_id}"
 
-        # 6. JS wires all Voice Station & Proactive Announcement API endpoints
+        # 6. JS wires all Voice Station & Proactive Announcement API endpoints and shared_room bridge policy target
         for endpoint in (
             "/api/v1/voice-station/stations",
             "/api/v1/voice-station/settings",
@@ -147,6 +147,8 @@ def test_owner_console_serves_home_node_voice_station_ui_contract(tmp_path: Path
             "/api/v1/voice-station/test-announcement",
         ):
             assert endpoint in js, f"Missing API binding in ui/app.js: {endpoint}"
+        assert "shared_room" in js
+        assert "Voice Station — Không gian chung" in js
 
         # 7. Extract only the new #tab-voice HTML slice and verify zero glossary _Avoid_ terms
         m = re.search(r'<section id="tab-voice".*?</section>', html, flags=re.DOTALL)
@@ -380,7 +382,22 @@ def test_owner_console_voice_station_workflow_and_non_owner_denial(tmp_path: Pat
         assert ann_suppressed.json()["status"] == "suppressed"
         assert ann_suppressed.json()["outcome"] == "suppressed_disabled"
 
-        # 8. Non-Owner ('alice') receives 403 and anonymous receives 401 on every management endpoint
+        # 8. Owner can configure Bridge Access Policy directly for built-in shared_room principal
+        sr_pol_put = client.put(
+            "/api/v1/owner/bridges/access-policy/shared_room",
+            headers=owner_headers,
+            json={"areas": ["Phòng khách"], "device_ids": ["ha:light.living_room"]},
+        )
+        assert sr_pol_put.status_code == 200
+        sr_pol_get = client.get(
+            "/api/v1/owner/bridges/access-policy/shared_room",
+            headers=owner_headers,
+        )
+        assert sr_pol_get.status_code == 200
+        assert sr_pol_get.json()["areas"] == ["Phòng khách"]
+        assert sr_pol_get.json()["device_ids"] == ["ha:light.living_room"]
+
+        # 9. Non-Owner ('alice') receives 403 and anonymous receives 401 on every management endpoint
         management_calls: list[tuple[str, str, dict[str, Any] | None]] = [
             ("GET", "/api/v1/voice-station/stations", None),
             ("GET", "/api/v1/voice-station/settings", None),

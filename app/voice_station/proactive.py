@@ -20,6 +20,31 @@ MAX_COOLDOWN_SECONDS = 86400
 MAX_TRIGGER_DEVICES = 128
 
 _HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+_PERSON_ENTITY_REF_RE = re.compile(
+    r"^(?:[A-Za-z0-9_-]{1,64}:)?person\.[A-Za-z0-9_][A-Za-z0-9_.-]*$",
+    re.IGNORECASE,
+)
+
+
+def latest_weather_summary_from_state(state: Any) -> str:
+    cache = getattr(state, "weather_cache", None)
+    if not cache:
+        return ""
+    try:
+        latest = next(reversed(cache.values()))
+        snap = latest.snapshot
+        loc = f" tại {snap.location_name}" if snap.location_name else ""
+        return (
+            f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
+            f"độ ẩm {snap.humidity_percent}%"
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _is_person_entity_ref(raw: Any) -> bool:
+    text = str(raw or "").strip()
+    return bool(text and len(text) <= 160 and _PERSON_ENTITY_REF_RE.fullmatch(text))
 
 
 def _utc_now_iso() -> str:
@@ -78,6 +103,10 @@ def _clean_person_user_mappings(raw: Mapping[str, str] | None) -> dict[str, str]
     cleaned: dict[str, str] = {}
     for entity_key, uid_val in raw.items():
         clean_entity = _clean_device_ref(entity_key, "person_user_mappings key")
+        if not _is_person_entity_ref(clean_entity):
+            raise ValueError(
+                f"Invalid person_user_mappings key '{entity_key}': only 'person.<slug>' or '<bridge_id>:person.<slug>' entities are allowed"
+            )
         clean_uid = validate_user_id(str(uid_val or "").strip())
         cleaned[clean_entity] = clean_uid
     if len(cleaned) > MAX_TRIGGER_DEVICES:
@@ -327,11 +356,15 @@ def _resolve_mapped_user_id(
     device_id: str,
     mappings: Mapping[str, str],
 ) -> str | None:
+    if not _is_person_entity_ref(device_id):
+        return None
     candidates = _device_ref_candidates(device_id)
     if not candidates:
         return None
     normalized: dict[str, str] = {}
     for raw_key, uid in mappings.items():
+        if not _is_person_entity_ref(raw_key):
+            continue
         for cand in _device_ref_candidates(raw_key):
             normalized.setdefault(cand, uid)
     for cand in candidates:

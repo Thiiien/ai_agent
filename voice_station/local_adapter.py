@@ -140,43 +140,33 @@ class LocalAudioSpeechAdapter:
         kind = "input (microphone)" if is_input else "output (speaker)"
         raise RuntimeError(f"No audio {kind} device detected")
 
-    def list_input_devices(self) -> list[AudioDeviceInfo]:
+    def _list_audio_devices(self, *, is_input: bool) -> list[AudioDeviceInfo]:
         sd = self._import_sounddevice()
         devices = sd.query_devices()
-        default_in = None
+        channel_key = "max_input_channels" if is_input else "max_output_channels"
+        fallback_prefix = "Input" if is_input else "Output"
+        default_slot = 0 if is_input else 1
+        default_idx = None
         default_pair = getattr(sd.default, "device", None)
-        if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 1:
-            default_in = default_pair[0]
+        if isinstance(default_pair, (list, tuple)) and len(default_pair) > default_slot:
+            default_idx = default_pair[default_slot]
         result: list[AudioDeviceInfo] = []
         for idx, info in enumerate(devices):
-            if int(info.get("max_input_channels", 0)) > 0:
+            if int(info.get(channel_key, 0)) > 0:
                 result.append(
                     AudioDeviceInfo(
                         id=str(idx),
-                        name=str(info.get("name", f"Input {idx}")),
-                        is_default=(idx == default_in),
+                        name=str(info.get("name", f"{fallback_prefix} {idx}")),
+                        is_default=(idx == default_idx),
                     )
                 )
         return result
 
+    def list_input_devices(self) -> list[AudioDeviceInfo]:
+        return self._list_audio_devices(is_input=True)
+
     def list_output_devices(self) -> list[AudioDeviceInfo]:
-        sd = self._import_sounddevice()
-        devices = sd.query_devices()
-        default_out = None
-        default_pair = getattr(sd.default, "device", None)
-        if isinstance(default_pair, (list, tuple)) and len(default_pair) >= 2:
-            default_out = default_pair[1]
-        result: list[AudioDeviceInfo] = []
-        for idx, info in enumerate(devices):
-            if int(info.get("max_output_channels", 0)) > 0:
-                result.append(
-                    AudioDeviceInfo(
-                        id=str(idx),
-                        name=str(info.get("name", f"Output {idx}")),
-                        is_default=(idx == default_out),
-                    )
-                )
-        return result
+        return self._list_audio_devices(is_input=False)
 
     def open_input(self, device_id: str = "") -> None:
         self._close_input()
@@ -328,19 +318,29 @@ class LocalAudioSpeechAdapter:
 
     def _resolve_piper_model_path(self, voice: str) -> Path:
         clean_voice = str(voice or "").strip()
+        base_dir = self.piper_models_dir.resolve()
         if clean_voice:
-            direct = Path(clean_voice)
-            if direct.is_file():
-                return direct
-            candidate = self.piper_models_dir / (
-                clean_voice if clean_voice.endswith(".onnx") else f"{clean_voice}.onnx"
-            )
+            if (
+                ".." in clean_voice
+                or any(ch in clean_voice for ch in ("/", "\\", ":", "\x00"))
+                or Path(clean_voice).is_absolute()
+            ):
+                raise ValueError(
+                    f"Invalid Piper voice '{clean_voice}': path traversal and path separators are forbidden"
+                )
+            filename = clean_voice if clean_voice.endswith(".onnx") else f"{clean_voice}.onnx"
+            candidate = (base_dir / filename).resolve()
+            if not candidate.is_relative_to(base_dir):
+                raise ValueError(
+                    f"Invalid Piper voice '{clean_voice}': resolved path escapes piper_models_dir"
+                )
             if candidate.is_file():
                 return candidate
-        if self.piper_models_dir.is_dir():
-            onnx_files = sorted(self.piper_models_dir.glob("*.onnx"))
-            if onnx_files:
-                return onnx_files[0]
+        if base_dir.is_dir():
+            for onnx_file in sorted(base_dir.glob("*.onnx")):
+                resolved = onnx_file.resolve()
+                if resolved.is_relative_to(base_dir) and resolved.is_file():
+                    return resolved
         raise RuntimeError(
             f"Piper voice model '{clean_voice or 'default'}' not found in {self.piper_models_dir}"
         )

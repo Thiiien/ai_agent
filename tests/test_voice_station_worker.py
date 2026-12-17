@@ -957,4 +957,223 @@ async def test_local_adapter_degrades_gracefully_without_optional_deps_and_cli_c
         await worker.aclose()
 
 
+@pytest.mark.asyncio
+async def test_long_queued_announcement_plays_and_acks_exactly_once_across_polls(
+    tmp_path: Path,
+) -> None:
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    ack_calls: list[tuple[str, str]] = []
+    orig_ack = client.ack_playback
+
+    async def _tracking_ack(station_id: str, item_id: str, *, status: str = "played") -> dict[str, Any]:
+        ack_calls.append((item_id, status))
+        return await orig_ack(station_id, item_id, status=status)
+
+    client.ack_playback = _tracking_ack  # type: ignore[method-assign]
+
+    gate = asyncio.Event()
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        playback_gate=gate,
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            playback_poll_interval_seconds=1.0,
+            echo_cooldown_frames=0,
+        ),
+        clock=_clock,
+    )
+
+    try:
+        await worker.initialize()
+        ann = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Chào mừng về nhà, đây là thông báo dài hơn hai giây.",
+            kind="proactive_announcement",
+            ttl_seconds=90.0,
+        )
+
+        # First poll starts long announcement playback (held behind gate)
+        now[0] += 1.5
+        await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert len(port.synthesized_calls) == 1
+
+        # Advance clock past >2 poll intervals while announcement is STILL playing
+        for _ in range(3):
+            now[0] += 1.5
+            await worker.step_once()
+        assert worker.listening_state == "speaking"
+        assert len(port.synthesized_calls) == 1
+
+        # Release playback gate -> playback completes, acks ONCE, and never replays on later polls
+        gate.set()
+        await port.playback_finished.wait()
+        now[0] += 1.5
+        await worker.step_once()
+        now[0] += 1.5
+        await worker.step_once()
+
+        assert port.played_texts == [ann["text"]]
+        assert len(port.synthesized_calls) == 1
+        assert ack_calls == [(ann["item_id"], "played")]
+        remaining, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert remaining == []
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_synthesis_failure_on_queued_announcement_acks_cancelled_without_retry_loop(
+    tmp_path: Path,
+) -> None:
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    ack_calls: list[tuple[str, str]] = []
+    orig_ack = client.ack_playback
+
+    async def _tracking_ack(station_id: str, item_id: str, *, status: str = "played") -> dict[str, Any]:
+        ack_calls.append((item_id, status))
+        return await orig_ack(station_id, item_id, status=status)
+
+    client.ack_playback = _tracking_ack  # type: ignore[method-assign]
+
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    synth_attempts = 0
+
+    async def _failing_synthesize(
+        text: str,
+        *,
+        engine: str = "piper",
+        voice: str = "",
+        language: str = "vi",
+    ) -> SynthesizedAudio:
+        nonlocal synth_attempts
+        _ = (text, engine, voice, language)
+        synth_attempts += 1
+        raise RuntimeError("Piper ONNX model missing")
+
+    port.synthesize = _failing_synthesize  # type: ignore[method-assign]
+
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            playback_poll_interval_seconds=1.0,
+        ),
+        clock=_clock,
+    )
+
+    try:
+        await worker.initialize()
+        ann = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Thông báo sẽ lỗi tổng hợp giọng nói.",
+            kind="proactive_announcement",
+            ttl_seconds=90.0,
+        )
+
+        # First poll attempts synthesis, fails, and acks as cancelled immediately
+        now[0] += 1.5
+        await worker.step_once()
+        assert synth_attempts == 1
+        assert ack_calls == [(ann["item_id"], "cancelled")]
+        assert "synthesis failed" in worker.last_error.lower()
+
+        # Subsequent polls MUST NOT re-fetch or retry synthesis
+        for _ in range(3):
+            now[0] += 1.5
+            await worker.step_once()
+        assert synth_attempts == 1
+        assert ack_calls == [(ann["item_id"], "cancelled")]
+        remaining, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert remaining == []
+    finally:
+        await worker.aclose()
+
+
+def test_local_adapter_piper_model_path_rejects_traversal_and_absolute_paths(
+    tmp_path: Path,
+) -> None:
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    models_dir = tmp_path / "piper"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    valid_model = models_dir / "vi_VN-vais1000-medium.onnx"
+    valid_model.write_bytes(b"fake-onnx")
+    outside_secret = tmp_path / "outside.onnx"
+    outside_secret.write_bytes(b"secret")
+
+    adapter = LocalAudioSpeechAdapter(piper_models_dir=models_dir)
+    assert adapter._resolve_piper_model_path("vi_VN-vais1000-medium") == valid_model.resolve()
+    assert adapter._resolve_piper_model_path("vi_VN-vais1000-medium.onnx") == valid_model.resolve()
+
+    for bad_voice in (
+        "../../etc/passwd",
+        "..\\outside.onnx",
+        "../outside",
+        "C:\\Windows\\win.ini",
+        "/etc/passwd",
+        str(outside_secret),
+        "sub/model.onnx",
+    ):
+        with pytest.raises(ValueError):
+            adapter._resolve_piper_model_path(bad_voice)
+
+
 

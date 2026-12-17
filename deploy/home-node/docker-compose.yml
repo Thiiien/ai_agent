@@ -62,6 +62,9 @@ services:
       AEGIS_BRIDGE_BASE_URL: http://ha-bridge:${AEGIS_BRIDGE_PORT:-9120}
       AEGIS_CORE_URL: http://assistant-core:${BACKEND_PORT:-8001}
       HA_BASE_URL: ${HA_BASE_URL:-http://host.docker.internal:8123}
+    ports:
+      # Loopback-only publish so host-networked Home Assistant can POST http://127.0.0.1:9120/ha/events
+      - "127.0.0.1:${AEGIS_BRIDGE_PORT:-9120}:${AEGIS_BRIDGE_PORT:-9120}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     healthcheck:
@@ -140,14 +143,8 @@ services:
       VOICE_STATION_CPU_THREADS: ${VOICE_STATION_CPU_THREADS:-2}
       VOICE_STATION_PIPER_MODELS_DIR: /app/data/voice_models/piper
       VOICE_STATION_WHISPER_CACHE_DIR: /app/data/voice_models/whisper
-      PULSE_SERVER: unix:/run/user/${AUDIO_UID:-1000}/pulse/native
-    devices:
-      - /dev/snd:/dev/snd
-    group_add:
-      - audio
     volumes:
       - aegis_voice_models:/app/data/voice_models
-      - /run/user/${AUDIO_UID:-1000}/pulse:/run/user/${AUDIO_UID:-1000}/pulse:ro
     healthcheck:
       test: ["CMD", "python", "-m", "voice_station", "--check-config"]
       interval: 30s

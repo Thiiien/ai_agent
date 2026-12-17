@@ -138,7 +138,8 @@ Khi **Voice Station** đang phát câu trả lời dài:
 
 Khi chuyển từ PC Windows thử nghiệm sang máy tính mini-PC chạy Ubuntu/Debian đặt cố định 24/7 tại nhà, toàn bộ cấu hình sản xuất đã được đóng gói sẵn tại [deploy/home-node/](../deploy/home-node/README.md):
 
-- [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy đủ 4 dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `ha-bridge`, `assistant-core`, `voice-station` có passthrough `/dev/snd` + PipeWire/PulseAudio) cùng profile tùy chọn `local-llm` cho Ollama.
+- [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy đủ 4 dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `ha-bridge` mở `127.0.0.1:9120` để Home Assistant gọi webhook `/ha/events`, `assistant-core`, `voice-station` khởi động an toàn kể cả trên máy headless không có `/dev/snd`) cùng profile tùy chọn `local-llm` cho Ollama.
+- [deploy/home-node/docker-compose.audio.yml](../deploy/home-node/docker-compose.audio.yml): overlay passthrough phần cứng âm thanh Linux (`/dev/snd` + socket PipeWire/PulseAudio đọc-ghi) — chạy với `docker compose -f docker-compose.yml -f docker-compose.audio.yml up -d`.
 - [deploy/home-node/.env.home-node.example](../deploy/home-node/.env.home-node.example): mẫu biến môi trường an toàn (không chứa bí mật thật).
 - [deploy/home-node/systemd/aegis-home-node.service](../deploy/home-node/systemd/aegis-home-node.service): unit `systemd` tự động khởi động lại sau sự cố hoặc mất điện (`Restart=on-failure`, `WantedBy=multi-user.target`).
 - [deploy/home-node/README.md](../deploy/home-node/README.md): hướng dẫn cài đặt từng bước trên Ubuntu/Debian.

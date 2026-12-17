@@ -72,7 +72,7 @@ def test_proactive_settings_crud_owner_only_and_validation(tmp_path: Path) -> No
         assert defaults["allow_spoken_briefing_on_arrival"] == {}
         assert defaults["source"] == "default"
 
-        # Validation rejects malformed Quiet Hours, negative cooldown, invalid user_id
+        # Validation rejects malformed Quiet Hours, negative cooldown, invalid user_id, and non-person.* mappings
         for bad_payload in (
             {"quiet_hours_start": "25:00"},
             {"quiet_hours_end": "7:5"},
@@ -86,6 +86,22 @@ def test_proactive_settings_crud_owner_only_and_validation(tmp_path: Path) -> No
                 json=bad_payload,
             )
             assert bad_res.status_code in (400, 422), f"Expected failure for {bad_payload}"
+
+        # Non-person.* mapping keys MUST be rejected with 422 to prevent privacy escalation
+        for bad_mapping_key in (
+            "binary_sensor.front_door",
+            "ha:binary_sensor.front_door",
+            "sensor.living_room_motion",
+            "ha:sensor.temperature",
+            "person.",
+            ":person.alice",
+        ):
+            bad_map_res = client.put(
+                "/api/v1/voice-station/proactive-settings",
+                headers=owner_hdr,
+                json={"person_user_mappings": {bad_mapping_key: "alice"}},
+            )
+            assert bad_map_res.status_code == 422, f"Expected 422 for non-person key {bad_mapping_key}"
 
         # Owner persists full configuration
         upd = client.put(
@@ -185,7 +201,6 @@ def test_ha_bridge_person_domain_and_webhook_alert_frame_preserves_transition_me
         ha_url="http://ha.local:8123",
         ha_token="ha_llat_proactive_test_123",
         ha_event_secret="ev_sec_proactive_123456",
-        include_domains=["person"],
         core_url="http://testserver",
         ha_transport=ha_server.transport(),
         core_transport=core_transport,
@@ -957,3 +972,102 @@ def test_owner_test_announcement_endpoint_authorization_preview_and_queue(
         assert len(polled.json()["items"]) == 2
 
     assert verify_receipt_chain(data_dir / "audit_receipts.jsonl")["valid"] is True
+
+
+def test_proactive_runtime_ignores_non_person_mapping_and_keeps_shared_room_privacy(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    from app.memory.db import connect_db
+    from app.voice_station.proactive import (
+        PROACTIVE_ANNOUNCEMENT_SETTINGS_KEY,
+        _resolve_mapped_user_id,
+    )
+
+    # Unit defense-in-depth check on resolver
+    assert _resolve_mapped_user_id("ha:binary_sensor.front_door", {"ha:binary_sensor.front_door": "alice"}) is None
+    assert _resolve_mapped_user_id("binary_sensor.front_door", {"binary_sensor.front_door": "alice"}) is None
+    assert _resolve_mapped_user_id("ha:person.alice", {"ha:person.alice": "alice"}) == "alice"
+
+    now_holder = {"dt": datetime(2026, 12, 17, 17, 30, 0, tzinfo=timezone.utc)}
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+        VOICE_STATION_TOKEN="vs_tok_iso_123456",
+    )
+    app = create_app(
+        settings=settings,
+        embed_fn=_const_embed,
+        proactive_clock=lambda: now_holder["dt"],
+    )
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+    station_hdr = {"X-Voice-Station-Token": "vs_tok_iso_123456"}
+
+    with TestClient(app) as client:
+        wh_secret = _register_test_bridge(client, owner_hdr, bridge_id="ha")
+        client.post(
+            "/api/v1/voice-station/heartbeat",
+            headers=station_hdr,
+            json={"station_id": "living_room", "room_area": "Phòng khách"},
+        )
+        assert (
+            client.post(
+                "/api/v1/tasks",
+                headers=alice_hdr,
+                json={"title": "ALICE_PRIVATE_TASK_NEVER_SPEAK_ON_DOOR"},
+            ).status_code
+            in (200, 201)
+        )
+        # Save valid settings first, then tamper SQLite directly with a non-person.* mapping
+        assert (
+            client.put(
+                "/api/v1/voice-station/proactive-settings",
+                headers=owner_hdr,
+                json={
+                    "proactive_enabled": True,
+                    "announcement_cooldown_seconds": 0,
+                    "arrival_trigger_device_ids": ["ha:binary_sensor.front_door"],
+                    "allow_spoken_briefing_on_arrival": {"alice": True},
+                },
+            ).status_code
+            == 200
+        )
+        tampered = json.dumps(
+            {
+                "proactive_enabled": True,
+                "quiet_hours_start": "22:00",
+                "quiet_hours_end": "07:00",
+                "announcement_cooldown_seconds": 0,
+                "arrival_trigger_device_ids": ["ha:binary_sensor.front_door"],
+                "person_user_mappings": {"ha:binary_sensor.front_door": "alice"},
+                "allow_spoken_briefing_on_arrival": {"alice": True},
+            }
+        )
+        with connect_db(data_dir / "ai_agent.db") as conn:
+            conn.execute(
+                "UPDATE system_settings SET value_json = ? WHERE key = ?",
+                (tampered, PROACTIVE_ANNOUNCEMENT_SETTINGS_KEY),
+            )
+            conn.commit()
+
+        # Door sensor opens -> MUST stay strictly shared_room and NEVER speak Alice's private task!
+        _post_webhook(
+            client,
+            "ha",
+            wh_secret,
+            device_id="binary_sensor.front_door",
+            state="on",
+            previous_state="off",
+        )
+        items = client.get(
+            "/api/v1/voice-station/stations/living_room/playback",
+            headers=station_hdr,
+        ).json()["items"]
+        assert len(items) == 1
+        assert items[0]["privacy_scope"] == "shared_room"
+        assert "ALICE_PRIVATE_TASK_NEVER_SPEAK_ON_DOOR" not in items[0]["text"]

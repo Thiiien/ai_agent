@@ -501,7 +501,7 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         assert "ha_llat_secret_998877" not in down_health.text
         ha_server.available = True
 
-        # GET /devices discovers ONLY the 11 entities across the 10 spec domains by default
+        # GET /devices discovers ONLY the 12 entities across the 11 spec domains by default
         cat_resp = client.get("/devices", headers=auth_hdr)
         assert cat_resp.status_code == 200
         for secret in (
@@ -516,7 +516,6 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         devices = {d["external_id"]: d for d in cat_resp.json()["devices"]}
         for excluded_id in (
             "sun.sun",
-            "person.owner",
             "input_boolean.guest_mode",
             "number.boiler_target",
             "input_number.irrigation_minutes",
@@ -524,7 +523,10 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
             "button.doorbell_chime",
         ):
             assert excluded_id not in devices
-        assert len(devices) == 11
+        assert len(devices) == 12
+        assert devices["person.owner"]["control_type"] == "sensor"
+        assert devices["person.owner"]["risk_tier"] == "low"
+        assert devices["person.owner"]["state"] == "home"
 
         # Toggle LOW domains: light, switch, fan (with template area enrichment)
         assert devices["light.living_room"]["control_type"] == "toggle"
@@ -598,7 +600,7 @@ def test_ha_bridge_validates_secrets_redacts_tokens_and_discovers_normalized_cat
         ha_server.requests.clear()
         post_sync_health = client.get("/health", headers=auth_hdr)
         assert post_sync_health.status_code == 200
-        assert post_sync_health.json()["device_count"] == 11
+        assert post_sync_health.json()["device_count"] == 12
         assert ha_server.requests == [("GET", "/api/")]
 
     # Explicit caller opt-in via include_domains / include_entities enables chosen HA helpers
@@ -1204,7 +1206,7 @@ def test_end_to_end_multi_bridge_coexistence_ha_and_custom_sdk_with_assistant_co
                 transport=core_asgi_transport,
             )
         )
-        assert ha_reg["synced_count"] == 11
+        assert ha_reg["synced_count"] == 12
         assert custom_reg["synced_count"] == 4
 
         # Verify Owner Console lists both bridges with zero leaked tokens/codes

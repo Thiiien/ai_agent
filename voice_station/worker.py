@@ -98,6 +98,7 @@ class VoiceStationWorker:
     async def aclose(self) -> None:
         self.request_stop()
         if self._active_playback is not None:
+            active_item = self._active_playback.item
             task = self._active_playback.task
             if not task.done():
                 task.cancel()
@@ -106,6 +107,8 @@ class VoiceStationWorker:
                 except (asyncio.CancelledError, Exception):  # noqa: BLE001
                     pass
             self._active_playback = None
+            if active_item is not None:
+                self._pending_announcement_ids.discard(active_item.item_id)
         try:
             self.port.close()
         except Exception:  # noqa: BLE001
@@ -251,6 +254,24 @@ class VoiceStationWorker:
                 return pcm, sr
         return None
 
+    async def _ack_announcement_item(
+        self,
+        item: PlaybackItem | None,
+        ack_status: str,
+    ) -> None:
+        if item is None:
+            return
+        try:
+            await self.client.ack_playback(
+                self.options.station_id,
+                item.item_id,
+                status=ack_status,
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to ack playback item %s: %s", item.item_id, exc)
+        finally:
+            self._pending_announcement_ids.discard(item.item_id)
+
     async def _finalize_playback(self, *, apply_echo_cooldown: bool = True) -> None:
         active = self._active_playback
         if active is None:
@@ -276,14 +297,7 @@ class VoiceStationWorker:
 
         if active.item is not None:
             ack_status = "played" if completed else "cancelled"
-            try:
-                await self.client.ack_playback(
-                    self.options.station_id,
-                    active.item.item_id,
-                    status=ack_status,
-                )
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to ack playback item %s: %s", active.item.item_id, exc)
+            await self._ack_announcement_item(active.item, ack_status)
 
     async def _cancel_active_playback(self) -> None:
         active = self._active_playback
@@ -313,7 +327,15 @@ class VoiceStationWorker:
             if is_conversation_reply:
                 self.active_conversation = False
             self.listening_state = self._compute_idle_state()
+            if item is not None:
+                if not clean_text:
+                    await self._ack_announcement_item(item, "cancelled")
+                else:
+                    self._pending_announcement_ids.discard(item.item_id)
             return
+
+        if item is not None and item.item_id:
+            self._pending_announcement_ids.add(item.item_id)
 
         self.listening_state = "speaking"
         if is_conversation_reply:
@@ -328,21 +350,22 @@ class VoiceStationWorker:
                 voice=self.config.tts_voice,
                 language=self.config.language,
             )
+            task = asyncio.create_task(
+                self.port.play_audio(
+                    audio,
+                    cancel_event=cancel_event,
+                    output_device=self.config.output_device,
+                )
+            )
         except Exception as exc:  # noqa: BLE001
             self.last_error = f"TTS synthesis failed: {exc}"[:300]
             logger.warning("Voice Station TTS synthesis failed: %s", exc)
             if is_conversation_reply:
                 self.active_conversation = False
             self.listening_state = self._compute_idle_state()
+            await self._ack_announcement_item(item, "cancelled")
             return
 
-        task = asyncio.create_task(
-            self.port.play_audio(
-                audio,
-                cancel_event=cancel_event,
-                output_device=self.config.output_device,
-            )
-        )
         self._active_playback = _ActivePlayback(
             task=task,
             cancel_event=cancel_event,
@@ -483,8 +506,17 @@ class VoiceStationWorker:
             logger.warning("Playback queue poll failed: %s", exc)
             return
 
+        active_item_id = (
+            self._active_playback.item.item_id
+            if self._active_playback is not None and self._active_playback.item is not None
+            else None
+        )
         for item in items:
-            if item.item_id and item.item_id not in self._pending_announcement_ids:
+            if (
+                item.item_id
+                and item.item_id != active_item_id
+                and item.item_id not in self._pending_announcement_ids
+            ):
                 self._pending_announcements.append(item)
                 self._pending_announcement_ids.add(item.item_id)
 
@@ -501,16 +533,8 @@ class VoiceStationWorker:
 
         while self._pending_announcements:
             item = self._pending_announcements.pop(0)
-            self._pending_announcement_ids.discard(item.item_id)
             if item.expires_epoch is not None and item.expires_epoch <= self.now():
-                try:
-                    await self.client.ack_playback(
-                        self.options.station_id,
-                        item.item_id,
-                        status="dropped_expired",
-                    )
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning("Failed to ack expired playback item %s: %s", item.item_id, exc)
+                await self._ack_announcement_item(item, "dropped_expired")
                 continue
             await self._start_playback(
                 item.text,

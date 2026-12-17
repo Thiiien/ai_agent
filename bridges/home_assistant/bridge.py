@@ -57,6 +57,7 @@ _DEFAULT_SPEC_DOMAINS: frozenset[str] = frozenset(
         "cover",
         "sensor",
         "binary_sensor",
+        "person",
         "scene",
         "lock",
         "alarm_control_panel",

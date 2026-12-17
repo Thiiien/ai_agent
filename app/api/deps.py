@@ -20,7 +20,10 @@ from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
-from app.voice_station.proactive import ProactiveAnnouncementEngine
+from app.voice_station.proactive import (
+    ProactiveAnnouncementEngine,
+    latest_weather_summary_from_state,
+)
 from app.voice_station.store import VoiceStationHub
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
@@ -323,6 +326,7 @@ async def require_voice_station_or_owner(
     ] = None,
     settings: Settings = Depends(get_settings),
     user_store: UserStore = Depends(get_user_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> Principal:
     """Authenticate either a configured Voice Station token or an Owner Bearer token."""
     configured_station_token = settings.voice_station_token.strip()
@@ -342,6 +346,16 @@ async def require_voice_station_or_owner(
         user_store=user_store,
     )
     if not actor.is_owner:
+        await ledger.append_receipt(
+            receipt_type="owner.admin.v1",
+            user_id=actor.user_id,
+            session_id="http",
+            tool_name="voice_station_access",
+            risk_tier="high",
+            outcome="denied",
+            args_obj={"method": request.method, "path": str(request.url.path)},
+            result_obj="Voice Station or Owner privilege required",
+        )
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Voice Station or Owner privilege required",
@@ -445,6 +459,7 @@ def get_proactive_engine(
         bridge_store=bridge_store,
         receipt_ledger=ledger,
         user_store=user_store,
+        weather_summary_provider=lambda: latest_weather_summary_from_state(request.app.state),
     )
     request.app.state.proactive_engine = engine
     return engine

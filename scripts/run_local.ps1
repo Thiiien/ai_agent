@@ -481,8 +481,8 @@ if (-not $SkipVoiceStation) {
     } else {
         $caps = $probe.data.capabilities
         $hasSd = [bool]$caps.dependencies.sounddevice
-        $inCount = @($caps.input_devices).Count
-        $outCount = @($caps.output_devices).Count
+        $inCount = if ($null -ne $caps.input_devices) { @($caps.input_devices).Count } else { 0 }
+        $outCount = if ($null -ne $caps.output_devices) { @($caps.output_devices).Count } else { 0 }
         $audioErr = "$($caps.audio_error)".Trim()
         if ((-not $hasSd) -or $audioErr -or ($inCount -eq 0) -or ($outCount -eq 0)) {
             $voiceDegraded = $true

@@ -80,6 +80,26 @@ def test_owner_voice_station_settings_crud_persisted_and_rejects_non_owner(
         )
         assert bad_tts.status_code in (400, 422)
 
+        # Validation rejects path traversal / separators in tts_voice
+        from app.voice_station.store import VoiceStationSettings
+        import pytest
+
+        for bad_voice in (
+            "../../etc/passwd",
+            "C:\\Windows\\win.ini",
+            "/etc/passwd",
+            "sub/voice.onnx",
+            "..\\secret.onnx",
+        ):
+            bad_v_res = client.put(
+                "/api/v1/voice-station/settings",
+                headers=owner_hdr,
+                json={"tts_voice": bad_voice},
+            )
+            assert bad_v_res.status_code in (400, 422), f"Expected failure for tts_voice={bad_voice}"
+            with pytest.raises(ValueError):
+                VoiceStationSettings(tts_voice=bad_voice)
+
         # Owner updates settings cleanly
         upd = client.put(
             "/api/v1/voice-station/settings",
@@ -165,6 +185,26 @@ def test_voice_station_heartbeat_multi_room_status_and_live_config_hot_reload(
             == 403
         )
         assert client.get("/api/v1/voice-station/stations", headers=alice_hdr).status_code == 403
+
+        # Non-Owner 403 rejections on require_voice_station_or_owner record denied Receipts (ADR-0001)
+        denied_vs_access = [
+            r
+            for r in list_recent_receipts(data_dir / "audit_receipts.jsonl", limit=50)
+            if r.get("tool_name") == "voice_station_access"
+            and r.get("outcome") == "denied"
+            and r.get("user_id") == "alice"
+        ]
+        assert len(denied_vs_access) >= 2
+        assert client.get("/api/v1/audit/verify", headers=owner_hdr).json()["valid"] is True
+
+        # Bridge-neutral default fallback when test-announcement has no device_id and no configured triggers
+        neutral_ann = client.post(
+            "/api/v1/voice-station/test-announcement",
+            headers=owner_hdr,
+            json={},
+        )
+        assert neutral_ann.status_code == 200
+        assert neutral_ann.json()["item"]["metadata"]["trigger_device_id"] == "shared:front_door"
 
         # Station registers/reports heartbeat with audio devices & state using station token
         hb1 = client.post(

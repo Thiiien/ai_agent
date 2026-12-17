@@ -3,9 +3,9 @@
 This directory packages all four **Home Node** services for always-on Ubuntu/Debian hardware:
 
 1. **Home Assistant** (`homeassistant`, `network_mode: host` for mDNS, Matter, and Bluetooth LE discovery)
-2. **Home Assistant Device Bridge** (`ha-bridge`, port `9120`)
+2. **Home Assistant Device Bridge** (`ha-bridge`, published loopback-only on `127.0.0.1:9120` so host-networked Home Assistant can post `/ha/events` to `http://127.0.0.1:9120/ha/events`)
 3. **Assistant Core** (`assistant-core`, port `8001` + **Owner Console** at `/ui/`)
-4. **Voice Station** (`voice-station`, with `/dev/snd` ALSA + PipeWire/PulseAudio passthrough)
+4. **Voice Station** (`voice-station`, headless-safe in base `docker-compose.yml`; add `-f docker-compose.audio.yml` for `/dev/snd` ALSA + read-write PipeWire/PulseAudio socket passthrough)
 5. Optional **Ollama** container (`--profile local-llm`) if you do not run Ollama directly on the host.
 
 ## Prerequisites (Ubuntu 22.04 / 24.04 or Debian 12)
@@ -32,13 +32,16 @@ Copy your Piper `.onnx` + `.onnx.json` model pair into the `aegis_voice_models` 
 
 ```bash
 docker compose --env-file .env.home-node build
+# On Linux hosts WITH microphone/speaker (/dev/snd + PipeWire/PulseAudio):
+docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml up -d
+# On headless Linux hosts WITHOUT /dev/snd (degraded-no-audio mode):
 docker compose --env-file .env.home-node up -d
 ```
 
 To also run Ollama inside Docker:
 
 ```bash
-docker compose --env-file .env.home-node --profile local-llm up -d
+docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml --profile local-llm up -d
 ```
 
 ## 3. Verify Health & Audio Passthrough

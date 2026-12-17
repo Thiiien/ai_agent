@@ -284,18 +284,23 @@ function populateUserDropdowns(users) {
 
   const bridgePolUser = $("bridge-policy-user");
   if (bridgePolUser) {
-    const nonOwnerUsers = users.filter((u) => !u.is_owner);
-    const prevPolUser = bridgePolUser.value || (nonOwnerUsers[0]?.user_id ?? "");
-    bridgePolUser.innerHTML = nonOwnerUsers.length
-      ? nonOwnerUsers
-          .map(
-            (u) =>
-              `<option value="${escapeHtml(u.user_id)}" ${
-                u.user_id === prevPolUser ? "selected" : ""
-              }>${escapeHtml(u.user_id)} (${escapeHtml(u.display_name || u.user_id)})</option>`
-          )
-          .join("")
-      : `<option value="">-- Tạo User phụ trước để phân quyền --</option>`;
+    const nonOwnerUsers = users.filter((u) => !u.is_owner && u.user_id !== "shared_room");
+    const policyTargets = [
+      { user_id: "shared_room", label: "shared_room (Voice Station — Không gian chung)" },
+      ...nonOwnerUsers.map((u) => ({
+        user_id: u.user_id,
+        label: `${u.user_id} (${u.display_name || u.user_id})`,
+      })),
+    ];
+    const prevPolUser = bridgePolUser.value || "shared_room";
+    bridgePolUser.innerHTML = policyTargets
+      .map(
+        (t) =>
+          `<option value="${escapeHtml(t.user_id)}" ${
+            t.user_id === prevPolUser ? "selected" : ""
+          }>${escapeHtml(t.label)}</option>`
+      )
+      .join("");
   }
 
   const vsTestUser = $("vs-test-ann-user");

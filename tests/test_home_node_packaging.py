@@ -18,6 +18,7 @@ from bridges.sdk.bridge import AegisDeviceBridge
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY_DIR = REPO_ROOT / "deploy" / "home-node"
 COMPOSE_PATH = DEPLOY_DIR / "docker-compose.yml"
+COMPOSE_AUDIO_PATH = DEPLOY_DIR / "docker-compose.audio.yml"
 ENV_EXAMPLE_PATH = DEPLOY_DIR / ".env.home-node.example"
 DOCKERFILE_PATH = DEPLOY_DIR / "Dockerfile"
 SYSTEMD_UNIT_PATH = DEPLOY_DIR / "systemd" / "aegis-home-node.service"
@@ -71,17 +72,41 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     # Home Assistant requires host networking for mDNS / Bluetooth LE discovery
     assert services["homeassistant"].get("network_mode") == "host"
 
-    # Voice Station requires Linux audio hardware (/dev/snd) and PulseAudio/PipeWire socket passthrough
-    vs_devices = [str(d) for d in (services["voice-station"].get("devices") or [])]
-    assert any("/dev/snd" in d for d in vs_devices), "voice-station must pass through /dev/snd"
-
-    vs_volumes = [str(v) for v in (services["voice-station"].get("volumes") or [])]
-    assert any("pulse" in v for v in vs_volumes), (
-        "voice-station must mount PulseAudio/PipeWire runtime socket for Linux audio"
+    # HA Bridge publishes loopback-only 127.0.0.1:9120 so host-networked Home Assistant can POST /ha/events
+    bridge_ports = [str(p) for p in (services["ha-bridge"].get("ports") or [])]
+    assert any("127.0.0.1:" in p and "9120" in p for p in bridge_ports), (
+        "ha-bridge must publish loopback-only 127.0.0.1:9120 for Home Assistant webhook events"
     )
+
+    # Base docker-compose.yml must be headless-safe (no hard /dev/snd device requirement)
+    base_vs_devices = [str(d) for d in (services["voice-station"].get("devices") or [])]
+    assert not any("/dev/snd" in d for d in base_vs_devices), (
+        "base docker-compose.yml must omit /dev/snd so headless Linux hosts start cleanly"
+    )
+    vs_volumes = [str(v) for v in (services["voice-station"].get("volumes") or [])]
     assert any("voice_models" in v for v in vs_volumes), (
         "voice-station must persist voice models volume"
     )
+
+    # Dedicated Linux audio overlay passes through /dev/snd and read-write PulseAudio/PipeWire socket
+    assert COMPOSE_AUDIO_PATH.is_file(), f"Missing Linux audio Compose overlay: {COMPOSE_AUDIO_PATH}"
+    audio_data = yaml.safe_load(COMPOSE_AUDIO_PATH.read_text(encoding="utf-8"))
+    assert isinstance(audio_data, dict)
+    audio_vs = (audio_data.get("services") or {}).get("voice-station") or {}
+    audio_devices = [str(d) for d in (audio_vs.get("devices") or [])]
+    assert any("/dev/snd" in d for d in audio_devices), (
+        "docker-compose.audio.yml must pass through /dev/snd for voice-station"
+    )
+    audio_volumes = [str(v) for v in (audio_vs.get("volumes") or [])]
+    pulse_mounts = [v for v in audio_volumes if "pulse" in v]
+    assert pulse_mounts, "docker-compose.audio.yml must mount PulseAudio/PipeWire runtime socket"
+    assert all(not v.endswith(":ro") for v in pulse_mounts), (
+        "PulseAudio/PipeWire socket mount must be read-write (not :ro)"
+    )
+
+    deploy_readme = DEPLOY_README_PATH.read_text(encoding="utf-8")
+    assert "docker-compose.audio.yml" in deploy_readme
+    assert "127.0.0.1:9120/ha/events" in deploy_readme
 
     # Named volumes must be declared
     volumes = data.get("volumes")
@@ -322,6 +347,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "AEC",
         "SkipVoiceStation",
         "deploy/home-node",
+        "docker-compose.audio.yml",
     ):
         assert expected_snippet in guide, f"HOME_NODE_GUIDE.md must document '{expected_snippet}'"
 

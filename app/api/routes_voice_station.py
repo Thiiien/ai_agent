@@ -4,7 +4,7 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.api.deps import (
     get_approval_store,
@@ -26,7 +26,9 @@ from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.voice_station.proactive import (
     ProactiveAnnouncementEngine,
+    _clean_person_user_mappings,
     get_proactive_announcement_settings,
+    latest_weather_summary_from_state,
     save_proactive_announcement_settings,
 )
 from app.voice_station.shared_room import run_shared_room_turn
@@ -66,6 +68,15 @@ class ProactiveSettingsUpdateRequest(BaseModel):
     arrival_trigger_device_ids: list[str] | None = None
     person_user_mappings: dict[str, str] | None = None
     allow_spoken_briefing_on_arrival: dict[str, bool] | None = None
+
+    @field_validator("person_user_mappings")
+    @classmethod
+    def _validate_person_user_mappings(
+        cls, value: dict[str, str] | None
+    ) -> dict[str, str] | None:
+        if value is None:
+            return None
+        return _clean_person_user_mappings(value)
 
 
 class StationHeartbeatRequest(BaseModel):
@@ -121,22 +132,6 @@ class VoiceStationTurnRequest(BaseModel):
     room_area: str = Field(default="", max_length=120)
     transcript: str = Field(min_length=1, max_length=4000)
     session_id: str | None = Field(default=None, max_length=128)
-
-
-def _latest_shared_weather_summary(request: Request) -> str:
-    cache = getattr(request.app.state, "weather_cache", None)
-    if not cache:
-        return ""
-    try:
-        latest = next(reversed(cache.values()))
-        snap = latest.snapshot
-        loc = f" tại {snap.location_name}" if snap.location_name else ""
-        return (
-            f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
-            f"độ ẩm {snap.humidity_percent}%"
-        )
-    except Exception:  # noqa: BLE001
-        return ""
 
 
 @router.get("/settings")
@@ -325,7 +320,7 @@ async def test_announcement(
         else (
             ps.arrival_trigger_device_ids[0]
             if ps.arrival_trigger_device_ids
-            else "ha:binary_sensor.front_door"
+            else "shared:front_door"
         )
     )
     ext = device_id.partition(":")[2].lower() if ":" in device_id else device_id.lower()
@@ -437,7 +432,7 @@ async def voice_station_turn(
             transcript=req.transcript,
             room_area=resolved_area,
             session_id=req.session_id,
-            weather_summary=_latest_shared_weather_summary(request),
+            weather_summary=latest_weather_summary_from_state(request.app.state),
             settings=settings,
             chat_client=chat_client,
             retriever=retriever,

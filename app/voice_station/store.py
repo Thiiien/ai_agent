@@ -78,6 +78,19 @@ def _clean_vad_threshold(raw: float) -> float:
     return round(val, 4)
 
 
+def _clean_tts_voice(raw: Any) -> str:
+    cleaned = str(raw or "").strip()
+    if len(cleaned) > 128:
+        raise ValueError("tts_voice must be at most 128 characters")
+    if not cleaned:
+        return ""
+    if ".." in cleaned or any(ch in cleaned for ch in ("/", "\\", ":", "\x00")):
+        raise ValueError(
+            "Invalid tts_voice: path separators, drive letters, and '..' traversal are not allowed"
+        )
+    return cleaned
+
+
 @dataclass(frozen=True, slots=True)
 class VoiceStationSettings:
     enabled: bool = True
@@ -93,6 +106,9 @@ class VoiceStationSettings:
     barge_in_enabled: bool = True
     source: Literal["default", "database"] = "default"
     updated_at: str = ""
+
+    def __post_init__(self) -> None:
+        _clean_tts_voice(self.tts_voice)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +153,11 @@ def _from_persisted_dict(data: dict[str, Any], updated_at: str) -> VoiceStationS
     except (TypeError, ValueError):
         vad_threshold = DEFAULT_VAD_THRESHOLD
 
+    try:
+        tts_voice = _clean_tts_voice(data.get("tts_voice", DEFAULT_TTS_VOICE))
+    except ValueError:
+        tts_voice = DEFAULT_TTS_VOICE
+
     return VoiceStationSettings(
         enabled=bool(data.get("enabled", True)),
         wake_name=wake_name,
@@ -144,7 +165,7 @@ def _from_persisted_dict(data: dict[str, Any], updated_at: str) -> VoiceStationS
         language=language,
         stt_model=stt_model,
         tts_engine=tts_engine,
-        tts_voice=str(data.get("tts_voice", DEFAULT_TTS_VOICE) or "").strip()[:128],
+        tts_voice=tts_voice,
         input_device=str(data.get("input_device", "") or "").strip()[:256],
         output_device=str(data.get("output_device", "") or "").strip()[:256],
         vad_threshold=vad_threshold,
@@ -190,9 +211,7 @@ async def save_voice_station_settings(
     language = _clean_choice(str(merged["language"]), VALID_LANGUAGES, "language")
     stt_model = _clean_choice(str(merged["stt_model"]), VALID_STT_MODELS, "stt_model")
     tts_engine = _clean_choice(str(merged["tts_engine"]), VALID_TTS_ENGINES, "tts_engine")
-    tts_voice = str(merged.get("tts_voice", DEFAULT_TTS_VOICE) or "").strip()
-    if len(tts_voice) > 128:
-        raise ValueError("tts_voice must be at most 128 characters")
+    tts_voice = _clean_tts_voice(merged.get("tts_voice", DEFAULT_TTS_VOICE))
     input_device = str(merged.get("input_device", "") or "").strip()
     if len(input_device) > 256:
         raise ValueError("input_device must be at most 256 characters")

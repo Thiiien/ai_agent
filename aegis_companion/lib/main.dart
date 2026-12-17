@@ -23,6 +23,7 @@ Future<void> main() async {
     qrScanner: MethodChannelQrScanner(),
     nearbyScanner: MethodChannelNearbyDeviceScanner(),
     preferences: MethodChannelPreferencesAdapter(),
+    location: MethodChannelLocationAdapter(),
   );
 
   final MethodChannelDeepLinkBridge deepLinkBridge =

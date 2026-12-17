@@ -946,6 +946,20 @@ final class AegisIosNearbyScannerStub: NSObject, FlutterStreamHandler {
       binaryMessenger: messenger
     )
     nearbyEventsChannel.setStreamHandler(nearbyScannerStub)
+
+    // 7. On-Demand Coarse Location Stub (vn.aegis.companion/location)
+    // shortcut: iOS stub returns unavailable until CoreLocation implementation is added for iOS
+    let locationChannel = FlutterMethodChannel(
+      name: "vn.aegis.companion/location",
+      binaryMessenger: messenger
+    )
+    locationChannel.setMethodCallHandler { call, result in
+      if call.method == "getCurrentLocation" {
+        result(["status": "unavailable"])
+      } else {
+        result(FlutterMethodNotImplemented)
+      }
+    }
   }
 
   private func activePresenterViewController() -> UIViewController? {

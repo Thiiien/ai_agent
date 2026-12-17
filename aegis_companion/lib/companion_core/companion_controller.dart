@@ -21,6 +21,7 @@ class CompanionController {
     required this.qrScanner,
     this.nearbyScanner,
     this.preferences,
+    this.location,
     this.reconnectBaseDelay = const Duration(seconds: 1),
     this.maxReconnectDelay = const Duration(seconds: 30),
   });
@@ -35,6 +36,7 @@ class CompanionController {
   final QrScannerPort qrScanner;
   final NearbyDeviceScannerPort? nearbyScanner;
   final PreferencesPort? preferences;
+  final LocationPort? location;
   final Duration reconnectBaseDelay;
   final Duration maxReconnectDelay;
 

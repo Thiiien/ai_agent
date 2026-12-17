@@ -64,6 +64,12 @@ abstract class NearbyDeviceScannerPort {
   Future<void> stopScan();
 }
 
+abstract class LocationPort {
+  Future<DeviceLocationResult> getCurrentLocation({
+    bool requestPermission = false,
+  });
+}
+
 abstract class CompanionRealtimeSession {
   Stream<Map<String, Object?>> get incomingFrames;
   Future<void> sendFrame(Map<String, Object?> frame);

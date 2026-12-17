@@ -1436,3 +1436,105 @@ class VoiceTranscriptUpdate {
   final String text;
   final bool isFinal;
 }
+
+enum DeviceLocationStatus {
+  ok('ok'),
+  permissionDenied('permission_denied'),
+  serviceDisabled('service_disabled'),
+  unavailable('unavailable');
+
+  const DeviceLocationStatus(this.wireValue);
+
+  final String wireValue;
+
+  static DeviceLocationStatus parse(String? raw) {
+    final String normalized = (raw ?? '').trim().toLowerCase();
+    for (final DeviceLocationStatus value in DeviceLocationStatus.values) {
+      if (value.wireValue == normalized) {
+        return value;
+      }
+    }
+    return DeviceLocationStatus.unavailable;
+  }
+}
+
+class DeviceLocationResult {
+  const DeviceLocationResult({
+    required this.status,
+    this.latitude,
+    this.longitude,
+    this.localityName,
+  });
+
+  final DeviceLocationStatus status;
+  final double? latitude;
+  final double? longitude;
+  final String? localityName;
+
+  bool get isOk =>
+      status == DeviceLocationStatus.ok &&
+      latitude != null &&
+      longitude != null;
+
+  Map<String, Object?> toJson() => <String, Object?>{
+    'status': status.wireValue,
+    if (latitude != null) 'latitude': latitude,
+    if (longitude != null) 'longitude': longitude,
+    if (localityName != null) 'locality_name': localityName,
+  };
+
+  factory DeviceLocationResult.fromJson(Map<String, dynamic> json) {
+    final DeviceLocationStatus parsedStatus = DeviceLocationStatus.parse(
+      json['status'] as String?,
+    );
+    if (parsedStatus != DeviceLocationStatus.ok) {
+      return DeviceLocationResult(status: parsedStatus);
+    }
+
+    final Object? rawLat = json['latitude'];
+    final Object? rawLon = json['longitude'];
+    if (rawLat is! num || rawLon is! num) {
+      return const DeviceLocationResult(
+        status: DeviceLocationStatus.unavailable,
+      );
+    }
+    final double lat = rawLat.toDouble();
+    final double lon = rawLon.toDouble();
+    if (!lat.isFinite ||
+        !lon.isFinite ||
+        lat < -90.0 ||
+        lat > 90.0 ||
+        lon < -180.0 ||
+        lon > 180.0) {
+      return const DeviceLocationResult(
+        status: DeviceLocationStatus.unavailable,
+      );
+    }
+
+    final String? rawLocality =
+        (json['locality_name'] as String?) ?? (json['localityName'] as String?);
+    final String? cleanLocality =
+        (rawLocality != null && rawLocality.trim().isNotEmpty)
+        ? rawLocality.trim()
+        : null;
+
+    return DeviceLocationResult(
+      status: DeviceLocationStatus.ok,
+      latitude: lat,
+      longitude: lon,
+      localityName: cleanLocality,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is DeviceLocationResult &&
+        other.status == status &&
+        other.latitude == latitude &&
+        other.longitude == longitude &&
+        other.localityName == localityName;
+  }
+
+  @override
+  int get hashCode => Object.hash(status, latitude, longitude, localityName);
+}

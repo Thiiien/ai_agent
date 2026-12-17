@@ -26,6 +26,9 @@ class PlatformChannelNames {
   static const EventChannel nearbyScannerEvents = EventChannel(
     'vn.aegis.companion/nearby_scanner_events',
   );
+  static const MethodChannel location = MethodChannel(
+    'vn.aegis.companion/location',
+  );
 }
 
 Map<String, Object?> normalizePlatformMap(Map<Object?, Object?> raw) {
@@ -661,6 +664,42 @@ class MethodChannelNearbyDeviceScanner implements NearbyDeviceScannerPort {
     _eventSub = null;
     if (controller != null && !controller.isClosed) {
       await controller.close();
+    }
+  }
+}
+
+class MethodChannelLocationAdapter implements LocationPort {
+  MethodChannelLocationAdapter({MethodChannel? channel})
+    : _channel = channel ?? PlatformChannelNames.location;
+
+  final MethodChannel _channel;
+
+  @override
+  Future<DeviceLocationResult> getCurrentLocation({
+    bool requestPermission = false,
+  }) async {
+    try {
+      final Map<Object?, Object?>? raw = await _channel
+          .invokeMethod<Map<Object?, Object?>>(
+            'getCurrentLocation',
+            <String, Object?>{'requestPermission': requestPermission},
+          );
+      if (raw == null) {
+        return const DeviceLocationResult(
+          status: DeviceLocationStatus.unavailable,
+        );
+      }
+      return DeviceLocationResult.fromJson(
+        Map<String, dynamic>.from(normalizePlatformMap(raw)),
+      );
+    } on MissingPluginException {
+      return const DeviceLocationResult(
+        status: DeviceLocationStatus.unavailable,
+      );
+    } on PlatformException {
+      return const DeviceLocationResult(
+        status: DeviceLocationStatus.unavailable,
+      );
     }
   }
 }

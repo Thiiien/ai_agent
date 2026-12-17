@@ -417,3 +417,36 @@ class InMemoryNearbyDeviceScanner implements NearbyDeviceScannerPort {
     );
   }
 }
+
+class InMemoryLocationAdapter implements LocationPort {
+  InMemoryLocationAdapter({
+    this.nextResult = const DeviceLocationResult(
+      status: DeviceLocationStatus.unavailable,
+    ),
+    this.permissionGranted = true,
+    this.grantPermissionOnRequest = true,
+  });
+
+  DeviceLocationResult nextResult;
+  bool permissionGranted;
+  bool grantPermissionOnRequest;
+  int getCurrentLocationCalls = 0;
+  bool? lastRequestPermission;
+
+  @override
+  Future<DeviceLocationResult> getCurrentLocation({
+    bool requestPermission = false,
+  }) async {
+    getCurrentLocationCalls += 1;
+    lastRequestPermission = requestPermission;
+    if (!permissionGranted) {
+      if (!requestPermission || !grantPermissionOnRequest) {
+        return const DeviceLocationResult(
+          status: DeviceLocationStatus.permissionDenied,
+        );
+      }
+      permissionGranted = true;
+    }
+    return nextResult;
+  }
+}

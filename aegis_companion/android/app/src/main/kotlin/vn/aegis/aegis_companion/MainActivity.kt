@@ -69,6 +69,7 @@ class MainActivity : FlutterActivity() {
     private var ttsReady = false
     private lateinit var capabilityHandler: AndroidCapabilityHandler
     private lateinit var nearbyScanner: NearbyDeviceScanner
+    private lateinit var locationProvider: DeviceLocationProvider
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -272,6 +273,12 @@ class MainActivity : FlutterActivity() {
             nearbyScanner.handleMethodCall(call, result)
         }
         EventChannel(messenger, NearbyDeviceScanner.EVENT_CHANNEL).setStreamHandler(nearbyScanner)
+
+        // 7. On-Demand Coarse Location Provider (vn.aegis.companion/location)
+        locationProvider = DeviceLocationProvider(this)
+        MethodChannel(messenger, DeviceLocationProvider.METHOD_CHANNEL).setMethodCallHandler { call, result ->
+            locationProvider.handleMethodCall(call, result)
+        }
     }
 
     private fun isBiometricOrDeviceCredentialAvailable(): Boolean {
@@ -491,6 +498,9 @@ class MainActivity : FlutterActivity() {
         if (::nearbyScanner.isInitialized && nearbyScanner.onRequestPermissionsResult(requestCode)) {
             return
         }
+        if (::locationProvider.isInitialized && locationProvider.onRequestPermissionsResult(requestCode)) {
+            return
+        }
         if (::capabilityHandler.isInitialized) {
             capabilityHandler.onRequestPermissionsResult(requestCode)
         }
@@ -565,6 +575,9 @@ class MainActivity : FlutterActivity() {
         completePendingMicPermission("denied")
         if (::nearbyScanner.isInitialized) {
             nearbyScanner.dispose()
+        }
+        if (::locationProvider.isInitialized) {
+            locationProvider.dispose()
         }
         if (::capabilityHandler.isInitialized) {
             capabilityHandler.disposePendingPermissions()

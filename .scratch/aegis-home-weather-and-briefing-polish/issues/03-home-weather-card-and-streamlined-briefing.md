@@ -4,10 +4,10 @@
 
 **Blocked by:** 01: Backend Local Weather Gateway (Open-Meteo + 15-Minute Cache) & Glossary Update; 02: Android On-Demand Coarse Location Port (`ACCESS_COARSE_LOCATION`).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Companion transport and controller fetch weather asynchronously using the location port when location permission is granted, provide an explicit action to request location permission and load weather when not yet granted, and gracefully tolerate weather/location unavailability without blocking `refreshWorkspace()` or marking `Assistant Core` offline.
-- [ ] The Home screen renders a dedicated Weather Hero Card directly below the greeting header using Midnight Slate Dark + Light Mode semantic tokens: vector Material weather icon (zero emoji), Vietnamese condition label, resolved location name, large temperature display, and 4 compact sub-metrics (`Cảm nhận`, `Độ ẩm`, `Gió`, `Áp suất`), plus a compact one-tap prompt when location permission is needed.
-- [ ] `Home Briefing` removes the `Chờ duyệt`, `Thiết bị bật`, and `Phiên chat` metric tiles while preserving the priority reminder action tile (including pending `Approval Request` routing), `Task hôm nay`, and real indoor `Nhiệt độ phòng` (when a temperature sensor `Connected Device` exists) or active `Cảnh báo` (when bridge alerts are present).
-- [ ] All Flutter widget/unit tests, architecture boundary tests, and static analysis pass cleanly.
-- [ ] Local `Assistant Core` is restarted with the weather gateway, a Release AOT APK is built and installed on the connected Android device, and live weather + Home layout are verified with zero crashes.
+- [x] Companion transport and controller fetch weather asynchronously using the location port when location permission is granted, provide an explicit action to request location permission and load weather when not yet granted, and gracefully tolerate weather/location unavailability without blocking `refreshWorkspace()` or marking `Assistant Core` offline.
+- [x] The Home screen renders a dedicated Weather Hero Card directly below the greeting header using Midnight Slate Dark + Light Mode semantic tokens: vector Material weather icon (zero emoji), Vietnamese condition label, resolved location name, large temperature display, and 4 compact sub-metrics (`Cảm nhận`, `Độ ẩm`, `Gió`, `Áp suất`), plus a compact one-tap prompt when location permission is needed.
+- [x] `Home Briefing` removes the `Chờ duyệt`, `Thiết bị bật`, and `Phiên chat` metric tiles while preserving the priority reminder action tile (including pending `Approval Request` routing), `Task hôm nay`, and real indoor `Nhiệt độ phòng` (when a temperature sensor `Connected Device` exists) or active `Cảnh báo` (when bridge alerts are present).
+- [x] All Flutter widget/unit tests, architecture boundary tests, and static analysis pass cleanly.
+- [x] Local `Assistant Core` is restarted with the weather gateway, a Release AOT APK is built and installed on the connected Android device, and live weather + Home layout are verified with zero crashes.

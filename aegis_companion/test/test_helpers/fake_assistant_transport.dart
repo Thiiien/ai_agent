@@ -114,6 +114,10 @@ class FakeAssistantTransport implements AssistantTransportPort {
   String? lastApprovalCompanionDeviceId;
   String? lastScheduleCompanionDeviceId;
   String? scheduleErrorOverride;
+  WeatherSnapshot? weatherSnapshot;
+  Object? weatherError;
+  final List<Map<String, Object?>> recordedWeatherRequests =
+      <Map<String, Object?>>[];
 
   _FakeCompanionRealtimeSession? _activeRealtime;
   final Map<String, Completer<Map<String, Object?>>> _pendingActions =
@@ -1004,5 +1008,26 @@ class FakeAssistantTransport implements AssistantTransportPort {
           ? 200 + recordedApprovalDecisions.length
           : null,
     );
+  }
+
+  @override
+  Future<WeatherSnapshot?> getCurrentWeather(
+    PairedCredentials credentials, {
+    required double latitude,
+    required double longitude,
+    String? locationName,
+  }) async {
+    recordedWeatherRequests.add(<String, Object?>{
+      'latitude': latitude,
+      'longitude': longitude,
+      'location_name': locationName,
+    });
+    if (weatherError != null) {
+      throw weatherError!;
+    }
+    if (isOffline) {
+      return null;
+    }
+    return weatherSnapshot;
   }
 }

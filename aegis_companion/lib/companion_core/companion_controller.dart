@@ -124,6 +124,10 @@ class CompanionController {
   List<TaskItem> _tasks = const <TaskItem>[];
   List<Map<String, Object?>> _upcomingCalendarEvents =
       const <Map<String, Object?>>[];
+  WeatherSnapshot? _weather;
+  DeviceLocationStatus? _weatherLocationStatus;
+  bool _isLoadingWeather = false;
+  int _weatherRequestSeq = 0;
 
   String _voiceLocale = VoicePort.localeViVn;
   bool _isVoiceListening = false;
@@ -218,6 +222,9 @@ class CompanionController {
   List<TaskItem> get tasks => _tasks;
   List<Map<String, Object?>> get upcomingCalendarEvents =>
       _upcomingCalendarEvents;
+  WeatherSnapshot? get weather => _weather;
+  DeviceLocationStatus? get weatherLocationStatus => _weatherLocationStatus;
+  bool get isLoadingWeather => _isLoadingWeather;
 
   String get voiceLocale => _voiceLocale;
   bool get isVoiceListening => _isVoiceListening;
@@ -1968,6 +1975,50 @@ class CompanionController {
     await _ensureDeviceRegisteredAndRealtimeConnected();
     await _refreshLocalCalendarEvents();
     notifyListeners();
+    unawaited(refreshWeather(requestPermission: false));
+  }
+
+  Future<void> refreshWeather({bool requestPermission = false}) async {
+    final LocationPort? locationPort = location;
+    final PairedCredentials? creds = _credentials;
+    if (_disposed || locationPort == null || creds == null) {
+      return;
+    }
+    final int reqSeq = ++_weatherRequestSeq;
+    _isLoadingWeather = true;
+    notifyListeners();
+    try {
+      final DeviceLocationResult loc = await locationPort.getCurrentLocation(
+        requestPermission: requestPermission,
+      );
+      if (_disposed || _credentials == null || reqSeq != _weatherRequestSeq) {
+        return;
+      }
+      _weatherLocationStatus = loc.status;
+      if (loc.status == DeviceLocationStatus.ok &&
+          loc.latitude != null &&
+          loc.longitude != null) {
+        final WeatherSnapshot? snapshot = await transport.getCurrentWeather(
+          creds,
+          latitude: loc.latitude!,
+          longitude: loc.longitude!,
+          locationName: loc.localityName,
+        );
+        if (_disposed || _credentials == null || reqSeq != _weatherRequestSeq) {
+          return;
+        }
+        if (snapshot != null) {
+          _weather = snapshot;
+        }
+      }
+    } on Object {
+      // Weather is read-only context; never disrupt Assistant Core online state.
+    } finally {
+      if (!_disposed && reqSeq == _weatherRequestSeq) {
+        _isLoadingWeather = false;
+        notifyListeners();
+      }
+    }
   }
 
   Future<bool> scanAndPair() async {
@@ -2376,6 +2427,10 @@ class CompanionController {
     _sessions = const <SessionSummary>[];
     _tasks = const <TaskItem>[];
     _upcomingCalendarEvents = const <Map<String, Object?>>[];
+    _weatherRequestSeq += 1;
+    _weather = null;
+    _weatherLocationStatus = null;
+    _isLoadingWeather = false;
     _connectedDevices = const <ConnectedDevice>[];
     _canOnboardDevices = false;
     _isScanningNearby = false;
@@ -2429,6 +2484,7 @@ class CompanionController {
   void dispose() {
     _disposed = true;
     _onboardingEpoch += 1;
+    _weatherRequestSeq += 1;
     _reconnectTimer?.cancel();
     _reconnectTimer = null;
     unawaited(_realtimeSub?.cancel());

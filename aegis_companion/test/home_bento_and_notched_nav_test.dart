@@ -320,14 +320,17 @@ void main() {
       expect(find.byKey(const Key('connected_devices_section')), findsNothing);
       expect(find.byKey(const Key('home_device_filter_bar')), findsNothing);
 
-      // No temperature sensor & no alerts -> fallback metric shows real session count, never fake weather or redundant online labels
+      // No temperature sensor & no alerts -> streamlined Home Briefing shows only Task hôm nay (no Chờ duyệt / Thiết bị bật / Phiên chat)
+      expect(find.byKey(const Key('briefing_metric_tasks')), findsOneWidget);
+      expect(find.byKey(const Key('briefing_metric_environment')), findsNothing);
+      expect(find.byKey(const Key('briefing_metric_approvals')), findsNothing);
       expect(
-        find.descendant(
-          of: find.byKey(const Key('briefing_metric_environment')),
-          matching: find.text('Phiên chat'),
-        ),
-        findsOneWidget,
+        find.byKey(const Key('briefing_metric_active_devices')),
+        findsNothing,
       );
+      expect(find.text('Chờ duyệt'), findsNothing);
+      expect(find.text('Thiết bị bật'), findsNothing);
+      expect(find.text('Phiên chat'), findsNothing);
       expect(find.text('Trực tuyến'), findsNothing);
       expect(find.text('Trực tiếp'), findsNothing);
       expect(
@@ -368,6 +371,13 @@ void main() {
       await tester.pumpAndSettle();
 
       expect(find.text('Chào buổi tối!'), findsOneWidget);
+      expect(
+        find.descendant(
+          of: find.byKey(const Key('briefing_metric_environment')),
+          matching: find.text('Nhiệt độ phòng'),
+        ),
+        findsOneWidget,
+      );
       expect(
         find.descendant(
           of: find.byKey(const Key('briefing_metric_environment')),
@@ -536,14 +546,16 @@ void main() {
       expect(find.text('Chào buổi chiều!'), findsOneWidget);
       expect(tester.takeException(), isNull);
 
-      // Active-device count counts ON light + cool climate (= 2), NOT the locked security lock!
+      // Streamlined Home Briefing omits Thiết bị bật / Chờ duyệt / Phiên chat tiles while keeping Task hôm nay
+      expect(find.byKey(const Key('briefing_metric_tasks')), findsOneWidget);
+      expect(find.byKey(const Key('briefing_metric_approvals')), findsNothing);
       expect(
-        find.descendant(
-          of: find.byKey(const Key('briefing_metric_active_devices')),
-          matching: find.text('2'),
-        ),
-        findsOneWidget,
+        find.byKey(const Key('briefing_metric_active_devices')),
+        findsNothing,
       );
+      expect(find.text('Chờ duyệt'), findsNothing);
+      expect(find.text('Thiết bị bật'), findsNothing);
+      expect(find.text('Phiên chat'), findsNothing);
 
       // Verify >= 48dp accessible hit targets on Bento card Switch, Favorite IconButton, and Action Button
       final Size toggleSize = tester.getSize(
@@ -560,22 +572,30 @@ void main() {
       expect(favSize.width, greaterThanOrEqualTo(48));
       expect(favSize.height, greaterThanOrEqualTo(48));
 
+      final Finder verticalScrollable = find
+          .byWidgetPredicate(
+            (Widget w) =>
+                w is Scrollable && w.axisDirection == AxisDirection.down,
+          )
+          .first;
       final Finder sceneBtn = find.byKey(
         const Key('connected_device_button_b1:scene.movie'),
       );
       await tester.scrollUntilVisible(
         sceneBtn,
         300,
-        scrollable: find
-            .byWidgetPredicate(
-              (Widget w) =>
-                  w is Scrollable && w.axisDirection == AxisDirection.down,
-            )
-            .first,
+        scrollable: verticalScrollable,
       );
       final Size btnSize = tester.getSize(sceneBtn);
       expect(btnSize.width, greaterThanOrEqualTo(48));
       expect(btnSize.height, greaterThanOrEqualTo(48));
+
+      // Scroll back up to inspect and interact with the horizontal device filter bar
+      await tester.scrollUntilVisible(
+        find.byKey(const Key('home_device_filter_bar')),
+        -300,
+        scrollable: verticalScrollable,
+      );
 
       // Horizontal filter bar has Yêu thích, Tất cả, non-empty area (Phòng khách), and auto-categories for empty area (Đèn, Điều hòa & Quạt, An ninh)
       expect(find.byKey(const Key('home_device_filter_bar')), findsOneWidget);

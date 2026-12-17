@@ -222,5 +222,12 @@ abstract class AssistantTransportPort {
     String? companionDeviceId,
   });
 
+  Future<WeatherSnapshot?> getCurrentWeather(
+    PairedCredentials credentials, {
+    required double latitude,
+    required double longitude,
+    String? locationName,
+  });
+
   void close();
 }

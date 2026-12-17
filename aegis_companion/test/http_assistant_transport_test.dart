@@ -1438,4 +1438,123 @@ void main() {
       );
     },
   );
+
+  test(
+    'HttpAssistantTransport fetches local weather snapshot from GET /api/v1/weather and returns null gracefully on 503 or offline',
+    () async {
+      final HttpServer server = await HttpServer.bind(
+        InternetAddress.loopbackIPv4,
+        0,
+      );
+      addTearDown(() async {
+        await server.close(force: true);
+      });
+
+      bool returnServiceUnavailable = false;
+      Uri? observedUri;
+      String? observedAuth;
+
+      server.listen((HttpRequest req) async {
+        if (req.uri.path == '/api/v1/weather' && req.method == 'GET') {
+          observedUri = req.uri;
+          observedAuth = req.headers.value(HttpHeaders.authorizationHeader);
+          if (returnServiceUnavailable) {
+            req.response
+              ..statusCode = HttpStatus.serviceUnavailable
+              ..headers.contentType = ContentType.json
+              ..write(
+                jsonEncode(<String, String>{
+                  'detail': 'Dịch vụ thời tiết tạm thời không khả dụng.',
+                }),
+              );
+            await req.response.close();
+            return;
+          }
+          req.response
+            ..statusCode = HttpStatus.ok
+            ..headers.contentType = ContentType.json
+            ..write(
+              jsonEncode(<String, Object?>{
+                'temperature_c': 27.4,
+                'apparent_temperature_c': 29.8,
+                'humidity_percent': 72,
+                'wind_speed_kmh': 11.6,
+                'pressure_hpa': 1011.2,
+                'weather_code': 2,
+                'is_day': true,
+                'condition_label': 'Có mây',
+                'icon_key': 'partly_cloudy',
+                'location_name': 'Hà Nội',
+                'latitude': 21.03,
+                'longitude': 105.85,
+                'updated_at': '2026-12-17T02:30:00Z',
+                'cached': false,
+              }),
+            );
+          await req.response.close();
+          return;
+        }
+        req.response.statusCode = HttpStatus.notFound;
+        await req.response.close();
+      });
+
+      final String baseUrl = 'http://127.0.0.1:${server.port}';
+      final PairedCredentials creds = PairedCredentials(
+        baseUrl: baseUrl,
+        userId: 'alice',
+        token: 'ag_weather_tok',
+      );
+      final HttpAssistantTransport transport = HttpAssistantTransport(
+        clientFactory: () => HttpClient()..findProxy = (_) => 'DIRECT',
+        requestTimeout: const Duration(seconds: 2),
+      );
+      addTearDown(transport.close);
+
+      final WeatherSnapshot? snapshot = await transport.getCurrentWeather(
+        creds,
+        latitude: 21.0285,
+        longitude: 105.8542,
+        locationName: 'Hà Nội',
+      );
+      expect(observedAuth, 'Bearer ag_weather_tok');
+      expect(observedUri?.path, '/api/v1/weather');
+      expect(observedUri?.queryParameters['lat'], '21.0285');
+      expect(observedUri?.queryParameters['lon'], '105.8542');
+      expect(observedUri?.queryParameters['location'], 'Hà Nội');
+      expect(snapshot, isNotNull);
+      expect(snapshot!.temperatureC, 27.4);
+      expect(snapshot.apparentTemperatureC, 29.8);
+      expect(snapshot.humidityPercent, 72);
+      expect(snapshot.windSpeedKmh, 11.6);
+      expect(snapshot.pressureHpa, 1011.2);
+      expect(snapshot.weatherCode, 2);
+      expect(snapshot.isDay, isTrue);
+      expect(snapshot.conditionLabel, 'Có mây');
+      expect(snapshot.iconKey, 'partly_cloudy');
+      expect(snapshot.locationName, 'Hà Nội');
+      expect(snapshot.latitude, 21.03);
+      expect(snapshot.longitude, 105.85);
+      expect(snapshot.updatedAt, '2026-12-17T02:30:00Z');
+      expect(snapshot.cached, isFalse);
+
+      // 503 Service Unavailable returns null gracefully without throwing
+      returnServiceUnavailable = true;
+      final WeatherSnapshot? unavailable = await transport.getCurrentWeather(
+        creds,
+        latitude: 21.0285,
+        longitude: 105.8542,
+      );
+      expect(unavailable, isNull);
+      expect(observedUri?.queryParameters.containsKey('location'), isFalse);
+
+      // Offline server returns null gracefully without throwing
+      await server.close(force: true);
+      final WeatherSnapshot? offline = await transport.getCurrentWeather(
+        creds,
+        latitude: 21.0285,
+        longitude: 105.8542,
+      );
+      expect(offline, isNull);
+    },
+  );
 }

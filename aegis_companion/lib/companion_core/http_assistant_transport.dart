@@ -985,4 +985,40 @@ class HttpAssistantTransport implements AssistantTransportPort {
     }
     return ApprovalDecisionResult.fromJson(decoded);
   }
+
+  @override
+  Future<WeatherSnapshot?> getCurrentWeather(
+    PairedCredentials credentials, {
+    required double latitude,
+    required double longitude,
+    String? locationName,
+  }) async {
+    final String cleanLocation = (locationName ?? '').trim();
+    final Uri uri = _resolve(credentials.baseUrl, '/api/v1/weather').replace(
+      queryParameters: <String, String>{
+        'lat': latitude.toString(),
+        'lon': longitude.toString(),
+        if (cleanLocation.isNotEmpty) 'location': cleanLocation,
+      },
+    );
+    try {
+      final Object? decoded = await _requestJson(
+        method: 'GET',
+        uri: uri,
+        bearerToken: credentials.token,
+      );
+      if (decoded is! Map<String, dynamic>) {
+        return null;
+      }
+      return WeatherSnapshot.fromJson(decoded);
+    } on AssistantOfflineException {
+      return null;
+    } on AssistantApiException {
+      return null;
+    } on AssistantAuthException {
+      return null;
+    } on FormatException {
+      return null;
+    }
+  }
 }

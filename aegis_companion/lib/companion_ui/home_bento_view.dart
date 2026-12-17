@@ -123,50 +123,6 @@ class _HomeBentoViewState extends State<HomeBentoView> {
         sig.contains('nhiet');
   }
 
-  static const Set<String> _activeClimateStates = <String>{
-    'cool',
-    'heat',
-    'auto',
-    'dry',
-    'fan_only',
-    'heat_cool',
-  };
-
-  static bool _isDeviceActive(ConnectedDevice device) {
-    if (device.controlType == 'sensor') {
-      return false;
-    }
-    final String domain = ((device.attributes['domain'] as String?) ?? '')
-        .trim()
-        .toLowerCase();
-    final String id = '${device.deviceId} ${device.externalId}'.toLowerCase();
-    final String state = device.state.trim().toLowerCase();
-
-    // Locked security locks / armed alarms are resting safe states, not turned-on actuators.
-    if (domain == 'lock' ||
-        id.contains('lock.') ||
-        device.attributes.containsKey('locked')) {
-      return state == 'unlocked' || state == 'open';
-    }
-    if (domain == 'alarm_control_panel' ||
-        id.contains('alarm_control_panel') ||
-        device.attributes.containsKey('armed')) {
-      return state == 'disarmed';
-    }
-    if (device.controlType == 'toggle') {
-      return device.isToggleOn;
-    }
-    final String hvacMode = ((device.attributes['hvac_mode'] as String?) ?? '')
-        .trim()
-        .toLowerCase();
-    return state == 'on' ||
-        state == 'open' ||
-        state == 'active' ||
-        state == 'unlocked' ||
-        _activeClimateStates.contains(state) ||
-        _activeClimateStates.contains(hvacMode);
-  }
-
   static DateTime? _parseIsoDateOnly(String raw) {
     final String trimmed = raw.trim();
     if (trimmed.length < 10) {
@@ -321,7 +277,6 @@ class _HomeBentoViewState extends State<HomeBentoView> {
     final int todayOrOverdueCount = overdueTasks.length + dueTodayTasks.length;
 
     final List<ConnectedDevice> allDevices = controller.connectedDevices;
-    final int activeDeviceCount = allDevices.where(_isDeviceActive).length;
     ConnectedDevice? tempSensor;
     for (final ConnectedDevice device in allDevices) {
       if (_isTemperatureSensor(device)) {
@@ -329,6 +284,7 @@ class _HomeBentoViewState extends State<HomeBentoView> {
         break;
       }
     }
+    final Widget? weatherSection = _buildWeatherSection(controller);
 
     final List<_HomeFilterTab> filterTabs = _buildFilterTabs(allDevices);
     final String activeFilterId = filterTabs.any((t) => t.id == _selectedFilterId)
@@ -379,13 +335,16 @@ class _HomeBentoViewState extends State<HomeBentoView> {
                         avatarInitial: avatarInitial,
                       ),
                       const SizedBox(height: AegisSpacing.lg),
+                      if (weatherSection != null) ...<Widget>[
+                        weatherSection,
+                        const SizedBox(height: AegisSpacing.md),
+                      ],
                       _HomeBriefingCard(
                         controller: controller,
                         todayOrOverdueTaskCount: todayOrOverdueCount,
                         overdueTasks: overdueTasks,
                         dueTodayTasks: dueTodayTasks,
                         openTaskCount: pendingTasks.length,
-                        activeDeviceCount: activeDeviceCount,
                         temperatureSensor: tempSensor,
                       ),
                       if (allDevices.isEmpty) ...<Widget>[
@@ -532,6 +491,30 @@ class _HomeBentoViewState extends State<HomeBentoView> {
       },
     );
   }
+
+  Widget? _buildWeatherSection(CompanionController controller) {
+    final WeatherSnapshot? weather = controller.weather;
+    if (weather != null) {
+      return _HomeWeatherHeroCard(weather: weather);
+    }
+    final DeviceLocationStatus? status = controller.weatherLocationStatus;
+    if (controller.location != null &&
+        (status == DeviceLocationStatus.permissionDenied ||
+            status == DeviceLocationStatus.serviceDisabled)) {
+      final bool shouldRequestPermission =
+          status == DeviceLocationStatus.permissionDenied;
+      return _HomeWeatherPermissionCard(
+        status: status!,
+        isLoading: controller.isLoadingWeather,
+        onAction: () => unawaited(
+          controller.refreshWeather(
+            requestPermission: shouldRequestPermission,
+          ),
+        ),
+      );
+    }
+    return null;
+  }
 }
 
 class _HomeGreetingHeader extends StatelessWidget {
@@ -606,6 +589,381 @@ class _HomeGreetingHeader extends StatelessWidget {
   }
 }
 
+class _HomeWeatherHeroCard extends StatelessWidget {
+  const _HomeWeatherHeroCard({required this.weather});
+
+  final WeatherSnapshot weather;
+
+  static ({IconData icon, Color color}) _resolveVisual(
+    String iconKey,
+    ColorScheme scheme,
+    AegisSemanticColors semantic,
+  ) {
+    switch (iconKey) {
+      case 'sunny':
+        return (icon: Icons.wb_sunny_rounded, color: semantic.warning);
+      case 'clear_night':
+        return (icon: Icons.nights_stay_rounded, color: scheme.primary);
+      case 'partly_cloudy':
+        return (icon: Icons.wb_cloudy_rounded, color: semantic.warning);
+      case 'partly_cloudy_night':
+        return (icon: Icons.bedtime_rounded, color: scheme.primary);
+      case 'cloudy':
+        return (icon: Icons.cloud_rounded, color: scheme.secondary);
+      case 'fog':
+        return (icon: Icons.foggy, color: semantic.mutedText);
+      case 'drizzle':
+        return (icon: Icons.grain_rounded, color: scheme.secondary);
+      case 'rain':
+        return (icon: Icons.umbrella_rounded, color: scheme.secondary);
+      case 'snow':
+        return (icon: Icons.ac_unit_rounded, color: scheme.secondary);
+      case 'thunderstorm':
+        return (icon: Icons.thunderstorm_rounded, color: semantic.danger);
+      default:
+        return (icon: Icons.cloud_rounded, color: scheme.secondary);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final ({IconData icon, Color color}) visual = _resolveVisual(
+      weather.iconKey,
+      scheme,
+      semantic,
+    );
+    final String resolvedLocation = weather.locationName.trim().isNotEmpty
+        ? weather.locationName.trim()
+        : 'Vị trí hiện tại';
+    final String conditionLabel = weather.conditionLabel.trim().isNotEmpty
+        ? weather.conditionLabel.trim()
+        : 'Thời tiết hiện tại';
+
+    final List<Widget> subMetrics = <Widget>[
+      _WeatherSubMetricTile(
+        icon: Icons.device_thermostat_rounded,
+        label: 'Cảm nhận',
+        value: '${weather.apparentTemperatureC.round()}°C',
+        accentColor: semantic.warning,
+      ),
+      _WeatherSubMetricTile(
+        icon: Icons.water_drop_outlined,
+        label: 'Độ ẩm',
+        value: '${weather.humidityPercent}%',
+        accentColor: scheme.secondary,
+      ),
+      _WeatherSubMetricTile(
+        icon: Icons.air_rounded,
+        label: 'Gió',
+        value: '${weather.windSpeedKmh.round()} km/h',
+        accentColor: scheme.primary,
+      ),
+      _WeatherSubMetricTile(
+        icon: Icons.speed_rounded,
+        label: 'Áp suất',
+        value: '${weather.pressureHpa.round()} hPa',
+        accentColor: semantic.mutedText,
+      ),
+    ];
+
+    return Container(
+      key: const Key('home_weather_card'),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: <Color>[
+            scheme.surfaceContainer,
+            scheme.surfaceContainerHigh.withValues(alpha: 0.55),
+          ],
+        ),
+        borderRadius: BorderRadius.circular(AegisRadius.lg),
+        border: Border.all(color: semantic.cardBorder, width: 1.2),
+      ),
+      padding: const EdgeInsets.all(AegisSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: <Widget>[
+              Container(
+                width: 46,
+                height: 46,
+                decoration: BoxDecoration(
+                  color: visual.color.withValues(alpha: 0.14),
+                  borderRadius: BorderRadius.circular(AegisRadius.md),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  visual.icon,
+                  key: const Key('home_weather_condition_icon'),
+                  size: 24,
+                  color: visual.color,
+                ),
+              ),
+              const SizedBox(width: AegisSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      conditionLabel,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Row(
+                      children: <Widget>[
+                        ExcludeSemantics(
+                          child: Icon(
+                            Icons.location_on_outlined,
+                            size: 14,
+                            color: semantic.mutedText,
+                          ),
+                        ),
+                        const SizedBox(width: 3),
+                        Expanded(
+                          child: Text(
+                            resolvedLocation,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: Theme.of(context).textTheme.bodySmall,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: AegisSpacing.sm),
+              ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 120),
+                child: FittedBox(
+                  fit: BoxFit.scaleDown,
+                  alignment: Alignment.centerRight,
+                  child: Text(
+                    '${weather.temperatureC.round()}°C',
+                    maxLines: 1,
+                    style: Theme.of(context).textTheme.headlineMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                      height: 1.0,
+                      letterSpacing: -0.6,
+                      color: scheme.onSurface,
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AegisSpacing.md),
+          LayoutBuilder(
+            builder: (BuildContext context, BoxConstraints constraints) {
+              if (constraints.maxWidth >= 460) {
+                return Row(
+                  children: <Widget>[
+                    Expanded(child: subMetrics[0]),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: subMetrics[1]),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: subMetrics[2]),
+                    const SizedBox(width: AegisSpacing.sm),
+                    Expanded(child: subMetrics[3]),
+                  ],
+                );
+              }
+              return Column(
+                children: <Widget>[
+                  Row(
+                    children: <Widget>[
+                      Expanded(child: subMetrics[0]),
+                      const SizedBox(width: AegisSpacing.sm),
+                      Expanded(child: subMetrics[1]),
+                    ],
+                  ),
+                  const SizedBox(height: AegisSpacing.sm),
+                  Row(
+                    children: <Widget>[
+                      Expanded(child: subMetrics[2]),
+                      const SizedBox(width: AegisSpacing.sm),
+                      Expanded(child: subMetrics[3]),
+                    ],
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _WeatherSubMetricTile extends StatelessWidget {
+  const _WeatherSubMetricTile({
+    required this.icon,
+    required this.label,
+    required this.value,
+    required this.accentColor,
+  });
+
+  final IconData icon;
+  final String label;
+  final String value;
+  final Color accentColor;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+
+    return Container(
+      padding: const EdgeInsets.symmetric(
+        horizontal: AegisSpacing.sm + 2,
+        vertical: AegisSpacing.sm,
+      ),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(AegisRadius.md),
+        border: Border.all(color: semantic.cardBorder),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: <Widget>[
+          Row(
+            children: <Widget>[
+              ExcludeSemantics(child: Icon(icon, size: 14, color: accentColor)),
+              const SizedBox(width: AegisSpacing.xs),
+              Expanded(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: Theme.of(context).textTheme.labelSmall,
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 2),
+          Text(
+            value,
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: Theme.of(context).textTheme.titleSmall?.copyWith(
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _HomeWeatherPermissionCard extends StatelessWidget {
+  const _HomeWeatherPermissionCard({
+    required this.status,
+    required this.isLoading,
+    required this.onAction,
+  });
+
+  final DeviceLocationStatus status;
+  final bool isLoading;
+  final VoidCallback onAction;
+
+  @override
+  Widget build(BuildContext context) {
+    final ColorScheme scheme = Theme.of(context).colorScheme;
+    final AegisSemanticColors semantic = AegisSemanticColors.of(context);
+    final bool isServiceDisabled =
+        status == DeviceLocationStatus.serviceDisabled;
+
+    return Container(
+      key: const Key('home_weather_permission_card'),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainer,
+        borderRadius: BorderRadius.circular(AegisRadius.lg),
+        border: Border.all(color: semantic.cardBorder, width: 1.2),
+      ),
+      padding: const EdgeInsets.all(AegisSpacing.lg),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: <Widget>[
+          Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: <Widget>[
+              Container(
+                width: 40,
+                height: 40,
+                decoration: BoxDecoration(
+                  color: isServiceDisabled
+                      ? semantic.warningContainer
+                      : scheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(AegisRadius.md),
+                ),
+                alignment: Alignment.center,
+                child: Icon(
+                  isServiceDisabled
+                      ? Icons.location_off_outlined
+                      : Icons.location_on_outlined,
+                  size: 20,
+                  color: isServiceDisabled
+                      ? semantic.onWarningContainer
+                      : scheme.onPrimaryContainer,
+                ),
+              ),
+              const SizedBox(width: AegisSpacing.md),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: <Widget>[
+                    Text(
+                      isServiceDisabled
+                          ? 'Dịch vụ vị trí đang tắt'
+                          : 'Thời tiết địa phương',
+                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w700,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      isServiceDisabled
+                          ? 'Bật Định vị trên thiết bị rồi thử tải lại thời tiết.'
+                          : 'Bật vị trí gần đúng để xem thời tiết hiện tại.',
+                      style: Theme.of(context).textTheme.bodySmall,
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: AegisSpacing.md),
+          Align(
+            alignment: AlignmentDirectional.centerEnd,
+            child: FilledButton.tonalIcon(
+              key: const Key('home_weather_enable_location_button'),
+              style: FilledButton.styleFrom(minimumSize: const Size(48, 48)),
+              onPressed: isLoading ? null : onAction,
+              icon: Icon(
+                isServiceDisabled
+                    ? Icons.refresh_rounded
+                    : Icons.my_location_rounded,
+                size: 18,
+              ),
+              label: Text(isServiceDisabled ? 'Thử lại' : 'Bật vị trí'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
 class _HomeBriefingCard extends StatelessWidget {
   const _HomeBriefingCard({
     required this.controller,
@@ -613,7 +971,6 @@ class _HomeBriefingCard extends StatelessWidget {
     required this.overdueTasks,
     required this.dueTodayTasks,
     required this.openTaskCount,
-    required this.activeDeviceCount,
     required this.temperatureSensor,
   });
 
@@ -622,7 +979,6 @@ class _HomeBriefingCard extends StatelessWidget {
   final List<TaskItem> overdueTasks;
   final List<TaskItem> dueTodayTasks;
   final int openTaskCount;
-  final int activeDeviceCount;
   final ConnectedDevice? temperatureSensor;
 
   static String _formatCalendarEventTime(Object? rawStart) {
@@ -777,28 +1133,11 @@ class _HomeBriefingCard extends StatelessWidget {
       accentColor: scheme.primary,
       onTap: () => controller.selectTab(CompanionController.tabWorkspace),
     );
-    final Widget metricApprovals = _BriefingMetricTile(
-      tileKey: const Key('briefing_metric_approvals'),
-      icon: Icons.verified_user_outlined,
-      label: 'Chờ duyệt',
-      value: '${controller.pendingApprovals.length}',
-      accentColor: controller.pendingApprovals.isNotEmpty
-          ? semantic.danger
-          : scheme.secondary,
-      onTap: () => controller.selectTab(CompanionController.tabAlerts),
-    );
-    final Widget metricDevices = _BriefingMetricTile(
-      tileKey: const Key('briefing_metric_active_devices'),
-      icon: Icons.power_settings_new_rounded,
-      label: 'Thiết bị bật',
-      value: '$activeDeviceCount',
-      accentColor: semantic.success,
-    );
-    final Widget metricEnvironment = temperatureSensor != null
+    final Widget? metricEnvironment = temperatureSensor != null
         ? _BriefingMetricTile(
             tileKey: const Key('briefing_metric_environment'),
             icon: Icons.thermostat_rounded,
-            label: 'Nhiệt độ',
+            label: 'Nhiệt độ phòng',
             value: temperatureSensor!.displayValue,
             accentColor: scheme.secondary,
           )
@@ -812,15 +1151,7 @@ class _HomeBriefingCard extends StatelessWidget {
                   onTap: () =>
                       controller.selectTab(CompanionController.tabAlerts),
                 )
-              : _BriefingMetricTile(
-                  tileKey: const Key('briefing_metric_environment'),
-                  icon: Icons.forum_outlined,
-                  label: 'Phiên chat',
-                  value: '${controller.sessions.length}',
-                  accentColor: scheme.secondary,
-                  onTap: () =>
-                      controller.selectTab(CompanionController.tabWorkspace),
-                ));
+              : null);
 
     return Container(
       key: const Key('home_briefing_card'),
@@ -928,42 +1259,16 @@ class _HomeBriefingCard extends StatelessWidget {
             ),
           ),
           const SizedBox(height: AegisSpacing.md),
-          LayoutBuilder(
-            builder: (BuildContext context, BoxConstraints constraints) {
-              if (constraints.maxWidth >= 560) {
-                return Row(
-                  children: <Widget>[
-                    Expanded(child: metricTasks),
-                    const SizedBox(width: AegisSpacing.sm),
-                    Expanded(child: metricApprovals),
-                    const SizedBox(width: AegisSpacing.sm),
-                    Expanded(child: metricDevices),
-                    const SizedBox(width: AegisSpacing.sm),
-                    Expanded(child: metricEnvironment),
-                  ],
-                );
-              }
-              return Column(
-                children: <Widget>[
-                  Row(
-                    children: <Widget>[
-                      Expanded(child: metricTasks),
-                      const SizedBox(width: AegisSpacing.sm),
-                      Expanded(child: metricApprovals),
-                    ],
-                  ),
-                  const SizedBox(height: AegisSpacing.sm),
-                  Row(
-                    children: <Widget>[
-                      Expanded(child: metricDevices),
-                      const SizedBox(width: AegisSpacing.sm),
-                      Expanded(child: metricEnvironment),
-                    ],
-                  ),
-                ],
-              );
-            },
-          ),
+          if (metricEnvironment != null)
+            Row(
+              children: <Widget>[
+                Expanded(child: metricTasks),
+                const SizedBox(width: AegisSpacing.sm),
+                Expanded(child: metricEnvironment),
+              ],
+            )
+          else
+            metricTasks,
         ],
       ),
     );

@@ -1538,3 +1538,121 @@ class DeviceLocationResult {
   @override
   int get hashCode => Object.hash(status, latitude, longitude, localityName);
 }
+
+class WeatherSnapshot {
+  const WeatherSnapshot({
+    required this.temperatureC,
+    required this.apparentTemperatureC,
+    required this.humidityPercent,
+    required this.windSpeedKmh,
+    required this.pressureHpa,
+    required this.weatherCode,
+    required this.isDay,
+    required this.conditionLabel,
+    required this.iconKey,
+    required this.locationName,
+    required this.latitude,
+    required this.longitude,
+    required this.updatedAt,
+    required this.cached,
+  });
+
+  final double temperatureC;
+  final double apparentTemperatureC;
+  final int humidityPercent;
+  final double windSpeedKmh;
+  final double pressureHpa;
+  final int weatherCode;
+  final bool isDay;
+  final String conditionLabel;
+  final String iconKey;
+  final String locationName;
+  final double latitude;
+  final double longitude;
+  final String updatedAt;
+  final bool cached;
+
+  static double _requireFiniteDouble(Map<String, dynamic> json, String key) {
+    final Object? raw = json[key];
+    if (raw is! num) {
+      throw FormatException('Invalid numeric weather field: $key');
+    }
+    final double val = raw.toDouble();
+    if (!val.isFinite) {
+      throw FormatException('Non-finite numeric weather field: $key');
+    }
+    return val;
+  }
+
+  factory WeatherSnapshot.fromJson(Map<String, dynamic> json) {
+    final double temperatureC = _requireFiniteDouble(json, 'temperature_c');
+    final double apparentTemperatureC = _requireFiniteDouble(
+      json,
+      'apparent_temperature_c',
+    );
+    final double humidityRaw = _requireFiniteDouble(json, 'humidity_percent');
+    final double windSpeedKmh = _requireFiniteDouble(json, 'wind_speed_kmh');
+    final double pressureHpa = _requireFiniteDouble(json, 'pressure_hpa');
+    final double weatherCodeRaw = _requireFiniteDouble(json, 'weather_code');
+    final double latitude = _requireFiniteDouble(json, 'latitude');
+    final double longitude = _requireFiniteDouble(json, 'longitude');
+    final Object? rawIsDay = json['is_day'];
+    final bool isDay = rawIsDay is bool
+        ? rawIsDay
+        : (rawIsDay is num ? rawIsDay != 0 : true);
+
+    return WeatherSnapshot(
+      temperatureC: temperatureC,
+      apparentTemperatureC: apparentTemperatureC,
+      humidityPercent: humidityRaw.round().clamp(0, 100),
+      windSpeedKmh: windSpeedKmh,
+      pressureHpa: pressureHpa,
+      weatherCode: weatherCodeRaw.round(),
+      isDay: isDay,
+      conditionLabel: ((json['condition_label'] as String?) ?? '').trim(),
+      iconKey: ((json['icon_key'] as String?) ?? 'cloudy').trim(),
+      locationName: ((json['location_name'] as String?) ?? '').trim(),
+      latitude: latitude,
+      longitude: longitude,
+      updatedAt: ((json['updated_at'] as String?) ?? '').trim(),
+      cached: (json['cached'] as bool?) ?? false,
+    );
+  }
+
+  @override
+  bool operator ==(Object other) {
+    return other is WeatherSnapshot &&
+        other.temperatureC == temperatureC &&
+        other.apparentTemperatureC == apparentTemperatureC &&
+        other.humidityPercent == humidityPercent &&
+        other.windSpeedKmh == windSpeedKmh &&
+        other.pressureHpa == pressureHpa &&
+        other.weatherCode == weatherCode &&
+        other.isDay == isDay &&
+        other.conditionLabel == conditionLabel &&
+        other.iconKey == iconKey &&
+        other.locationName == locationName &&
+        other.latitude == latitude &&
+        other.longitude == longitude &&
+        other.updatedAt == updatedAt &&
+        other.cached == cached;
+  }
+
+  @override
+  int get hashCode => Object.hash(
+    temperatureC,
+    apparentTemperatureC,
+    humidityPercent,
+    windSpeedKmh,
+    pressureHpa,
+    weatherCode,
+    isDay,
+    conditionLabel,
+    iconKey,
+    locationName,
+    latitude,
+    longitude,
+    updatedAt,
+    cached,
+  );
+}

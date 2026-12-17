@@ -922,24 +922,32 @@ void main() {
       await tester.tap(find.byKey(const Key('nav_tab_workspace')));
       await tester.pumpAndSettle();
       await scrollActiveVerticalViewToEnd();
-      final Finder lastSessionItem = find.byKey(
-        const Key('session_delete_sess_clear_12'),
-      );
-      expect(lastSessionItem, findsOneWidget);
+      final Finder lastSessionCard = find
+          .ancestor(
+            of: find.byKey(const Key('session_delete_sess_clear_12')),
+            matching: find.byType(Card),
+          )
+          .first;
+      expect(lastSessionCard, findsOneWidget);
       expect(
-        tester.getBottomLeft(lastSessionItem).dy,
+        tester.getBottomLeft(lastSessionCard).dy,
         lessThan(fabTopDy()),
-        reason: 'Last Workspace session must scroll completely above the + FAB',
+        reason: 'Last Workspace session card must scroll completely above the + FAB',
       );
 
       // 3. Alerts (12 alerts)
       await tester.tap(find.byKey(const Key('nav_tab_alerts')));
       await tester.pumpAndSettle();
       await scrollActiveVerticalViewToEnd();
-      final Finder lastAlertItem = find.text('Cảnh báo thiết bị #12');
-      expect(lastAlertItem, findsOneWidget);
+      final Finder lastAlertCard = find
+          .ancestor(
+            of: find.text('Cảnh báo thiết bị #12'),
+            matching: find.byType(Card),
+          )
+          .first;
+      expect(lastAlertCard, findsOneWidget);
       expect(
-        tester.getBottomLeft(lastAlertItem).dy,
+        tester.getBottomLeft(lastAlertCard).dy,
         lessThan(fabTopDy()),
         reason: 'Last Alerts card must scroll completely above the + FAB',
       );
@@ -948,14 +956,17 @@ void main() {
       await tester.tap(find.byKey(const Key('nav_tab_profile')));
       await tester.pumpAndSettle();
       await scrollActiveVerticalViewToEnd();
-      final Finder lastCapSwitch = find.byKey(
-        const Key('capability_switch_cap_10'),
-      );
-      expect(lastCapSwitch, findsOneWidget);
+      final Finder lastCapCard = find
+          .ancestor(
+            of: find.byKey(const Key('capability_switch_cap_10')),
+            matching: find.byType(Card),
+          )
+          .first;
+      expect(lastCapCard, findsOneWidget);
       expect(
-        tester.getBottomLeft(lastCapSwitch).dy,
+        tester.getBottomLeft(lastCapCard).dy,
         lessThan(fabTopDy()),
-        reason: 'Last Profile capability switch must scroll completely above the + FAB',
+        reason: 'Last Profile capability card must scroll completely above the + FAB',
       );
     },
   );

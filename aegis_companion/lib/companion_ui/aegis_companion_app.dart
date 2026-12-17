@@ -484,7 +484,7 @@ class _AegisHomeShellState extends State<_AegisHomeShell> {
                       ),
                     ),
                   ),
-                  const SizedBox(width: 56),
+                  const SizedBox(width: 60),
                   Expanded(
                     child: _NotchedNavItem(
                       itemKey: const Key('nav_tab_alerts'),
@@ -537,6 +537,7 @@ class _ActiveTabGateState extends State<_ActiveTabGate> {
   @override
   Widget build(BuildContext context) {
     if (widget.active) {
+      // Freeze MediaQuery for offstage tabs so hiding BottomAppBar in Assistant mode never rebuilds hidden tabs.
       _cachedMediaQuery = MediaQuery.of(context);
       _cachedChild = widget.builder(context);
     }
@@ -581,9 +582,13 @@ class _NotchedNavItem extends StatelessWidget {
       color: iconColor,
     );
     if (badgeCount > 0) {
-      iconWidget = Badge(
-        label: Text('$badgeCount'),
-        child: iconWidget,
+      iconWidget = MediaQuery.withClampedTextScaling(
+        minScaleFactor: 0.9,
+        maxScaleFactor: 1.05,
+        child: Badge(
+          label: Text('$badgeCount'),
+          child: iconWidget,
+        ),
       );
     }
 
@@ -607,7 +612,9 @@ class _NotchedNavItem extends StatelessWidget {
                 iconWidget,
                 const SizedBox(height: 4),
                 AnimatedContainer(
-                  duration: const Duration(milliseconds: 180),
+                  duration: MediaQuery.disableAnimationsOf(context)
+                      ? Duration.zero
+                      : const Duration(milliseconds: 180),
                   curve: Curves.easeOutCubic,
                   width: selected ? 16 : 0,
                   height: 3,

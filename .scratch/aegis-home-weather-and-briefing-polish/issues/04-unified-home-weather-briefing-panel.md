@@ -4,10 +4,10 @@
 
 **Blocked by:** None (Tickets 01–03 are resolved; can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The Home screen renders a single unified hero panel combining weather and `Home Briefing` instead of two stacked bordered cards, preserving Midnight Slate Dark + Light Mode semantic tokens and zero emojis.
-- [ ] When weather data is loaded, the weather block (icon, condition, location, temperature, refresh button, and 4 sub-metrics) sits cleanly inside the top of the unified panel above a subtle divider separating it from the priority reminder and task/indoor metrics.
-- [ ] When location permission is denied or location services are disabled, a compact inline one-tap CTA (`Bật vị trí` / `Thử lại`, >= 48dp touch target) renders inside the top of the unified panel without creating a second separate card; when location/weather is unavailable, the weather block and divider collapse cleanly with no awkward empty gap.
-- [ ] Layout stays overflow-free on small phones at 1.4x Dynamic Type (360x740), preserves all architecture boundaries, and passes updated Flutter widget tests and static analysis.
-- [ ] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.
+- [x] The Home screen renders a single unified hero panel combining weather and `Home Briefing` instead of two stacked bordered cards, preserving Midnight Slate Dark + Light Mode semantic tokens and zero emojis.
+- [x] When weather data is loaded, the weather block (icon, condition, location, temperature, refresh button, and 4 sub-metrics) sits cleanly inside the top of the unified panel above a subtle divider separating it from the priority reminder and task/indoor metrics.
+- [x] When location permission is denied or location services are disabled, a compact inline one-tap CTA (`Bật vị trí` / `Thử lại`, >= 48dp touch target) renders inside the top of the unified panel without creating a second separate card; when location/weather is unavailable, the weather block and divider collapse cleanly with no awkward empty gap.
+- [x] Layout stays overflow-free on small phones at 1.4x Dynamic Type (360x740), preserves all architecture boundaries, and passes updated Flutter widget tests and static analysis.
+- [x] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.

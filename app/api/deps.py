@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 from functools import lru_cache
 from typing import Annotated, Any
 
@@ -19,6 +20,7 @@ from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
+from app.voice_station.store import VoiceStationHub
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost", "testclient"})
 
@@ -300,6 +302,50 @@ def get_companion_hub(request: Request) -> CompanionRealtimeHub:
     hub = CompanionRealtimeHub()
     request.app.state.companion_hub = hub
     return hub
+
+
+def get_voice_station_hub(request: Request) -> VoiceStationHub:
+    hub = getattr(request.app.state, "voice_station_hub", None)
+    if isinstance(hub, VoiceStationHub):
+        return hub
+    clock = getattr(request.app.state, "voice_station_clock", None)
+    hub = VoiceStationHub(clock=clock)
+    request.app.state.voice_station_hub = hub
+    return hub
+
+
+async def require_voice_station_or_owner(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+    x_voice_station_token: Annotated[
+        str | None, Header(alias="X-Voice-Station-Token")
+    ] = None,
+    settings: Settings = Depends(get_settings),
+    user_store: UserStore = Depends(get_user_store),
+) -> Principal:
+    """Authenticate either a configured Voice Station token or an Owner Bearer token."""
+    configured_station_token = settings.voice_station_token.strip()
+    bearer_token = _extract_bearer_token(authorization)
+    station_candidate = (x_voice_station_token or "").strip() or (bearer_token or "")
+    if (
+        configured_station_token
+        and station_candidate
+        and hmac.compare_digest(station_candidate, configured_station_token)
+    ):
+        return Principal(user_id="voice_station", is_owner=False, impersonated_by=None)
+
+    actor = await authenticate_connection_token(
+        request,
+        bearer_token,
+        settings=settings,
+        user_store=user_store,
+    )
+    if not actor.is_owner:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Voice Station or Owner privilege required",
+        )
+    return actor
 
 
 async def resolve_verified_companion_device_id(

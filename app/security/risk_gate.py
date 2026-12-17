@@ -478,6 +478,9 @@ class RiskGateMiddleware(FunctionMiddleware):
         ledger: ReceiptLedger | None = None,
         approval_store: ApprovalStore | None = None,
         telemetry: TurnTelemetry | None = None,
+        approval_target_user_id: str | None = None,
+        approval_requires_owner: bool = False,
+        receipt_metadata: Mapping[str, Any] | None = None,
     ) -> None:
         self.user = user or Principal.from_user_id("owner")
         self.session_id = session_id
@@ -490,6 +493,9 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.ledger = ledger
         self.approval_store = approval_store
         self.telemetry = telemetry
+        self.approval_target_user_id = (approval_target_user_id or "").strip() or None
+        self.approval_requires_owner = bool(approval_requires_owner)
+        self.receipt_metadata = dict(receipt_metadata) if receipt_metadata else None
         self.calls: list[ToolCallDTO] = []
         self.sse_events: list[tuple[str, dict[str, Any]]] = []
         self.pending_approval: ApprovalRequestDTO | None = None
@@ -654,6 +660,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 result_obj=result_obj,
                 impersonated_by=self.user.impersonated_by,
                 device_id=dev_id,
+                metadata=self.receipt_metadata,
             )
             record.receipt_seq = int(rec["sequence"])
 
@@ -846,11 +853,11 @@ class RiskGateMiddleware(FunctionMiddleware):
                 appr_comp_did = self._resolve_receipt_device_id(fn_name, context.function)
                 appr = await self.approval_store.create_pending(
                     session_id=self.session_id,
-                    user_id=self.user.user_id,
+                    user_id=self.approval_target_user_id or self.user.user_id,
                     tool_name=fn_name,
                     arguments=args_dict,
                     risk_tier=tier,
-                    requires_owner=owner_only,
+                    requires_owner=owner_only or self.approval_requires_owner,
                     taint_source=taint_source,
                     companion_device_id=appr_comp_did,
                 )

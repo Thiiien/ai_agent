@@ -1,0 +1,338 @@
+from __future__ import annotations
+
+from typing import Any
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, ConfigDict, Field
+
+from app.api.deps import (
+    get_approval_store,
+    get_bridge_store,
+    get_chat_client,
+    get_knowledge_retriever,
+    get_receipt_ledger,
+    get_settings,
+    get_voice_station_hub,
+    require_owner,
+    require_voice_station_or_owner,
+)
+from app.bridges.store import BridgeStore
+from app.core.config import Settings
+from app.rag.retriever import KnowledgeRetriever
+from app.security.access_policy import Principal
+from app.security.receipts import ReceiptLedger
+from app.security.risk_gate import ApprovalStore
+from app.voice_station.shared_room import run_shared_room_turn
+from app.voice_station.store import (
+    DEFAULT_PLAYBACK_TTL_SECONDS,
+    VoiceStationHub,
+    get_voice_station_settings,
+    save_voice_station_settings,
+)
+
+router = APIRouter(prefix="/api/v1/voice-station", tags=["voice-station"])
+
+
+class VoiceStationSettingsUpdateRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool | None = None
+    wake_name: str | None = None
+    wake_aliases: list[str] | None = None
+    language: str | None = None
+    stt_model: str | None = None
+    tts_engine: str | None = None
+    tts_voice: str | None = None
+    input_device: str | None = None
+    output_device: str | None = None
+    vad_threshold: float | None = None
+    barge_in_enabled: bool | None = None
+
+
+class StationHeartbeatRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    station_id: str = Field(min_length=1, max_length=64)
+    room_area: str = Field(default="", max_length=120)
+    listening_state: str = Field(default="idle", max_length=32)
+    mic_available: bool = True
+    speaker_available: bool = True
+    active_wake_name: str = Field(default="Aegis", max_length=64)
+    active_stt_engine: str = Field(default="", max_length=80)
+    active_tts_engine: str = Field(default="", max_length=80)
+    input_devices: list[dict[str, Any]] = Field(default_factory=list)
+    output_devices: list[dict[str, Any]] = Field(default_factory=list)
+    active_conversation: bool = False
+    last_error: str = Field(default="", max_length=300)
+
+
+class TestSpeakRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    station_id: str | None = Field(default=None, max_length=64)
+    text: str = Field(
+        default="Xin chào, đây là kiểm tra âm thanh từ trạm giọng nói Aegis.",
+        min_length=1,
+        max_length=2000,
+    )
+    ttl_seconds: float = Field(default=DEFAULT_PLAYBACK_TTL_SECONDS, ge=5.0, le=600.0)
+
+
+class PlaybackAckRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str = Field(default="played", max_length=32)
+
+
+class VoiceStationTurnRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    station_id: str = Field(default="living_room", min_length=1, max_length=64)
+    room_area: str = Field(default="", max_length=120)
+    transcript: str = Field(min_length=1, max_length=4000)
+    session_id: str | None = Field(default=None, max_length=128)
+
+
+def _latest_shared_weather_summary(request: Request) -> str:
+    cache = getattr(request.app.state, "weather_cache", None)
+    if not cache:
+        return ""
+    try:
+        latest = next(reversed(cache.values()))
+        snap = latest.snapshot
+        loc = f" tại {snap.location_name}" if snap.location_name else ""
+        return (
+            f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
+            f"độ ẩm {snap.humidity_percent}%"
+        )
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+@router.get("/settings")
+async def get_settings_endpoint(
+    _owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    vs = await get_voice_station_settings(settings.data_dir / "ai_agent.db")
+    return vs.to_dict()
+
+
+@router.put("/settings")
+async def update_settings_endpoint(
+    req: VoiceStationSettingsUpdateRequest,
+    owner: Principal = Depends(require_owner),
+    settings: Settings = Depends(get_settings),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    updates = req.model_dump(exclude_none=True)
+    try:
+        saved = await save_voice_station_settings(
+            settings.data_dir / "ai_agent.db",
+            updates,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=owner.user_id,
+        session_id="owner-console",
+        tool_name="update_voice_station_settings",
+        risk_tier="high",
+        outcome="executed",
+        args_obj=updates,
+        result_obj=saved.to_dict(),
+    )
+    return saved.to_dict()
+
+
+@router.get("/config")
+async def get_effective_station_config(
+    station_id: str | None = Query(default=None, max_length=64),
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    settings: Settings = Depends(get_settings),
+) -> dict[str, Any]:
+    _ = station_id
+    vs = await get_voice_station_settings(settings.data_dir / "ai_agent.db")
+    return vs.to_dict()
+
+
+@router.post("/heartbeat")
+async def station_heartbeat(
+    req: StationHeartbeatRequest,
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    settings: Settings = Depends(get_settings),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    try:
+        station = hub.report_heartbeat(
+            station_id=req.station_id,
+            room_area=req.room_area,
+            listening_state=req.listening_state,
+            mic_available=req.mic_available,
+            speaker_available=req.speaker_available,
+            active_wake_name=req.active_wake_name,
+            active_stt_engine=req.active_stt_engine,
+            active_tts_engine=req.active_tts_engine,
+            input_devices=req.input_devices,
+            output_devices=req.output_devices,
+            active_conversation=req.active_conversation,
+            last_error=req.last_error,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    vs = await get_voice_station_settings(settings.data_dir / "ai_agent.db")
+    return {
+        "station": station,
+        "config_updated_at": vs.updated_at,
+    }
+
+
+@router.get("/stations")
+async def list_stations(
+    _owner: Principal = Depends(require_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    return {"stations": hub.list_stations()}
+
+
+@router.post("/test-speak")
+async def test_speak(
+    req: TestSpeakRequest,
+    owner: Principal = Depends(require_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> dict[str, Any]:
+    try:
+        item = hub.enqueue_playback(
+            req.station_id,
+            req.text,
+            kind="test_speak",
+            ttl_seconds=req.ttl_seconds,
+            privacy_scope="shared_room",
+            metadata={"requested_by": owner.user_id},
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    await ledger.append_receipt(
+        receipt_type="owner.admin.v1",
+        user_id=owner.user_id,
+        session_id="owner-console",
+        tool_name="voice_station_test_speak",
+        risk_tier="low",
+        outcome="executed",
+        args_obj={"station_id": item["station_id"], "ttl_seconds": item["ttl_seconds"]},
+        result_obj={"item_id": item["item_id"], "status": item["status"]},
+        metadata={"station_id": item["station_id"], "item_id": item["item_id"]},
+    )
+    return {"status": "queued", "item": item}
+
+
+@router.get("/stations/{station_id}/playback")
+async def poll_station_playback(
+    station_id: str,
+    limit: int = Query(default=10, ge=1, le=64),
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    try:
+        items, dropped = hub.poll_playback(station_id, limit=limit)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return {
+        "station_id": station_id,
+        "items": items,
+        "expired_dropped": dropped,
+    }
+
+
+@router.post("/stations/{station_id}/playback/{item_id}/ack")
+async def ack_station_playback(
+    station_id: str,
+    item_id: str,
+    req: PlaybackAckRequest | None = None,
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    ack_status = req.status if req is not None else "played"
+    try:
+        item = hub.ack_playback(station_id, item_id, ack_status=ack_status)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if item is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Playback item '{item_id}' not found for station '{station_id}'",
+        )
+    return {"status": "acked", "item": item}
+
+
+@router.post("/turn")
+async def voice_station_turn(
+    req: VoiceStationTurnRequest,
+    request: Request,
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    settings: Settings = Depends(get_settings),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+    chat_client: Any = Depends(get_chat_client),
+    retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> Any:
+    resolved_area = req.room_area.strip()
+    if not resolved_area:
+        try:
+            station_info = hub.get_station(req.station_id)
+            if station_info:
+                resolved_area = str(station_info.get("room_area") or "")
+        except ValueError:
+            pass
+
+    try:
+        result = await run_shared_room_turn(
+            station_id=req.station_id,
+            transcript=req.transcript,
+            room_area=resolved_area,
+            session_id=req.session_id,
+            weather_summary=_latest_shared_weather_summary(request),
+            settings=settings,
+            chat_client=chat_client,
+            retriever=retriever,
+            bridge_store=bridge_store,
+            approval_store=approval_store,
+            ledger=ledger,
+        )
+    except PermissionError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+
+    payload = result.to_dict()
+    if result.status == "pending_approval":
+        return JSONResponse(status_code=status.HTTP_202_ACCEPTED, content=payload)
+    return payload

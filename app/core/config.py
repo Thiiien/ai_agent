@@ -137,6 +137,10 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("api_tokens_raw", "API_TOKENS"),
     )
+    voice_station_token: str = Field(
+        default="",
+        validation_alias=AliasChoices("voice_station_token", "VOICE_STATION_TOKEN"),
+    )
     mcp_http_servers_raw: str = Field(
         default="",
         validation_alias=AliasChoices("mcp_http_servers_raw", "MCP_HTTP_SERVERS"),

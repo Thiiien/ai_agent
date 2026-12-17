@@ -20,6 +20,7 @@ from app.api.routes_memory import router as memory_router
 from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
+from app.api.routes_voice_station import router as voice_station_router
 from app.api.routes_weather import router as weather_router
 from app.bridges.store import BridgeStore
 from app.core.config import Settings, is_loopback_host
@@ -40,6 +41,7 @@ from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
+from app.voice_station.store import VoiceStationHub
 
 logger = logging.getLogger(__name__)
 _UI_DIR = Path(__file__).resolve().parent.parent / "ui"
@@ -70,6 +72,7 @@ def create_app(
     bridge_transport: Any | None = None,
     weather_transport: Any | None = None,
     weather_clock: Callable[[], float] | None = None,
+    voice_station_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -179,6 +182,8 @@ def create_app(
     application.state.chat_client = chat_client
     application.state.weather_transport = weather_transport
     application.state.weather_clock = weather_clock
+    application.state.voice_station_clock = voice_station_clock
+    application.state.voice_station_hub = VoiceStationHub(clock=voice_station_clock)
     application.state.owns_chat_client = chat_client is None
     application.state.tool_calling_supported = True
     application.state.tool_messages_supported = True
@@ -214,6 +219,7 @@ def create_app(
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)
+    application.include_router(voice_station_router)
 
     if _UI_DIR.is_dir():
         @application.get("/", include_in_schema=False)

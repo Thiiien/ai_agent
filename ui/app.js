@@ -298,6 +298,21 @@ function populateUserDropdowns(users) {
       : `<option value="">-- Tạo User phụ trước để phân quyền --</option>`;
   }
 
+  const vsTestUser = $("vs-test-ann-user");
+  if (vsTestUser) {
+    const prevTestUser = vsTestUser.value || "";
+    vsTestUser.innerHTML =
+      `<option value="">Mặc định theo thiết bị / Shared Room</option>` +
+      activeUsers
+        .map(
+          (u) =>
+            `<option value="${escapeHtml(u.user_id)}" ${
+              u.user_id === prevTestUser ? "selected" : ""
+            }>${escapeHtml(u.user_id)} (${escapeHtml(u.display_name || u.user_id)})</option>`
+        )
+        .join("");
+  }
+
   updateImpersonationBanner();
 }
 
@@ -330,6 +345,7 @@ async function switchTab(tabName) {
   if (tabName === "models") await loadModelsTab();
   if (tabName === "users") await loadUsersTab();
   if (tabName === "bridges") await loadBridgesTab();
+  if (tabName === "voice") await loadVoiceTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1603,6 +1619,7 @@ function bindEvents() {
   });
 
   bindBridgeEvents();
+  bindVoiceEvents();
 }
 
 function splitCsvInput(raw) {
@@ -1909,6 +1926,707 @@ function bindBridgeEvents() {
       await loadBridgesTab();
     } catch (err) {
       showToast(`Không thể cập nhật Risk Tier: ${err.message}`);
+    }
+  });
+}
+
+/* ---------------- 9. HOME NODE & VOICE STATION ---------------- */
+
+const voiceUiState = {
+  stations: [],
+  connectedDevices: [],
+};
+
+function splitTokensInput(raw) {
+  return String(raw || "")
+    .split(/[,\r\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function setInlineFeedback(elId, message, variant = "ok") {
+  const el = $(elId);
+  if (!el) return;
+  if (!message) {
+    el.className = "alert hidden";
+    el.textContent = "";
+    return;
+  }
+  el.className = `alert alert-${variant}`;
+  el.textContent = message;
+}
+
+function listeningStateBadgeClass(listeningState) {
+  switch (String(listeningState || "").toLowerCase()) {
+    case "listening":
+    case "processing":
+    case "speaking":
+      return "badge-ok";
+    case "muted":
+    case "degraded":
+      return "badge-warn";
+    case "offline":
+      return "badge-danger";
+    default:
+      return "badge-neutral";
+  }
+}
+
+function syncEdgeTtsPrivacyNote() {
+  const sel = $("vs-tts-engine");
+  const note = $("vs-edge-tts-privacy-note");
+  if (!sel || !note) return;
+  note.classList.toggle("hidden", sel.value !== "edge_tts");
+}
+
+function collectReportedAudioDevices(stations, field) {
+  const seen = new Map();
+  for (const st of stations || []) {
+    for (const dev of st[field] || []) {
+      const id = String(dev?.id || "").trim();
+      const name = String(dev?.name || id).trim();
+      if (!id && !name) continue;
+      const key = id || name;
+      if (!seen.has(key)) {
+        seen.set(key, {
+          id: key,
+          name: name || key,
+          is_default: Boolean(dev?.is_default),
+          station_id: st.station_id || "",
+        });
+      }
+    }
+  }
+  return Array.from(seen.values());
+}
+
+function populateAudioDeviceSelect(selectId, customInputId, devices, currentValue) {
+  const sel = $(selectId);
+  const customInput = $(customInputId);
+  if (!sel) return;
+  const saved = String(currentValue || "").trim();
+  const options = [`<option value="">Mặc định hệ thống</option>`];
+  let matched = saved === "";
+
+  for (const d of devices) {
+    const isSel = saved === d.id;
+    if (isSel) matched = true;
+    const label =
+      d.name && d.name !== d.id
+        ? `${d.name} (${d.id})${d.is_default ? " · mặc định" : ""}`
+        : `${d.id}${d.is_default ? " · mặc định" : ""}`;
+    options.push(
+      `<option value="${escapeHtml(d.id)}" ${isSel ? "selected" : ""}>${escapeHtml(label)}</option>`
+    );
+  }
+
+  if (saved && !matched) {
+    options.push(
+      `<option value="${escapeHtml(saved)}" selected>${escapeHtml(saved)} (đang lưu)</option>`
+    );
+    matched = true;
+  }
+
+  options.push(`<option value="__custom__">Nhập thủ công...</option>`);
+  sel.innerHTML = options.join("");
+  if (customInput) {
+    customInput.value = "";
+    customInput.classList.add("hidden");
+  }
+}
+
+function readAudioDeviceValue(selectId, customInputId) {
+  const sel = $(selectId);
+  const customInput = $(customInputId);
+  if (!sel) return "";
+  if (sel.value === "__custom__") {
+    return String(customInput?.value || "").trim();
+  }
+  return String(sel.value || "").trim();
+}
+
+function renderStationTargetSelectors(stations) {
+  for (const id of ["vs-test-speak-station", "vs-test-ann-station"]) {
+    const sel = $(id);
+    if (!sel) continue;
+    const prev = sel.value || "";
+    sel.innerHTML =
+      `<option value="">Tự động chọn Voice Station trực tuyến</option>` +
+      (stations || [])
+        .map((st) => {
+          const area = st.room_area ? ` · ${st.room_area}` : "";
+          const onlineTag = st.online ? "trực tuyến" : "ngoại tuyến";
+          return `<option value="${escapeHtml(st.station_id)}" ${
+            st.station_id === prev ? "selected" : ""
+          }>${escapeHtml(st.station_id)}${escapeHtml(area)} (${onlineTag})</option>`;
+        })
+        .join("");
+  }
+}
+
+function renderVoiceStations(stations) {
+  voiceUiState.stations = stations || [];
+  const box = $("vs-stations-list");
+  const summary = $("vs-stations-summary");
+  renderStationTargetSelectors(voiceUiState.stations);
+  if (!box) return;
+
+  const onlineCount = voiceUiState.stations.filter((s) => s.online).length;
+  if (summary) {
+    summary.textContent = `${onlineCount} trực tuyến / ${voiceUiState.stations.length} Voice Station đã ghi nhận`;
+  }
+
+  if (!voiceUiState.stations.length) {
+    box.innerHTML = `<div class="empty-state">Chưa có Voice Station nào gửi nhịp heartbeat tới Assistant Core. Khởi chạy worker Voice Station trên Home Node để theo dõi micro/loa trực tiếp; bạn vẫn có thể lưu cấu hình sẵn ở bên dưới.</div>`;
+    return;
+  }
+
+  box.innerHTML = voiceUiState.stations
+    .map((st) => {
+      const onlineBadge = st.online
+        ? `<span class="badge badge-ok">Trực tuyến</span>`
+        : `<span class="badge badge-danger">Ngoại tuyến</span>`;
+      const stateBadge = `<span class="badge ${listeningStateBadgeClass(
+        st.listening_state
+      )}">${escapeHtml(st.listening_state || "idle")}</span>`;
+      const micBadge = st.mic_available
+        ? `<span class="badge badge-ok">Micro: Sẵn sàng</span>`
+        : `<span class="badge badge-warn">Micro: Không có</span>`;
+      const spkBadge = st.speaker_available
+        ? `<span class="badge badge-ok">Loa: Sẵn sàng</span>`
+        : `<span class="badge badge-warn">Loa: Không có</span>`;
+      const errBlock = st.last_error
+        ? `<div class="alert alert-warn small"><strong>Lỗi gần nhất:</strong> ${escapeHtml(
+            st.last_error
+          )}</div>`
+        : "";
+      return `
+        <article class="station-card">
+          <div class="row between wrap gap-sm">
+            <div>
+              <strong><code>${escapeHtml(st.station_id)}</code></strong>
+              ${st.room_area ? `<span class="small muted"> · ${escapeHtml(st.room_area)}</span>` : ""}
+            </div>
+            <div class="row wrap gap-sm">
+              ${onlineBadge}
+              ${stateBadge}
+            </div>
+          </div>
+          <div class="row wrap gap-sm">
+            ${micBadge}
+            ${spkBadge}
+            <span class="badge badge-neutral">Hàng đợi phát: ${escapeHtml(
+              st.pending_playback_count ?? 0
+            )}</span>
+          </div>
+          <div class="station-meta-grid">
+            <div><span class="muted">Tên đánh thức:</span> <code>${escapeHtml(
+              st.active_wake_name || "—"
+            )}</code></div>
+            <div><span class="muted">STT:</span> <code>${escapeHtml(
+              st.active_stt_engine || "—"
+            )}</code></div>
+            <div><span class="muted">TTS:</span> <code>${escapeHtml(
+              st.active_tts_engine || "—"
+            )}</code></div>
+            <div><span class="muted">Nhịp gần nhất:</span> ${escapeHtml(
+              formatTime(st.last_seen_at)
+            )}</div>
+          </div>
+          ${errBlock}
+        </article>`;
+    })
+    .join("");
+}
+
+function populateVoiceSettingsForm(vs, stations) {
+  if (!vs) return;
+  $("vs-enabled").checked = Boolean(vs.enabled);
+  $("vs-wake-name").value = vs.wake_name || "Aegis";
+  $("vs-wake-aliases").value = (vs.wake_aliases || []).join(", ");
+  $("vs-language").value = vs.language || "vi";
+  $("vs-stt-model").value = vs.stt_model || "base";
+  $("vs-tts-engine").value = vs.tts_engine || "piper";
+  $("vs-tts-voice").value = vs.tts_voice || "";
+  $("vs-vad-threshold").value = String(vs.vad_threshold ?? 0.5);
+  $("vs-barge-in-enabled").checked = Boolean(vs.barge_in_enabled);
+
+  populateAudioDeviceSelect(
+    "vs-input-device",
+    "vs-input-device-custom",
+    collectReportedAudioDevices(stations, "input_devices"),
+    vs.input_device || ""
+  );
+  populateAudioDeviceSelect(
+    "vs-output-device",
+    "vs-output-device-custom",
+    collectReportedAudioDevices(stations, "output_devices"),
+    vs.output_device || ""
+  );
+
+  syncEdgeTtsPrivacyNote();
+
+  const meta = $("vs-settings-meta");
+  if (meta) {
+    const src =
+      vs.source === "database"
+        ? `SQLite (${formatTime(vs.updated_at)})`
+        : "Mặc định hệ thống";
+    meta.textContent = `Nguồn cấu hình: ${src}`;
+  }
+}
+
+function buildUserSelectOptionsHtml(selectedUserId) {
+  const users = state.users || [];
+  if (!users.length) {
+    return `<option value="owner" ${selectedUserId === "owner" ? "selected" : ""}>owner</option>`;
+  }
+  const hasMatch = users.some((u) => u.user_id === selectedUserId);
+  const opts = users.map(
+    (u) =>
+      `<option value="${escapeHtml(u.user_id)}" ${
+        u.user_id === selectedUserId ? "selected" : ""
+      }>${escapeHtml(u.user_id)} (${escapeHtml(u.display_name || u.user_id)})</option>`
+  );
+  if (selectedUserId && !hasMatch) {
+    opts.unshift(
+      `<option value="${escapeHtml(selectedUserId)}" selected>${escapeHtml(selectedUserId)}</option>`
+    );
+  }
+  return opts.join("");
+}
+
+function createPersonMappingRow(entityId = "", userId = "owner") {
+  const row = document.createElement("div");
+  row.className = "row wrap gap-sm vs-person-mapping-row";
+  row.innerHTML = `
+    <input
+      type="text"
+      class="vs-pm-entity grow"
+      list="vs-person-devices-datalist"
+      maxlength="160"
+      placeholder="vd: ha:person.alice hoặc person.alice"
+      value="${escapeHtml(entityId)}"
+      aria-label="Mã thực thể person.*"
+    />
+    <select class="vs-pm-user" aria-label="User tương ứng">
+      ${buildUserSelectOptionsHtml(userId)}
+    </select>
+    <button type="button" class="btn btn-danger btn-sm vs-pm-remove">Xóa</button>
+  `;
+  return row;
+}
+
+function renderPersonMappings(mappings) {
+  const container = $("vs-person-mappings-list");
+  if (!container) return;
+  container.innerHTML = "";
+  const entries = Object.entries(mappings || {});
+  if (!entries.length) {
+    container.innerHTML = `<div class="small muted">Chưa có ánh xạ <code>person.*</code> nào. Nhấn "+ Thêm ánh xạ" để gắn thực thể hiện diện với một User.</div>`;
+    return;
+  }
+  for (const [entityKey, uid] of entries) {
+    container.appendChild(createPersonMappingRow(entityKey, uid));
+  }
+}
+
+function renderBriefingOptInList(allowMap) {
+  const box = $("vs-briefing-optin-list");
+  if (!box) return;
+  const users = state.users || [];
+  if (!users.length) {
+    box.innerHTML = `<span class="small muted">Chưa có User nào trong hệ thống.</span>`;
+    return;
+  }
+  box.innerHTML = users
+    .map((u) => {
+      const checked = Boolean(allowMap && allowMap[u.user_id] === true);
+      return `
+        <label class="checkbox-inline">
+          <input type="checkbox" class="vs-briefing-optin-cb" data-uid="${escapeHtml(
+            u.user_id
+          )}" ${checked ? "checked" : ""} />
+          <span><code>${escapeHtml(u.user_id)}</code> (${escapeHtml(
+            u.display_name || u.user_id
+          )}) — ${checked ? "Đã bật opt-in" : "Đang tắt (mặc định an toàn)"}</span>
+        </label>`;
+    })
+    .join("");
+}
+
+function populateProactiveSettingsForm(ps, devices) {
+  if (!ps) return;
+  voiceUiState.connectedDevices = devices || [];
+  $("vs-proactive-enabled").checked = Boolean(ps.proactive_enabled);
+  $("vs-quiet-start").value = ps.quiet_hours_start || "22:00";
+  $("vs-quiet-end").value = ps.quiet_hours_end || "07:00";
+  $("vs-cooldown-seconds").value = String(ps.announcement_cooldown_seconds ?? 300);
+
+  const savedTriggers = ps.arrival_trigger_device_ids || [];
+  const savedSet = new Set(savedTriggers.map((id) => id.toLowerCase()));
+  const syncedIdsLower = new Set();
+
+  const triggerList = $("vs-trigger-devices-list");
+  if (triggerList) {
+    if (voiceUiState.connectedDevices.length) {
+      triggerList.innerHTML = voiceUiState.connectedDevices
+        .map((d) => {
+          const did = String(d.device_id || "");
+          syncedIdsLower.add(did.toLowerCase());
+          const checked = savedSet.has(did.toLowerCase());
+          const area = d.area ? ` · ${d.area}` : "";
+          return `
+            <label class="checkbox-inline">
+              <input type="checkbox" class="vs-trigger-device-cb" value="${escapeHtml(did)}" ${
+                checked ? "checked" : ""
+              } />
+              <span><strong>${escapeHtml(d.name || did)}</strong> <code>${escapeHtml(
+                did
+              )}</code>${escapeHtml(area)} <span class="muted">(${escapeHtml(
+                d.state || "—"
+              )})</span></span>
+            </label>`;
+        })
+        .join("");
+    } else {
+      triggerList.innerHTML = `<span class="small muted">Chưa đồng bộ Connected Device nào từ Device Bridge. Bạn có thể nhập thủ công device_id ở ô bên dưới.</span>`;
+    }
+  }
+
+  const manualOnly = savedTriggers.filter((id) => !syncedIdsLower.has(id.toLowerCase()));
+  $("vs-trigger-devices-manual").value = manualOnly.join(", ");
+
+  const personDatalist = $("vs-person-devices-datalist");
+  if (personDatalist) {
+    const personDevices = voiceUiState.connectedDevices.filter((d) =>
+      String(d.device_id || "").toLowerCase().includes("person.")
+    );
+    personDatalist.innerHTML = personDevices
+      .map(
+        (d) =>
+          `<option value="${escapeHtml(d.device_id)}">${escapeHtml(d.name || d.device_id)}</option>`
+      )
+      .join("");
+  }
+
+  const testAnnDatalist = $("vs-test-ann-devices-datalist");
+  if (testAnnDatalist) {
+    const candidateSet = new Map();
+    for (const id of savedTriggers) candidateSet.set(id, id);
+    for (const d of voiceUiState.connectedDevices) {
+      candidateSet.set(d.device_id, d.name ? `${d.name} (${d.device_id})` : d.device_id);
+    }
+    testAnnDatalist.innerHTML = Array.from(candidateSet.entries())
+      .map(([id, label]) => `<option value="${escapeHtml(id)}">${escapeHtml(label)}</option>`)
+      .join("");
+  }
+
+  renderPersonMappings(ps.person_user_mappings || {});
+  renderBriefingOptInList(ps.allow_spoken_briefing_on_arrival || {});
+
+  const meta = $("vs-proactive-meta");
+  if (meta) {
+    const src =
+      ps.source === "database"
+        ? `SQLite (${formatTime(ps.updated_at)})`
+        : "Mặc định hệ thống";
+    meta.textContent = `Nguồn quy tắc: ${src}`;
+  }
+}
+
+async function loadVoiceTab() {
+  const [stationsRes, settingsRes, proactiveRes, bridgesRes] = await Promise.all([
+    apiFetch("/api/v1/voice-station/stations"),
+    apiFetch("/api/v1/voice-station/settings"),
+    apiFetch("/api/v1/voice-station/proactive-settings"),
+    apiFetch("/api/v1/owner/bridges").catch(() => ({ bridges: [] })),
+  ]);
+
+  const stations = stationsRes.stations || [];
+  const allDevices = (bridgesRes.bridges || []).flatMap((b) => b.devices || []);
+
+  renderVoiceStations(stations);
+  populateVoiceSettingsForm(settingsRes, stations);
+  populateProactiveSettingsForm(proactiveRes, allDevices);
+}
+
+function bindVoiceEvents() {
+  const form = $("vs-settings-form");
+  if (!form) return;
+
+  $("vs-refresh-btn")?.addEventListener("click", async () => {
+    try {
+      await loadVoiceTab();
+      showToast("Đã làm mới trạng thái Home Node & Voice Station.");
+    } catch (err) {
+      showToast(`Không thể làm mới trạng thái Voice Station: ${err.message}`);
+    }
+  });
+
+  $("vs-tts-engine")?.addEventListener("change", () => syncEdgeTtsPrivacyNote());
+
+  for (const [selId, customId] of [
+    ["vs-input-device", "vs-input-device-custom"],
+    ["vs-output-device", "vs-output-device-custom"],
+  ]) {
+    $(selId)?.addEventListener("change", (e) => {
+      const customInp = $(customId);
+      if (!customInp) return;
+      const showCustom = e.target.value === "__custom__";
+      customInp.classList.toggle("hidden", !showCustom);
+      if (showCustom) customInp.focus();
+    });
+  }
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    setInlineFeedback("vs-settings-feedback", "");
+
+    const wakeName = $("vs-wake-name").value.trim();
+    if (!wakeName) {
+      setInlineFeedback("vs-settings-feedback", "Tên đánh thức (wake_name) không được để trống.", "danger");
+      return;
+    }
+    const vadVal = Number($("vs-vad-threshold").value);
+    if (!Number.isFinite(vadVal) || vadVal < 0.05 || vadVal > 0.95) {
+      setInlineFeedback(
+        "vs-settings-feedback",
+        "Ngưỡng VAD phải nằm trong khoảng 0.05 đến 0.95.",
+        "danger"
+      );
+      return;
+    }
+
+    const payload = {
+      enabled: $("vs-enabled").checked,
+      wake_name: wakeName,
+      wake_aliases: splitTokensInput($("vs-wake-aliases").value),
+      language: $("vs-language").value,
+      stt_model: $("vs-stt-model").value,
+      tts_engine: $("vs-tts-engine").value,
+      tts_voice: $("vs-tts-voice").value.trim(),
+      input_device: readAudioDeviceValue("vs-input-device", "vs-input-device-custom"),
+      output_device: readAudioDeviceValue("vs-output-device", "vs-output-device-custom"),
+      vad_threshold: vadVal,
+      barge_in_enabled: $("vs-barge-in-enabled").checked,
+    };
+
+    try {
+      const saved = await apiFetch("/api/v1/voice-station/settings", {
+        method: "PUT",
+        body: payload,
+      });
+      populateVoiceSettingsForm(saved, voiceUiState.stations);
+      setInlineFeedback(
+        "vs-settings-feedback",
+        `Đã lưu cấu hình Voice Station (wake_name='${saved.wake_name}', tts_engine='${saved.tts_engine}', micro=${
+          saved.enabled ? "bật" : "đã tắt riêng tư"
+        }). Các Voice Station đang chạy sẽ tự động hot-reload ngay lập tức.`,
+        "ok"
+      );
+      showToast("Đã lưu cấu hình Voice Station và kích hoạt hot-reload.");
+    } catch (err) {
+      setInlineFeedback("vs-settings-feedback", `Lỗi lưu cấu hình: ${err.message}`, "danger");
+      showToast(`Lỗi lưu cấu hình Voice Station: ${err.message}`);
+    }
+  });
+
+  $("vs-add-person-mapping-btn")?.addEventListener("click", () => {
+    const container = $("vs-person-mappings-list");
+    if (!container) return;
+    if (!container.querySelector(".vs-person-mapping-row")) {
+      container.innerHTML = "";
+    }
+    const defaultUid = state.users?.[0]?.user_id || "owner";
+    container.appendChild(createPersonMappingRow("", defaultUid));
+  });
+
+  $("vs-person-mappings-list")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".vs-pm-remove");
+    if (!btn) return;
+    btn.closest(".vs-person-mapping-row")?.remove();
+    const container = $("vs-person-mappings-list");
+    if (container && !container.querySelector(".vs-person-mapping-row")) {
+      renderPersonMappings({});
+    }
+  });
+
+  $("vs-proactive-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    setInlineFeedback("vs-proactive-feedback", "");
+
+    const quietStart = String($("vs-quiet-start").value || "").trim().slice(0, 5);
+    const quietEnd = String($("vs-quiet-end").value || "").trim().slice(0, 5);
+    const rawCooldown = String($("vs-cooldown-seconds").value || "").trim();
+    const cooldown = rawCooldown === "" ? NaN : Number(rawCooldown);
+    if (!Number.isInteger(cooldown) || cooldown < 0 || cooldown > 86400) {
+      setInlineFeedback(
+        "vs-proactive-feedback",
+        "Thời gian giãn cách phải là số nguyên từ 0 đến 86400 giây.",
+        "danger"
+      );
+      return;
+    }
+
+    const triggerIds = [];
+    const seenTrigger = new Set();
+    document.querySelectorAll(".vs-trigger-device-cb:checked").forEach((cb) => {
+      const v = cb.value.trim();
+      if (v && !seenTrigger.has(v.toLowerCase())) {
+        seenTrigger.add(v.toLowerCase());
+        triggerIds.push(v);
+      }
+    });
+    for (const v of splitTokensInput($("vs-trigger-devices-manual").value)) {
+      if (!seenTrigger.has(v.toLowerCase())) {
+        seenTrigger.add(v.toLowerCase());
+        triggerIds.push(v);
+      }
+    }
+
+    const personMappings = {};
+    document.querySelectorAll(".vs-person-mapping-row").forEach((row) => {
+      const entityKey = row.querySelector(".vs-pm-entity")?.value.trim() || "";
+      const uid = row.querySelector(".vs-pm-user")?.value.trim() || "";
+      if (entityKey && uid) {
+        personMappings[entityKey] = uid;
+      }
+    });
+
+    const allowBriefing = {};
+    document.querySelectorAll(".vs-briefing-optin-cb").forEach((cb) => {
+      const uid = cb.dataset.uid;
+      if (uid) allowBriefing[uid] = Boolean(cb.checked);
+    });
+
+    const payload = {
+      proactive_enabled: $("vs-proactive-enabled").checked,
+      quiet_hours_start: quietStart,
+      quiet_hours_end: quietEnd,
+      announcement_cooldown_seconds: cooldown,
+      arrival_trigger_device_ids: triggerIds,
+      person_user_mappings: personMappings,
+      allow_spoken_briefing_on_arrival: allowBriefing,
+    };
+
+    try {
+      const saved = await apiFetch("/api/v1/voice-station/proactive-settings", {
+        method: "PUT",
+        body: payload,
+      });
+      populateProactiveSettingsForm(saved, voiceUiState.connectedDevices);
+      setInlineFeedback(
+        "vs-proactive-feedback",
+        `Đã lưu quy tắc Proactive Announcement (Quiet Hours ${saved.quiet_hours_start}–${saved.quiet_hours_end}, giãn cách ${saved.announcement_cooldown_seconds}s, ${saved.arrival_trigger_device_ids.length} thiết bị kích hoạt).`,
+        "ok"
+      );
+      showToast("Đã lưu quy tắc Proactive Announcement.");
+    } catch (err) {
+      setInlineFeedback("vs-proactive-feedback", `Lỗi lưu quy tắc: ${err.message}`, "danger");
+      showToast(`Lỗi lưu quy tắc Proactive Announcement: ${err.message}`);
+    }
+  });
+
+  $("vs-test-speak-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const resBox = $("vs-test-speak-result");
+    const btn = $("vs-test-speak-btn");
+    const stationId = $("vs-test-speak-station").value.trim() || null;
+    const textVal = $("vs-test-speak-text").value.trim();
+    const body = { station_id: stationId };
+    if (textVal) body.text = textVal;
+
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/voice-station/test-speak", {
+        method: "POST",
+        body,
+      });
+      const item = res.item || {};
+      resBox.className = "alert alert-ok";
+      resBox.innerHTML = `
+        <div><strong>Trạng thái:</strong> <code>${escapeHtml(res.status)}</code> · <strong>Voice Station:</strong> <code>${escapeHtml(
+          item.station_id || "—"
+        )}</code> · <strong>Item:</strong> <code>${escapeHtml(item.item_id || "—")}</code></div>
+        <div class="small"><strong>Nội dung đã xếp hàng:</strong> ${escapeHtml(item.text || "")}</div>
+        <div class="small muted">Phạm vi: <code>${escapeHtml(
+          item.privacy_scope || "shared_room"
+        )}</code> · Hết hạn: ${escapeHtml(formatTime(item.expires_at))}</div>
+      `;
+      showToast(`Đã gửi yêu cầu thử giọng nói tới '${item.station_id || "station"}'.`);
+      const stRes = await apiFetch("/api/v1/voice-station/stations");
+      renderVoiceStations(stRes.stations || []);
+    } catch (err) {
+      resBox.className = "alert alert-danger";
+      resBox.textContent = `Không thể thử giọng nói: ${err.message}`;
+      showToast(`Lỗi thử giọng nói: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("vs-test-announcement-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const resBox = $("vs-test-announcement-result");
+    const btn = $("vs-test-announcement-btn");
+    const body = {
+      device_id: $("vs-test-ann-device").value.trim() || null,
+      person_user_id: $("vs-test-ann-user").value.trim() || null,
+      station_id: $("vs-test-ann-station").value.trim() || null,
+      respect_rules: $("vs-test-ann-respect-rules").checked,
+    };
+
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/voice-station/test-announcement", {
+        method: "POST",
+        body,
+      });
+      const isQueued = res.status === "queued";
+      const scopeCls = res.privacy_scope === "user_opted_in" ? "badge-warn" : "badge-neutral";
+      const seqLabel =
+        res.receipt_seq !== null && res.receipt_seq !== undefined ? `#${res.receipt_seq}` : "—";
+      resBox.className = `alert ${isQueued ? "alert-ok" : "alert-warn"}`;
+      resBox.innerHTML = `
+        <div class="row wrap gap-sm">
+          <strong>Kết quả:</strong> <code>${escapeHtml(res.status)}</code>
+          <span class="badge ${isQueued ? "badge-ok" : "badge-warn"}">${escapeHtml(
+            res.outcome || "—"
+          )}</span>
+          <span class="badge ${scopeCls}">privacy_scope: ${escapeHtml(
+            res.privacy_scope || "shared_room"
+          )}</span>
+          <span class="badge badge-neutral">Receipt: ${escapeHtml(seqLabel)}</span>
+        </div>
+        <div class="small"><strong>Voice Station:</strong> <code>${escapeHtml(
+          res.station_id || "—"
+        )}</code>${
+          res.target_user_id
+            ? ` · <strong>User:</strong> <code>${escapeHtml(res.target_user_id)}</code>`
+            : ""
+        }${
+          res.item?.item_id
+            ? ` · <strong>Playback Item:</strong> <code>${escapeHtml(res.item.item_id)}</code>`
+            : ""
+        }</div>
+        <div class="small"><strong>Câu thông báo:</strong> ${
+          res.text ? escapeHtml(res.text) : `<span class="muted">(Bị chặn bởi quy tắc, không phát loa)</span>`
+        }</div>
+      `;
+      showToast(
+        isQueued
+          ? `Đã xếp hàng Proactive Announcement (${res.privacy_scope}).`
+          : `Proactive Announcement bị chặn theo quy tắc: ${res.outcome}.`
+      );
+      const stRes = await apiFetch("/api/v1/voice-station/stations");
+      renderVoiceStations(stRes.stations || []);
+    } catch (err) {
+      resBox.className = "alert alert-danger";
+      resBox.textContent = `Không thể thử thông báo vào nhà: ${err.message}`;
+      showToast(`Lỗi thử thông báo vào nhà: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 }

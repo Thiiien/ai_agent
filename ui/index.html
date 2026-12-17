@@ -94,6 +94,7 @@
         <button type="button" class="nav-btn" data-tab="models">System &amp; Models</button>
         <button type="button" class="nav-btn" data-tab="users">Users &amp; Access Keys</button>
         <button type="button" class="nav-btn" data-tab="bridges">Device Bridges &amp; Devices</button>
+        <button type="button" class="nav-btn" data-tab="voice">Home Node &amp; Voice Station</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -679,6 +680,316 @@
                 </thead>
                 <tbody id="bridge-alerts-tbody"></tbody>
               </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 9. HOME NODE & VOICE STATION -->
+        <section id="tab-voice" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Home Node, Voice Station &amp; Proactive Announcements</h2>
+              <p class="muted">
+                Theo dõi trực tiếp trạng thái các <strong>Voice Station</strong> trên <strong>Home Node</strong>, cấu hình tên đánh thức tự do (tiếng Việt/Anh), thiết bị micro/loa, động cơ STT/TTS, công tắc tắt tiếng riêng tư, quy tắc <strong>Proactive Announcement</strong> theo <strong>Connected Device</strong> và kiểm thử phát thoại ngay tại chỗ.
+              </p>
+            </div>
+            <button type="button" id="vs-refresh-btn" class="btn btn-secondary btn-sm">Làm mới trạng thái</button>
+          </div>
+
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <h3>Trạng thái Trực tiếp Voice Station</h3>
+              <span id="vs-stations-summary" class="small muted">Đang tải danh sách Voice Station...</span>
+            </div>
+            <div id="vs-stations-list" class="grid-2">
+              <div class="empty-state">Đang kiểm tra các Voice Station đang kết nối...</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Voice Station Settings Form -->
+            <div class="card stack">
+              <h3>Cấu hình Voice Station (Hot-Reload)</h3>
+              <p class="muted small">
+                Mọi thay đổi lưu vào <code>system_settings</code> và được <strong>Voice Station</strong> tự động nạp nóng mà không cần khởi động lại <strong>Home Node</strong>. Tương tác thoại tại phòng mặc định chạy trong phạm vi không gian chung tách biệt với <strong>Companion Device</strong>.
+              </p>
+              <form id="vs-settings-form" class="stack">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="vs-enabled" checked />
+                  <strong>Bật thu âm micro Voice Station (Tắt để khóa riêng tư / Privacy Mute)</strong>
+                </label>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-wake-name">Tên đánh thức (<code>wake_name</code>)</label>
+                    <input
+                      id="vs-wake-name"
+                      type="text"
+                      maxlength="64"
+                      placeholder="vd: Aegis, Aegis ơi, Jarvis"
+                      required
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="vs-language">Ngôn ngữ nhận diện (<code>language</code>)</label>
+                    <select id="vs-language">
+                      <option value="vi">Tiếng Việt (vi)</option>
+                      <option value="en">English (en)</option>
+                      <option value="auto">Tự động nhận diện (auto)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="vs-wake-aliases">Biến thể phát âm / tên gọi phụ (<code>wake_aliases</code>, cách nhau bằng dấu phẩy hoặc xuống dòng)</label>
+                  <textarea
+                    id="vs-wake-aliases"
+                    rows="2"
+                    placeholder="vd: ê gít, a git, ê giớt, aegis ơi"
+                  ></textarea>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-stt-model">Mô hình STT cục bộ (<code>stt_model</code>)</label>
+                    <select id="vs-stt-model">
+                      <option value="base">base (khuyên dùng CPU)</option>
+                      <option value="tiny">tiny (nhẹ nhất)</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label for="vs-tts-engine">Động cơ TTS (<code>tts_engine</code>)</label>
+                    <select id="vs-tts-engine">
+                      <option value="piper">Piper — 100% cục bộ offline (mặc định)</option>
+                      <option value="edge_tts">edge-tts — Giọng tự nhiên trực tuyến (tùy chọn)</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div id="vs-edge-tts-privacy-note" class="alert alert-warn hidden" role="alert">
+                  <strong>Lưu ý quyền riêng tư TTS trực tuyến (<code>edge_tts</code>):</strong>
+                  Khi bật <code>edge_tts</code>, văn bản câu trả lời ngắn của <strong>Assistant</strong> sẽ được gửi qua internet tới dịch vụ tổng hợp giọng nói trực tuyến để tạo giọng tự nhiên hơn. Âm thanh thu từ micro vẫn xử lý 100% cục bộ offline. Chọn lại <code>piper</code> bất cứ lúc nào để vận hành hoàn toàn offline.
+                </div>
+
+                <div class="field-group">
+                  <label for="vs-tts-voice">Giọng đọc TTS (<code>tts_voice</code>)</label>
+                  <input
+                    id="vs-tts-voice"
+                    type="text"
+                    maxlength="128"
+                    placeholder="vd: vi_VN-vais1000-medium hoặc vi-VN-HoaiMyNeural"
+                  />
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-input-device">Thiết bị Micro đầu vào (<code>input_device</code>)</label>
+                    <select id="vs-input-device">
+                      <option value="">Mặc định hệ thống</option>
+                    </select>
+                    <input
+                      id="vs-input-device-custom"
+                      type="text"
+                      maxlength="256"
+                      class="hidden"
+                      placeholder="Nhập ID hoặc tên micro tùy chỉnh..."
+                      aria-label="ID micro tùy chỉnh"
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="vs-output-device">Thiết bị Loa đầu ra (<code>output_device</code>)</label>
+                    <select id="vs-output-device">
+                      <option value="">Mặc định hệ thống</option>
+                    </select>
+                    <input
+                      id="vs-output-device-custom"
+                      type="text"
+                      maxlength="256"
+                      class="hidden"
+                      placeholder="Nhập ID hoặc tên loa tùy chỉnh..."
+                      aria-label="ID loa tùy chỉnh"
+                    />
+                  </div>
+                </div>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-vad-threshold">Ngưỡng nhận diện giọng nói VAD (<code>0.05 – 0.95</code>)</label>
+                    <input
+                      id="vs-vad-threshold"
+                      type="number"
+                      min="0.05"
+                      max="0.95"
+                      step="0.05"
+                      value="0.5"
+                      required
+                    />
+                  </div>
+                  <div class="field-group" style="justify-content: flex-end;">
+                    <label class="checkbox-inline">
+                      <input type="checkbox" id="vs-barge-in-enabled" checked />
+                      <span>Cho phép ngắt lời khi đang phát loa (<code>barge_in_enabled</code>)</span>
+                    </label>
+                  </div>
+                </div>
+
+                <div class="row between wrap gap-sm">
+                  <span id="vs-settings-meta" class="small muted">Đang tải cấu hình Voice Station...</span>
+                  <button type="submit" id="vs-settings-save-btn" class="btn btn-primary">Lưu cấu hình Voice Station</button>
+                </div>
+                <div id="vs-settings-feedback" class="alert hidden" role="status"></div>
+              </form>
+            </div>
+
+            <!-- Proactive Announcement Settings Form -->
+            <div class="card stack">
+              <h3>Quy tắc Proactive Announcement (Thông báo vào nhà)</h3>
+              <p class="muted small">
+                Bộ lọc tất định trên <strong>Assistant Core</strong> kiểm tra chuyển trạng thái cảm biến <strong>Connected Device</strong>, khung giờ yên tĩnh (Quiet Hours) và thời gian giãn cách chống lặp trước khi phát thoại qua <strong>Voice Station</strong>.
+              </p>
+              <form id="vs-proactive-form" class="stack">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="vs-proactive-enabled" checked />
+                  <strong>Bật Proactive Announcement (<code>proactive_enabled</code>)</strong>
+                </label>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-quiet-start">Bắt đầu giờ yên tĩnh (<code>quiet_hours_start</code>)</label>
+                    <input id="vs-quiet-start" type="time" value="22:00" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="vs-quiet-end">Kết thúc giờ yên tĩnh (<code>quiet_hours_end</code>)</label>
+                    <input id="vs-quiet-end" type="time" value="07:00" required />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="vs-cooldown-seconds">Thời gian giãn cách chống lặp (giây, <code>0 – 86400</code>)</label>
+                  <input
+                    id="vs-cooldown-seconds"
+                    type="number"
+                    min="0"
+                    max="86400"
+                    step="10"
+                    value="300"
+                    required
+                  />
+                </div>
+
+                <div class="field-group">
+                  <label>Connected Devices kích hoạt khi về nhà (<code>arrival_trigger_device_ids</code>)</label>
+                  <div id="vs-trigger-devices-list" class="check-list">
+                    <span class="small muted">Đang tải danh sách Connected Device...</span>
+                  </div>
+                  <input
+                    id="vs-trigger-devices-manual"
+                    type="text"
+                    placeholder="Bổ sung thủ công device_id (phân tách dấu phẩy, vd: ha:binary_sensor.front_door, ha:person.alice)"
+                    aria-label="Danh sách device_id kích hoạt thủ công"
+                  />
+                </div>
+
+                <div class="field-group">
+                  <div class="row between wrap gap-sm">
+                    <label>Ánh xạ thực thể hiện diện <code>person.*</code> sang User (<code>person_user_mappings</code>)</label>
+                    <button type="button" id="vs-add-person-mapping-btn" class="btn btn-secondary btn-sm">+ Thêm ánh xạ</button>
+                  </div>
+                  <div id="vs-person-mappings-list" class="stack"></div>
+                  <datalist id="vs-person-devices-datalist"></datalist>
+                </div>
+
+                <div class="field-group">
+                  <label>Cho phép đọc tóm tắt <strong>Home Briefing</strong> khi về nhà theo từng <strong>User</strong> (<code>allow_spoken_briefing_on_arrival</code>)</label>
+                  <p class="hint">
+                    Mặc định <strong>TẮT</strong> cho mọi <strong>User</strong> để không bao giờ đọc lộ <strong>Task</strong> hay dữ liệu cá nhân trong không gian chung. Chỉ khi bật cho đúng <strong>User</strong> và thực thể <code>person.*</code> đã ánh xạ xác nhận chính xác người đó vừa về nhà, <strong>Assistant</strong> mới gộp tóm tắt ngắn các mục không nhạy cảm.
+                  </p>
+                  <div id="vs-briefing-optin-list" class="check-list"></div>
+                </div>
+
+                <div class="row between wrap gap-sm">
+                  <span id="vs-proactive-meta" class="small muted">Đang tải quy tắc Proactive Announcement...</span>
+                  <button type="submit" id="vs-proactive-save-btn" class="btn btn-primary">Lưu quy tắc Proactive Announcement</button>
+                </div>
+                <div id="vs-proactive-feedback" class="alert hidden" role="status"></div>
+              </form>
+            </div>
+          </div>
+
+          <!-- One-Click Live Test Actions -->
+          <div class="grid-2">
+            <div class="card stack">
+              <h3>Thử giọng nói (<code>POST /api/v1/voice-station/test-speak</code>)</h3>
+              <p class="muted small">
+                Đẩy ngay một câu thoại thử nghiệm vào hàng đợi phát loa của <strong>Voice Station</strong> để kiểm tra loa và giọng đọc TTS mà không cần nói từ đánh thức.
+              </p>
+              <form id="vs-test-speak-form" class="stack">
+                <div class="field-group">
+                  <label for="vs-test-speak-station">Voice Station đích</label>
+                  <select id="vs-test-speak-station">
+                    <option value="">Tự động chọn Voice Station trực tuyến</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="vs-test-speak-text">Nội dung đọc thử (để trống để dùng câu mặc định)</label>
+                  <input
+                    id="vs-test-speak-text"
+                    type="text"
+                    maxlength="2000"
+                    placeholder="Xin chào, đây là kiểm tra âm thanh từ trạm giọng nói Aegis."
+                  />
+                </div>
+                <div class="row end">
+                  <button type="submit" id="vs-test-speak-btn" class="btn btn-primary">Thử giọng nói</button>
+                </div>
+              </form>
+              <div id="vs-test-speak-result" class="alert alert-neutral hidden" role="status"></div>
+            </div>
+
+            <div class="card stack">
+              <h3>Thử thông báo vào nhà (<code>POST /api/v1/voice-station/test-announcement</code>)</h3>
+              <p class="muted small">
+                Mô phỏng sự kiện về nhà để xem trước câu chào được tạo, phạm vi riêng tư (<code>shared_room</code> hay <code>user_opted_in</code>), kết quả lọc quy tắc và số thứ tự <strong>Receipt</strong>.
+              </p>
+              <form id="vs-test-announcement-form" class="stack">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-test-ann-device">Connected Device kích hoạt (tùy chọn)</label>
+                    <input
+                      id="vs-test-ann-device"
+                      type="text"
+                      list="vs-test-ann-devices-datalist"
+                      maxlength="160"
+                      placeholder="Để trống = thiết bị kích hoạt đầu tiên"
+                    />
+                    <datalist id="vs-test-ann-devices-datalist"></datalist>
+                  </div>
+                  <div class="field-group">
+                    <label for="vs-test-ann-user">User mục tiêu (tùy chọn)</label>
+                    <select id="vs-test-ann-user">
+                      <option value="">Mặc định theo thiết bị / Shared Room</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="vs-test-ann-station">Voice Station đích</label>
+                    <select id="vs-test-ann-station">
+                      <option value="">Tự động chọn Voice Station trực tuyến</option>
+                    </select>
+                  </div>
+                  <div class="field-group" style="justify-content: flex-end;">
+                    <label class="checkbox-inline">
+                      <input type="checkbox" id="vs-test-ann-respect-rules" />
+                      <span>Áp dụng quy tắc thật (Quiet Hours / Cooldown)</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="row end">
+                  <button type="submit" id="vs-test-announcement-btn" class="btn btn-primary">Thử thông báo vào nhà</button>
+                </div>
+              </form>
+              <div id="vs-test-announcement-result" class="alert alert-neutral hidden" role="status"></div>
             </div>
           </div>
         </section>

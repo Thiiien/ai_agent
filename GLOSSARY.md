@@ -100,6 +100,18 @@ _Avoid_: Task reminder, Raw YAML automation, Unaudited cron job
 Quy trình phát hiện và kết nối thiết bị mới (qua mạng Wi-Fi cục bộ hoặc Bluetooth LE) do **Owner** khởi xướng và ủy thác thực thi theo từng bước sang một **Device Bridge** phù hợp qua `discovery_hints`, được **Assistant Core** kiểm soát quyền dành riêng cho **Owner**, ghi sổ cái **Receipt** và tự động đồng bộ danh mục **Connected Device** (cùng phạm vi **Access Policy**) ngay khi hoàn tất.
 _Avoid_: Auto-pairing daemon, Raw Config Flow proxy, Hardcoded vendor wizard
 
+**Home Node**:
+Thiết bị phần cứng dạng máy tính đặt cố định tại nhà vận hành đồng bộ **Assistant Core**, **Home Assistant**, các **Device Bridge** cùng dịch vụ suy luận và giọng nói cục bộ liên tục 24/7 để phục vụ cả **Companion Device** lẫn các **Voice Station** trong nhà.
+_Avoid_: Smart hub box, Windows dev PC, Cloud gateway
+
+**Voice Station**:
+Điểm thu âm và phát loa đặt trực tiếp trong không gian sinh hoạt của ngôi nhà (tích hợp trên **Home Node** hoặc mở rộng đa phòng qua **Home Assistant**), kích hoạt bằng tên đánh thức do **Owner** cấu hình tại **Owner Console** và mặc định vận hành trong phạm vi không gian chung tách biệt với **Companion Device** cá nhân.
+_Avoid_: Smart speaker bot, Always-recording mic, Shared companion device
+
+**Proactive Announcement**:
+Phản hồi bằng giọng nói do **Assistant** chủ động phát ra **Voice Station** khi sự kiện hiện diện hoặc cảm biến từ **Connected Device** vượt qua bộ lọc quy tắc tất định (chuyển trạng thái hiện diện, thời gian giãn cách chống lặp và khung giờ yên tĩnh) trong đúng giới hạn **Access Policy** và quyền riêng tư của không gian chung.
+_Avoid_: Sensor spam TTS, Unfiltered LLM alert, Push notification
+
 ### Governance & Trust
 
 **Risk Tier**:

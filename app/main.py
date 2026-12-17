@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Any
@@ -20,6 +20,7 @@ from app.api.routes_memory import router as memory_router
 from app.api.routes_owner import router as owner_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
+from app.api.routes_weather import router as weather_router
 from app.bridges.store import BridgeStore
 from app.core.config import Settings, is_loopback_host
 from app.devices.hub import CompanionRealtimeHub
@@ -67,6 +68,8 @@ def create_app(
     web_transport: Any | None = None,
     dns_resolver: Any | None = None,
     bridge_transport: Any | None = None,
+    weather_transport: Any | None = None,
+    weather_clock: Callable[[], float] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -174,6 +177,8 @@ def create_app(
     )
     application.state.settings = resolved_settings
     application.state.chat_client = chat_client
+    application.state.weather_transport = weather_transport
+    application.state.weather_clock = weather_clock
     application.state.owns_chat_client = chat_client is None
     application.state.tool_calling_supported = True
     application.state.tool_messages_supported = True
@@ -208,6 +213,7 @@ def create_app(
     application.include_router(owner_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
+    application.include_router(weather_router)
 
     if _UI_DIR.is_dir():
         @application.get("/", include_in_schema=False)

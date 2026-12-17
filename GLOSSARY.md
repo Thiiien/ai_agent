@@ -45,7 +45,7 @@ _Avoid_: Knowledge, RAG data, Chat history
 _Avoid_: Reminder, Todo, Alarm, Cron job
 
 **Home Briefing**:
-Bản tổng hợp nhắc nhở chủ động hiển thị trên trang chủ **Companion Device** cho một **User**, kết hợp các **Task** sắp đến hạn, **Approval Request** đang chờ, cảnh báo **Device Bridge** và thông số **Connected Device** mà không chạy bộ lập lịch thông báo đẩy nền cho **Task**.
+Bản tổng hợp nhắc nhở chủ động hiển thị trên trang chủ **Companion Device** cho một **User**, kết hợp các **Task** sắp đến hạn, **Approval Request** đang chờ, cảnh báo **Device Bridge**, thông số **Connected Device** và tùy chọn ngữ cảnh thời tiết ngoài trời chỉ-đọc mà không chạy bộ lập lịch thông báo đẩy nền cho **Task**.
 _Avoid_: Push reminder, Cron digest, Static widget
 
 ### Files & Knowledge

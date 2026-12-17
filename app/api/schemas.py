@@ -447,6 +447,38 @@ class CompanionDeviceDTO(BaseModel):
     updated_at: str = ""
 
 
+WeatherIconKey = Literal[
+    "sunny",
+    "clear_night",
+    "partly_cloudy",
+    "partly_cloudy_night",
+    "cloudy",
+    "fog",
+    "drizzle",
+    "rain",
+    "snow",
+    "thunderstorm",
+]
+
+
+class WeatherSnapshotResponse(BaseModel):
+    temperature_c: float
+    apparent_temperature_c: float
+    humidity_percent: int
+    wind_speed_kmh: float
+    pressure_hpa: float
+    weather_code: int
+    is_day: bool
+    condition_label: str
+    icon_key: WeatherIconKey
+    location_name: str
+    latitude: float
+    longitude: float
+    updated_at: str
+    cached: bool
+
+
+
 
 
 

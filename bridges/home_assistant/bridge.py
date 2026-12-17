@@ -90,6 +90,13 @@ _REDACTED_EVENT_ATTR_KEYS: frozenset[str] = frozenset(
 _CRITICAL_EVENT_CLASSES: frozenset[str] = frozenset(
     {"moisture", "smoke", "gas", "carbon_monoxide", "safety", "tamper"}
 )
+_SYSTEM_ENTITY_PREFIXES: tuple[str, ...] = (
+    "sensor.backup_",
+    "sensor.sun_",
+    "binary_sensor.backups_stale",
+    "binary_sensor.remote_ui",
+)
+_EXCLUDED_ENTITY_CATEGORIES: frozenset[str] = frozenset({"diagnostic", "config"})
 _SCHEDULE_ID_PREFIX = "aegis_sched_"
 _SCHEDULE_META_KEY = "aegis_schedule_v1"
 
@@ -374,13 +381,26 @@ class HomeAssistantBridge(AegisDeviceBridge):
                 scrubbed = scrubbed.replace(secret, "***REDACTED***")
         return scrubbed
 
-    def _is_entity_enabled(self, entity_id: str) -> bool:
+    def _is_entity_enabled(
+        self,
+        entity_id: str,
+        attributes: dict[str, Any] | None = None,
+    ) -> bool:
         domain, dot, obj_id = entity_id.partition(".")
         if not dot or not obj_id or domain not in _SUPPORTED_DOMAINS:
             return False
         if not EXTERNAL_ID_PATTERN.fullmatch(entity_id):
             return False
-        return domain in self._enabled_domains or entity_id in self._include_entities
+        if entity_id in self._include_entities:
+            return True
+        # Exclude built-in HA software/diagnostic sensors so only real devices appear by default.
+        if entity_id.startswith(_SYSTEM_ENTITY_PREFIXES):
+            return False
+        if isinstance(attributes, dict):
+            category = str(attributes.get("entity_category") or "").strip().lower()
+            if category in _EXCLUDED_ENTITY_CATEGORIES:
+                return False
+        return domain in self._enabled_domains
 
     def _ha_headers(self) -> dict[str, str]:
         return {
@@ -489,10 +509,10 @@ class HomeAssistantBridge(AegisDeviceBridge):
         missing_area_ids: list[str] = []
         for raw in raw_states:
             eid = str(raw.get("entity_id") or "").strip()
-            if not self._is_entity_enabled(eid):
+            attrs = raw.get("attributes") if isinstance(raw.get("attributes"), dict) else {}
+            if not self._is_entity_enabled(eid, attrs):
                 continue
             candidates.append(raw)
-            attrs = raw.get("attributes") if isinstance(raw.get("attributes"), dict) else {}
             explicit_area = (
                 self._area_overrides.get(eid)
                 or str(attrs.get("area_name") or attrs.get("area") or "").strip()
@@ -516,12 +536,11 @@ class HomeAssistantBridge(AegisDeviceBridge):
         template_areas: dict[str, str] | None = None,
     ) -> DeviceDefinition | None:
         eid = str(raw.get("entity_id") or "").strip()
-        if not self._is_entity_enabled(eid):
-            return None
-        domain, _, obj_id = eid.partition(".")
-
         ha_attrs = raw.get("attributes")
         attrs_in: dict[str, Any] = ha_attrs if isinstance(ha_attrs, dict) else {}
+        if not self._is_entity_enabled(eid, attrs_in):
+            return None
+        domain, _, obj_id = eid.partition(".")
         clean_state = str(raw.get("state") if raw.get("state") is not None else "unknown").strip() or "unknown"
         device_class = str(attrs_in.get("device_class") or "").strip().lower()
 

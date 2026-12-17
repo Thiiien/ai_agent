@@ -2898,6 +2898,80 @@ def test_ha_bridge_prefills_name_preserves_discovery_across_menu_and_maps_intege
         assert fid not in bridge._flow_discovery_data
 
 
+def test_ha_bridge_filters_builtin_system_and_diagnostic_sensors_unless_explicitly_included():
+    ha_server = MockHomeAssistantServer(
+        entities=[
+            {
+                "entity_id": "sensor.backup_backup_manager_state",
+                "state": "idle",
+                "attributes": {"friendly_name": "Backup Manager State"},
+            },
+            {
+                "entity_id": "sensor.sun_next_dawn",
+                "state": "2026-12-17T07:03:48+00:00",
+                "attributes": {"friendly_name": "Sun Next Dawn", "device_class": "timestamp"},
+            },
+            {
+                "entity_id": "sensor.sun_next_rising",
+                "state": "2026-12-17T07:46:00+00:00",
+                "attributes": {"friendly_name": "Sun Next Rising", "device_class": "timestamp"},
+            },
+            {
+                "entity_id": "binary_sensor.remote_ui",
+                "state": "off",
+                "attributes": {"friendly_name": "Remote UI"},
+            },
+            {
+                "entity_id": "sensor.router_uptime",
+                "state": "12345",
+                "attributes": {"friendly_name": "Router Uptime", "entity_category": "diagnostic"},
+            },
+            {
+                "entity_id": "sensor.living_room_temperature",
+                "state": "24.5",
+                "attributes": {
+                    "friendly_name": "Nhiệt độ phòng khách",
+                    "device_class": "temperature",
+                    "unit_of_measurement": "°C",
+                },
+            },
+        ]
+    )
+    hdr = {"Authorization": "Bearer br_filter_tok"}
+
+    bridge_default = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_filter_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_llat_super_secret_token_2026",
+        ha_transport=ha_server.transport(),
+    )
+    with TestClient(bridge_default.app) as client:
+        resp = client.get("/devices", headers=hdr)
+        assert resp.status_code == 200, resp.text
+        ids = {d["external_id"] for d in resp.json()["devices"]}
+        assert ids == {"sensor.living_room_temperature"}
+
+    bridge_override = HomeAssistantBridge(
+        bridge_id="home_assistant",
+        bridge_token="br_filter_tok",
+        ha_url="http://ha.local:8123",
+        ha_token="ha_llat_super_secret_token_2026",
+        ha_transport=ha_server.transport(),
+        include_entities={"sensor.sun_next_rising", "sensor.router_uptime"},
+    )
+    with TestClient(bridge_override.app) as client:
+        resp = client.get("/devices", headers=hdr)
+        assert resp.status_code == 200, resp.text
+        ids = {d["external_id"] for d in resp.json()["devices"]}
+        assert ids == {
+            "sensor.living_room_temperature",
+            "sensor.sun_next_rising",
+            "sensor.router_uptime",
+        }
+
+
+
 
 
 

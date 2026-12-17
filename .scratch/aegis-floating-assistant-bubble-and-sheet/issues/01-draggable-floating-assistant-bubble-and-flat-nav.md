@@ -4,12 +4,16 @@
 
 **Blocked by:** None (can start immediately)
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] The bottom navigation bar has no center notch or center gap and distributes the 4 main tabs (`Trang chủ`, `Công việc & Phiên`, `Thông báo & Phê duyệt`, `Cá nhân & Thiết bị`) evenly in a flat bar.
-- [ ] Bottom scroll clearance on scrollable tabs is reduced to match the flat bottom bar without leaving excess dead space for a protruding center FAB, while still keeping the last card completely unobstructed by the bottom bar.
-- [ ] A circular 52dp floating **Assistant** button styled with the primary color, subtle elevation, and an assistant icon (`auto_awesome`) floats inside the Companion app above the 4 main tabs without requiring Android system overlay permissions.
-- [ ] Dragging the floating button moves it freely across the screen and leaves it stationary wherever it is released (no auto-snap to left or right edges), clamped inside the safe area between the AppBar and the bottom navigation bar and within horizontal viewport margins.
-- [ ] Releasing a drag does not accidentally open **Assistant** chat or trigger Quick Assist voice; tapping opens **Assistant** chat; long-pressing while stationary triggers Quick Assist voice.
-- [ ] The floating button hides when **Assistant** chat is open (and on the unpaired screen), and reappears at its last dropped position when returning to the main tabs or switching between the 4 main tabs during the same session.
-- [ ] Automated widget tests verify the flat 4-tab bar layout, scroll clearance, free-drop dragging, safe-area clamping, tap/long-press/drag gesture separation, and position retention across tab switches.
+- [x] The bottom navigation bar has no center notch or center gap and distributes the 4 main tabs (`Trang chủ`, `Công việc & Phiên`, `Thông báo & Phê duyệt`, `Cá nhân & Thiết bị`) evenly in a flat bar.
+- [x] Bottom scroll clearance on scrollable tabs is reduced to match the flat bottom bar without leaving excess dead space for a protruding center FAB, while still keeping the last card completely unobstructed by the bottom bar.
+- [x] A circular 52dp floating **Assistant** button styled with the primary color, subtle elevation, and an assistant icon (`auto_awesome`) floats inside the Companion app above the 4 main tabs without requiring Android system overlay permissions.
+- [x] Dragging the floating button moves it freely across the screen and leaves it stationary wherever it is released (no auto-snap to left or right edges), clamped inside the safe area between the AppBar and the bottom navigation bar and within horizontal viewport margins.
+- [x] Releasing a drag does not accidentally open **Assistant** chat or trigger Quick Assist voice; tapping opens **Assistant** chat; long-pressing while stationary triggers Quick Assist voice.
+- [x] The floating button hides when **Assistant** chat is open (and on the unpaired screen), and reappears at its last dropped position when returning to the main tabs or switching between the 4 main tabs during the same session.
+- [x] Automated widget tests verify the flat 4-tab bar layout, scroll clearance, free-drop dragging, safe-area clamping, tap/long-press/drag gesture separation, and position retention across tab switches.
+
+## Comments
+
+- Resolved on `feat/aegis-floating-assistant-bubble-and-sheet` in commits `5785e80` and `e025ac4`. Verified with `flutter analyze` (0 issues) and `flutter test` (106/106 passed).

@@ -4,10 +4,10 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Tapping "Quét Mã QR" on Android requests `CAMERA` permission on demand (never at app boot) and opens an in-app portrait camera QR scanner with Vietnamese prompt text, returning scanned QR payloads straight into the existing pairing verification flow.
-- [ ] Canceling/backing out of the camera scanner returns cleanly to the pairing screen with zero error banner; denying `CAMERA` permission displays a clear, friendly Vietnamese message (never raw `PlatformException` details).
-- [ ] Pending camera permission and scanner results are cleaned up safely on rapid re-requests and activity teardown (`onDestroy`).
-- [ ] All companion architecture boundaries (pure Dart core, UI decoupled from platform adapters), Flutter unit/widget/contract tests, static analysis, and Android Gradle unit/compile verification pass cleanly.
-- [ ] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.
+- [x] Tapping "Quét Mã QR" on Android requests `CAMERA` permission on demand (never at app boot) and opens an in-app portrait camera QR scanner with Vietnamese prompt text, returning scanned QR payloads straight into the existing pairing verification flow.
+- [x] Canceling/backing out of the camera scanner returns cleanly to the pairing screen with zero error banner; denying `CAMERA` permission displays a clear, friendly Vietnamese message (never raw `PlatformException` details).
+- [x] Pending camera permission and scanner results are cleaned up safely on rapid re-requests and activity teardown (`onDestroy`).
+- [x] All companion architecture boundaries (pure Dart core, UI decoupled from platform adapters), Flutter unit/widget/contract tests, static analysis, and Android Gradle unit/compile verification pass cleanly.
+- [x] A fresh Release AOT APK builds cleanly and installs on the connected Android device with zero crashes.

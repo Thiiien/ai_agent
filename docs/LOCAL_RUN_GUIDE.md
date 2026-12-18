@@ -59,34 +59,37 @@ HA_ACCESS_TOKEN=<HA_LONG_LIVED_ACCESS_TOKEN>
 
 ---
 
-## 3. Khởi chạy nhanh hàng ngày bằng 1 lệnh (Khuyến nghị)
+## 3. Khởi chạy nhanh hàng ngày bằng 1 lệnh trên `cmd.exe` (Khuyến nghị)
 
-Sử dụng script [run_local.ps1](../scripts/run_local.ps1) tại thư mục gốc repo:
+Sử dụng wrapper [run_local.cmd](../scripts/run_local.cmd) (gọi [run_local.ps1](../scripts/run_local.ps1)) tại thư mục gốc repo — tự khởi chạy đầy đủ **Ollama (`11434` & `11435`)** → **Docker Home Assistant (`8123`, tự tạo container nếu chưa có)** → **HA Bridge (`9120`)** → **Assistant Core (`8001`)** → **Voice Station** + nối Android USB:
 
-```powershell
-# Khởi chạy toàn bộ 4 dịch vụ Home Node (Docker HA -> HA Bridge -> Assistant Core -> Voice Station) + Android
-.\scripts\run_local.ps1
+```cmd
+:: Cài đặt lần đầu (.venv, .[voice], tạo .env nếu thiếu, lưu biến Ollama 30m) + chạy trọn bộ
+scripts\run_local.cmd setup
 
-# Chạy không có Voice Station (chế độ headless khi chưa cắm Mic/Loa)
-.\scripts\run_local.ps1 -SkipVoiceStation
+:: Khởi chạy trọn bộ Home Node + Android Companion
+scripts\run_local.cmd
 
-# Kiểm tra cấu hình, thứ tự phụ thuộc & thiết bị âm thanh mà không chạm vào tiến trình đang chạy
-.\scripts\run_local.ps1 -DryRun -SkipDevice
+:: Chạy không có Voice Station (chế độ headless khi chưa cắm Mic/Loa)
+scripts\run_local.cmd -SkipVoiceStation
 
-# Khi có thay đổi code Flutter: build lại Release AOT APK, cài lên máy và mở app
-.\scripts\run_local.ps1 -BuildApk
+:: Kiểm tra cấu hình, thứ tự phụ thuộc & thiết bị âm thanh mà không chạm vào tiến trình đang chạy
+scripts\run_local.cmd dry-run
 
-# Chỉ chạy Assistant Core + Voice Station + Android (bỏ qua Docker HA & Bridge)
-.\scripts\run_local.ps1 -SkipBridge
+:: Khi có thay đổi code Flutter: build lại Release AOT APK, cài lên máy và mở app
+scripts\run_local.cmd -BuildApk
 
-# Tắt Voice Station, Assistant Core & HA Bridge khi xong việc
-.\scripts\run_local.ps1 -Stop
+:: Chỉ chạy Ollama + Assistant Core + Voice Station + Android (bỏ qua Docker HA & Bridge)
+scripts\run_local.cmd -SkipBridge
 
-# Tắt luôn cả container Docker Home Assistant (giữ nguyên volume cấu hình)
-.\scripts\run_local.ps1 -Stop -StopDocker
+:: Tắt Voice Station, Assistant Core, HA Bridge & Ollama khi xong việc
+scripts\run_local.cmd stop
+
+:: Tắt luôn cả container Docker Home Assistant (giữ nguyên volume cấu hình)
+scripts\run_local.cmd stop-all
 ```
 
-Log chạy nền được ghi tại `data/logs/ha_bridge.*.log`, `data/logs/assistant_core.*.log` và `data/logs/voice_station.*.log`.
+Log chạy nền được ghi tại `data/logs/ollama_*.log`, `data/logs/ha_bridge.*.log`, `data/logs/assistant_core.*.log` và `data/logs/voice_station.*.log`.
 
 ---
 

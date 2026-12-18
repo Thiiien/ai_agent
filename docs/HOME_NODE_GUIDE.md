@@ -65,7 +65,7 @@ Kiểm tra nhanh cấu hình, thư viện và danh sách Mic/Loa đã nhận:
 
 ---
 
-## 3. Khởi chạy & kiểm thử Home Node trên Windows (`scripts/run_local.ps1`)
+## 3. Khởi chạy & kiểm thử Home Node trên Windows (`scripts/run_local.cmd` & `scripts/run_local.ps1`)
 
 ### Bước 3.1 — Cấu hình `VOICE_STATION_TOKEN` trong `.env`
 
@@ -83,27 +83,34 @@ VOICE_STATION_SHERPA_MODELS_DIR="./data/voice_models/sherpa"
 
 *(Nếu chưa đặt `VOICE_STATION_TOKEN` trong `.env`, script `run_local.ps1` sẽ cảnh báo rõ và tạo token tạm cho phiên khởi chạy mới của cả `Assistant Core` và `Voice Station`.)*
 
-### Bước 3.2 — Các lệnh vận hành nhanh
+### Bước 3.2 — Các lệnh vận hành nhanh (chạy trực tiếp từ `cmd.exe` hoặc PowerShell)
 
-```powershell
-# Khởi chạy trọn bộ 4 dịch vụ Home Node theo thứ tự phụ thuộc + nối Android Companion:
-# Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station
-.\scripts\run_local.ps1
+```cmd
+:: Cài đặt lần đầu trên máy mới (.venv, .[voice], tạo .env, lưu biến Ollama 30m) rồi khởi chạy trọn bộ
+scripts\run_local.cmd setup
 
-# Chạy chế độ headless không dùng âm thanh (bỏ qua Voice Station)
-.\scripts\run_local.ps1 -SkipVoiceStation
+:: Khởi chạy trọn bộ Home Node theo thứ tự phụ thuộc + nối Android Companion:
+:: Ollama Chat (:11434) & Embed (:11435) -> Home Assistant (:8123, tự tạo container nếu thiếu)
+:: -> Home Assistant Bridge (:9120) -> Assistant Core (:8001) -> Voice Station
+scripts\run_local.cmd
 
-# Kiểm tra cấu hình, thứ tự khởi động & trạng thái thiết bị âm thanh mà KHÔNG khởi động/tắt tiến trình nào
-.\scripts\run_local.ps1 -DryRun -SkipDevice
+:: Chạy chế độ headless không dùng âm thanh (bỏ qua Voice Station)
+scripts\run_local.cmd -SkipVoiceStation
 
-# Dừng sạch toàn bộ tiến trình Home Node (Voice Station -> Assistant Core -> HA Bridge)
-.\scripts\run_local.ps1 -Stop
+:: Kiểm tra cấu hình, thứ tự khởi động & trạng thái thiết bị âm thanh mà KHÔNG khởi động/tắt tiến trình nào
+scripts\run_local.cmd dry-run
 
-# Dừng luôn cả container Docker Home Assistant (giữ nguyên volume dữ liệu)
-.\scripts\run_local.ps1 -Stop -StopDocker
+:: Dừng sạch toàn bộ tiến trình Home Node (Voice Station -> Assistant Core -> HA Bridge -> Ollama)
+scripts\run_local.cmd stop
+
+:: Dừng luôn cả container Docker Home Assistant (giữ nguyên volume dữ liệu)
+scripts\run_local.cmd stop-all
 ```
 
+*(Trên PowerShell vẫn có thể gọi trực tiếp `.\scripts\run_local.ps1`, `.\scripts\run_local.ps1 -SkipVoiceStation`, `.\scripts\run_local.ps1 -DryRun -SkipDevice`, `.\scripts\run_local.ps1 -Stop`, `.\scripts\run_local.ps1 -Stop -StopDocker`.)*
+
 Log của từng dịch vụ được lưu tại `data/logs/`:
+- `data/logs/ollama_chat.{out,err}.log` & `data/logs/ollama_embed.{out,err}.log`
 - `data/logs/ha_bridge.{out,err}.log`
 - `data/logs/assistant_core.{out,err}.log`
 - `data/logs/voice_station.{out,err}.log`

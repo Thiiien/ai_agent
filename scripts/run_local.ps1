@@ -1,23 +1,27 @@
 ﻿<#
 .SYNOPSIS
-Start, health-check, or cleanly stop the Aegis Home Node local stack on Windows:
-Home Assistant -> Home Assistant Device Bridge -> Assistant Core -> Voice Station,
-plus optional Android Companion Device over USB adb reverse.
+Start, bootstrap, health-check, or cleanly stop the full Aegis Home Node stack on Windows:
+Ollama (Chat :11434 & Embedding :11435) -> Home Assistant (:8123) -> Home Assistant Device Bridge (:9120)
+-> Assistant Core (:8001) -> Voice Station, plus optional Android Companion Device over USB adb reverse.
 
 .EXAMPLES
-  .\scripts\run_local.ps1                       # Start all 4 Home Node services + Android companion
+  .\scripts\run_local.cmd                       # Start full stack directly from cmd.exe
+  .\scripts\run_local.cmd setup                 # First-time PC setup (.venv, [voice], .env, Ollama env) + start
+  .\scripts\run_local.cmd dry-run               # Validate config, ordering, and voice capabilities only
+  .\scripts\run_local.cmd stop                  # Stop Voice Station, Assistant Core, HA Bridge & Ollama
+  .\scripts\run_local.cmd stop-all              # Also stop Docker container aegis-home-assistant
   .\scripts\run_local.ps1 -SkipVoiceStation     # Headless mode (skip Voice Station when no audio)
-  .\scripts\run_local.ps1 -DryRun -SkipDevice   # Validate config, ordering, and voice capabilities only
+  .\scripts\run_local.ps1 -SkipOllama           # Skip launching local Ollama (e.g. external LLM)
   .\scripts\run_local.ps1 -BuildApk             # Also rebuild & install Release AOT arm64 APK
   .\scripts\run_local.ps1 -SkipBridge           # Skip Docker Home Assistant & HA Bridge
-  .\scripts\run_local.ps1 -Stop                 # Stop Voice Station, Assistant Core & HA Bridge
-  .\scripts\run_local.ps1 -Stop -StopDocker     # Also stop Docker container aegis-home-assistant
 #>
 [CmdletBinding()]
 param(
     [switch]$Stop,
     [switch]$StopDocker,
+    [switch]$Setup,
     [switch]$BuildApk,
+    [switch]$SkipOllama,
     [switch]$SkipBridge,
     [switch]$SkipVoiceStation,
     [switch]$SkipDevice,
@@ -25,18 +29,23 @@ param(
     [string]$DeviceSerial = "",
     [string]$HaEnvFile = ".env.ha.local",
     [string]$HaContainerName = "aegis-home-assistant",
+    [string]$HaVolumeName = "aegis_ha_test_config",
+    [string]$OllamaKeepAlive = "",
     [string]$PythonExe = ""
 )
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
-$VenvPython = if ($PythonExe) { $PythonExe } else { Join-Path $RepoRoot ".venv\Scripts\python.exe" }
+$VenvDir = Join-Path $RepoRoot ".venv"
+$VenvPython = if ($PythonExe) { $PythonExe } else { Join-Path $VenvDir "Scripts\python.exe" }
 $DataDir = Join-Path $RepoRoot "data"
 $LogDir = Join-Path $DataDir "logs"
 $PidFile = Join-Path $DataDir "local_pids.json"
 $CorePort = 8001
 $BridgePort = 9120
 $HaPort = 8123
+$OllamaChatPort = 11434
+$OllamaEmbedPort = 0
 
 function Test-TcpPort {
     param([string]$HostName = "127.0.0.1", [int]$Port, [int]$TimeoutMs = 400)
@@ -158,7 +167,7 @@ function Stop-TrackedProcesses {
     if (Test-Path $PidFile) {
         try {
             $saved = Get-Content $PidFile -Raw | ConvertFrom-Json
-            $stopOrder = @("voice_station", "assistant_core", "ha_bridge")
+            $stopOrder = @("voice_station", "assistant_core", "ha_bridge", "ollama_embed", "ollama_chat")
             $handled = @{}
             foreach ($name in $stopOrder) {
                 $prop = $saved.PSObject.Properties[$name]
@@ -253,22 +262,150 @@ function Invoke-VoiceStationProbe {
     }
 }
 
+function Resolve-OllamaExe {
+    $cmd = Get-Command ollama -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) {
+        return $cmd.Source
+    }
+    $defaultPath = Join-Path $env:LOCALAPPDATA "Programs\Ollama\ollama.exe"
+    if (Test-Path $defaultPath) {
+        return $defaultPath
+    }
+    return $null
+}
+
+function Get-OllamaModelNames {
+    param([int]$Port)
+    try {
+        $resp = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/api/tags" -TimeoutSec 4 -ErrorAction Stop
+        $names = @()
+        if ($resp -and $resp.models) {
+            foreach ($m in $resp.models) {
+                if ($m.name) { $names += [string]$m.name }
+            }
+        }
+        return $names
+    } catch {
+        return @()
+    }
+}
+
+function Test-OllamaModelPresent {
+    param([string[]]$AvailableNames, [string]$ModelName)
+    foreach ($n in $AvailableNames) {
+        if ($n -eq $ModelName -or $n -eq "${ModelName}:latest") {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Invoke-OllamaCli {
+    param([string]$OllamaExe, [int]$Port, [string[]]$Arguments)
+    $prevHost = [Environment]::GetEnvironmentVariable("OLLAMA_HOST", "Process")
+    [Environment]::SetEnvironmentVariable("OLLAMA_HOST", "127.0.0.1:$Port", "Process")
+    try {
+        return Invoke-QuietNative -Exe $OllamaExe -Arguments $Arguments
+    } finally {
+        [Environment]::SetEnvironmentVariable("OLLAMA_HOST", $prevHost, "Process")
+    }
+}
+
+function Resolve-LoopbackPort {
+    param([string]$UrlText, [int]$FallbackPort = 0)
+    if (-not $UrlText) {
+        return $FallbackPort
+    }
+    try {
+        $u = [Uri]$UrlText
+        if ($u.Host -eq "127.0.0.1" -or $u.Host -eq "localhost") {
+            return [int]$u.Port
+        }
+    } catch { }
+    return $FallbackPort
+}
+
 if ($Stop) {
     Stop-TrackedProcesses
     exit 0
 }
 
+$envPath = Join-Path $RepoRoot ".env"
+$envExamplePath = Join-Path $RepoRoot ".env.example"
+$envMain = Read-EnvMap -Path $envPath
+
+$effectiveKeepAlive = if ($OllamaKeepAlive) {
+    $OllamaKeepAlive
+} elseif ($envMain.ContainsKey("OLLAMA_KEEP_ALIVE") -and $envMain["OLLAMA_KEEP_ALIVE"]) {
+    $envMain["OLLAMA_KEEP_ALIVE"]
+} elseif ($envMain.ContainsKey("LOCAL_LLM_KEEP_ALIVE") -and $envMain["LOCAL_LLM_KEEP_ALIVE"]) {
+    $envMain["LOCAL_LLM_KEEP_ALIVE"]
+} else {
+    "30m"
+}
+$effectiveFlashAttn = if ($envMain.ContainsKey("OLLAMA_FLASH_ATTENTION") -and $envMain["OLLAMA_FLASH_ATTENTION"]) {
+    $envMain["OLLAMA_FLASH_ATTENTION"]
+} else {
+    "1"
+}
+$effectiveNumParallel = if ($envMain.ContainsKey("OLLAMA_NUM_PARALLEL") -and $envMain["OLLAMA_NUM_PARALLEL"]) {
+    $envMain["OLLAMA_NUM_PARALLEL"]
+} else {
+    "2"
+}
+
+if ($Setup) {
+    Write-Host "[SETUP] First-time Windows Home Node setup..."
+    if ($DryRun) {
+        Write-Host "  DRY-RUN: Would ensure .venv exists, install '.[voice]', create .env from .env.example if missing, and set Windows User env (OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel)."
+    } else {
+        if (-not (Test-Path $VenvPython)) {
+            $sysPy = Get-Command python -ErrorAction SilentlyContinue
+            if (-not $sysPy) {
+                throw "Python 3.13 not found on PATH. Install Python 3.13 first."
+            }
+            Write-Host "  Creating virtual environment at $VenvDir..."
+            & $sysPy.Source -m venv $VenvDir
+            if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $VenvDir" }
+        }
+        $pipExe = Join-Path (Split-Path $VenvPython -Parent) "pip.exe"
+        if (Test-Path $pipExe) {
+            Write-Host "  Installing project with [voice] dependencies..."
+            & $pipExe install -e ".[voice]"
+            if ($LASTEXITCODE -ne 0) { throw "pip install -e '.[voice]' failed (exit $LASTEXITCODE)" }
+        }
+        if (-not (Test-Path $envPath) -and (Test-Path $envExamplePath)) {
+            Copy-Item $envExamplePath $envPath
+            Write-Host "  Created .env from .env.example (review tokens/models as needed)."
+            $envMain = Read-EnvMap -Path $envPath
+        }
+        [Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", $effectiveKeepAlive, "User")
+        [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", $effectiveFlashAttn, "User")
+        [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", $effectiveNumParallel, "User")
+        Write-Host "  Saved Windows User Ollama env: OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel"
+    }
+}
+
 if (-not (Test-Path $VenvPython)) {
-    throw "Python virtualenv not found at $VenvPython. Create it first (see docs/HOME_NODE_GUIDE.md)."
+    throw "Python virtualenv not found at $VenvPython. Run '.\scripts\run_local.cmd setup' or create .venv first (see docs/HOME_NODE_GUIDE.md)."
 }
 
 if (-not $DryRun) {
     New-Item -ItemType Directory -Path $LogDir -Force | Out-Null
 }
 
-$envMain = Read-EnvMap -Path (Join-Path $RepoRoot ".env")
 if ($envMain.ContainsKey("BACKEND_PORT") -and $envMain["BACKEND_PORT"]) {
     $CorePort = [int]$envMain["BACKEND_PORT"]
+}
+$OllamaChatPort = Resolve-LoopbackPort -UrlText $(if ($envMain.ContainsKey("LOCAL_LLM_BASE_URL")) { $envMain["LOCAL_LLM_BASE_URL"] } else { "" }) -FallbackPort 11434
+$OllamaEmbedPort = Resolve-LoopbackPort -UrlText $(if ($envMain.ContainsKey("LOCAL_EMBEDDING_BASE_URL")) { $envMain["LOCAL_EMBEDDING_BASE_URL"] } else { "" }) -FallbackPort 0
+if ($OllamaEmbedPort -eq $OllamaChatPort) {
+    $OllamaEmbedPort = 0
+}
+$embedModelName = if ($envMain.ContainsKey("LOCAL_EMBEDDING_MODEL_ID") -and $envMain["LOCAL_EMBEDDING_MODEL_ID"]) {
+    $envMain["LOCAL_EMBEDDING_MODEL_ID"]
+} else {
+    "bge-m3"
 }
 
 $haEnvPath = if ([System.IO.Path]::IsPathRooted($HaEnvFile)) { $HaEnvFile } else { Join-Path $RepoRoot $HaEnvFile }
@@ -299,6 +436,8 @@ if (Test-Path $PidFile) {
 }
 
 $serviceStatus = [ordered]@{
+    "Ollama Chat"           = "pending"
+    "Ollama Embedding"      = if ($OllamaEmbedPort -gt 0) { "pending" } else { "shared (:$OllamaChatPort)" }
     "Home Assistant"        = "pending"
     "Home Assistant Bridge" = "pending"
     "Assistant Core"        = "pending"
@@ -309,51 +448,160 @@ if ($DryRun) {
     Write-Host "=== Aegis Home Node Launcher (DRY RUN - no daemons will be started or stopped) ==="
 }
 
-# 0. Pre-check Local LLM / Ollama
-Write-Host "[0/5] Checking local LLM / Ollama..."
-if (Test-TcpPort -Port 11434) {
-    Write-Host "  OK: Ollama is listening on 127.0.0.1:11434"
-} else {
-    Write-Warning "  Ollama is NOT listening on 127.0.0.1:11434. Start Ollama before chatting."
-}
-if ($envMain.ContainsKey("LOCAL_EMBEDDING_BASE_URL") -and $envMain["LOCAL_EMBEDDING_BASE_URL"]) {
-    try {
-        $embUri = [Uri]$envMain["LOCAL_EMBEDDING_BASE_URL"]
-        if (($embUri.Host -eq "127.0.0.1" -or $embUri.Host -eq "localhost") -and $embUri.Port -ne 11434) {
-            if (-not (Test-TcpPort -Port $embUri.Port)) {
-                Write-Warning "  Embedding server at $($embUri.Host):$($embUri.Port) is not running (RAG embedding may degrade)."
+# 0. Local LLM / Ollama (Chat :11434 + optional dedicated Embedding :11435)
+if (-not $SkipOllama) {
+    $embedLabel = if ($OllamaEmbedPort -gt 0) { " & Embedding 127.0.0.1:$OllamaEmbedPort" } else { "" }
+    Write-Host "[0/5] Ollama LLM (Chat 127.0.0.1:$OllamaChatPort$embedLabel, keep_alive=$effectiveKeepAlive)..."
+    $ollamaExe = Resolve-OllamaExe
+    if ($DryRun) {
+        $chatUp = Test-TcpPort -Port $OllamaChatPort
+        $embedUp = if ($OllamaEmbedPort -gt 0) { Test-TcpPort -Port $OllamaEmbedPort } else { $false }
+        $embedDryLabel = if ($OllamaEmbedPort -gt 0) { " and Embedding (:$OllamaEmbedPort, port_open=$embedUp)" } else { "" }
+        Write-Host "  DRY-RUN: Would ensure Ollama Chat (:$OllamaChatPort, port_open=$chatUp)$embedDryLabel are running with OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel, and verify ai-agent-llm + $embedModelName (ollama_exe=$([bool]$ollamaExe))"
+        $serviceStatus["Ollama Chat"] = if ($chatUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
+        if ($OllamaEmbedPort -gt 0) {
+            $serviceStatus["Ollama Embedding"] = if ($embedUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
+        }
+    } elseif (-not $ollamaExe) {
+        Write-Warning "  ollama.exe not found on PATH or %LOCALAPPDATA%\Programs\Ollama. Install Ollama or pass -SkipOllama."
+        $serviceStatus["Ollama Chat"] = "skipped (ollama missing)"
+        if ($OllamaEmbedPort -gt 0) { $serviceStatus["Ollama Embedding"] = "skipped (ollama missing)" }
+    } else {
+        # 0a. Chat Ollama server (default :11434)
+        if (Test-TcpPort -Port $OllamaChatPort) {
+            Write-Host "  OK: Ollama Chat is already listening on 127.0.0.1:$OllamaChatPort"
+            $serviceStatus["Ollama Chat"] = "healthy (already running :$OllamaChatPort)"
+        } else {
+            $ollamaChatOut = Join-Path $LogDir "ollama_chat.out.log"
+            $ollamaChatErr = Join-Path $LogDir "ollama_chat.err.log"
+            $chatProc = Start-ProcessWithEnv `
+                -FilePath $ollamaExe `
+                -ArgumentList @("serve") `
+                -WorkingDirectory $RepoRoot `
+                -StdOutPath $ollamaChatOut `
+                -StdErrPath $ollamaChatErr `
+                -ExtraEnv @{
+                    "OLLAMA_HOST"            = "127.0.0.1:$OllamaChatPort"
+                    "OLLAMA_KEEP_ALIVE"      = $effectiveKeepAlive
+                    "OLLAMA_FLASH_ATTENTION" = $effectiveFlashAttn
+                    "OLLAMA_NUM_PARALLEL"    = $effectiveNumParallel
+                }
+            $pids["ollama_chat"] = $chatProc.Id
+            if (Wait-TcpPort -Port $OllamaChatPort -TimeoutSeconds 25 -Label "Ollama Chat") {
+                Write-Host "  OK: Ollama Chat started on 127.0.0.1:$OllamaChatPort (PID $($chatProc.Id))"
+                $serviceStatus["Ollama Chat"] = "healthy (PID $($chatProc.Id), :$OllamaChatPort)"
+            } else {
+                Write-Warning "  Ollama Chat did not open port $OllamaChatPort. Check $ollamaChatErr"
+                $serviceStatus["Ollama Chat"] = "unhealthy (check $ollamaChatErr)"
             }
         }
-    } catch { }
+
+        # 0b. Dedicated Embedding Ollama server (e.g. :11435)
+        if ($OllamaEmbedPort -gt 0) {
+            if (Test-TcpPort -Port $OllamaEmbedPort) {
+                Write-Host "  OK: Ollama Embedding is already listening on 127.0.0.1:$OllamaEmbedPort"
+                $serviceStatus["Ollama Embedding"] = "healthy (already running :$OllamaEmbedPort)"
+            } else {
+                $ollamaEmbedOut = Join-Path $LogDir "ollama_embed.out.log"
+                $ollamaEmbedErr = Join-Path $LogDir "ollama_embed.err.log"
+                $embedProc = Start-ProcessWithEnv `
+                    -FilePath $ollamaExe `
+                    -ArgumentList @("serve") `
+                    -WorkingDirectory $RepoRoot `
+                    -StdOutPath $ollamaEmbedOut `
+                    -StdErrPath $ollamaEmbedErr `
+                    -ExtraEnv @{
+                        "OLLAMA_HOST"            = "127.0.0.1:$OllamaEmbedPort"
+                        "OLLAMA_KEEP_ALIVE"      = $effectiveKeepAlive
+                        "OLLAMA_FLASH_ATTENTION" = $effectiveFlashAttn
+                        "OLLAMA_NUM_PARALLEL"    = $effectiveNumParallel
+                    }
+                $pids["ollama_embed"] = $embedProc.Id
+                if (Wait-TcpPort -Port $OllamaEmbedPort -TimeoutSeconds 25 -Label "Ollama Embedding") {
+                    Write-Host "  OK: Ollama Embedding started on 127.0.0.1:$OllamaEmbedPort (PID $($embedProc.Id))"
+                    $serviceStatus["Ollama Embedding"] = "healthy (PID $($embedProc.Id), :$OllamaEmbedPort)"
+                } else {
+                    Write-Warning "  Ollama Embedding did not open port $OllamaEmbedPort. Check $ollamaEmbedErr"
+                    $serviceStatus["Ollama Embedding"] = "unhealthy (check $ollamaEmbedErr)"
+                }
+            }
+        }
+
+        # 0c. Ensure ai-agent-llm (from Modelfile.ai-agent) and embedding model exist
+        if (Test-TcpPort -Port $OllamaChatPort) {
+            $models = Get-OllamaModelNames -Port $OllamaChatPort
+            $modelfilePath = Join-Path $RepoRoot "Modelfile.ai-agent"
+            if (-not (Test-OllamaModelPresent -AvailableNames $models -ModelName "ai-agent-llm") -and (Test-Path $modelfilePath)) {
+                if (-not (Test-OllamaModelPresent -AvailableNames $models -ModelName "qwen2.5:3b")) {
+                    Write-Host "  Pulling base model qwen2.5:3b (first-time)..."
+                    Invoke-OllamaCli -OllamaExe $ollamaExe -Port $OllamaChatPort -Arguments @("pull", "qwen2.5:3b") | Out-Null
+                }
+                Write-Host "  Creating ai-agent-llm from Modelfile.ai-agent..."
+                Invoke-OllamaCli -OllamaExe $ollamaExe -Port $OllamaChatPort -Arguments @("create", "ai-agent-llm", "-f", $modelfilePath) | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "  OK: Created ai-agent-llm"
+                } else {
+                    Write-Warning "  Failed to create ai-agent-llm from $modelfilePath (exit $LASTEXITCODE)"
+                }
+            }
+            if (-not (Test-OllamaModelPresent -AvailableNames $models -ModelName $embedModelName)) {
+                Write-Host "  Pulling embedding model $embedModelName (first-time)..."
+                Invoke-OllamaCli -OllamaExe $ollamaExe -Port $OllamaChatPort -Arguments @("pull", $embedModelName) | Out-Null
+            }
+        }
+    }
+} else {
+    Write-Host "[0/5] Skipping Ollama (-SkipOllama)"
+    $serviceStatus["Ollama Chat"] = "skipped (-SkipOllama)"
+    if ($OllamaEmbedPort -gt 0) { $serviceStatus["Ollama Embedding"] = "skipped (-SkipOllama)" }
 }
 
-# 1. Home Assistant (Service 1 of 4)
+# 1. Home Assistant (Service 1 of 4 — Docker container auto-created if missing)
 if (-not $SkipBridge) {
     Write-Host "[1/5] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
     if ($DryRun) {
         $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
         $haUp = Test-TcpPort -Port $HaPort
-        Write-Host "  DRY-RUN: Would ensure Docker container '$HaContainerName' is running and health-check 127.0.0.1:$HaPort (docker_cli=$hasDocker, port_open=$haUp)"
+        Write-Host "  DRY-RUN: Would verify Docker daemon, auto-create volume '$HaVolumeName' + container '$HaContainerName' if missing (or start it), and health-check 127.0.0.1:$HaPort (docker_cli=$hasDocker, port_open=$haUp)"
         $serviceStatus["Home Assistant"] = if ($haUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
     } elseif (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
         Write-Warning "  docker CLI not found; skipping Home Assistant container check."
         $serviceStatus["Home Assistant"] = "skipped (docker missing)"
     } else {
-        $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-        if ("$running".Trim() -ne $HaContainerName) {
-            $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-            if ("$exists".Trim() -eq $HaContainerName) {
-                Write-Host "  Starting existing container $HaContainerName..."
-                Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
-            } else {
-                Write-Warning "  Container '$HaContainerName' does not exist yet. See docs/LOCAL_RUN_GUIDE.md Step 2 to create it."
-            }
-        }
-        if (Wait-TcpPort -Port $HaPort -TimeoutSeconds 30 -Label "Home Assistant") {
-            Write-Host "  OK: Home Assistant is reachable at http://127.0.0.1:$HaPort"
-            $serviceStatus["Home Assistant"] = "healthy (http://127.0.0.1:$HaPort)"
+        Invoke-QuietNative -Exe "docker" -Arguments @("info", "--format", "{{.ServerVersion}}") | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run Home Assistant."
+            $serviceStatus["Home Assistant"] = "unhealthy (docker daemon offline)"
         } else {
-            $serviceStatus["Home Assistant"] = "unhealthy (port $HaPort closed)"
+            $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+            if ("$running".Trim() -ne $HaContainerName) {
+                $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+                if ("$exists".Trim() -eq $HaContainerName) {
+                    Write-Host "  Starting existing container $HaContainerName..."
+                    Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
+                } else {
+                    Write-Host "  Creating Docker volume '$HaVolumeName' and container '$HaContainerName'..."
+                    Invoke-QuietNative -Exe "docker" -Arguments @("volume", "create", $HaVolumeName) | Out-Null
+                    Invoke-QuietNative -Exe "docker" -Arguments @(
+                        "run", "-d",
+                        "--name", $HaContainerName,
+                        "--restart", "unless-stopped",
+                        "-p", "127.0.0.1:${HaPort}:8123",
+                        "-v", "${HaVolumeName}:/config",
+                        "-e", "TZ=Asia/Ho_Chi_Minh",
+                        "ghcr.io/home-assistant/home-assistant:stable"
+                    ) | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "  Failed to create container '$HaContainerName' (exit $LASTEXITCODE)."
+                    }
+                }
+            }
+            if (Wait-TcpPort -Port $HaPort -TimeoutSeconds 45 -Label "Home Assistant") {
+                Write-Host "  OK: Home Assistant is reachable at http://127.0.0.1:$HaPort"
+                $serviceStatus["Home Assistant"] = "healthy (http://127.0.0.1:$HaPort)"
+            } else {
+                $serviceStatus["Home Assistant"] = "unhealthy (port $HaPort closed)"
+            }
         }
     }
 } else {
@@ -605,4 +853,5 @@ if (-not $SkipBridge) {
     Write-Host "  Home Assistant URL     : http://127.0.0.1:$HaPort"
 }
 Write-Host "  Logs                   : $LogDir"
-Write-Host "  Stop stack             : .\scripts\run_local.ps1 -Stop"
+Write-Host "  Stop stack             : .\scripts\run_local.cmd stop"
+Write-Host "  Stop stack + HA Docker : .\scripts\run_local.cmd stop-all"

@@ -24,6 +24,7 @@ DOCKERFILE_PATH = DEPLOY_DIR / "Dockerfile"
 SYSTEMD_UNIT_PATH = DEPLOY_DIR / "systemd" / "aegis-home-node.service"
 DEPLOY_README_PATH = DEPLOY_DIR / "README.md"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_local.ps1"
+LAUNCHER_CMD_PATH = REPO_ROOT / "scripts" / "run_local.cmd"
 HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
 LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
 MODELFILE_PATH = REPO_ROOT / "Modelfile.ai-agent"
@@ -279,23 +280,45 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
     assert proc.returncode == 0, f"DryRun failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
     out = proc.stdout
+    idx_ollama = out.find("Ollama LLM")
     idx_ha = out.find("Home Assistant")
     idx_bridge = out.find("Home Assistant Bridge")
     idx_core = out.find("Assistant Core")
     idx_vs = out.find("Voice Station")
 
+    assert idx_ollama != -1, f"Missing Ollama LLM step in DryRun output:\n{out}"
     assert idx_ha != -1, f"Missing Home Assistant step in DryRun output:\n{out}"
     assert idx_bridge != -1, f"Missing Home Assistant Bridge step in DryRun output:\n{out}"
     assert idx_core != -1, f"Missing Assistant Core step in DryRun output:\n{out}"
     assert idx_vs != -1, f"Missing Voice Station step in DryRun output:\n{out}"
-    assert idx_ha < idx_bridge < idx_core < idx_vs, (
-        f"Expected startup order Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station; "
-        f"got positions {(idx_ha, idx_bridge, idx_core, idx_vs)} in:\n{out}"
+    assert idx_ollama < idx_ha < idx_bridge < idx_core < idx_vs, (
+        f"Expected startup order Ollama -> Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station; "
+        f"got positions {(idx_ollama, idx_ha, idx_bridge, idx_core, idx_vs)} in:\n{out}"
     )
 
     # DryRun must not mutate PID file
     pid_after = pid_file.read_bytes() if pid_file.exists() else None
     assert pid_after == pid_before
+
+    # 1b. cmd.exe wrapper dry-run & setup dry-run must work directly from Command Prompt
+    assert LAUNCHER_CMD_PATH.is_file(), f"Missing cmd.exe wrapper: {LAUNCHER_CMD_PATH}"
+    proc_cmd = subprocess.run(
+        ["cmd.exe", "/c", str(LAUNCHER_CMD_PATH), "dry-run", "-Setup", "-PythonExe", sys.executable],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_cmd.returncode == 0, (
+        f"run_local.cmd dry-run -Setup failed (rc={proc_cmd.returncode}):\nSTDOUT:\n{proc_cmd.stdout}\nSTDERR:\n{proc_cmd.stderr}"
+    )
+    assert "[SETUP]" in proc_cmd.stdout
+    assert "Ollama LLM" in proc_cmd.stdout
+    assert "Home Assistant" in proc_cmd.stdout
+    assert (pid_file.read_bytes() if pid_file.exists() else None) == pid_before
 
     # 2. Headless DryRun with -SkipVoiceStation
     proc_headless = subprocess.run(

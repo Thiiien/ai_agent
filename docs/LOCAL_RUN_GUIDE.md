@@ -1,6 +1,6 @@
 # Hướng Dẫn Chạy Aegis Trên Máy Local (PC Windows + Android)
 
-Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống **Home Node** cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), **Assistant Core** (`127.0.0.1:8001`), **Voice Station** cục bộ (`python -m voice_station`) và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
+Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống **Home Node** cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), **Docker SearXNG** (`127.0.0.1:8888`, tìm kiếm **Web Source** JSON cục bộ), **Assistant Core** (`127.0.0.1:8001`), **Voice Station** cục bộ (`python -m voice_station`) và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
 
 > **Mới — Hướng dẫn đầy đủ cho Home Node, Voice Station & Linux Appliance:** xem [docs/HOME_NODE_GUIDE.md](./HOME_NODE_GUIDE.md) để cài `[voice]` (ONNX Silero VAD không cần PyTorch, `sherpa-onnx` Zipformer tiếng Việt / `faster-whisper`, Piper TTS tiếng Việt), cấu hình tên đánh thức/Mic/Loa trong **Owner Console**, tối ưu CPU (`VOICE_STATION_CPU_THREADS=4`), chọn loa hội nghị có AEC cho barge-in, và triển khai Ubuntu/Debian bằng Docker Compose + `systemd` tại [deploy/home-node/](../deploy/home-node/README.md).
 
@@ -61,7 +61,7 @@ HA_ACCESS_TOKEN=<HA_LONG_LIVED_ACCESS_TOKEN>
 
 ## 3. Khởi chạy nhanh hàng ngày bằng 1 lệnh trên `cmd.exe` (Khuyến nghị)
 
-Sử dụng wrapper [run_local.cmd](../scripts/run_local.cmd) (gọi [run_local.ps1](../scripts/run_local.ps1)) tại thư mục gốc repo — tự khởi chạy đầy đủ **Ollama (`11434` & `11435`)** → **Docker Home Assistant (`8123`, tự tạo container nếu chưa có)** → **HA Bridge (`9120`)** → **Assistant Core (`8001`)** → **Voice Station** + nối Android USB:
+Sử dụng wrapper [run_local.cmd](../scripts/run_local.cmd) (gọi [run_local.ps1](../scripts/run_local.ps1)) tại thư mục gốc repo — tự khởi chạy đầy đủ **Ollama (`11434` & `11435`)** → **Docker Home Assistant (`8123`, tự tạo container nếu chưa có)** → **HA Bridge (`9120`)** → **Docker SearXNG (`127.0.0.1:8888`, tự tạo container nếu chưa có)** → **Assistant Core (`8001`)** → **Voice Station** + nối Android USB:
 
 ```cmd
 :: Cài đặt lần đầu (.venv, .[voice], tạo .env nếu thiếu, lưu biến Ollama 30m) + chạy trọn bộ
@@ -73,19 +73,22 @@ scripts\run_local.cmd
 :: Chạy không có Voice Station (chế độ headless khi chưa cắm Mic/Loa)
 scripts\run_local.cmd -SkipVoiceStation
 
+:: Bỏ qua container Docker SearXNG (127.0.0.1:8888) nếu chưa bật Web Source cục bộ
+scripts\run_local.cmd -SkipSearxng
+
 :: Kiểm tra cấu hình, thứ tự phụ thuộc & thiết bị âm thanh mà không chạm vào tiến trình đang chạy
 scripts\run_local.cmd dry-run
 
 :: Khi có thay đổi code Flutter: build lại Release AOT APK, cài lên máy và mở app
 scripts\run_local.cmd -BuildApk
 
-:: Chỉ chạy Ollama + Assistant Core + Voice Station + Android (bỏ qua Docker HA & Bridge)
+:: Chỉ chạy Ollama + SearXNG + Assistant Core + Voice Station + Android (bỏ qua Docker HA & Bridge)
 scripts\run_local.cmd -SkipBridge
 
 :: Tắt Voice Station, Assistant Core, HA Bridge & Ollama khi xong việc
 scripts\run_local.cmd stop
 
-:: Tắt luôn cả container Docker Home Assistant (giữ nguyên volume cấu hình)
+:: Tắt luôn cả các container Docker (aegis-home-assistant & aegis-searxng, giữ nguyên volume cấu hình)
 scripts\run_local.cmd stop-all
 ```
 

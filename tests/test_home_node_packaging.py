@@ -19,6 +19,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY_DIR = REPO_ROOT / "deploy" / "home-node"
 COMPOSE_PATH = DEPLOY_DIR / "docker-compose.yml"
 COMPOSE_AUDIO_PATH = DEPLOY_DIR / "docker-compose.audio.yml"
+SEARXNG_SETTINGS_PATH = DEPLOY_DIR / "searxng" / "settings.yml"
 ENV_EXAMPLE_PATH = DEPLOY_DIR / ".env.home-node.example"
 DOCKERFILE_PATH = DEPLOY_DIR / "Dockerfile"
 SYSTEMD_UNIT_PATH = DEPLOY_DIR / "systemd" / "aegis-home-node.service"
@@ -49,6 +50,33 @@ def _normalize_depends_on(raw: Any) -> dict[str, dict[str, Any]]:
     return {}
 
 
+def test_searxng_settings_config_enables_json_curated_engines_and_no_static_secret() -> None:
+    assert SEARXNG_SETTINGS_PATH.is_file(), f"Missing SearXNG settings: {SEARXNG_SETTINGS_PATH}"
+
+    raw_text = SEARXNG_SETTINGS_PATH.read_text(encoding="utf-8")
+    data = yaml.safe_load(raw_text)
+    assert isinstance(data, dict)
+
+    defaults = data.get("use_default_settings")
+    assert isinstance(defaults, dict), "settings.yml must use use_default_settings mapping"
+    engines_cfg = defaults.get("engines")
+    assert isinstance(engines_cfg, dict)
+    keep_only = engines_cfg.get("keep_only")
+    assert keep_only == ["google", "bing", "duckduckgo", "wikipedia", "github"]
+
+    search_cfg = data.get("search")
+    assert isinstance(search_cfg, dict)
+    formats = search_cfg.get("formats")
+    assert isinstance(formats, list)
+    assert "html" in formats and "json" in formats
+
+    server_cfg = data.get("server")
+    assert isinstance(server_cfg, dict)
+    assert server_cfg.get("limiter") is False
+    assert server_cfg.get("image_proxy") is False
+    assert "secret_key" not in server_cfg, "secret_key must come from SEARXNG_SECRET env, not hardcoded"
+
+
 def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> None:
     assert COMPOSE_PATH.is_file(), f"Missing Linux Compose blueprint: {COMPOSE_PATH}"
     assert DOCKERFILE_PATH.is_file(), f"Missing Home Node Dockerfile: {DOCKERFILE_PATH}"
@@ -59,7 +87,7 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     services = data.get("services")
     assert isinstance(services, dict)
 
-    required_services = ("homeassistant", "ha-bridge", "assistant-core", "voice-station")
+    required_services = ("homeassistant", "searxng", "ha-bridge", "assistant-core", "voice-station")
     for svc in required_services:
         assert svc in services, f"Missing service '{svc}' in docker-compose.yml"
         cfg = services[svc]
@@ -77,6 +105,17 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     core_deps = _normalize_depends_on(services["assistant-core"].get("depends_on"))
     assert "ha-bridge" in core_deps
     assert core_deps["ha-bridge"].get("condition") == "service_healthy"
+    assert "searxng" in core_deps
+    assert core_deps["searxng"].get("condition") == "service_healthy"
+
+    # SearXNG is internal-only (never published to LAN), mounts settings.yml read-only, and takes secret from env
+    searxng_cfg = services["searxng"]
+    assert not searxng_cfg.get("ports"), "searxng must remain internal-only without host ports"
+    searxng_volumes = [str(v) for v in (searxng_cfg.get("volumes") or [])]
+    assert "./searxng/settings.yml:/etc/searxng/settings.yml:ro" in searxng_volumes
+    searxng_env = searxng_cfg.get("environment") or {}
+    assert "SEARXNG_SECRET" in searxng_env
+    assert str(searxng_env["SEARXNG_SECRET"]).startswith("${SEARXNG_SECRET")
 
     vs_deps = _normalize_depends_on(services["voice-station"].get("depends_on"))
     assert "assistant-core" in vs_deps
@@ -109,6 +148,8 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
 
     core_env = services["assistant-core"].get("environment") or {}
     assert core_env.get("LOCAL_LLM_KEEP_ALIVE") == "${LOCAL_LLM_KEEP_ALIVE:-30m}"
+    assert core_env.get("SEARXNG_BASE_URL") == "${SEARXNG_BASE_URL:-http://searxng:8080}"
+    assert core_env.get("WEB_SEARCH_HTML_URL") == "${WEB_SEARCH_HTML_URL:-}"
 
     # Dedicated Linux audio overlay passes through /dev/snd and read-write PulseAudio/PipeWire socket
     assert COMPOSE_AUDIO_PATH.is_file(), f"Missing Linux audio Compose overlay: {COMPOSE_AUDIO_PATH}"
@@ -129,6 +170,8 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     deploy_readme = DEPLOY_README_PATH.read_text(encoding="utf-8")
     assert "docker-compose.audio.yml" in deploy_readme
     assert "127.0.0.1:9120/ha/events" in deploy_readme
+    assert "http://searxng:8080" in deploy_readme
+    assert "searxng/settings.yml" in deploy_readme
 
     # Named volumes must be declared
     volumes = data.get("volumes")
@@ -142,6 +185,33 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
             target = str(build_cfg["target"])
             assert f"AS {target}" in dockerfile_text or f"as {target}" in dockerfile_text, (
                 f"Dockerfile missing build target '{target}' referenced by service '{svc}'"
+            )
+
+    docker_cli = shutil.which("docker")
+    if docker_cli:
+        for extra_args in ([], ["--profile", "local-llm"]):
+            proc = subprocess.run(
+                [
+                    docker_cli,
+                    "compose",
+                    "--env-file",
+                    str(ENV_EXAMPLE_PATH),
+                    "-f",
+                    str(COMPOSE_PATH),
+                    *extra_args,
+                    "config",
+                    "-q",
+                ],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            assert proc.returncode == 0, (
+                f"docker compose config {extra_args} failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
             )
 
 
@@ -165,9 +235,14 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
         "AEGIS_BRIDGE_TOKEN",
         "AEGIS_BRIDGE_WEBHOOK_SECRET",
         "AEGIS_OWNER_TOKEN",
+        "SEARXNG_BASE_URL",
+        "SEARXNG_SECRET",
+        "WEB_SEARCH_HTML_URL",
     )
     for key in required_keys:
         assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
+    assert env_keys["SEARXNG_BASE_URL"] == "http://searxng:8080"
+    assert env_keys["WEB_SEARCH_HTML_URL"] == ""
 
     expected_ollama_defaults = {
         "LOCAL_LLM_KEEP_ALIVE": "30m",
@@ -189,6 +264,7 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
         "AEGIS_BRIDGE_TOKEN",
         "AEGIS_BRIDGE_WEBHOOK_SECRET",
         "AEGIS_OWNER_TOKEN",
+        "SEARXNG_SECRET",
     ):
         val = env_keys[secret_key]
         assert val == "" or "CHANGE_ME" in val.upper() or val.startswith("<"), (
@@ -283,17 +359,20 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
     idx_ollama = out.find("Ollama LLM")
     idx_ha = out.find("Home Assistant")
     idx_bridge = out.find("Home Assistant Bridge")
+    idx_searxng = out.find("SearXNG")
     idx_core = out.find("Assistant Core")
     idx_vs = out.find("Voice Station")
 
     assert idx_ollama != -1, f"Missing Ollama LLM step in DryRun output:\n{out}"
     assert idx_ha != -1, f"Missing Home Assistant step in DryRun output:\n{out}"
     assert idx_bridge != -1, f"Missing Home Assistant Bridge step in DryRun output:\n{out}"
+    assert idx_searxng != -1, f"Missing SearXNG step in DryRun output:\n{out}"
     assert idx_core != -1, f"Missing Assistant Core step in DryRun output:\n{out}"
     assert idx_vs != -1, f"Missing Voice Station step in DryRun output:\n{out}"
-    assert idx_ollama < idx_ha < idx_bridge < idx_core < idx_vs, (
-        f"Expected startup order Ollama -> Home Assistant -> Home Assistant Bridge -> Assistant Core -> Voice Station; "
-        f"got positions {(idx_ollama, idx_ha, idx_bridge, idx_core, idx_vs)} in:\n{out}"
+    assert "127.0.0.1:8888" in out, f"Expected SearXNG loopback binding 127.0.0.1:8888 in DryRun output:\n{out}"
+    assert idx_ollama < idx_ha < idx_bridge < idx_searxng < idx_core < idx_vs, (
+        f"Expected startup order Ollama -> Home Assistant -> Home Assistant Bridge -> SearXNG -> Assistant Core -> Voice Station; "
+        f"got positions {(idx_ollama, idx_ha, idx_bridge, idx_searxng, idx_core, idx_vs)} in:\n{out}"
     )
 
     # DryRun must not mutate PID file
@@ -318,9 +397,10 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
     assert "[SETUP]" in proc_cmd.stdout
     assert "Ollama LLM" in proc_cmd.stdout
     assert "Home Assistant" in proc_cmd.stdout
+    assert "SearXNG" in proc_cmd.stdout
     assert (pid_file.read_bytes() if pid_file.exists() else None) == pid_before
 
-    # 2. Headless DryRun with -SkipVoiceStation
+    # 2. Headless DryRun with -SkipVoiceStation and -SkipSearxng
     proc_headless = subprocess.run(
         [
             pwsh,
@@ -332,6 +412,7 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
             "-DryRun",
             "-SkipDevice",
             "-SkipVoiceStation",
+            "-SkipSearxng",
             "-PythonExe",
             sys.executable,
         ],
@@ -347,7 +428,9 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
         f"Headless DryRun failed:\nSTDOUT:\n{proc_headless.stdout}\nSTDERR:\n{proc_headless.stderr}"
     )
     assert "SkipVoiceStation" in proc_headless.stdout
+    assert "SkipSearxng" in proc_headless.stdout
     assert "Assistant Core" in proc_headless.stdout
+    assert (pid_file.read_bytes() if pid_file.exists() else None) == pid_before
 
 
 def test_voice_station_check_config_graceful_degradation_without_audio(tmp_path: Path) -> None:
@@ -416,6 +499,10 @@ def test_home_node_setup_guides_document_required_topics() -> None:
 
     # Cross-linked from LOCAL_RUN_GUIDE.md
     assert "HOME_NODE_GUIDE.md" in local_guide
+    for expected_local_snippet in ("SearXNG", "127.0.0.1:8888", "SkipSearxng"):
+        assert expected_local_snippet in local_guide, (
+            f"LOCAL_RUN_GUIDE.md must document '{expected_local_snippet}'"
+        )
 
     # Required operational guidance in HOME_NODE_GUIDE.md
     for expected_snippet in (
@@ -440,6 +527,10 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "Owner Console",
         "AEC",
         "SkipVoiceStation",
+        "SkipSearxng",
+        "SearXNG",
+        "127.0.0.1:8888",
+        "http://searxng:8080",
         "deploy/home-node",
         "docker-compose.audio.yml",
     ):

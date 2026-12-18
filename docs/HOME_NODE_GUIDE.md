@@ -91,11 +91,15 @@ scripts\run_local.cmd setup
 
 :: Khởi chạy trọn bộ Home Node theo thứ tự phụ thuộc + nối Android Companion:
 :: Ollama Chat (:11434) & Embed (:11435) -> Home Assistant (:8123, tự tạo container nếu thiếu)
-:: -> Home Assistant Bridge (:9120) -> Assistant Core (:8001) -> Voice Station
+:: -> Home Assistant Bridge (:9120) -> SearXNG (127.0.0.1:8888, tự tạo container nếu thiếu)
+:: -> Assistant Core (:8001) -> Voice Station
 scripts\run_local.cmd
 
 :: Chạy chế độ headless không dùng âm thanh (bỏ qua Voice Station)
 scripts\run_local.cmd -SkipVoiceStation
+
+:: Bỏ qua container Docker SearXNG nếu không dùng Web Source cục bộ
+scripts\run_local.cmd -SkipSearxng
 
 :: Kiểm tra cấu hình, thứ tự khởi động & trạng thái thiết bị âm thanh mà KHÔNG khởi động/tắt tiến trình nào
 scripts\run_local.cmd dry-run
@@ -103,11 +107,11 @@ scripts\run_local.cmd dry-run
 :: Dừng sạch toàn bộ tiến trình Home Node (Voice Station -> Assistant Core -> HA Bridge -> Ollama)
 scripts\run_local.cmd stop
 
-:: Dừng luôn cả container Docker Home Assistant (giữ nguyên volume dữ liệu)
+:: Dừng luôn cả các container Docker (aegis-home-assistant & aegis-searxng, giữ nguyên volume dữ liệu)
 scripts\run_local.cmd stop-all
 ```
 
-*(Trên PowerShell vẫn có thể gọi trực tiếp `.\scripts\run_local.ps1`, `.\scripts\run_local.ps1 -SkipVoiceStation`, `.\scripts\run_local.ps1 -DryRun -SkipDevice`, `.\scripts\run_local.ps1 -Stop`, `.\scripts\run_local.ps1 -Stop -StopDocker`.)*
+*(Trên PowerShell vẫn có thể gọi trực tiếp `.\scripts\run_local.ps1`, `.\scripts\run_local.ps1 -SkipVoiceStation`, `.\scripts\run_local.ps1 -SkipSearxng`, `.\scripts\run_local.ps1 -DryRun -SkipDevice`, `.\scripts\run_local.ps1 -Stop`, `.\scripts\run_local.ps1 -Stop -StopDocker`.)*
 
 Log của từng dịch vụ được lưu tại `data/logs/`:
 - `data/logs/ollama_chat.{out,err}.log` & `data/logs/ollama_embed.{out,err}.log`
@@ -187,7 +191,7 @@ Khi **Voice Station** đang phát câu trả lời dài:
 
 Khi chuyển từ PC Windows thử nghiệm sang máy tính mini-PC chạy Ubuntu/Debian đặt cố định 24/7 tại nhà, toàn bộ cấu hình sản xuất đã được đóng gói sẵn tại [deploy/home-node/](../deploy/home-node/README.md):
 
-- [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy đủ 4 dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `ha-bridge` mở `127.0.0.1:9120` để Home Assistant gọi webhook `/ha/events`, `assistant-core`, `voice-station` khởi động an toàn kể cả trên máy headless không có `/dev/snd`) cùng profile tùy chọn `local-llm` cho Ollama.
+- [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy trọn bộ dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `searxng` nội bộ tại `http://searxng:8080` không mở ra LAN để phục vụ tìm kiếm **Web Source** JSON qua `deploy/home-node/searxng/settings.yml`, `ha-bridge` mở `127.0.0.1:9120` để Home Assistant gọi webhook `/ha/events`, `assistant-core`, `voice-station` khởi động an toàn kể cả trên máy headless không có `/dev/snd`) cùng profile tùy chọn `local-llm` cho Ollama.
 - [deploy/home-node/docker-compose.audio.yml](../deploy/home-node/docker-compose.audio.yml): overlay passthrough phần cứng âm thanh Linux (`/dev/snd` + socket PipeWire/PulseAudio đọc-ghi) — chạy với `docker compose -f docker-compose.yml -f docker-compose.audio.yml up -d`.
 - [deploy/home-node/.env.home-node.example](../deploy/home-node/.env.home-node.example): mẫu biến môi trường an toàn (không chứa bí mật thật).
 - [deploy/home-node/systemd/aegis-home-node.service](../deploy/home-node/systemd/aegis-home-node.service): unit `systemd` tự động khởi động lại sau sự cố hoặc mất điện (`Restart=on-failure`, `WantedBy=multi-user.target`).

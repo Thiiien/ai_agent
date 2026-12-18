@@ -2,16 +2,17 @@
 .SYNOPSIS
 Start, bootstrap, health-check, or cleanly stop the full Aegis Home Node stack on Windows:
 Ollama (Chat :11434 & Embedding :11435) -> Home Assistant (:8123) -> Home Assistant Device Bridge (:9120)
--> Assistant Core (:8001) -> Voice Station, plus optional Android Companion Device over USB adb reverse.
+-> SearXNG (:8888) -> Assistant Core (:8001) -> Voice Station, plus optional Android Companion Device over USB adb reverse.
 
 .EXAMPLES
   .\scripts\run_local.cmd                       # Start full stack directly from cmd.exe
   .\scripts\run_local.cmd setup                 # First-time PC setup (.venv, [voice], .env, Ollama env) + start
   .\scripts\run_local.cmd dry-run               # Validate config, ordering, and voice capabilities only
   .\scripts\run_local.cmd stop                  # Stop Voice Station, Assistant Core, HA Bridge & Ollama
-  .\scripts\run_local.cmd stop-all              # Also stop Docker container aegis-home-assistant
+  .\scripts\run_local.cmd stop-all              # Also stop Docker containers (aegis-home-assistant, aegis-searxng)
   .\scripts\run_local.ps1 -SkipVoiceStation     # Headless mode (skip Voice Station when no audio)
   .\scripts\run_local.ps1 -SkipOllama           # Skip launching local Ollama (e.g. external LLM)
+  .\scripts\run_local.ps1 -SkipSearxng          # Skip Docker SearXNG local Web Source search engine
   .\scripts\run_local.ps1 -BuildApk             # Also rebuild & install Release AOT arm64 APK
   .\scripts\run_local.ps1 -SkipBridge           # Skip Docker Home Assistant & HA Bridge
 #>
@@ -23,6 +24,7 @@ param(
     [switch]$BuildApk,
     [switch]$SkipOllama,
     [switch]$SkipBridge,
+    [switch]$SkipSearxng,
     [switch]$SkipVoiceStation,
     [switch]$SkipDevice,
     [switch]$DryRun,
@@ -30,6 +32,8 @@ param(
     [string]$HaEnvFile = ".env.ha.local",
     [string]$HaContainerName = "aegis-home-assistant",
     [string]$HaVolumeName = "aegis_ha_test_config",
+    [string]$SearxngContainerName = "aegis-searxng",
+    [int]$SearxngPort = 8888,
     [string]$OllamaKeepAlive = "",
     [string]$PythonExe = ""
 )
@@ -204,9 +208,11 @@ function Stop-TrackedProcesses {
 
     if ($StopDocker) {
         if (Get-Command docker -ErrorAction SilentlyContinue) {
-            Invoke-QuietNative -Exe "docker" -Arguments @("stop", $HaContainerName) | Out-Null
-            if ($LASTEXITCODE -eq 0) {
-                Write-Host "[STOP] Stopped Docker container $HaContainerName"
+            foreach ($containerName in @($HaContainerName, $SearxngContainerName)) {
+                Invoke-QuietNative -Exe "docker" -Arguments @("stop", $containerName) | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "[STOP] Stopped Docker container $containerName"
+                }
             }
         }
     }
@@ -397,6 +403,19 @@ if (-not $DryRun) {
 if ($envMain.ContainsKey("BACKEND_PORT") -and $envMain["BACKEND_PORT"]) {
     $CorePort = [int]$envMain["BACKEND_PORT"]
 }
+if (-not $PSBoundParameters.ContainsKey("SearxngPort") -and $envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]) {
+    $SearxngPort = Resolve-LoopbackPort -UrlText $envMain["SEARXNG_BASE_URL"] -FallbackPort $SearxngPort
+}
+$searxngSettingsPath = Join-Path $RepoRoot "deploy\home-node\searxng\settings.yml"
+$searxngSecret = ""
+$searxngSecretSource = "auto-generated"
+if ($envMain.ContainsKey("SEARXNG_SECRET") -and $envMain["SEARXNG_SECRET"] -and ($envMain["SEARXNG_SECRET"] -notmatch 'CHANGE_ME|^<')) {
+    $searxngSecret = $envMain["SEARXNG_SECRET"]
+    $searxngSecretSource = ".env"
+} elseif ($env:SEARXNG_SECRET) {
+    $searxngSecret = $env:SEARXNG_SECRET
+    $searxngSecretSource = "process-env"
+}
 $OllamaChatPort = Resolve-LoopbackPort -UrlText $(if ($envMain.ContainsKey("LOCAL_LLM_BASE_URL")) { $envMain["LOCAL_LLM_BASE_URL"] } else { "" }) -FallbackPort 11434
 $OllamaEmbedPort = Resolve-LoopbackPort -UrlText $(if ($envMain.ContainsKey("LOCAL_EMBEDDING_BASE_URL")) { $envMain["LOCAL_EMBEDDING_BASE_URL"] } else { "" }) -FallbackPort 0
 if ($OllamaEmbedPort -eq $OllamaChatPort) {
@@ -440,6 +459,7 @@ $serviceStatus = [ordered]@{
     "Ollama Embedding"      = if ($OllamaEmbedPort -gt 0) { "pending" } else { "shared (:$OllamaChatPort)" }
     "Home Assistant"        = "pending"
     "Home Assistant Bridge" = "pending"
+    "SearXNG Web Search"    = "pending"
     "Assistant Core"        = "pending"
     "Voice Station"         = "pending"
 }
@@ -451,7 +471,7 @@ if ($DryRun) {
 # 0. Local LLM / Ollama (Chat :11434 + optional dedicated Embedding :11435)
 if (-not $SkipOllama) {
     $embedLabel = if ($OllamaEmbedPort -gt 0) { " & Embedding 127.0.0.1:$OllamaEmbedPort" } else { "" }
-    Write-Host "[0/5] Ollama LLM (Chat 127.0.0.1:$OllamaChatPort$embedLabel, keep_alive=$effectiveKeepAlive)..."
+    Write-Host "[0/6] Ollama LLM (Chat 127.0.0.1:$OllamaChatPort$embedLabel, keep_alive=$effectiveKeepAlive)..."
     $ollamaExe = Resolve-OllamaExe
     if ($DryRun) {
         $chatUp = Test-TcpPort -Port $OllamaChatPort
@@ -551,14 +571,14 @@ if (-not $SkipOllama) {
         }
     }
 } else {
-    Write-Host "[0/5] Skipping Ollama (-SkipOllama)"
+    Write-Host "[0/6] Skipping Ollama (-SkipOllama)"
     $serviceStatus["Ollama Chat"] = "skipped (-SkipOllama)"
     if ($OllamaEmbedPort -gt 0) { $serviceStatus["Ollama Embedding"] = "skipped (-SkipOllama)" }
 }
 
-# 1. Home Assistant (Service 1 of 4 — Docker container auto-created if missing)
+# 1. Home Assistant (Docker container auto-created if missing)
 if (-not $SkipBridge) {
-    Write-Host "[1/5] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
+    Write-Host "[1/6] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
     if ($DryRun) {
         $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
         $haUp = Test-TcpPort -Port $HaPort
@@ -605,13 +625,13 @@ if (-not $SkipBridge) {
         }
     }
 } else {
-    Write-Host "[1/5] Skipping Home Assistant (-SkipBridge)"
+    Write-Host "[1/6] Skipping Home Assistant (-SkipBridge)"
     $serviceStatus["Home Assistant"] = "skipped (-SkipBridge)"
 }
 
-# 2. Home Assistant Bridge (Service 2 of 4)
+# 2. Home Assistant Bridge
 if (-not $SkipBridge) {
-    Write-Host "[2/5] Home Assistant Bridge (127.0.0.1:$BridgePort)..."
+    Write-Host "[2/6] Home Assistant Bridge (127.0.0.1:$BridgePort)..."
     if ($DryRun) {
         $envExists = Test-Path $haEnvPath
         $bridgeUp = Test-TcpPort -Port $BridgePort
@@ -654,12 +674,96 @@ if (-not $SkipBridge) {
         }
     }
 } else {
-    Write-Host "[2/5] Skipping Home Assistant Bridge (-SkipBridge)"
+    Write-Host "[2/6] Skipping Home Assistant Bridge (-SkipBridge)"
     $serviceStatus["Home Assistant Bridge"] = "skipped (-SkipBridge)"
 }
 
-# 3. Assistant Core (Service 3 of 4)
-Write-Host "[3/5] Assistant Core (127.0.0.1:$CorePort)..."
+# 3. SearXNG Web Search (Docker container bound strictly to 127.0.0.1:$SearxngPort)
+if (-not $SkipSearxng) {
+    Write-Host "[3/6] SearXNG Web Search (Docker container '$SearxngContainerName', 127.0.0.1:$SearxngPort)..."
+    if ($DryRun) {
+        $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
+        $searxngUp = Test-TcpPort -Port $SearxngPort
+        $settingsExists = Test-Path $searxngSettingsPath
+        Write-Host "  DRY-RUN: Would verify Docker daemon, start or create container '$SearxngContainerName' on 127.0.0.1:${SearxngPort}:8080 mounting deploy/home-node/searxng/settings.yml:ro, and verify /search?q=ping&format=json (docker_cli=$hasDocker, settings_exists=$settingsExists, secret=$searxngSecretSource, port_open=$searxngUp)"
+        $serviceStatus["SearXNG Web Search"] = if ($searxngUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
+    } elseif (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Write-Warning "  docker CLI not found; skipping SearXNG container check."
+        $serviceStatus["SearXNG Web Search"] = "skipped (docker missing)"
+    } else {
+        Invoke-QuietNative -Exe "docker" -Arguments @("info", "--format", "{{.ServerVersion}}") | Out-Null
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run SearXNG."
+            $serviceStatus["SearXNG Web Search"] = "unhealthy (docker daemon offline)"
+        } else {
+            $searxRunning = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+            $searxLaunchOk = $true
+            if ("$searxRunning".Trim() -ne $SearxngContainerName) {
+                $searxExists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+                if ("$searxExists".Trim() -eq $SearxngContainerName) {
+                    Write-Host "  Starting existing container $SearxngContainerName..."
+                    Invoke-QuietNative -Exe "docker" -Arguments @("start", $SearxngContainerName) | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "  Failed to start container '$SearxngContainerName' (exit $LASTEXITCODE)."
+                        $searxLaunchOk = $false
+                    }
+                } elseif (-not (Test-Path $searxngSettingsPath)) {
+                    Write-Warning "  Missing SearXNG settings file at $searxngSettingsPath."
+                    $serviceStatus["SearXNG Web Search"] = "unhealthy (missing settings.yml)"
+                    $searxLaunchOk = $false
+                } else {
+                    if (-not $searxngSecret) {
+                        $searxngSecret = New-EphemeralSecret -NumBytes 32
+                    }
+                    Write-Host "  Creating Docker container '$SearxngContainerName' on 127.0.0.1:${SearxngPort}:8080..."
+                    Invoke-QuietNative -Exe "docker" -Arguments @(
+                        "run", "-d",
+                        "--name", $SearxngContainerName,
+                        "--restart", "unless-stopped",
+                        "-p", "127.0.0.1:${SearxngPort}:8080",
+                        "-e", "SEARXNG_SECRET=$searxngSecret",
+                        "-v", "${searxngSettingsPath}:/etc/searxng/settings.yml:ro",
+                        "docker.io/searxng/searxng:latest"
+                    ) | Out-Null
+                    if ($LASTEXITCODE -ne 0) {
+                        Write-Warning "  Failed to create container '$SearxngContainerName' (exit $LASTEXITCODE)."
+                        $searxLaunchOk = $false
+                    }
+                }
+            }
+            if ($searxLaunchOk) {
+                if (Wait-TcpPort -Port $SearxngPort -TimeoutSeconds 45 -Label "SearXNG") {
+                    $jsonReady = $false
+                    $jsonDeadline = (Get-Date).AddSeconds(15)
+                    while ((Get-Date) -lt $jsonDeadline) {
+                        if (Test-HttpEndpoint -Url "http://127.0.0.1:$SearxngPort/search?q=ping&format=json" -TimeoutSeconds 5) {
+                            $jsonReady = $true
+                            break
+                        }
+                        Start-Sleep -Seconds 1
+                    }
+                    if ($jsonReady) {
+                        Write-Host "  OK: SearXNG JSON search is ready at http://127.0.0.1:$SearxngPort"
+                        $serviceStatus["SearXNG Web Search"] = "healthy (http://127.0.0.1:$SearxngPort)"
+                    } else {
+                        Write-Warning "  SearXNG is listening on $SearxngPort but JSON search readiness check failed (/search?q=ping&format=json)."
+                        $serviceStatus["SearXNG Web Search"] = "degraded (http://127.0.0.1:$SearxngPort)"
+                    }
+                } else {
+                    $serviceStatus["SearXNG Web Search"] = "unhealthy (port $SearxngPort closed)"
+                }
+            } elseif ($serviceStatus["SearXNG Web Search"] -eq "pending") {
+                $serviceStatus["SearXNG Web Search"] = "unhealthy (docker start failed)"
+            }
+        }
+    }
+} else {
+    Write-Host "[3/6] Skipping SearXNG Web Search (-SkipSearxng)"
+    $serviceStatus["SearXNG Web Search"] = "skipped (-SkipSearxng)"
+}
+
+# 4. Assistant Core
+Write-Host "[4/6] Assistant Core (127.0.0.1:$CorePort)..."
 $coreAlreadyUp = Test-TcpPort -Port $CorePort
 if (-not $voiceToken) {
     if (-not $DryRun -and -not $coreAlreadyUp -and -not $SkipVoiceStation) {
@@ -684,6 +788,9 @@ if ($DryRun) {
     if ($voiceToken) {
         $coreExtraEnv["VOICE_STATION_TOKEN"] = $voiceToken
     }
+    if (-not $SkipSearxng -and ($PSBoundParameters.ContainsKey("SearxngPort") -or -not ($envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]))) {
+        $coreExtraEnv["SEARXNG_BASE_URL"] = "http://127.0.0.1:$SearxngPort"
+    }
     $coreProc = Start-ProcessWithEnv `
         -FilePath $VenvPython `
         -ArgumentList @("-m", "app.main") `
@@ -705,9 +812,9 @@ if ($DryRun) {
     }
 }
 
-# 4. Voice Station (Service 4 of 4)
+# 5. Voice Station
 if (-not $SkipVoiceStation) {
-    Write-Host "[4/5] Voice Station (python -m voice_station -> http://127.0.0.1:$CorePort)..."
+    Write-Host "[5/6] Voice Station (python -m voice_station -> http://127.0.0.1:$CorePort)..."
     $voiceEnv = @{
         "VOICE_STATION_CORE_URL" = "http://127.0.0.1:$CorePort"
     }
@@ -784,7 +891,7 @@ if (-not $SkipVoiceStation) {
         }
     }
 } else {
-    Write-Host "[4/5] Skipping Voice Station (-SkipVoiceStation)"
+    Write-Host "[5/6] Skipping Voice Station (-SkipVoiceStation)"
     $serviceStatus["Voice Station"] = "skipped (-SkipVoiceStation)"
 }
 
@@ -792,9 +899,9 @@ if (-not $DryRun) {
     $pids | ConvertTo-Json | Set-Content -Path $PidFile -Encoding UTF8
 }
 
-# 5. Connect Android Companion Device over USB adb reverse (+ optional APK build) & launch app
+# 6. Connect Android Companion Device over USB adb reverse (+ optional APK build) & launch app
 if (-not $SkipDevice -and -not $DryRun) {
-    Write-Host "[5/5] Connecting Android Companion Device via USB..."
+    Write-Host "[6/6] Connecting Android Companion Device via USB..."
     $serial = Resolve-AdbSerial -Preferred $DeviceSerial
     if (-not $serial) {
         Write-Warning "  No Android device detected via 'adb devices'. Plug in USB (with USB Debugging enabled) and re-run."
@@ -836,9 +943,9 @@ if (-not $SkipDevice -and -not $DryRun) {
         Write-Host "  OK: Launched Aegis Companion on $serial"
     }
 } elseif ($DryRun) {
-    Write-Host "[5/5] Skipping Android device step (-DryRun)"
+    Write-Host "[6/6] Skipping Android device step (-DryRun)"
 } else {
-    Write-Host "[5/5] Skipping Android device step (-SkipDevice)"
+    Write-Host "[6/6] Skipping Android device step (-SkipDevice)"
 }
 
 Write-Host ""
@@ -848,10 +955,13 @@ foreach ($svcName in $serviceStatus.Keys) {
 }
 Write-Host "  Assistant Core URL     : http://127.0.0.1:$CorePort"
 Write-Host "  Owner Console URL      : http://127.0.0.1:$CorePort/ui/"
+if (-not $SkipSearxng) {
+    Write-Host "  SearXNG Search URL     : http://127.0.0.1:$SearxngPort"
+}
 if (-not $SkipBridge) {
     Write-Host "  HA Bridge URL          : http://127.0.0.1:$BridgePort"
     Write-Host "  Home Assistant URL     : http://127.0.0.1:$HaPort"
 }
 Write-Host "  Logs                   : $LogDir"
 Write-Host "  Stop stack             : .\scripts\run_local.cmd stop"
-Write-Host "  Stop stack + HA Docker : .\scripts\run_local.cmd stop-all"
+Write-Host "  Stop stack + Docker    : .\scripts\run_local.cmd stop-all"

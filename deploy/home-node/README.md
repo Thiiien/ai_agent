@@ -1,12 +1,13 @@
 # Aegis Home Node — Linux Appliance Deployment Bundle
 
-This directory packages all four **Home Node** services for always-on Ubuntu/Debian hardware:
+This directory packages the **Home Node** services for always-on Ubuntu/Debian hardware:
 
 1. **Home Assistant** (`homeassistant`, `network_mode: host` for mDNS, Matter, and Bluetooth LE discovery)
 2. **Home Assistant Device Bridge** (`ha-bridge`, published loopback-only on `127.0.0.1:9120` so host-networked Home Assistant can post `/ha/events` to `http://127.0.0.1:9120/ha/events`)
-3. **Assistant Core** (`assistant-core`, port `8001` + **Owner Console** at `/ui/`)
-4. **Voice Station** (`voice-station`, headless-safe in base `docker-compose.yml`; add `-f docker-compose.audio.yml` for `/dev/snd` ALSA + read-write PipeWire/PulseAudio socket passthrough)
-5. Optional **Ollama** container (`--profile local-llm`) if you do not run Ollama directly on the host.
+3. **SearXNG** (`searxng`, internal Docker network only — not exposed to LAN — serving private **Web Source** JSON search to **Assistant Core** at `http://searxng:8080` using `searxng/settings.yml` and `SEARXNG_SECRET`)
+4. **Assistant Core** (`assistant-core`, port `8001` + **Owner Console** at `/ui/`)
+5. **Voice Station** (`voice-station`, headless-safe in base `docker-compose.yml`; add `-f docker-compose.audio.yml` for `/dev/snd` ALSA + read-write PipeWire/PulseAudio socket passthrough)
+6. Optional **Ollama** container (`--profile local-llm`) if you do not run Ollama directly on the host.
 
 ## Prerequisites (Ubuntu 22.04 / 24.04 or Debian 12)
 
@@ -63,4 +64,4 @@ sudo systemctl enable --now aegis-home-node.service
 sudo systemctl status aegis-home-node.service
 ```
 
-After a crash or power outage, `systemd` and Docker's `restart: unless-stopped` policy bring all four **Home Node** services back up in dependency order (`homeassistant` → `ha-bridge` → `assistant-core` → `voice-station`).
+After a crash or power outage, `systemd` and Docker's `restart: unless-stopped` policy bring all **Home Node** services back up in dependency order (`homeassistant` + `searxng` → `ha-bridge` → `assistant-core` → `voice-station`).

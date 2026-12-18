@@ -1,0 +1,19 @@
+# Minimal SearXNG settings for Aegis Home Node (loopback / internal Docker network only).
+# Instance secret is supplied via the SEARXNG_SECRET environment variable (never hardcoded here).
+use_default_settings:
+  engines:
+    keep_only:
+      - google
+      - bing
+      - duckduckgo
+      - wikipedia
+      - github
+
+search:
+  formats:
+    - html
+    - json
+
+server:
+  limiter: false
+  image_proxy: false

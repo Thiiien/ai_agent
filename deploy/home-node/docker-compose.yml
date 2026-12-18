@@ -46,6 +46,28 @@ services:
       retries: 5
       start_period: 15s
 
+  searxng:
+    image: docker.io/searxng/searxng:latest
+    container_name: aegis-searxng
+    # Internal Docker network only (no host ports published to LAN).
+    restart: unless-stopped
+    environment:
+      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+    volumes:
+      - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)",
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
   ha-bridge:
     build:
       context: ../..
@@ -97,6 +119,8 @@ services:
         condition: service_healthy
       ha-bridge:
         condition: service_healthy
+      searxng:
+        condition: service_healthy
     env_file:
       - path: ${HOME_NODE_ENV_FILE:-.env.home-node}
         required: false
@@ -108,6 +132,8 @@ services:
       ALLOWED_INGEST_DIRS: /app/data/knowledge_uploads
       LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
       LOCAL_LLM_KEEP_ALIVE: ${LOCAL_LLM_KEEP_ALIVE:-30m}
+      SEARXNG_BASE_URL: ${SEARXNG_BASE_URL:-http://searxng:8080}
+      WEB_SEARCH_HTML_URL: ${WEB_SEARCH_HTML_URL:-}
     ports:
       - "${BACKEND_BIND_ADDR:-0.0.0.0}:${BACKEND_PORT:-8001}:${BACKEND_PORT:-8001}"
     volumes:

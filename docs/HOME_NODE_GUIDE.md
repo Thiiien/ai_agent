@@ -1,7 +1,7 @@
 # Hướng Dẫn Cài Đặt & Vận Hành Aegis Home Node (Windows & Linux Appliance)
 
-Tài liệu này hướng dẫn đầy đủ cách vận hành **Home Node** gồm đủ 4 dịch vụ theo thứ tự phụ thuộc:
-**Home Assistant** → **Home Assistant Device Bridge** → **Assistant Core** → **Voice Station** cục bộ, hỗ trợ kiểm thử ngay trên PC Windows (kể cả máy CPU-only như `Intel Core i7-6700`) và triển khai sản xuất 24/7 trên thiết bị Linux appliance bằng Docker Compose + `systemd`.
+Tài liệu này hướng dẫn đầy đủ cách vận hành **Home Node** gồm đủ 5 dịch vụ theo thứ tự phụ thuộc:
+**Home Assistant** → **Home Assistant Device Bridge** → **SearXNG** (tự host) → **Assistant Core** → **Voice Station** cục bộ, hỗ trợ kiểm thử ngay trên PC Windows (kể cả máy CPU-only như `Intel Core i7-6700`) và triển khai sản xuất 24/7 trên thiết bị Linux appliance bằng Docker Compose + `systemd`.
 
 > Để xem hướng dẫn cơ bản cho PC Windows + Android Companion (chưa bao gồm Voice Station & Linux appliance), xem thêm [docs/LOCAL_RUN_GUIDE.md](./LOCAL_RUN_GUIDE.md).
 

@@ -51,8 +51,9 @@ services:
     container_name: aegis-searxng
     # Internal Docker network only (no host ports published to LAN).
     restart: unless-stopped
-    environment:
-      SEARXNG_SECRET: ${SEARXNG_SECRET:-}
+    env_file:
+      - path: ${HOME_NODE_ENV_FILE:-.env.home-node}
+        required: false
     volumes:
       - ./searxng/settings.yml:/etc/searxng/settings.yml:ro
     healthcheck:

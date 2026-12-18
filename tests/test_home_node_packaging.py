@@ -108,14 +108,23 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     assert "searxng" in core_deps
     assert core_deps["searxng"].get("condition") == "service_healthy"
 
-    # SearXNG is internal-only (never published to LAN), mounts settings.yml read-only, and takes secret from env
+    # SearXNG is internal-only (never published to LAN), mounts settings.yml read-only, and loads SEARXNG_SECRET via env_file
     searxng_cfg = services["searxng"]
     assert not searxng_cfg.get("ports"), "searxng must remain internal-only without host ports"
     searxng_volumes = [str(v) for v in (searxng_cfg.get("volumes") or [])]
     assert "./searxng/settings.yml:/etc/searxng/settings.yml:ro" in searxng_volumes
+    searxng_env_files = searxng_cfg.get("env_file") or []
+    assert isinstance(searxng_env_files, list) and any(
+        isinstance(entry, dict)
+        and entry.get("path") == "${HOME_NODE_ENV_FILE:-.env.home-node}"
+        and entry.get("required") is False
+        for entry in searxng_env_files
+    ), "searxng must declare optional HOME_NODE_ENV_FILE env_file matching other Home Node services"
     searxng_env = searxng_cfg.get("environment") or {}
-    assert "SEARXNG_SECRET" in searxng_env
-    assert str(searxng_env["SEARXNG_SECRET"]).startswith("${SEARXNG_SECRET")
+    if isinstance(searxng_env, dict):
+        assert "SEARXNG_SECRET" not in searxng_env, (
+            "searxng environment must not overwrite env_file SEARXNG_SECRET with an empty default"
+        )
 
     vs_deps = _normalize_depends_on(services["voice-station"].get("depends_on"))
     assert "assistant-core" in vs_deps
@@ -189,30 +198,46 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
 
     docker_cli = shutil.which("docker")
     if docker_cli:
-        for extra_args in ([], ["--profile", "local-llm"]):
-            proc = subprocess.run(
-                [
-                    docker_cli,
-                    "compose",
-                    "--env-file",
-                    str(ENV_EXAMPLE_PATH),
-                    "-f",
-                    str(COMPOSE_PATH),
-                    *extra_args,
-                    "config",
-                    "-q",
-                ],
-                cwd=str(REPO_ROOT),
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=20,
-                check=False,
-            )
-            assert proc.returncode == 0, (
-                f"docker compose config {extra_args} failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
-            )
+        for base_args in (
+            ["--env-file", str(ENV_EXAMPLE_PATH), "-f", str(COMPOSE_PATH)],
+            ["-f", str(COMPOSE_PATH)],
+        ):
+            for extra_args in ([], ["--profile", "local-llm"]):
+                proc = subprocess.run(
+                    [docker_cli, "compose", *base_args, *extra_args, "config", "-q"],
+                    cwd=str(REPO_ROOT),
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=20,
+                    check=False,
+                )
+                assert proc.returncode == 0, (
+                    f"docker compose {base_args} {extra_args} config failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+                )
+
+        # Verify env_file supplies SEARXNG_SECRET to searxng even when invoked without --env-file
+        compose_env = dict(os.environ)
+        compose_env.pop("SEARXNG_SECRET", None)
+        compose_env["HOME_NODE_ENV_FILE"] = ENV_EXAMPLE_PATH.name
+        proc_render = subprocess.run(
+            [docker_cli, "compose", "-f", str(COMPOSE_PATH), "config"],
+            cwd=str(REPO_ROOT),
+            env=compose_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        assert proc_render.returncode == 0, (
+            f"docker compose config render failed:\n{proc_render.stderr}\n{proc_render.stdout}"
+        )
+        rendered = yaml.safe_load(proc_render.stdout)
+        rendered_searx_env = ((rendered.get("services") or {}).get("searxng") or {}).get("environment") or {}
+        assert rendered_searx_env.get("SEARXNG_SECRET") == "<CHANGE_ME_SEARXNG_SECRET>"
 
 
 def test_linux_env_example_template_complete_and_secret_free() -> None:
@@ -324,14 +349,34 @@ def test_windows_launcher_powershell51_syntax_valid() -> None:
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 dry-run contract check")
-def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
+def test_windows_launcher_dry_run_dependency_order_and_headless_flag(tmp_path: Path) -> None:
     pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
     assert pwsh, "powershell.exe not found on Windows"
 
     pid_file = REPO_ROOT / "data" / "local_pids.json"
     pid_before = pid_file.read_bytes() if pid_file.exists() else None
 
-    # 1. Full 4-service Home Node DryRun
+    def _assert_startup_order(out: str, label: str) -> None:
+        idx_ollama = out.find("Ollama LLM")
+        idx_ha = out.find("Home Assistant")
+        idx_bridge = out.find("Home Assistant Bridge")
+        idx_searxng = out.find("SearXNG")
+        idx_core = out.find("Assistant Core")
+        idx_vs = out.find("Voice Station")
+
+        assert idx_ollama != -1, f"[{label}] Missing Ollama LLM step in DryRun output:\n{out}"
+        assert idx_ha != -1, f"[{label}] Missing Home Assistant step in DryRun output:\n{out}"
+        assert idx_bridge != -1, f"[{label}] Missing Home Assistant Bridge step in DryRun output:\n{out}"
+        assert idx_searxng != -1, f"[{label}] Missing SearXNG step in DryRun output:\n{out}"
+        assert idx_core != -1, f"[{label}] Missing Assistant Core step in DryRun output:\n{out}"
+        assert idx_vs != -1, f"[{label}] Missing Voice Station step in DryRun output:\n{out}"
+        assert idx_ollama < idx_ha < idx_bridge < idx_searxng < idx_core < idx_vs, (
+            f"[{label}] Expected startup order Ollama -> Home Assistant -> Home Assistant Bridge -> "
+            f"SearXNG -> Assistant Core -> Voice Station; "
+            f"got positions {(idx_ollama, idx_ha, idx_bridge, idx_searxng, idx_core, idx_vs)} in:\n{out}"
+        )
+
+    # 1. Full Home Node DryRun against tracked .env.example
     proc = subprocess.run(
         [
             pwsh,
@@ -342,6 +387,8 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
             str(LAUNCHER_PATH),
             "-DryRun",
             "-SkipDevice",
+            "-EnvFile",
+            str(REPO_ROOT / ".env.example"),
             "-PythonExe",
             sys.executable,
         ],
@@ -355,31 +402,16 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
     )
     assert proc.returncode == 0, f"DryRun failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
 
-    out = proc.stdout
-    idx_ollama = out.find("Ollama LLM")
-    idx_ha = out.find("Home Assistant")
-    idx_bridge = out.find("Home Assistant Bridge")
-    idx_searxng = out.find("SearXNG")
-    idx_core = out.find("Assistant Core")
-    idx_vs = out.find("Voice Station")
-
-    assert idx_ollama != -1, f"Missing Ollama LLM step in DryRun output:\n{out}"
-    assert idx_ha != -1, f"Missing Home Assistant step in DryRun output:\n{out}"
-    assert idx_bridge != -1, f"Missing Home Assistant Bridge step in DryRun output:\n{out}"
-    assert idx_searxng != -1, f"Missing SearXNG step in DryRun output:\n{out}"
-    assert idx_core != -1, f"Missing Assistant Core step in DryRun output:\n{out}"
-    assert idx_vs != -1, f"Missing Voice Station step in DryRun output:\n{out}"
-    assert "127.0.0.1:8888" in out, f"Expected SearXNG loopback binding 127.0.0.1:8888 in DryRun output:\n{out}"
-    assert idx_ollama < idx_ha < idx_bridge < idx_searxng < idx_core < idx_vs, (
-        f"Expected startup order Ollama -> Home Assistant -> Home Assistant Bridge -> SearXNG -> Assistant Core -> Voice Station; "
-        f"got positions {(idx_ollama, idx_ha, idx_bridge, idx_searxng, idx_core, idx_vs)} in:\n{out}"
+    _assert_startup_order(proc.stdout, "run_local.ps1")
+    assert "127.0.0.1:8888" in proc.stdout, (
+        f"Expected SearXNG loopback binding 127.0.0.1:8888 in DryRun output:\n{proc.stdout}"
     )
 
     # DryRun must not mutate PID file
     pid_after = pid_file.read_bytes() if pid_file.exists() else None
     assert pid_after == pid_before
 
-    # 1b. cmd.exe wrapper dry-run & setup dry-run must work directly from Command Prompt
+    # 1b. cmd.exe wrapper dry-run & setup dry-run must work directly from Command Prompt in exact dependency order
     assert LAUNCHER_CMD_PATH.is_file(), f"Missing cmd.exe wrapper: {LAUNCHER_CMD_PATH}"
     proc_cmd = subprocess.run(
         ["cmd.exe", "/c", str(LAUNCHER_CMD_PATH), "dry-run", "-Setup", "-PythonExe", sys.executable],
@@ -395,10 +427,45 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
         f"run_local.cmd dry-run -Setup failed (rc={proc_cmd.returncode}):\nSTDOUT:\n{proc_cmd.stdout}\nSTDERR:\n{proc_cmd.stderr}"
     )
     assert "[SETUP]" in proc_cmd.stdout
-    assert "Ollama LLM" in proc_cmd.stdout
-    assert "Home Assistant" in proc_cmd.stdout
-    assert "SearXNG" in proc_cmd.stdout
+    _assert_startup_order(proc_cmd.stdout, "run_local.cmd")
     assert (pid_file.read_bytes() if pid_file.exists() else None) == pid_before
+
+    # 1c. Legacy HTML override (.env with SEARXNG_BASE_URL="" and non-empty WEB_SEARCH_HTML_URL) skips SearXNG cleanly
+    legacy_env = tmp_path / "legacy.env"
+    legacy_env.write_text(
+        'SEARXNG_BASE_URL=""\nWEB_SEARCH_HTML_URL="https://html.duckduckgo.com/html/"\n',
+        encoding="utf-8",
+    )
+    proc_legacy = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(LAUNCHER_PATH),
+            "-DryRun",
+            "-SkipDevice",
+            "-SkipVoiceStation",
+            "-EnvFile",
+            str(legacy_env),
+            "-PythonExe",
+            sys.executable,
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_legacy.returncode == 0, (
+        f"Legacy HTML override DryRun failed:\nSTDOUT:\n{proc_legacy.stdout}\nSTDERR:\n{proc_legacy.stderr}"
+    )
+    assert "legacy WEB_SEARCH_HTML_URL override" in proc_legacy.stdout
+    assert "searxng=legacy-html-override" in proc_legacy.stdout
+    assert "SearXNG Search URL" not in proc_legacy.stdout
 
     # 2. Headless DryRun with -SkipVoiceStation and -SkipSearxng
     proc_headless = subprocess.run(
@@ -431,6 +498,94 @@ def test_windows_launcher_dry_run_dependency_order_and_headless_flag() -> None:
     assert "SkipSearxng" in proc_headless.stdout
     assert "Assistant Core" in proc_headless.stdout
     assert (pid_file.read_bytes() if pid_file.exists() else None) == pid_before
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 SearXNG JSON probe check")
+def test_windows_launcher_searxng_json_probe_rejects_html_redirects_and_bad_json() -> None:
+    import http.server
+    import threading
+
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+
+    class _ProbeHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:  # noqa: N802
+            if self.path == "/ok":
+                body = b'{"results": []}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/html":
+                body = b"<html><body>not json</body></html>"
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            elif self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", "/ok")
+                self.end_headers()
+            elif self.path == "/empty":
+                body = b"{}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b'{"results": null}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        ps_cmd = (
+            "$tokens = $null; $errors = $null; "
+            f"$ast = [System.Management.Automation.Language.Parser]::ParseFile('{LAUNCHER_PATH}', [ref]$tokens, [ref]$errors); "
+            "$fn = $ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Test-SearxngJsonEndpoint' }, $true); "
+            "Invoke-Expression $fn.Extent.Text; "
+            "$res = [ordered]@{ "
+            f"ok = (Test-SearxngJsonEndpoint -Url 'http://127.0.0.1:{port}/ok'); "
+            f"html = (Test-SearxngJsonEndpoint -Url 'http://127.0.0.1:{port}/html'); "
+            f"redirect = (Test-SearxngJsonEndpoint -Url 'http://127.0.0.1:{port}/redirect'); "
+            f"empty = (Test-SearxngJsonEndpoint -Url 'http://127.0.0.1:{port}/empty'); "
+            f"null_results = (Test-SearxngJsonEndpoint -Url 'http://127.0.0.1:{port}/null') "
+            "}; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-Command", ps_cmd],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Probe test failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        results = json.loads(proc.stdout.strip())
+        assert results == {
+            "ok": True,
+            "html": False,
+            "redirect": False,
+            "empty": False,
+            "null_results": False,
+        }
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def test_voice_station_check_config_graceful_degradation_without_audio(tmp_path: Path) -> None:

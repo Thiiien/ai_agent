@@ -682,15 +682,14 @@ def build_web_and_learning_tools(
                 raise RuntimeError(
                     f"SearXNG at '{searx_base}' returned malformed JSON: {exc}"
                 ) from exc
-            if not isinstance(payload, dict) or (
-                payload.get("results") is not None and not isinstance(payload.get("results"), list)
-            ):
+            raw_results = payload.get("results") if isinstance(payload, dict) else None
+            if not isinstance(raw_results, list):
                 raise RuntimeError(
                     f"SearXNG at '{searx_base}' returned malformed JSON payload "
                     "(expected object with 'results' list)."
                 )
             seen_urls: set[str] = set()
-            for item in payload.get("results") or []:
+            for item in raw_results:
                 if not isinstance(item, dict):
                     continue
                 u = str(item.get("url") or "").strip()

@@ -1276,6 +1276,8 @@ async def test_searxng_json_search_filters_https_domains_and_bypasses_loopback_p
         ("http_500", r"(?i)searxng.*500"),
         ("bad_json", r"(?i)searxng.*json"),
         ("non_dict_json", r"(?i)searxng.*json"),
+        ("missing_results", r"(?i)searxng.*json"),
+        ("null_results", r"(?i)searxng.*json"),
         ("non_list_results", r"(?i)searxng.*json"),
     ],
 )
@@ -1302,6 +1304,10 @@ async def test_searxng_errors_fail_fast_without_duckduckgo_fallback(
             return httpx.Response(200, headers={"Content-Type": "text/html"}, text="<html>not json</html>")
         if mode == "non_dict_json":
             return httpx.Response(200, json=["unexpected", "list"])
+        if mode == "missing_results":
+            return httpx.Response(200, json={})
+        if mode == "null_results":
+            return httpx.Response(200, json={"results": None})
         if mode == "non_list_results":
             return httpx.Response(200, json={"results": "not-a-list"})
         raise AssertionError(f"Unhandled mode: {mode}")

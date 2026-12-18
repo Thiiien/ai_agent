@@ -29,6 +29,7 @@ param(
     [switch]$SkipDevice,
     [switch]$DryRun,
     [string]$DeviceSerial = "",
+    [string]$EnvFile = ".env",
     [string]$HaEnvFile = ".env.ha.local",
     [string]$HaContainerName = "aegis-home-assistant",
     [string]$HaVolumeName = "aegis_ha_test_config",
@@ -90,6 +91,30 @@ function Test-HttpEndpoint {
     try {
         $resp = Invoke-WebRequest -Uri $Url -Headers $Headers -UseBasicParsing -TimeoutSec $TimeoutSeconds -ErrorAction Stop
         return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
+    } catch {
+        return $false
+    }
+}
+
+function Test-SearxngJsonEndpoint {
+    param(
+        [string]$Url,
+        [int]$TimeoutSeconds = 5
+    )
+    try {
+        $resp = Invoke-WebRequest -Uri $Url -Headers @{ "Accept" = "application/json" } -UseBasicParsing -MaximumRedirection 0 -TimeoutSec $TimeoutSeconds -ErrorAction Stop
+        if ($resp.StatusCode -ne 200) {
+            return $false
+        }
+        $payload = $resp.Content | ConvertFrom-Json -ErrorAction Stop
+        if ($null -eq $payload -or $payload -is [System.Array] -or $payload -isnot [PSCustomObject]) {
+            return $false
+        }
+        $resultsProp = $payload.PSObject.Properties["results"]
+        if ($null -eq $resultsProp) {
+            return $false
+        }
+        return ($resultsProp.Value -is [System.Array])
     } catch {
         return $false
     }
@@ -336,7 +361,7 @@ if ($Stop) {
     exit 0
 }
 
-$envPath = Join-Path $RepoRoot ".env"
+$envPath = if ([System.IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RepoRoot $EnvFile }
 $envExamplePath = Join-Path $RepoRoot ".env.example"
 $envMain = Read-EnvMap -Path $envPath
 
@@ -406,6 +431,13 @@ if ($envMain.ContainsKey("BACKEND_PORT") -and $envMain["BACKEND_PORT"]) {
 if (-not $PSBoundParameters.ContainsKey("SearxngPort") -and $envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]) {
     $SearxngPort = Resolve-LoopbackPort -UrlText $envMain["SEARXNG_BASE_URL"] -FallbackPort $SearxngPort
 }
+$legacyHtmlOverride = (
+    -not $PSBoundParameters.ContainsKey("SearxngPort") `
+    -and $envMain.ContainsKey("SEARXNG_BASE_URL") `
+    -and (-not $envMain["SEARXNG_BASE_URL"]) `
+    -and $envMain.ContainsKey("WEB_SEARCH_HTML_URL") `
+    -and [bool]$envMain["WEB_SEARCH_HTML_URL"]
+)
 $searxngSettingsPath = Join-Path $RepoRoot "deploy\home-node\searxng\settings.yml"
 $searxngSecret = ""
 $searxngSecretSource = "auto-generated"
@@ -679,7 +711,7 @@ if (-not $SkipBridge) {
 }
 
 # 3. SearXNG Web Search (Docker container bound strictly to 127.0.0.1:$SearxngPort)
-if (-not $SkipSearxng) {
+if (-not $SkipSearxng -and -not $legacyHtmlOverride) {
     Write-Host "[3/6] SearXNG Web Search (Docker container '$SearxngContainerName', 127.0.0.1:$SearxngPort)..."
     if ($DryRun) {
         $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
@@ -736,7 +768,7 @@ if (-not $SkipSearxng) {
                     $jsonReady = $false
                     $jsonDeadline = (Get-Date).AddSeconds(15)
                     while ((Get-Date) -lt $jsonDeadline) {
-                        if (Test-HttpEndpoint -Url "http://127.0.0.1:$SearxngPort/search?q=ping&format=json" -TimeoutSeconds 5) {
+                        if (Test-SearxngJsonEndpoint -Url "http://127.0.0.1:$SearxngPort/search?q=ping&format=json" -TimeoutSeconds 5) {
                             $jsonReady = $true
                             break
                         }
@@ -757,9 +789,12 @@ if (-not $SkipSearxng) {
             }
         }
     }
-} else {
+} elseif ($SkipSearxng) {
     Write-Host "[3/6] Skipping SearXNG Web Search (-SkipSearxng)"
     $serviceStatus["SearXNG Web Search"] = "skipped (-SkipSearxng)"
+} else {
+    Write-Host "[3/6] Skipping SearXNG Web Search (legacy WEB_SEARCH_HTML_URL override with empty SEARXNG_BASE_URL in .env)"
+    $serviceStatus["SearXNG Web Search"] = "skipped (legacy WEB_SEARCH_HTML_URL override)"
 }
 
 # 4. Assistant Core
@@ -775,8 +810,15 @@ if (-not $voiceToken) {
     }
 }
 
+$setCoreSearxngEnv = (
+    -not $SkipSearxng `
+    -and -not $legacyHtmlOverride `
+    -and ($PSBoundParameters.ContainsKey("SearxngPort") -or -not ($envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]))
+)
+
 if ($DryRun) {
-    Write-Host "  DRY-RUN: Would launch 'python -m app.main' on 127.0.0.1:$CorePort (port_open=$coreAlreadyUp, voice_token=$voiceTokenSource)"
+    $searxDryInfo = if ($legacyHtmlOverride) { "legacy-html-override" } elseif ($setCoreSearxngEnv) { "http://127.0.0.1:$SearxngPort" } elseif ($envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]) { $envMain["SEARXNG_BASE_URL"] } else { "unset" }
+    Write-Host "  DRY-RUN: Would launch 'python -m app.main' on 127.0.0.1:$CorePort (port_open=$coreAlreadyUp, voice_token=$voiceTokenSource, searxng=$searxDryInfo)"
     $serviceStatus["Assistant Core"] = if ($coreAlreadyUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
 } elseif ($coreAlreadyUp) {
     Write-Host "  OK: Assistant Core is already listening on 127.0.0.1:$CorePort"
@@ -788,7 +830,7 @@ if ($DryRun) {
     if ($voiceToken) {
         $coreExtraEnv["VOICE_STATION_TOKEN"] = $voiceToken
     }
-    if (-not $SkipSearxng -and ($PSBoundParameters.ContainsKey("SearxngPort") -or -not ($envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]))) {
+    if ($setCoreSearxngEnv) {
         $coreExtraEnv["SEARXNG_BASE_URL"] = "http://127.0.0.1:$SearxngPort"
     }
     $coreProc = Start-ProcessWithEnv `
@@ -955,7 +997,7 @@ foreach ($svcName in $serviceStatus.Keys) {
 }
 Write-Host "  Assistant Core URL     : http://127.0.0.1:$CorePort"
 Write-Host "  Owner Console URL      : http://127.0.0.1:$CorePort/ui/"
-if (-not $SkipSearxng) {
+if (-not $SkipSearxng -and -not $legacyHtmlOverride) {
     Write-Host "  SearXNG Search URL     : http://127.0.0.1:$SearxngPort"
 }
 if (-not $SkipBridge) {

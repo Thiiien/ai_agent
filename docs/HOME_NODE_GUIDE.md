@@ -134,6 +134,26 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
 
 ## 5. Tối ưu CPU cho PC không có GPU rời (ví dụ `Intel Core i7-6700`, 32GB RAM)
 
+- **Giữ mô hình Ollama thường trú trong RAM (`keep_alive = -1`) & tăng tốc suy luận CPU 4 nhân**:
+  - **Assistant Core** mặc định đặt `LOCAL_LLM_KEEP_ALIVE=-1` (có thể chỉnh thành chuỗi thời lượng như `30m` hoặc `2h` trong `.env` nếu máy ít RAM) để tự động làm nóng mô hình khi khởi động và ngay sau khi **Owner** đổi mô hình trên **Owner Console**, loại bỏ độ trễ ~10 giây nạp lại mô hình từ đĩa.
+  - Trên **Windows**, cấu hình biến môi trường cấp User cho máy chủ Ollama rồi khởi động lại tiến trình Ollama:
+    ```powershell
+    [Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", "-1", "User")
+    [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", "1", "User")
+    [Environment]::SetEnvironmentVariable("OLLAMA_NUM_PARALLEL", "2", "User")
+    ```
+    *(Trên **Linux Appliance**, dịch vụ `ollama` trong `deploy/home-node/docker-compose.yml` với `--profile local-llm` đã cấu hình sẵn 3 biến trên mặc định.)*
+  - Tạo hoặc cập nhật Modelfile `ai-agent-llm` khớp số nhân vật lý (4 nhân trên `i7-6700` / mini-PC 4-core; tránh đặt bằng số luồng Hyper-Threading gây nghẽn băng thông bộ nhớ):
+    ```dockerfile
+    FROM qwen2.5:3b
+    PARAMETER num_thread 4
+    PARAMETER num_ctx 3072
+    PARAMETER num_predict 512
+    PARAMETER temperature 0.2
+    ```
+    ```powershell
+    ollama create ai-agent-llm -f .\Modelfile.ai-agent-llm
+    ```
 - **Giới hạn luồng CPU cho STT**: mặc định `VOICE_STATION_CPU_THREADS=4` (giới hạn an toàn `1..8`, có thể hạ xuống `2` trên máy ít nhân) để **Sherpa-ONNX** / `faster-whisper` (`int8`) phản hồi nhanh mà vẫn nhường tài nguyên cho Ollama khi suy luận LLM cục bộ.
 - **Chọn mô hình STT hợp lý**:
   - `sherpa-vi` (**Sherpa-ONNX Zipformer-vi-30M-int8**, mặc định): nhận diện tiếng Việt cực nhanh (<0,3 giây trên CPU `i7-6700`), không sinh ảo giác phụ đề YouTube.

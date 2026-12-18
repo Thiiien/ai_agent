@@ -184,6 +184,7 @@ def create_app(
             app.state.chat_client = build_local_chat_client(resolved_settings)
             app.state.owns_chat_client = True
             warmup_task = asyncio.create_task(warmup_ollama_models(resolved_settings))
+            app.state.warmup_task = warmup_task
         try:
             yield
         finally:
@@ -191,8 +192,11 @@ def create_app(
                 vector_sync_task.cancel()
             with suppress(asyncio.CancelledError):
                 await vector_sync_task
-            if warmup_task is not None and not warmup_task.done():
-                warmup_task.cancel()
+            active_warmup = getattr(app.state, "warmup_task", warmup_task)
+            if active_warmup is not None and not active_warmup.done():
+                active_warmup.cancel()
+                with suppress(asyncio.CancelledError):
+                    await active_warmup
             if owns_client:
                 await close_chat_client(getattr(app.state, "chat_client", None))
                 await close_shared_http_client()

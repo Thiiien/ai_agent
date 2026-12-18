@@ -10,6 +10,7 @@ from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+OLLAMA_KEEP_ALIVE_PATTERN = re.compile(r"^(?:\d+(?:ns|us|ms|s|m|h))+$")
 DOMAIN_PATTERN = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -39,6 +40,19 @@ def validate_user_id(user_id: str) -> str:
     if not USER_ID_PATTERN.fullmatch(user_id):
         raise ValueError(f"Invalid user_id '{user_id}': must match ^[a-zA-Z0-9_-]{{1,64}}$")
     return user_id
+
+
+def validate_ollama_keep_alive(raw: str) -> str:
+    if not isinstance(raw, str) or any(ord(ch) < 32 for ch in raw):
+        raise ValueError(
+            f"Invalid LOCAL_LLM_KEEP_ALIVE {raw!r}: must be '-1', '0', or an Ollama duration (e.g. '30m', '2h', '600s')"
+        )
+    clean = raw.strip()
+    if clean in {"-1", "0"} or OLLAMA_KEEP_ALIVE_PATTERN.fullmatch(clean):
+        return clean
+    raise ValueError(
+        f"Invalid LOCAL_LLM_KEEP_ALIVE '{raw}': must be '-1', '0', or an Ollama duration (e.g. '30m', '2h', '600s')"
+    )
 
 
 def normalize_domain_entry(raw: str) -> str:
@@ -95,6 +109,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("local_embedding_api_key", "LOCAL_EMBEDDING_API_KEY"),
     )
     local_llm_timeout_seconds: float = 180.0
+    local_llm_keep_alive: str = Field(
+        default="-1",
+        validation_alias=AliasChoices("local_llm_keep_alive", "LOCAL_LLM_KEEP_ALIVE"),
+    )
     embedding_connect_timeout_seconds: float = Field(
         default=0.25,
         ge=0.05,
@@ -307,6 +325,7 @@ class Settings(BaseSettings):
         _ = self.mcp_http_servers
         _ = self.mcp_stdio_servers
         _ = self.allowed_web_domains
+        self.local_llm_keep_alive = validate_ollama_keep_alive(self.local_llm_keep_alive)
         if self.public_base_url.strip() and not self.public_base_url.strip().startswith(
             ("http://", "https://")
         ):

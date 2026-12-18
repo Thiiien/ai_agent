@@ -5,10 +5,12 @@ import pytest
 
 from app.core.config import Settings
 from app.core.llm_client import (
+    OLLAMA_KEEP_ALIVE,
     build_local_chat_client,
     check_local_llm_health,
     close_chat_client,
     embed_texts,
+    resolve_ollama_keep_alive,
     should_trust_proxy_env,
     warmup_ollama_models,
 )
@@ -86,13 +88,140 @@ async def test_warmup_ollama_models_preloads_only_chat_model() -> None:
         return httpx.Response(200, json={"done": True})
 
     settings = Settings(_env_file=None)
+    assert OLLAMA_KEEP_ALIVE == "-1"
+    assert settings.local_llm_keep_alive == "-1"
     await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
     assert called_paths == [
         (
             "/api/generate",
-            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "30m"},
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "-1"},
         )
     ]
+
+
+async def test_warmup_ollama_models_honors_custom_keep_alive_and_rejects_invalid_values() -> None:
+    called_paths: list[tuple[int | None, str, dict[str, object]]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        called_paths.append(
+            (request.url.port, request.url.path, json.loads(request.content.decode("utf-8")))
+        )
+        return httpx.Response(200, json={"done": True})
+
+    settings = Settings(
+        _env_file=None,
+        LOCAL_LLM_BASE_URL="http://127.0.0.1:11434/v1",
+        LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1",
+        LOCAL_LLM_KEEP_ALIVE="15m",
+    )
+    await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
+    assert called_paths == [
+        (11434, "/api/generate", {"model": "ai-agent-llm", "prompt": "", "keep_alive": "15m"}),
+        (11435, "/api/embed", {"model": "bge-m3", "input": "warmup", "keep_alive": "15m"}),
+    ]
+
+    for valid in ("-1", "0", "30m", "2h", "600s", "500ms", " 45m "):
+        cfg = Settings(_env_file=None, LOCAL_LLM_KEEP_ALIVE=valid)
+        assert cfg.local_llm_keep_alive == valid.strip()
+        assert resolve_ollama_keep_alive(cfg) == valid.strip()
+
+    for invalid in ("", "   ", "forever", "-2", "-5m", "30d", "10", "30m\n"):
+        with pytest.raises(ValueError):
+            Settings(_env_file=None, LOCAL_LLM_KEEP_ALIVE=invalid)
+
+    mutated = Settings(_env_file=None)
+    mutated.local_llm_keep_alive = "forever"
+    with pytest.raises(ValueError):
+        resolve_ollama_keep_alive(mutated)
+    with pytest.raises(ValueError):
+        await warmup_ollama_models(mutated, transport=httpx.MockTransport(handler))
+
+
+def test_startup_and_owner_model_switch_warmup_use_configured_keep_alive(tmp_path) -> None:
+    """Startup lifespan and Owner Console model switch both warm Ollama with configured LOCAL_LLM_KEEP_ALIVE."""
+    import threading
+    import time
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from fastapi.testclient import TestClient
+
+    from app.main import create_app
+
+    warmup_payloads: list[dict[str, object]] = []
+    warmup_event = threading.Event()
+    lock = threading.Lock()
+
+    class _FakeOllamaHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            if self.path == "/v1/models":
+                body = json.dumps(
+                    {"data": [{"id": "ai-agent-llm"}, {"id": "qwen2.5:3b"}, {"id": "bge-m3"}]}
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            raw = self.rfile.read(length) if length > 0 else b"{}"
+            if self.path == "/api/generate":
+                with lock:
+                    warmup_payloads.append(json.loads(raw.decode("utf-8")))
+                    warmup_event.set()
+                body = b'{"done": true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOllamaHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+
+    try:
+        settings = Settings(
+            _env_file=None,
+            LOCAL_LLM_BASE_URL=f"http://127.0.0.1:{port}/v1",
+            LOCAL_LLM_KEEP_ALIVE="15m",
+            data_dir=tmp_path / "data",
+            sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        )
+        app = create_app(settings=settings)
+        with TestClient(app) as client:
+            assert warmup_event.wait(timeout=3.0), "Startup warmup did not reach /api/generate"
+            assert getattr(app.state, "warmup_task", None) is not None
+            warmup_event.clear()
+
+            res = client.post("/api/v1/owner/models/select", json={"model_id": "qwen2.5:3b"})
+            assert res.status_code == 200
+            assert warmup_event.wait(timeout=3.0), "Model switch warmup did not reach /api/generate"
+
+            deadline = time.monotonic() + 2.0
+            while len(warmup_payloads) < 2 and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert getattr(app.state, "warmup_task", None) is not None
+
+        assert warmup_payloads == [
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "15m"},
+            {"model": "qwen2.5:3b", "prompt": "", "keep_alive": "15m"},
+        ]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=2.0)
 
 
 async def test_split_local_embedding_base_url_and_healthcheck() -> None:

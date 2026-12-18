@@ -88,6 +88,15 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
         "voice-station must persist voice models volume"
     )
 
+    # Ollama local-llm profile keeps models resident in RAM and enables CPU-friendly tuning
+    ollama_env = services["ollama"].get("environment") or {}
+    assert ollama_env.get("OLLAMA_KEEP_ALIVE") == "${OLLAMA_KEEP_ALIVE:--1}"
+    assert ollama_env.get("OLLAMA_FLASH_ATTENTION") == "${OLLAMA_FLASH_ATTENTION:-1}"
+    assert ollama_env.get("OLLAMA_NUM_PARALLEL") == "${OLLAMA_NUM_PARALLEL:-2}"
+
+    core_env = services["assistant-core"].get("environment") or {}
+    assert core_env.get("LOCAL_LLM_KEEP_ALIVE") == "${LOCAL_LLM_KEEP_ALIVE:--1}"
+
     # Dedicated Linux audio overlay passes through /dev/snd and read-write PulseAudio/PipeWire socket
     assert COMPOSE_AUDIO_PATH.is_file(), f"Missing Linux audio Compose overlay: {COMPOSE_AUDIO_PATH}"
     audio_data = yaml.safe_load(COMPOSE_AUDIO_PATH.read_text(encoding="utf-8"))
@@ -138,6 +147,10 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
     required_keys = (
         "BACKEND_HOST",
         "BACKEND_PORT",
+        "LOCAL_LLM_KEEP_ALIVE",
+        "OLLAMA_KEEP_ALIVE",
+        "OLLAMA_FLASH_ATTENTION",
+        "OLLAMA_NUM_PARALLEL",
         "VOICE_STATION_TOKEN",
         "VOICE_STATION_ID",
         "VOICE_STATION_ROOM_AREA",
@@ -150,6 +163,24 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
     )
     for key in required_keys:
         assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
+
+    assert env_keys["LOCAL_LLM_KEEP_ALIVE"] == "-1"
+    assert env_keys["OLLAMA_KEEP_ALIVE"] == "-1"
+    assert env_keys["OLLAMA_FLASH_ATTENTION"] == "1"
+    assert env_keys["OLLAMA_NUM_PARALLEL"] == "2"
+
+    # Root .env.example must expose the same keep-alive and Ollama CPU defaults
+    root_env_keys: dict[str, str] = {}
+    for raw_line in (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        root_env_keys[k.strip()] = v.strip().strip('"').strip("'")
+    assert root_env_keys.get("LOCAL_LLM_KEEP_ALIVE") == "-1"
+    assert root_env_keys.get("OLLAMA_KEEP_ALIVE") == "-1"
+    assert root_env_keys.get("OLLAMA_FLASH_ATTENTION") == "1"
+    assert root_env_keys.get("OLLAMA_NUM_PARALLEL") == "2"
 
     # Secret fields must only hold safe placeholders, never real tokens
     for secret_key in (
@@ -375,6 +406,13 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         ".onnx",
         "VOICE_STATION_CPU_THREADS",
         "VOICE_STATION_TOKEN",
+        "LOCAL_LLM_KEEP_ALIVE",
+        "OLLAMA_KEEP_ALIVE",
+        "OLLAMA_FLASH_ATTENTION",
+        "OLLAMA_NUM_PARALLEL",
+        "ai-agent-llm",
+        "num_thread 4",
+        "num_ctx 3072",
         "Owner Console",
         "AEC",
         "SkipVoiceStation",

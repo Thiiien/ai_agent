@@ -417,7 +417,10 @@ async def owner_select_chat_model(
     if old_client is None or getattr(request.app.state, "owns_chat_client", False):
         request.app.state.chat_client = build_local_chat_client(settings)
         request.app.state.owns_chat_client = True
-        asyncio.create_task(warmup_ollama_models(settings))
+        prev_warmup = getattr(request.app.state, "warmup_task", None)
+        if prev_warmup is not None and not prev_warmup.done():
+            prev_warmup.cancel()
+        request.app.state.warmup_task = asyncio.create_task(warmup_ollama_models(settings))
         await close_chat_client(old_client)
     elif (
         isinstance(old_client, OpenAIChatCompletionClient)

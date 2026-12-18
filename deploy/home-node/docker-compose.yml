@@ -31,6 +31,10 @@ services:
     container_name: aegis-ollama
     profiles: ["local-llm"]
     restart: unless-stopped
+    environment:
+      OLLAMA_KEEP_ALIVE: ${OLLAMA_KEEP_ALIVE:--1}
+      OLLAMA_FLASH_ATTENTION: ${OLLAMA_FLASH_ATTENTION:-1}
+      OLLAMA_NUM_PARALLEL: ${OLLAMA_NUM_PARALLEL:-2}
     ports:
       - "127.0.0.1:11434:11434"
     volumes:
@@ -103,6 +107,7 @@ services:
       SANDBOX_DIR: /app/data/workspace_sandbox
       ALLOWED_INGEST_DIRS: /app/data/knowledge_uploads
       LOCAL_LLM_BASE_URL: ${LOCAL_LLM_BASE_URL:-http://host.docker.internal:11434/v1}
+      LOCAL_LLM_KEEP_ALIVE: ${LOCAL_LLM_KEEP_ALIVE:--1}
     ports:
       - "${BACKEND_BIND_ADDR:-0.0.0.0}:${BACKEND_PORT:-8001}:${BACKEND_PORT:-8001}"
     volumes:

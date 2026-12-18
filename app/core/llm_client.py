@@ -15,12 +15,12 @@ import httpx
 from agent_framework.openai import OpenAIChatCompletionClient
 from openai import AsyncOpenAI, DefaultAsyncHttpxClient
 
-from app.core.config import Settings
+from app.core.config import Settings, validate_ollama_keep_alive
 from app.memory.db import connect_db, init_db, run_db
 
 ACTIVE_CHAT_MODEL_SETTING_KEY = "active_chat_model"
 EMBED_CACHE_MAX = 256
-OLLAMA_KEEP_ALIVE = "30m"
+OLLAMA_KEEP_ALIVE = "-1"
 _TOOL_UNSUPPORTED_MARKERS: tuple[str, ...] = (
     "does not support tools",
     "does not support tool",
@@ -534,22 +534,27 @@ async def inspect_ollama_runtime(
     }
 
 
+def resolve_ollama_keep_alive(settings: Settings) -> str:
+    return validate_ollama_keep_alive(settings.local_llm_keep_alive)
+
+
 async def warmup_ollama_models(
     settings: Settings,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Best-effort Ollama keep_alive pre-load (warms both ports when split; only chat model on single port)."""
+    keep_alive = resolve_ollama_keep_alive(settings)
     root = _ollama_root_url(settings)
     emb_root = _ollama_embedding_root_url(settings)
     payload = {
         "model": settings.local_llm_model_id,
         "prompt": "",
-        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "keep_alive": keep_alive,
     }
     emb_payload = {
         "model": settings.local_embedding_model_id,
         "input": "warmup",
-        "keep_alive": OLLAMA_KEEP_ALIVE,
+        "keep_alive": keep_alive,
     }
     try:
         if transport is not None:

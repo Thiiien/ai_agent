@@ -71,8 +71,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--cpu-threads",
         type=int,
-        default=_env_int("VOICE_STATION_CPU_THREADS", 2),
-        help="Bounded CPU threads for local faster-whisper STT (1..8, env: VOICE_STATION_CPU_THREADS).",
+        default=_env_int("VOICE_STATION_CPU_THREADS", 4),
+        help="Bounded CPU threads for local STT (1..8, default 4, env: VOICE_STATION_CPU_THREADS).",
     )
     parser.add_argument(
         "--piper-models-dir",
@@ -83,6 +83,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--whisper-cache-dir",
         default=os.environ.get("VOICE_STATION_WHISPER_CACHE_DIR", "./data/voice_models/whisper"),
         help="Directory caching local faster-whisper int8 models (env: VOICE_STATION_WHISPER_CACHE_DIR).",
+    )
+    parser.add_argument(
+        "--sherpa-models-dir",
+        default=os.environ.get("VOICE_STATION_SHERPA_MODELS_DIR", "./data/voice_models/sherpa"),
+        help="Directory holding offline Sherpa-ONNX Zipformer-vi and Silero VAD ONNX models (env: VOICE_STATION_SHERPA_MODELS_DIR).",
     )
     parser.add_argument(
         "--heartbeat-interval",
@@ -174,6 +179,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cpu_threads=args.cpu_threads,
         piper_models_dir=args.piper_models_dir,
         whisper_cache_dir=args.whisper_cache_dir,
+        sherpa_models_dir=args.sherpa_models_dir,
     )
 
     if args.list_devices:

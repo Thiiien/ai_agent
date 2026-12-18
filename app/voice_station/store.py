@@ -16,14 +16,15 @@ from app.memory.db import connect_db, init_db, run_db
 VOICE_STATION_SETTINGS_KEY = "voice_station_settings"
 
 VoiceLanguage = Literal["vi", "en", "auto"]
-SttModel = Literal["tiny", "base"]
+SttModel = Literal["sherpa-vi", "small", "base", "tiny"]
 TtsEngine = Literal["piper", "edge_tts"]
 
 VALID_LANGUAGES: frozenset[str] = frozenset({"vi", "en", "auto"})
-VALID_STT_MODELS: frozenset[str] = frozenset({"tiny", "base"})
+VALID_STT_MODELS: frozenset[str] = frozenset({"sherpa-vi", "small", "base", "tiny"})
 VALID_TTS_ENGINES: frozenset[str] = frozenset({"piper", "edge_tts"})
 
 DEFAULT_WAKE_NAME = "Aegis"
+DEFAULT_STT_MODEL: SttModel = "sherpa-vi"
 DEFAULT_TTS_VOICE = "vi_VN-vais1000-medium"
 DEFAULT_VAD_THRESHOLD = 0.5
 
@@ -97,7 +98,7 @@ class VoiceStationSettings:
     wake_name: str = DEFAULT_WAKE_NAME
     wake_aliases: tuple[str, ...] = field(default_factory=tuple)
     language: VoiceLanguage = "vi"
-    stt_model: SttModel = "base"
+    stt_model: SttModel = DEFAULT_STT_MODEL
     tts_engine: TtsEngine = "piper"
     tts_voice: str = DEFAULT_TTS_VOICE
     input_device: str = ""
@@ -143,8 +144,8 @@ def _from_persisted_dict(data: dict[str, Any], updated_at: str) -> VoiceStationS
     )
     raw_lang = str(data.get("language", "vi")).strip().lower()
     language: VoiceLanguage = raw_lang if raw_lang in VALID_LANGUAGES else "vi"  # type: ignore[assignment]
-    raw_stt = str(data.get("stt_model", "base")).strip().lower()
-    stt_model: SttModel = raw_stt if raw_stt in VALID_STT_MODELS else "base"  # type: ignore[assignment]
+    raw_stt = str(data.get("stt_model", DEFAULT_STT_MODEL)).strip().lower()
+    stt_model: SttModel = raw_stt if raw_stt in VALID_STT_MODELS else DEFAULT_STT_MODEL  # type: ignore[assignment]
     raw_tts = str(data.get("tts_engine", "piper")).strip().lower()
     tts_engine: TtsEngine = raw_tts if raw_tts in VALID_TTS_ENGINES else "piper"  # type: ignore[assignment]
 

@@ -5,8 +5,10 @@ import io
 import logging
 import math
 import queue
+import re
 import struct
 import threading
+import unicodedata
 import wave
 from pathlib import Path
 from typing import Any
@@ -21,6 +23,67 @@ FRAME_SAMPLES = 512  # 32ms @ 16kHz (Silero VAD native window size)
 
 def _clamp_cpu_threads(raw: int) -> int:
     return max(1, min(int(raw), 8))
+
+
+_HALLUCINATION_SUBSTRINGS: tuple[str, ...] = (
+    # Vietnamese Whisper YouTube / subtitle hallucinations
+    "hay subscribe cho kenh",
+    "subscribe cho kenh",
+    "ghien mi go",
+    "la la school",
+    "dang ky kenh",
+    "bam chuong thong bao",
+    "nhan chuong thong bao",
+    "cam on cac ban da theo doi",
+    "cam on ban da theo doi",
+    "cam on cac ban da xem",
+    "cam on da xem video",
+    "hen gap lai cac ban o video",
+    "phu de boi",
+    # English Whisper YouTube / subtitle hallucinations
+    "thank you for watching",
+    "thanks for watching",
+    "please subscribe",
+    "subscribe to my channel",
+    "like and subscribe",
+    "subtitles by",
+    "transcribed by",
+    "captioned by",
+    "amara org",
+)
+
+_HALLUCINATION_EXACT: frozenset[str] = frozenset(
+    {
+        "subscribe",
+        "thank you",
+        "thanks",
+        "cam on",
+        "hen gap lai",
+    }
+)
+
+
+def _normalize_hallucination_key(text: str) -> str:
+    lowered = str(text or "").strip().lower().replace("đ", "d")
+    decomposed = unicodedata.normalize("NFKD", lowered)
+    ascii_only = "".join(ch for ch in decomposed if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9\s]+", " ", ascii_only)
+    return " ".join(cleaned.split())
+
+
+def filter_stt_hallucination(text: str) -> str:
+    """Discard common Whisper YouTube/subtitle hallucination boilerplate without touching real commands."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    norm = _normalize_hallucination_key(raw)
+    if not norm:
+        return ""
+    if norm in _HALLUCINATION_EXACT:
+        return ""
+    if any(phrase in norm for phrase in _HALLUCINATION_SUBSTRINGS):
+        return ""
+    return raw
 
 
 _CUE_PATTERNS: dict[str, tuple[tuple[float, float, float], ...]] = {
@@ -44,7 +107,7 @@ def _generate_cue_pcm16(cue_name: str, sample_rate: int = 16000) -> bytes:
 
 
 def _rms_energy_probability(pcm16: bytes) -> float:
-    """Lightweight fallback VAD probability if silero_vad is not installed."""
+    """Lightweight fallback VAD probability if ONNX Silero VAD is unavailable."""
     n = len(pcm16) // 2
     if n <= 0:
         return 0.0
@@ -55,30 +118,99 @@ def _rms_energy_probability(pcm16: bytes) -> float:
     return min(1.0, max(0.0, rms * 12.0))
 
 
+class _OnnxSileroVad:
+    """PyTorch-free streaming Silero VAD running directly on onnxruntime.
+
+    Supports both standard Silero v5 ONNX models (`input`, `state`, `sr`) and
+    the Silero v6 ONNX model bundled with `faster-whisper` (`input`, `h`, `c`).
+    """
+
+    def __init__(self, model_path: Path) -> None:
+        import numpy as np
+        import onnxruntime as ort
+
+        opts = ort.SessionOptions()
+        opts.inter_op_num_threads = 1
+        opts.intra_op_num_threads = 1
+        opts.enable_cpu_mem_arena = False
+        opts.log_severity_level = 4
+
+        self._session = ort.InferenceSession(
+            str(model_path),
+            providers=["CPUExecutionProvider"],
+            sess_options=opts,
+        )
+        input_names = {inp.name for inp in self._session.get_inputs()}
+        self._schema = "v6" if {"h", "c"}.issubset(input_names) else "v5"
+        self._context_size = 64
+        self._window_samples = FRAME_SAMPLES
+        self._context = np.zeros(self._context_size, dtype=np.float32)
+        if self._schema == "v6":
+            self._h = np.zeros((1, 1, 128), dtype=np.float32)
+            self._c = np.zeros((1, 1, 128), dtype=np.float32)
+            self._state = None
+        else:
+            self._h = None
+            self._c = None
+            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+
+    def __call__(self, samples: Any, sample_rate: int = SAMPLE_RATE) -> float:
+        import numpy as np
+
+        arr = np.asarray(samples, dtype=np.float32).reshape(-1)
+        if arr.size < self._window_samples:
+            arr = np.pad(arr, (0, self._window_samples - arr.size))
+        elif arr.size > self._window_samples:
+            arr = arr[: self._window_samples]
+
+        window = np.concatenate([self._context, arr]).reshape(1, -1).astype(np.float32, copy=False)
+        self._context = arr[-self._context_size :].copy()
+
+        if self._schema == "v6":
+            out, self._h, self._c = self._session.run(
+                None,
+                {"input": window, "h": self._h, "c": self._c},
+            )
+        else:
+            out, self._state = self._session.run(
+                None,
+                {
+                    "input": window,
+                    "state": self._state,
+                    "sr": np.array(int(sample_rate), dtype=np.int64),
+                },
+            )
+        prob = float(np.asarray(out).reshape(-1)[0])
+        return min(1.0, max(0.0, prob))
+
+
 class LocalAudioSpeechAdapter:
     """Cross-platform (Windows & Linux) local hardware/ML adapter behind AudioSpeechPort.
 
-    All optional heavy/hardware libraries (sounddevice, silero_vad, faster_whisper,
-    piper, edge_tts) are imported lazily so the worker can run, report degraded status,
-    and be tested cleanly even when optional voice dependencies or audio hardware are absent.
+    All optional heavy/hardware libraries (sounddevice, onnxruntime, sherpa_onnx,
+    faster_whisper, piper, edge_tts) are imported lazily so the worker can run, report
+    degraded status, and be tested cleanly even when optional voice dependencies or
+    audio hardware are absent.
     """
 
     def __init__(
         self,
         *,
-        cpu_threads: int = 2,
+        cpu_threads: int = 4,
         piper_models_dir: Path | str = "./data/voice_models/piper",
         whisper_cache_dir: Path | str = "./data/voice_models/whisper",
+        sherpa_models_dir: Path | str = "./data/voice_models/sherpa",
         sample_rate: int = SAMPLE_RATE,
         frame_samples: int = FRAME_SAMPLES,
     ) -> None:
         self.cpu_threads = _clamp_cpu_threads(cpu_threads)
         self.piper_models_dir = Path(piper_models_dir)
         self.whisper_cache_dir = Path(whisper_cache_dir)
+        self.sherpa_models_dir = Path(sherpa_models_dir)
         self.sample_rate = sample_rate
         self.frame_samples = frame_samples
 
-        self.active_stt_engine: str = "faster-whisper:base(int8)"
+        self.active_stt_engine: str = ""
         self.active_tts_engine: str = "piper"
 
         self._sd: Any = None
@@ -89,6 +221,9 @@ class LocalAudioSpeechAdapter:
 
         self._vad_model: Any = None
         self._vad_loaded: bool = False
+        self._vad_backend: str = "unloaded"
+        self._sherpa_recognizer: Any = None
+        self._sherpa_fallback_reason: str = ""
         self._whisper_models: dict[str, Any] = {}
         self._piper_voices: dict[str, Any] = {}
         self._cue_pcm16: dict[str, bytes] = {
@@ -244,17 +379,54 @@ class LocalAudioSpeechAdapter:
             return None
         return AudioFrame(pcm16=raw, sample_rate=self.sample_rate)
 
+    def _resolve_onnx_vad_model_path(self) -> Path | None:
+        base_dir = self.sherpa_models_dir.resolve()
+        if base_dir.is_dir():
+            direct = (base_dir / "silero_vad.onnx").resolve()
+            if direct.is_relative_to(base_dir) and direct.is_file():
+                return direct
+            for child in sorted(base_dir.iterdir()):
+                if not child.is_dir():
+                    continue
+                candidate = (child / "silero_vad.onnx").resolve()
+                if candidate.is_relative_to(base_dir) and candidate.is_file():
+                    return candidate
+        try:
+            from faster_whisper.utils import get_assets_path  # type: ignore[import-not-found]
+
+            bundled = Path(get_assets_path()) / "silero_vad_v6.onnx"
+            if bundled.is_file():
+                return bundled
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
     def _ensure_vad_loaded(self) -> Any:
         if self._vad_loaded:
             return self._vad_model
         self._vad_loaded = True
+
+        vad_path = self._resolve_onnx_vad_model_path()
+        if vad_path is not None:
+            try:
+                self._vad_model = _OnnxSileroVad(vad_path)
+                self._vad_backend = "onnx_silero"
+                logger.info("Loaded PyTorch-free ONNX Silero VAD from %s", vad_path.name)
+                return self._vad_model
+            except Exception as exc:  # noqa: BLE001
+                logger.info("ONNX Silero VAD init failed (%s); checking fallbacks.", exc)
+
         try:
             from silero_vad import load_silero_vad  # type: ignore[import-not-found]
 
             self._vad_model = load_silero_vad(onnx=True)
+            self._vad_backend = "silero_vad"
+            logger.info("Loaded silero_vad ONNX package backend.")
+            return self._vad_model
         except Exception as exc:  # noqa: BLE001
             logger.info("Silero VAD unavailable (%s); falling back to RMS energy VAD.", exc)
             self._vad_model = None
+            self._vad_backend = "rms"
         return self._vad_model
 
     def speech_probability(self, frame: AudioFrame) -> float:
@@ -273,10 +445,87 @@ class LocalAudioSpeechAdapter:
             logger.debug("Silero VAD inference fallback: %s", exc)
             return _rms_energy_probability(frame.pcm16)
 
-    def _get_whisper_model(self, model_size: str) -> Any:
-        clean_size = "tiny" if str(model_size).strip().lower() == "tiny" else "base"
+    @staticmethod
+    def _pick_transducer_onnx(directory: Path, base_dir: Path, role: str) -> Path | None:
+        candidates: list[Path] = []
+        for pattern in (f"*{role}*int8*.onnx", f"{role}*.onnx", f"*{role}*.onnx"):
+            for path in sorted(directory.glob(pattern)):
+                resolved = path.resolve()
+                if resolved.is_relative_to(base_dir) and resolved.is_file():
+                    candidates.append(resolved)
+            if candidates:
+                return candidates[0]
+        return None
+
+    def _resolve_sherpa_vi_files(self) -> dict[str, Path] | None:
+        base_dir = self.sherpa_models_dir.resolve()
+        if not base_dir.is_dir():
+            return None
+
+        search_dirs: list[Path] = [base_dir]
+        for child in sorted(base_dir.iterdir()):
+            if child.is_dir():
+                resolved_child = child.resolve()
+                if resolved_child.is_relative_to(base_dir):
+                    search_dirs.append(resolved_child)
+
+        for candidate_dir in search_dirs:
+            tokens = (candidate_dir / "tokens.txt").resolve()
+            if not (tokens.is_relative_to(base_dir) and tokens.is_file()):
+                continue
+            encoder = self._pick_transducer_onnx(candidate_dir, base_dir, "encoder")
+            decoder = self._pick_transducer_onnx(candidate_dir, base_dir, "decoder")
+            joiner = self._pick_transducer_onnx(candidate_dir, base_dir, "joiner")
+            if encoder and decoder and joiner:
+                return {
+                    "encoder": encoder,
+                    "decoder": decoder,
+                    "joiner": joiner,
+                    "tokens": tokens,
+                }
+        return None
+
+    def _get_sherpa_recognizer(self) -> tuple[Any | None, str]:
+        if self._sherpa_recognizer is not None:
+            return self._sherpa_recognizer, ""
+        try:
+            import sherpa_onnx  # type: ignore[import-not-found]
+        except Exception as exc:  # noqa: BLE001
+            return None, f"sherpa-onnx is not installed ({exc})"
+
+        files = self._resolve_sherpa_vi_files()
+        if files is None:
+            return (
+                None,
+                f"Sherpa-ONNX Zipformer-vi model files (encoder/decoder/joiner/tokens.txt) not found in {self.sherpa_models_dir}",
+            )
+
+        try:
+            recognizer = sherpa_onnx.OfflineRecognizer.from_transducer(
+                tokens=str(files["tokens"]),
+                encoder=str(files["encoder"]),
+                decoder=str(files["decoder"]),
+                joiner=str(files["joiner"]),
+                num_threads=self.cpu_threads,
+                sample_rate=self.sample_rate,
+                feature_dim=80,
+                decoding_method="greedy_search",
+                provider="cpu",
+            )
+        except Exception as exc:  # noqa: BLE001
+            return None, f"Failed to initialize Sherpa-ONNX Zipformer-vi recognizer: {exc}"
+
+        self._sherpa_recognizer = recognizer
+        self.active_stt_engine = f"sherpa-onnx:zipformer-vi-30M(int8,t={self.cpu_threads})"
+        return recognizer, ""
+
+    def _get_whisper_model(self, model_size: str, *, is_fallback: bool = False) -> Any:
+        raw_size = str(model_size or "").strip().lower()
+        clean_size = raw_size if raw_size in ("small", "base", "tiny") else "base"
         cached = self._whisper_models.get(clean_size)
         if cached is not None:
+            suffix = ",fallback" if is_fallback else ""
+            self.active_stt_engine = f"faster-whisper:{clean_size}(int8,t={self.cpu_threads}{suffix})"
             return cached
         try:
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
@@ -294,7 +543,8 @@ class LocalAudioSpeechAdapter:
             download_root=str(self.whisper_cache_dir),
         )
         self._whisper_models[clean_size] = model
-        self.active_stt_engine = f"faster-whisper:{clean_size}(int8,t={self.cpu_threads})"
+        suffix = ",fallback" if is_fallback else ""
+        self.active_stt_engine = f"faster-whisper:{clean_size}(int8,t={self.cpu_threads}{suffix})"
         return model
 
     async def transcribe(
@@ -303,7 +553,8 @@ class LocalAudioSpeechAdapter:
         sample_rate: int,
         *,
         language: str = "vi",
-        model: str = "base",
+        model: str = "sherpa-vi",
+        initial_prompt: str = "",
     ) -> str:
         if not pcm16:
             return ""
@@ -311,17 +562,41 @@ class LocalAudioSpeechAdapter:
         def _run_stt() -> str:
             import numpy as np
 
-            whisper = self._get_whisper_model(model)
             audio_f32 = np.frombuffer(pcm16, dtype=np.int16).astype(np.float32) / 32768.0
+            clean_model = str(model or "sherpa-vi").strip().lower()
+            is_fallback = False
+
+            if clean_model == "sherpa-vi":
+                recognizer, reason = self._get_sherpa_recognizer()
+                if recognizer is not None:
+                    stream = recognizer.create_stream()
+                    stream.accept_waveform(int(sample_rate), audio_f32)
+                    recognizer.decode_stream(stream)
+                    self.active_stt_engine = f"sherpa-onnx:zipformer-vi-30M(int8,t={self.cpu_threads})"
+                    return str(getattr(stream.result, "text", "") or "").strip()
+                if reason != self._sherpa_fallback_reason:
+                    self._sherpa_fallback_reason = reason
+                    logger.warning(
+                        "Sherpa-ONNX Vietnamese STT unavailable (%s); falling back to faster-whisper:base.",
+                        reason,
+                    )
+                is_fallback = True
+                clean_model = "base"
+
+            whisper = self._get_whisper_model(clean_model, is_fallback=is_fallback)
             lang_arg = None if language in ("", "auto") else language
+            prompt_arg = str(initial_prompt or "").strip() or None
             segments, _info = whisper.transcribe(
                 audio_f32,
                 language=lang_arg,
                 beam_size=1,
-                vad_filter=False,
+                vad_filter=True,
+                condition_on_previous_text=False,
+                initial_prompt=prompt_arg,
                 without_timestamps=True,
             )
-            return " ".join(str(seg.text or "").strip() for seg in segments).strip()
+            raw_text = " ".join(str(seg.text or "").strip() for seg in segments).strip()
+            return filter_stt_hallucination(raw_text)
 
         return await asyncio.to_thread(_run_stt)
 
@@ -493,12 +768,28 @@ class LocalAudioSpeechAdapter:
     def probe_capabilities(self) -> dict[str, Any]:
         """Non-throwing readiness probe for diagnostics and Home Node startup checks."""
         deps: dict[str, bool] = {}
-        for mod_name in ("sounddevice", "silero_vad", "faster_whisper", "piper", "edge_tts"):
+        for mod_name in (
+            "sounddevice",
+            "onnxruntime",
+            "sherpa_onnx",
+            "faster_whisper",
+            "silero_vad",
+            "edge_tts",
+        ):
             try:
                 __import__(mod_name)
                 deps[mod_name] = True
             except Exception:  # noqa: BLE001
                 deps[mod_name] = False
+        try:
+            __import__("piper_tts")
+            deps["piper"] = True
+        except Exception:  # noqa: BLE001
+            try:
+                __import__("piper")
+                deps["piper"] = True
+            except Exception:  # noqa: BLE001
+                deps["piper"] = False
 
         in_devs: list[dict[str, Any]] = []
         out_devs: list[dict[str, Any]] = []
@@ -513,6 +804,9 @@ class LocalAudioSpeechAdapter:
             "cpu_threads": self.cpu_threads,
             "piper_models_dir": str(self.piper_models_dir),
             "whisper_cache_dir": str(self.whisper_cache_dir),
+            "sherpa_models_dir": str(self.sherpa_models_dir),
+            "sherpa_vi_model_ready": self._resolve_sherpa_vi_files() is not None,
+            "onnx_vad_ready": self._resolve_onnx_vad_model_path() is not None,
             "dependencies": deps,
             "input_devices": in_devs,
             "output_devices": out_devs,

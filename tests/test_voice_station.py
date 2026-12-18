@@ -60,7 +60,7 @@ def test_owner_voice_station_settings_crud_persisted_and_rejects_non_owner(
         assert defaults["wake_name"] == "Aegis"
         assert defaults["wake_aliases"] == []
         assert defaults["language"] == "vi"
-        assert defaults["stt_model"] == "base"
+        assert defaults["stt_model"] == "sherpa-vi"
         assert defaults["tts_engine"] == "piper"
         assert defaults["barge_in_enabled"] is True
         assert 0.05 <= defaults["vad_threshold"] <= 0.95
@@ -79,6 +79,23 @@ def test_owner_voice_station_settings_crud_persisted_and_rejects_non_owner(
             json={"tts_engine": "unknown_cloud"},
         )
         assert bad_tts.status_code in (400, 422)
+
+        bad_stt = client.put(
+            "/api/v1/voice-station/settings",
+            headers=owner_hdr,
+            json={"stt_model": "large-v3"},
+        )
+        assert bad_stt.status_code in (400, 422)
+
+        # Every supported stt_model choice is accepted
+        for valid_model in ("sherpa-vi", "small", "base", "tiny"):
+            ok_stt = client.put(
+                "/api/v1/voice-station/settings",
+                headers=owner_hdr,
+                json={"stt_model": valid_model},
+            )
+            assert ok_stt.status_code == 200
+            assert ok_stt.json()["stt_model"] == valid_model
 
         # Validation rejects path traversal / separators in tts_voice
         from app.voice_station.store import VoiceStationSettings

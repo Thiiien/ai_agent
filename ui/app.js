@@ -2255,7 +2255,7 @@ function populateVoiceSettingsForm(vs, stations) {
   $("vs-wake-name").value = vs.wake_name || "Aegis";
   $("vs-wake-aliases").value = (vs.wake_aliases || []).join(", ");
   $("vs-language").value = vs.language || "vi";
-  $("vs-stt-model").value = vs.stt_model || "base";
+  $("vs-stt-model").value = vs.stt_model || "sherpa-vi";
   $("vs-tts-engine").value = vs.tts_engine || "piper";
   $("vs-tts-voice").value = vs.tts_voice || "";
   $("vs-vad-threshold").value = String(vs.vad_threshold ?? 0.5);

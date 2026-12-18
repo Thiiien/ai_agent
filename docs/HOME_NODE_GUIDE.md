@@ -9,7 +9,7 @@ Tài liệu này hướng dẫn đầy đủ cách vận hành **Home Node** g�
 
 ## 1. Cài đặt thành phần giọng nói tùy chọn (`[voice]`)
 
-Mặc định **Assistant Core** và bộ kiểm thử chạy nhẹ không cần phần cứng âm thanh hay thư viện ML nặng. Để bật nghe-nói cục bộ 100% offline trên **Voice Station** (Silero VAD, `faster-whisper`, `piper-tts`, `sounddevice`, tùy chọn `edge-tts`), cài thêm nhóm phụ thuộc `[voice]`:
+Mặc định **Assistant Core** và bộ kiểm thử chạy nhẹ không cần phần cứng âm thanh hay thư viện ML nặng. Để bật nghe-nói cục bộ 100% offline không cần PyTorch trên **Voice Station** (`sherpa-onnx`, ONNX Silero VAD qua `onnxruntime`, `faster-whisper`, `piper-tts`, `sounddevice`, tùy chọn `edge-tts`), cài thêm nhóm phụ thuộc `[voice]`:
 
 ```powershell
 # Trên Windows (trong thư mục gốc repo)
@@ -32,7 +32,25 @@ Kiểm tra nhanh cấu hình, thư viện và danh sách Mic/Loa đã nhận:
 
 ---
 
-## 2. Tải mô hình giọng đọc tiếng Việt offline (Piper TTS)
+## 2. Tải mô hình giọng nói offline (Sherpa-ONNX Vietnamese STT, Silero VAD & Piper TTS)
+
+### 2.1. Mô hình nhận diện tiếng Việt tốc độ cao (`sherpa-onnx` Zipformer-vi-30M-int8 + Silero VAD ONNX)
+
+**Voice Station** mặc định dùng `stt_model = "sherpa-vi"` chạy **Sherpa-ONNX Zipformer-vi-30M-int8** hoàn toàn offline trên CPU (phản hồi <0,3 giây trên CPU phổ thông, không ảo giác YouTube như Whisper) cùng ONNX Silero VAD không cần PyTorch.
+
+1. Tạo thư mục chứa mô hình Sherpa-ONNX (mặc định `./data/voice_models/sherpa`, đổi được qua `VOICE_STATION_SHERPA_MODELS_DIR`):
+   ```powershell
+   New-Item -ItemType Directory -Path .\data\voice_models\sherpa -Force
+   ```
+2. Tải gói **Vietnamese Zipformer 30M int8** (`sherpa-onnx-zipformer-vi-30M-int8-2026-02-09.tar.bz2`) từ bản phát hành `k2-fsa/sherpa-onnx` (`asr-models`) và giải nén vào `./data/voice_models/sherpa` sao cho có đủ 4 tệp (`encoder*.onnx`, `decoder*.onnx`, `joiner*.onnx`, `tokens.txt`):
+   - `data/voice_models/sherpa/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/encoder-epoch-12-avg-8.int8.onnx`
+   - `data/voice_models/sherpa/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/decoder-epoch-12-avg-8.onnx`
+   - `data/voice_models/sherpa/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/joiner-epoch-12-avg-8.int8.onnx`
+   - `data/voice_models/sherpa/sherpa-onnx-zipformer-vi-30M-int8-2026-02-09/tokens.txt`
+3. Tùy chọn tải riêng `silero_vad.onnx` (từ `k2-fsa/sherpa-onnx` `asr-models` releases) đặt vào `data/voice_models/sherpa/silero_vad.onnx`. *(Nếu không đặt riêng `silero_vad.onnx`, **Voice Station** tự dùng tệp `silero_vad_v6.onnx` đi kèm `faster-whisper` qua `onnxruntime` — vẫn hoàn toàn không cần PyTorch.)*
+4. *(Chế độ dự phòng an toàn)*: Nếu chưa cài `sherpa-onnx` hoặc chưa tải thư mục Zipformer, **Voice Station** sẽ ghi cảnh báo rõ một lần và tự động dự phòng sang `faster-whisper` (`base`, `int8`).
+
+### 2.2. Mô hình giọng đọc tiếng Việt offline (Piper TTS)
 
 **Voice Station** dùng **Piper TTS** hoàn toàn offline làm mặc định để bảo toàn quyền riêng tư và không phụ thuộc Internet.
 
@@ -59,7 +77,8 @@ BACKEND_PORT=8001
 VOICE_STATION_TOKEN="<CHUOI_BI_MAT_NG_NHIEN_IT_NHAT_16_KY_TU>"
 VOICE_STATION_ID="living_room"
 VOICE_STATION_ROOM_AREA="Phòng khách"
-VOICE_STATION_CPU_THREADS=2
+VOICE_STATION_CPU_THREADS=4
+VOICE_STATION_SHERPA_MODELS_DIR="./data/voice_models/sherpa"
 ```
 
 *(Nếu chưa đặt `VOICE_STATION_TOKEN` trong `.env`, script `run_local.ps1` sẽ cảnh báo rõ và tạo token tạm cho phiên khởi chạy mới của cả `Assistant Core` và `Voice Station`.)*
@@ -101,8 +120,9 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
 2. **Chọn Micro & Loa (`input_device`, `output_device`)**:
    - Chọn đúng thiết bị thu/phát đã được **Voice Station** báo cáo qua heartbeat (ví dụ loa hội nghị USB cắm trên máy), hoặc gạt công tắc tắt Micro khi cần riêng tư.
 3. **Chọn STT / TTS**:
-   - Mặc định: `faster-whisper` (`base` hoặc `tiny` lượng tử hóa `int8`) + **Piper TTS** offline.
-   - Tùy chọn: chuyển `tts_engine` sang `edge_tts` để dùng giọng đọc trực tuyến tự nhiên hơn.
+   - Mặc định: `sherpa-vi` (**Sherpa-ONNX Zipformer-vi-30M-int8** siêu nhanh cho tiếng Việt) + **Piper TTS** offline.
+   - Tùy chọn đa ngôn ngữ Việt/Anh: chuyển `stt_model` sang `faster-whisper` (`small`, `base` hoặc `tiny` lượng tử hóa `int8` với `vad_filter=True` và bộ lọc ảo giác YouTube).
+   - Tùy chọn giọng đọc: chuyển `tts_engine` sang `edge_tts` để dùng giọng đọc trực tuyến tự nhiên hơn.
 4. **Quy tắc Proactive Announcement**:
    - Chọn các **Connected Device** kích hoạt khi về nhà (cảm biến cửa, cảm biến chuyển động/mmWave hoặc thực thể `person.*` từ **Home Assistant**).
    - Thiết lập **Quiet Hours** (khung giờ yên tĩnh ban đêm) và **Cooldown** chống lặp.
@@ -114,11 +134,13 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
 
 ## 5. Tối ưu CPU cho PC không có GPU rời (ví dụ `Intel Core i7-6700`, 32GB RAM)
 
-- **Giới hạn luồng CPU cho STT**: luôn đặt `VOICE_STATION_CPU_THREADS=2` (mặc định an toàn trong khoảng `1..4`) để `faster-whisper` (`int8`) không chiếm hết nhân CPU của Ollama khi đang suy luận LLM cục bộ.
+- **Giới hạn luồng CPU cho STT**: mặc định `VOICE_STATION_CPU_THREADS=4` (giới hạn an toàn `1..8`, có thể hạ xuống `2` trên máy ít nhân) để **Sherpa-ONNX** / `faster-whisper` (`int8`) phản hồi nhanh mà vẫn nhường tài nguyên cho Ollama khi suy luận LLM cục bộ.
 - **Chọn mô hình STT hợp lý**:
-  - `tiny` (`int8`): phản hồi cực nhanh (<1 giây), phù hợp khi ưu tiên độ trễ thấp và dùng bí danh phiên âm (`wake_aliases`).
-  - `base` (`int8`): cân bằng tốt nhất giữa độ chính xác tiếng Việt/Anh và tải CPU trên `i7-6700`.
-- **Cổng Silero VAD trực nền 24/7**: chỉ tiêu tốn ~1–2% CPU khi phòng yên tĩnh; tiếng TV nhỏ hoặc tạp âm nền không gọi STT và không gọi LLM. Nếu phòng ồn, nâng nhẹ `vad_threshold` (ví dụ `0.55`–`0.65`) trong **Owner Console**.
+  - `sherpa-vi` (**Sherpa-ONNX Zipformer-vi-30M-int8**, mặc định): nhận diện tiếng Việt cực nhanh (<0,3 giây trên CPU `i7-6700`), không sinh ảo giác phụ đề YouTube.
+  - `small` (`faster-whisper int8`): chính xác cao cho câu lệnh pha trộn Việt/Anh (khuyên dùng nếu cần cả tiếng Anh).
+  - `base` (`faster-whisper int8`): cân bằng nhẹ giữa độ chính xác đa ngôn ngữ và tải CPU.
+  - `tiny` (`faster-whisper int8`): siêu nhẹ cho CPU yếu, nên kèm `wake_aliases`.
+- **Cổng ONNX Silero VAD trực nền 24/7 (không cần PyTorch)**: chỉ tiêu tốn ~1–2% CPU khi phòng yên tĩnh; tự động giữ vùng đệm pre-roll ~320ms để không cắt mất âm tiết đầu, bỏ qua tiếng động ngắn <0,4 giây và chờ khoảng lặng ~0,8 giây trước khi kết thúc câu. Nếu phòng ồn, nâng nhẹ `vad_threshold` (ví dụ `0.55`–`0.65`) trong **Owner Console**.
 
 ---
 

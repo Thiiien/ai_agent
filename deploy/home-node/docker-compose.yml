@@ -140,9 +140,10 @@ services:
       VOICE_STATION_CORE_URL: http://assistant-core:${BACKEND_PORT:-8001}
       VOICE_STATION_ID: ${VOICE_STATION_ID:-living_room}
       VOICE_STATION_ROOM_AREA: ${VOICE_STATION_ROOM_AREA:-Phòng khách}
-      VOICE_STATION_CPU_THREADS: ${VOICE_STATION_CPU_THREADS:-2}
+      VOICE_STATION_CPU_THREADS: ${VOICE_STATION_CPU_THREADS:-4}
       VOICE_STATION_PIPER_MODELS_DIR: /app/data/voice_models/piper
       VOICE_STATION_WHISPER_CACHE_DIR: /app/data/voice_models/whisper
+      VOICE_STATION_SHERPA_MODELS_DIR: /app/data/voice_models/sherpa
     volumes:
       - aegis_voice_models:/app/data/voice_models
     healthcheck:

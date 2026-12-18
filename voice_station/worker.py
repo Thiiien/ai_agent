@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -36,7 +37,9 @@ class WorkerOptions:
     heartbeat_interval_seconds: float = 15.0
     playback_poll_interval_seconds: float = 1.0
     frame_timeout_seconds: float = 0.05
-    end_of_speech_silence_frames: int = 4
+    pre_roll_frames: int = 10  # ~320ms @ 32ms/frame
+    min_speech_frames: int = 12  # ~384ms (~0.4s) active speech floor
+    end_of_speech_silence_frames: int = 25  # ~800ms (~0.8s) natural pause tolerance
     max_utterance_frames: int = 250
     follow_up_timeout_frames: int = 60
     echo_cooldown_frames: int = 3
@@ -90,6 +93,7 @@ class VoiceStationWorker:
         self._stop_event = asyncio.Event()
 
         # Utterance framing state
+        self._pre_roll_frames: deque[bytes] = deque(maxlen=max(0, self.options.pre_roll_frames))
         self._speech_buffer: bytearray = bytearray()
         self._speech_sample_rate: int = 16000
         self._speech_frame_count: int = 0
@@ -142,10 +146,12 @@ class VoiceStationWorker:
             return "muted"
         return "idle"
 
-    def _reset_speech_buffer(self) -> None:
+    def _reset_speech_buffer(self, *, clear_pre_roll: bool = False) -> None:
         self._speech_buffer.clear()
         self._speech_frame_count = 0
         self._trailing_silence_frames = 0
+        if clear_pre_roll:
+            self._pre_roll_frames.clear()
 
     def _probe_and_open_hardware(self, *, force_reopen: bool = False) -> None:
         errors: list[str] = []
@@ -190,7 +196,7 @@ class VoiceStationWorker:
     def _abort_follow_up_if_unavailable(self) -> None:
         if self._active_playback is not None:
             return
-        self._reset_speech_buffer()
+        self._reset_speech_buffer(clear_pre_roll=True)
         if self._awaiting_follow_up:
             self._awaiting_follow_up = False
             self._follow_up_idle_frames = 0
@@ -235,7 +241,11 @@ class VoiceStationWorker:
         )
 
     def _build_heartbeat_payload(self) -> dict[str, Any]:
-        stt_label = f"faster-whisper:{self.config.stt_model}(int8)"
+        stt_label = (
+            "sherpa-onnx:zipformer-vi-30M(int8)"
+            if self.config.stt_model == "sherpa-vi"
+            else f"faster-whisper:{self.config.stt_model}(int8)"
+        )
         if getattr(self.port, "active_stt_engine", ""):
             stt_label = str(self.port.active_stt_engine)
         tts_label = self.config.tts_engine
@@ -317,14 +327,36 @@ class VoiceStationWorker:
         self._probe_and_open_hardware(force_reopen=True)
         await self.send_heartbeat_and_sync()
 
-    def _consume_vad_frame(self, frame: AudioFrame, threshold: float) -> tuple[bytes, int] | None:
+    def _build_initial_prompt(self) -> str:
+        terms: list[str] = []
+        seen: set[str] = set()
+        for raw in (self.config.wake_name, *self.config.wake_aliases):
+            cleaned = " ".join(str(raw or "").split()).strip()
+            if not cleaned:
+                continue
+            key = cleaned.casefold()
+            if key not in seen:
+                seen.add(key)
+                terms.append(cleaned)
+        return ", ".join(terms)
+
+    def _consume_vad_frame(
+        self,
+        frame: AudioFrame,
+        threshold: float,
+        *,
+        prob: float | None = None,
+    ) -> tuple[bytes, int] | None:
         """Feed one mic frame into the VAD segmenter. Returns (pcm16, sr) on end-of-speech."""
-        prob = float(self.port.speech_probability(frame))
-        is_speech = prob >= threshold
+        speech_prob = float(self.port.speech_probability(frame)) if prob is None else float(prob)
+        is_speech = speech_prob >= threshold
 
         if is_speech:
             if self._speech_frame_count == 0:
                 self._speech_sample_rate = frame.sample_rate
+                for chunk in self._pre_roll_frames:
+                    self._speech_buffer.extend(chunk)
+                self._pre_roll_frames.clear()
             self._speech_buffer.extend(frame.pcm16)
             self._speech_frame_count += 1
             self._trailing_silence_frames = 0
@@ -339,10 +371,15 @@ class VoiceStationWorker:
             self._speech_buffer.extend(frame.pcm16)
             self._trailing_silence_frames += 1
             if self._trailing_silence_frames >= self.options.end_of_speech_silence_frames:
+                if self._speech_frame_count < max(1, self.options.min_speech_frames):
+                    self._reset_speech_buffer()
+                    return None
                 pcm = bytes(self._speech_buffer)
                 sr = self._speech_sample_rate
                 self._reset_speech_buffer()
                 return pcm, sr
+        elif self.options.pre_roll_frames > 0:
+            self._pre_roll_frames.append(frame.pcm16)
         return None
 
     async def _ack_announcement_item(
@@ -444,7 +481,7 @@ class VoiceStationWorker:
         if is_conversation_reply:
             self.active_conversation = True
             self.last_reply_preview = _truncate_preview(clean_text)
-        self._reset_speech_buffer()
+        self._reset_speech_buffer(clear_pre_roll=True)
 
         cancel_event = asyncio.Event()
         try:
@@ -578,6 +615,7 @@ class VoiceStationWorker:
                 sample_rate,
                 language=self.config.language,
                 model=self.config.stt_model,
+                initial_prompt=self._build_initial_prompt(),
             )
         ).strip()
         if not transcript:
@@ -609,7 +647,7 @@ class VoiceStationWorker:
             return
         # Hard echo suppression when barge-in is disabled or frame is flagged as acoustic echo
         if not self.config.barge_in_enabled or frame.is_echo:
-            self._reset_speech_buffer()
+            self._reset_speech_buffer(clear_pre_roll=True)
             return
 
         threshold = max(self.config.vad_threshold, self.options.barge_in_vad_floor)
@@ -624,6 +662,7 @@ class VoiceStationWorker:
                 sr,
                 language=self.config.language,
                 model=self.config.stt_model,
+                initial_prompt=self._build_initial_prompt(),
             )
         ).strip()
         if not transcript:
@@ -725,16 +764,20 @@ class VoiceStationWorker:
 
         if self._echo_cooldown_remaining > 0:
             self._echo_cooldown_remaining -= 1
+            self._pre_roll_frames.clear()
             return
 
+        prob = float(self.port.speech_probability(frame))
         if self._awaiting_follow_up and self._speech_frame_count == 0:
-            if float(self.port.speech_probability(frame)) < self.config.vad_threshold:
+            if prob < self.config.vad_threshold:
+                if self.options.pre_roll_frames > 0:
+                    self._pre_roll_frames.append(frame.pcm16)
                 self._follow_up_idle_frames += 1
                 if self._follow_up_idle_frames >= self.options.follow_up_timeout_frames:
                     await self._abort_follow_up_with_error("timed out")
                 return
 
-        utterance = self._consume_vad_frame(frame, self.config.vad_threshold)
+        utterance = self._consume_vad_frame(frame, self.config.vad_threshold, prob=prob)
         if utterance is not None:
             pcm16, sr = utterance
             await self._handle_utterance(pcm16, sr)

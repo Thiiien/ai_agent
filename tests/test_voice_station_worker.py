@@ -116,9 +116,17 @@ class FakeAudioSpeechPort:
         *,
         language: str = "vi",
         model: str = "base",
+        initial_prompt: str = "",
     ) -> str:
         self.transcribe_calls.append(
-            {"bytes": len(pcm16), "sample_rate": sample_rate, "language": language, "model": model}
+            {
+                "bytes": len(pcm16),
+                "pcm16": pcm16,
+                "sample_rate": sample_rate,
+                "language": language,
+                "model": model,
+                "initial_prompt": initial_prompt,
+            }
         )
         if self.transcriptions:
             return self.transcriptions.pop(0)
@@ -414,6 +422,7 @@ async def test_silence_never_invokes_stt_and_non_wake_speech_is_discarded(
         client=client,
         options=WorkerOptions(
             station_id="living_room",
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
         ),
     )
@@ -477,6 +486,7 @@ async def test_custom_vietnamese_and_english_wake_names_single_utterance_and_wak
         client=client,
         options=WorkerOptions(
             station_id="living_room",
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
         ),
@@ -586,6 +596,7 @@ async def test_echo_suppression_gates_self_playback_when_barge_in_disabled_and_e
         client=client,
         options=WorkerOptions(
             station_id="living_room",
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=2,
         ),
@@ -712,6 +723,7 @@ async def test_barge_in_cancels_active_playback_and_starts_new_command_turn(
         client=client,
         options=WorkerOptions(
             station_id="living_room",
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
         ),
@@ -816,6 +828,7 @@ async def test_proactive_announcement_yields_during_active_turn_and_drops_expire
         client=client,
         options=WorkerOptions(
             station_id="living_room",
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
             playback_poll_interval_seconds=0.5,
@@ -1317,6 +1330,7 @@ async def test_worker_live_feedback_cues_immediate_heartbeats_and_clean_logs(
             station_id="living_room",
             room_area="Phòng khách",
             heartbeat_interval_seconds=9999.0,  # disable periodic heartbeats to prove transition pushes
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             follow_up_timeout_frames=3,
             echo_cooldown_frames=0,
@@ -1501,6 +1515,7 @@ async def test_worker_aborts_follow_up_and_pushes_muted_and_degraded_heartbeats(
         options=WorkerOptions(
             station_id="living_room",
             heartbeat_interval_seconds=9999.0,
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             follow_up_timeout_frames=5,
             echo_cooldown_frames=0,
@@ -1633,6 +1648,7 @@ async def test_worker_plays_error_cue_when_conversation_reply_tts_synthesis_fail
         options=WorkerOptions(
             station_id="living_room",
             heartbeat_interval_seconds=9999.0,
+            min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
         ),
@@ -1654,4 +1670,379 @@ async def test_worker_plays_error_cue_when_conversation_reply_tts_synthesis_fail
         assert "synthesis failed" in heartbeats[-1]["last_error"].lower()
     finally:
         await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_worker_segmentation_preroll_min_speech_extended_pause_and_initial_prompt(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(seen_llm),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    opts = WorkerOptions(station_id="living_room", echo_cooldown_frames=0)
+    assert opts.pre_roll_frames == 10
+    assert opts.min_speech_frames == 12
+    assert opts.end_of_speech_silence_frames == 25
+
+    worker = VoiceStationWorker(port=port, client=client, options=opts)
+
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            upd = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={
+                    "wake_name": "Aegis",
+                    "wake_aliases": ["ê gít", "a git"],
+                },
+            )
+            assert upd.status_code == 200
+
+        await worker.initialize()
+
+        # 1) Transient noise burst shorter than ~0.4s (5 speech frames < 12) is rejected without calling STT
+        port.mic_frames.extend(_speech_frames(5, vad=0.9) + _silence_frames(25, vad=0.05))
+        for _ in range(30):
+            await worker.step_once()
+        assert port.transcribe_calls == []
+        assert seen_llm == []
+
+        # 2) Pre-roll keeps ~320ms (last 10 quiet frames) + natural mid-sentence pause (10 silence frames < 25)
+        #    does not split the command into two STT calls!
+        tagged_quiet = [
+            AudioFrame(pcm16=bytes([i]) * 1024, sample_rate=16000, vad_hint=0.05)
+            for i in range(1, 16)  # 15 quiet frames -> frames 6..15 must be retained as pre-roll
+        ]
+        speech_part_1 = [
+            AudioFrame(pcm16=b"\xaa" * 1024, sample_rate=16000, vad_hint=0.92)
+            for _ in range(8)
+        ]
+        mid_pause = [
+            AudioFrame(pcm16=b"\x00" * 1024, sample_rate=16000, vad_hint=0.05)
+            for _ in range(10)  # ~320ms mid-sentence pause (< 0.8s threshold)
+        ]
+        speech_part_2 = [
+            AudioFrame(pcm16=b"\xbb" * 1024, sample_rate=16000, vad_hint=0.92)
+            for _ in range(6)  # total active speech = 14 frames (>= 12)
+        ]
+        end_silence = _silence_frames(25, vad=0.05)  # ~0.8s end-of-speech
+
+        all_frames = tagged_quiet + speech_part_1 + mid_pause + speech_part_2 + end_silence
+        port.mic_frames.extend(all_frames)
+        port.transcriptions.append("Aegis ơi bật đèn phòng khách")
+        for _ in range(len(all_frames)):
+            await worker.step_once()
+
+        assert len(port.transcribe_calls) == 1
+        call = port.transcribe_calls[0]
+        pcm = call["pcm16"]
+        # First 10 frames of captured audio MUST be tagged_quiet[5:15] (bytes 6..15), NOT frames 1..5
+        expected_preroll = b"".join(f.pcm16 for f in tagged_quiet[5:])
+        assert pcm.startswith(expected_preroll)
+        assert (bytes([5]) * 1024) not in pcm[: len(expected_preroll)]
+        # Total frames = 10 pre-roll + 8 speech1 + 10 mid_pause + 6 speech2 + 25 end_silence = 59 frames
+        assert len(pcm) == 59 * 1024
+        # initial_prompt includes wake_name and wake_aliases
+        prompt = call["initial_prompt"]
+        assert "Aegis" in prompt
+        assert "ê gít" in prompt
+        assert "a git" in prompt
+        assert len(seen_llm) == 1
+        assert "bật đèn phòng khách" in seen_llm[0]
+    finally:
+        await worker.aclose()
+
+
+def test_local_adapter_onnx_silero_vad_pytorch_free_v5_v6_and_rms_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    import numpy as np
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    # 1) Sherpa directory silero_vad.onnx (v5 schema: input/state/sr) runs via onnxruntime with ZERO torch
+    sherpa_dir = tmp_path / "sherpa"
+    sherpa_dir.mkdir(parents=True, exist_ok=True)
+    vad_file = sherpa_dir / "silero_vad.onnx"
+    vad_file.write_bytes(b"fake-silero-v5")
+
+    seen_v5_calls: list[dict[str, Any]] = []
+
+    class _FakeInput:
+        def __init__(self, name: str, shape: list[Any]) -> None:
+            self.name = name
+            self.shape = shape
+
+    class _FakeV5Session:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            self.path = path
+            _ = kwargs
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [
+                _FakeInput("input", ["batch", 576]),
+                _FakeInput("state", [2, "batch", 128]),
+                _FakeInput("sr", []),
+            ]
+
+        def run(self, output_names: Any, feed: dict[str, Any]) -> list[Any]:
+            _ = output_names
+            seen_v5_calls.append(
+                {
+                    "input_shape": tuple(feed["input"].shape),
+                    "state_shape": tuple(feed["state"].shape),
+                    "sr": int(feed["sr"]),
+                }
+            )
+            new_state = np.ones((2, 1, 128), dtype=np.float32) * 0.25
+            return [np.array([[0.82]], dtype=np.float32), new_state]
+
+    class _FakeSessionOptions:
+        inter_op_num_threads: int = 1
+        intra_op_num_threads: int = 1
+        enable_cpu_mem_arena: bool = False
+        log_severity_level: int = 4
+
+    fake_ort = types.ModuleType("onnxruntime")
+    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+    fake_ort.InferenceSession = _FakeV5Session  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
+
+    adapter_v5 = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
+    frame = AudioFrame(pcm16=b"\x10\x00" * 512, sample_rate=16000)
+    prob = adapter_v5.speech_probability(frame)
+    assert abs(prob - 0.82) < 1e-5
+    assert adapter_v5._vad_backend == "onnx_silero"
+    assert seen_v5_calls == [{"input_shape": (1, 576), "state_shape": (2, 1, 128), "sr": 16000}]
+
+    # 2) Real bundled faster_whisper silero_vad_v6.onnx works with real onnxruntime (no torch) if available
+    monkeypatch.undo()
+    adapter_v6 = LocalAudioSpeechAdapter(sherpa_models_dir=tmp_path / "empty_sherpa")
+    silent_frame = AudioFrame(pcm16=b"\x00\x00" * 512, sample_rate=16000)
+    prob_silent = adapter_v6.speech_probability(silent_frame)
+    assert 0.0 <= prob_silent < 0.2
+    assert adapter_v6._vad_backend == "onnx_silero"
+
+    # 3) When onnxruntime and silero_vad are unavailable, gracefully falls back to RMS energy VAD
+    monkeypatch.setitem(sys.modules, "onnxruntime", None)
+    monkeypatch.setitem(sys.modules, "silero_vad", None)
+    adapter_rms = LocalAudioSpeechAdapter(sherpa_models_dir=tmp_path / "empty_sherpa")
+    assert adapter_rms.speech_probability(silent_frame) == 0.0
+    loud_frame = AudioFrame(pcm16=b"\x00\x20" * 512, sample_rate=16000)
+    assert adapter_rms.speech_probability(loud_frame) > 0.5
+    assert adapter_rms._vad_backend == "rms"
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_sherpa_vi_decoding_and_missing_model_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+    import sys
+    import types
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    # 1) Sherpa-ONNX Vietnamese Zipformer inside nested model folder decodes cleanly
+    sherpa_dir = tmp_path / "sherpa"
+    nested = sherpa_dir / "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09"
+    nested.mkdir(parents=True, exist_ok=True)
+    for fname in (
+        "encoder-epoch-12-avg-8.int8.onnx",
+        "decoder-epoch-12-avg-8.onnx",
+        "joiner-epoch-12-avg-8.int8.onnx",
+        "tokens.txt",
+    ):
+        (nested / fname).write_bytes(b"fake")
+
+    from_transducer_kwargs: list[dict[str, Any]] = []
+
+    class _FakeStreamResult:
+        text = "  Aegis ơi bật đèn phòng khách  "
+
+    class _FakeStream:
+        def __init__(self) -> None:
+            self.result = _FakeStreamResult()
+            self.waveforms: list[tuple[int, int]] = []
+
+        def accept_waveform(self, sr: int, samples: Any) -> None:
+            self.waveforms.append((sr, len(samples)))
+
+    class _FakeOfflineRecognizer:
+        @classmethod
+        def from_transducer(cls, **kwargs: Any) -> "_FakeOfflineRecognizer":
+            from_transducer_kwargs.append(dict(kwargs))
+            return cls()
+
+        def create_stream(self) -> _FakeStream:
+            return _FakeStream()
+
+        def decode_stream(self, stream: _FakeStream) -> None:
+            assert len(stream.waveforms) == 1
+
+    fake_sherpa = types.ModuleType("sherpa_onnx")
+    fake_sherpa.OfflineRecognizer = _FakeOfflineRecognizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
+
+    whisper_calls: list[dict[str, Any]] = []
+
+    class _FakeSeg:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, **kwargs: Any) -> None:
+            self.model_size = model_size
+            self.kwargs = kwargs
+
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[_FakeSeg], Any]:
+            whisper_calls.append({"size": self.model_size, **kwargs})
+            return ([_FakeSeg("Aegis ơi mở quạt")], None)
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+
+    adapter = LocalAudioSpeechAdapter(
+        sherpa_models_dir=sherpa_dir,
+        whisper_cache_dir=tmp_path / "whisper_cache_unused",
+    )
+    assert adapter.cpu_threads == 4
+    pcm = b"\x01\x02" * 512
+    text = await adapter.transcribe(pcm, 16000, language="vi", model="sherpa-vi", initial_prompt="Aegis")
+    assert text == "Aegis ơi bật đèn phòng khách"
+    assert adapter.active_stt_engine == "sherpa-onnx:zipformer-vi-30M(int8,t=4)"
+    assert whisper_calls == []
+    assert len(from_transducer_kwargs) == 1
+    assert from_transducer_kwargs[0]["num_threads"] == 4
+    assert from_transducer_kwargs[0]["encoder"].endswith("encoder-epoch-12-avg-8.int8.onnx")
+    assert from_transducer_kwargs[0]["tokens"].endswith("tokens.txt")
+
+    # 2) Missing Zipformer model files gracefully fall back to faster-whisper and warn once
+    caplog.set_level(logging.WARNING, logger="voice_station.local_adapter")
+    empty_adapter = LocalAudioSpeechAdapter(
+        sherpa_models_dir=tmp_path / "missing_sherpa",
+        whisper_cache_dir=tmp_path / "whisper_cache",
+    )
+    t1 = await empty_adapter.transcribe(pcm, 16000, language="vi", model="sherpa-vi", initial_prompt="Aegis")
+    t2 = await empty_adapter.transcribe(pcm, 16000, language="vi", model="sherpa-vi", initial_prompt="Aegis")
+    assert t1 == "Aegis ơi mở quạt"
+    assert t2 == "Aegis ơi mở quạt"
+    assert empty_adapter.active_stt_engine == "faster-whisper:base(int8,t=4,fallback)"
+    assert len(whisper_calls) == 2
+    assert whisper_calls[0]["size"] == "base"
+    fallback_warnings = [r for r in caplog.records if "sherpa" in r.getMessage().lower()]
+    assert len(fallback_warnings) == 1
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_whisper_small_vad_filter_initial_prompt_and_hallucination_filter(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter, filter_stt_hallucination
+
+    # Direct unit checks on hallucination filter (Vietnamese + English YouTube spam vs real commands)
+    for hallucination in (
+        "Hãy subscribe cho kênh Ghiền Mì Gõ để không bỏ lỡ những video hấp dẫn",
+        "Đừng quên đăng ký kênh và nhấn chuông thông báo nhé",
+        "Cảm ơn các bạn đã theo dõi và hẹn gặp lại!",
+        "Thank you for watching!",
+        "Thanks for watching.",
+        "Subtitles by the Amara.org community",
+        "Please like and subscribe to my channel",
+    ):
+        assert filter_stt_hallucination(hallucination) == "", f"Should suppress: {hallucination}"
+
+    for real_cmd in (
+        "Aegis ơi bật đèn phòng khách",
+        "Aegis ơi cảm ơn bạn nhé",
+        "Aegis ơi mở kênh tin tức hôm nay",
+        "What time is it right now?",
+    ):
+        assert filter_stt_hallucination(real_cmd) == real_cmd
+
+    # End-to-end Whisper 'small' path: vad_filter=True, condition_on_previous_text=False, initial_prompt, hallucination dropped
+    recorded: list[dict[str, Any]] = []
+    scripted_outputs = [
+        "Hãy subscribe cho kênh Ghiền Mì Gõ để không bỏ lỡ những video hấp dẫn",
+        "Aegis ơi kiểm tra nhiệt độ phòng khách",
+    ]
+
+    class _FakeSeg:
+        def __init__(self, text: str) -> None:
+            self.text = text
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, **kwargs: Any) -> None:
+            self.model_size = model_size
+            self.kwargs = kwargs
+
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[_FakeSeg], Any]:
+            recorded.append({"size": self.model_size, **kwargs})
+            return ([_FakeSeg(scripted_outputs.pop(0))], None)
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+
+    adapter = LocalAudioSpeechAdapter(whisper_cache_dir=tmp_path / "whisper")
+    pcm = b"\x01\x02" * 512
+
+    out_hallucinated = await adapter.transcribe(
+        pcm,
+        16000,
+        language="vi",
+        model="small",
+        initial_prompt="Aegis, ê gít",
+    )
+    assert out_hallucinated == ""
+    assert adapter.active_stt_engine == "faster-whisper:small(int8,t=4)"
+    assert recorded[0]["size"] == "small"
+    assert recorded[0]["vad_filter"] is True
+    assert recorded[0]["condition_on_previous_text"] is False
+    assert recorded[0]["initial_prompt"] == "Aegis, ê gít"
+
+    out_real = await adapter.transcribe(
+        pcm,
+        16000,
+        language="vi",
+        model="small",
+        initial_prompt="",
+    )
+    assert out_real == "Aegis ơi kiểm tra nhiệt độ phòng khách"
+    assert recorded[1]["initial_prompt"] is None
+
+
+
+
 

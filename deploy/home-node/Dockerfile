@@ -15,7 +15,7 @@ COPY voice_station ./voice_station
 COPY ui ./ui
 COPY prompts ./prompts
 
-RUN pip install --no-cache-dir . && mkdir -p /app/data/voice_models/piper /app/data/voice_models/whisper
+RUN pip install --no-cache-dir . && mkdir -p /app/data/voice_models/piper /app/data/voice_models/whisper /app/data/voice_models/sherpa
 
 EXPOSE 8001 9120
 CMD ["python", "-m", "app.main"]

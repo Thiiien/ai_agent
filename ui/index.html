@@ -756,8 +756,10 @@
                   <div class="field-group">
                     <label for="vs-stt-model">Mô hình STT cục bộ (<code>stt_model</code>)</label>
                     <select id="vs-stt-model">
-                      <option value="base">base (khuyên dùng CPU)</option>
-                      <option value="tiny">tiny (nhẹ nhất)</option>
+                      <option value="sherpa-vi">Sherpa-ONNX Zipformer-vi-30M (Tiếng Việt siêu nhanh, mặc định)</option>
+                      <option value="small">faster-whisper small (Đa ngôn ngữ Việt/Anh chính xác)</option>
+                      <option value="base">faster-whisper base (Cân bằng nhẹ)</option>
+                      <option value="tiny">faster-whisper tiny (Siêu nhẹ cho CPU yếu)</option>
                     </select>
                   </div>
                   <div class="field-group">

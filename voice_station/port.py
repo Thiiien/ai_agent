@@ -64,7 +64,8 @@ class AudioSpeechPort(Protocol):
         sample_rate: int,
         *,
         language: str = "vi",
-        model: str = "base",
+        model: str = "sherpa-vi",
+        initial_prompt: str = "",
     ) -> str: ...
 
     async def play_cue(self, cue_name: str, *, output_device: str = "") -> None: ...

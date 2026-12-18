@@ -106,6 +106,10 @@ def test_owner_console_serves_home_node_voice_station_ui_contract(tmp_path: Path
             assert f'id="{control_id}"' in html, f"Missing HTML control: {control_id}"
         assert 'value="piper"' in html
         assert 'value="edge_tts"' in html
+        for stt_opt in ("sherpa-vi", "small", "base", "tiny"):
+            assert f'value="{stt_opt}"' in html, f"Missing stt_model option: {stt_opt}"
+        assert "Sherpa-ONNX Zipformer-vi-30M" in html
+        assert "faster-whisper small" in html
 
         # 4. Proactive Announcement settings controls & privacy opt-in container
         for control_id in (
@@ -262,7 +266,23 @@ def test_owner_console_voice_station_workflow_and_non_owner_denial(tmp_path: Pat
         # 4. Owner reads & saves Voice Station settings (including edge_tts + privacy mute)
         vs_init = client.get("/api/v1/voice-station/settings", headers=owner_headers)
         assert vs_init.status_code == 200
+        assert vs_init.json()["stt_model"] == "sherpa-vi"
         assert vs_init.json()["tts_engine"] == "piper"
+
+        bad_stt_vs = client.put(
+            "/api/v1/voice-station/settings",
+            headers=owner_headers,
+            json={"stt_model": "whisper-giant"},
+        )
+        assert bad_stt_vs.status_code == 400
+
+        small_vs = client.put(
+            "/api/v1/voice-station/settings",
+            headers=owner_headers,
+            json={"stt_model": "small"},
+        )
+        assert small_vs.status_code == 200
+        assert small_vs.json()["stt_model"] == "small"
 
         bad_vs = client.put(
             "/api/v1/voice-station/settings",

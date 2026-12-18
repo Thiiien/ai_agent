@@ -28,7 +28,7 @@ class StationConfig:
     wake_name: str = "Aegis"
     wake_aliases: tuple[str, ...] = field(default_factory=tuple)
     language: str = "vi"
-    stt_model: str = "base"
+    stt_model: str = "sherpa-vi"
     tts_engine: str = "piper"
     tts_voice: str = "vi_VN-vais1000-medium"
     input_device: str = ""
@@ -48,7 +48,7 @@ class StationConfig:
             wake_name=str(data.get("wake_name") or "Aegis").strip() or "Aegis",
             wake_aliases=aliases,
             language=str(data.get("language") or "vi").strip().lower(),
-            stt_model=str(data.get("stt_model") or "base").strip().lower(),
+            stt_model=str(data.get("stt_model") or "sherpa-vi").strip().lower(),
             tts_engine=str(data.get("tts_engine") or "piper").strip().lower(),
             tts_voice=str(data.get("tts_voice") or "").strip(),
             input_device=str(data.get("input_device") or "").strip(),

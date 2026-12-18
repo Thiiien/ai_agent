@@ -326,6 +326,34 @@ def test_voice_station_check_config_graceful_degradation_without_audio(tmp_path:
     assert isinstance(caps["input_devices"], list)
     assert isinstance(caps["output_devices"], list)
     assert isinstance(caps["audio_error"], str)
+    assert "sherpa_onnx" in caps["dependencies"]
+    assert "sherpa_models_dir" in caps
+    assert isinstance(caps["sherpa_vi_model_ready"], bool)
+    assert isinstance(caps["onnx_vad_ready"], bool)
+
+    # Default CPU thread count is 4 when VOICE_STATION_CPU_THREADS is unset
+    env_default = dict(os.environ)
+    env_default.pop("VOICE_STATION_CPU_THREADS", None)
+    env_default["VOICE_STATION_SHERPA_MODELS_DIR"] = str(tmp_path / "sherpa_default")
+    proc_default = subprocess.run(
+        [sys.executable, "-m", "voice_station", "--check-config"],
+        cwd=str(REPO_ROOT),
+        env=env_default,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_default.returncode == 0
+    default_caps = json.loads(proc_default.stdout)["capabilities"]
+    assert default_caps["cpu_threads"] == 4
+    assert default_caps["sherpa_models_dir"].endswith("sherpa_default")
+
+    # pyproject.toml [voice] extra includes sherpa-onnx
+    pyproject_text = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert "sherpa-onnx" in pyproject_text
 
 
 def test_home_node_setup_guides_document_required_topics() -> None:
@@ -340,6 +368,10 @@ def test_home_node_setup_guides_document_required_topics() -> None:
     for expected_snippet in (
         ".[voice]",
         "data/voice_models/piper",
+        "data/voice_models/sherpa",
+        "sherpa-onnx",
+        "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09",
+        "silero_vad.onnx",
         ".onnx",
         "VOICE_STATION_CPU_THREADS",
         "VOICE_STATION_TOKEN",

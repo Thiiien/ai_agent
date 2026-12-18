@@ -13,6 +13,7 @@ from app.api.deps import (
     get_knowledge_retriever,
     get_proactive_engine,
     get_receipt_ledger,
+    get_session_store,
     get_settings,
     get_voice_station_hub,
     require_owner,
@@ -20,6 +21,7 @@ from app.api.deps import (
 )
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
+from app.memory.session_store import SessionStore
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
@@ -520,6 +522,7 @@ async def voice_station_turn(
     bridge_store: BridgeStore = Depends(get_bridge_store),
     approval_store: ApprovalStore = Depends(get_approval_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    session_store: SessionStore = Depends(get_session_store),
 ) -> Any:
     resolved_area = req.room_area.strip()
     if not resolved_area:
@@ -543,6 +546,7 @@ async def voice_station_turn(
             bridge_store=bridge_store,
             approval_store=approval_store,
             ledger=ledger,
+            session_store=session_store,
         )
     except PermissionError as exc:
         raise HTTPException(

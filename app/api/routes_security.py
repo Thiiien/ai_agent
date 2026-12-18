@@ -171,7 +171,12 @@ async def decide_approval(
         chat_client,
         knowledge_cutoff=settings.model_knowledge_cutoff,
     )
-    loaded = await session_store.load_or_create(str(item["session_id"]), target_uid, agent)
+    try:
+        loaded = await session_store.load_or_create(str(item["session_id"]), target_uid, agent)
+    except PermissionError:
+        # Shared-room Voice Station approvals escalate to Owner; keep Owner's decision in an
+        # Owner-scoped approval session instead of failing or writing into the shared_room session.
+        loaded = await session_store.load_or_create(f"approval:{approval_id}", target_uid, agent)
 
     tool_output = ""
     exec_seq: int | None = None

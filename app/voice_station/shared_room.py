@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Literal
+from uuid import uuid4
 
 from app.api.schemas import ApprovalRequestDTO, CitationDTO, ToolCallDTO
 from app.bridges.store import BridgeStore
@@ -10,6 +11,12 @@ from app.bridges.tools import build_connected_device_tools
 from app.core.config import Settings
 from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.reasoning import sanitize_reply_text
+from app.memory.db import init_db, run_db
+from app.memory.session_store import (
+    RollingContextMiddleware,
+    SessionStore,
+    validate_session_id,
+)
 from app.rag.retriever import (
     DEFAULT_KNOWLEDGE_CUTOFF,
     GroundedKnowledgeMiddleware,
@@ -163,13 +170,14 @@ async def run_shared_room_turn(
     bridge_store: BridgeStore,
     approval_store: ApprovalStore,
     ledger: ReceiptLedger,
+    session_store: SessionStore | None = None,
 ) -> VoiceStationTurnResult:
     clean_station_id = validate_station_id(station_id)
     clean_area = str(room_area or "").strip()[:120]
     resolved_session_id = (
-        str(session_id).strip()[:128]
+        validate_session_id(str(session_id))
         if session_id and str(session_id).strip()
-        else f"voice:{clean_station_id}"
+        else f"voice:{clean_station_id}:{uuid4().hex[:12]}"
     )
     station_meta = {
         "station_id": clean_station_id,
@@ -229,16 +237,39 @@ async def run_shared_room_turn(
     )
 
     reply_text = ""
-    try:
-        agent = create_shared_room_assistant(
-            chat_client,
-            room_area=clean_area,
-            weather_summary=weather_summary,
-            tools=tools,
-            middleware=[gate, grounded_mw],
-            knowledge_cutoff=settings.model_knowledge_cutoff,
+    compaction_mw = (
+        RollingContextMiddleware(chat_client, allow_llm_summary=False)
+        if session_store is not None
+        else None
+    )
+    agent_middleware: list[Any] = [gate, grounded_mw]
+    fallback_middleware: list[Any] = [grounded_mw]
+    if compaction_mw is not None:
+        agent_middleware.insert(0, compaction_mw)
+        fallback_middleware.insert(0, compaction_mw)
+
+    agent = create_shared_room_assistant(
+        chat_client,
+        room_area=clean_area,
+        weather_summary=weather_summary,
+        tools=tools,
+        middleware=agent_middleware,
+        knowledge_cutoff=settings.model_knowledge_cutoff,
+    )
+    loaded = None
+    if session_store is not None:
+        await run_db(init_db, session_store.db_path)
+        loaded = await session_store.load_or_create(
+            resolved_session_id,
+            SHARED_ROOM_USER_ID,
+            agent,
         )
-        resp = await agent.run(safe_transcript)
+        if compaction_mw is not None:
+            compaction_mw.summary = loaded.summary
+
+    run_kwargs: dict[str, Any] = {"session": loaded.session} if loaded is not None else {}
+    try:
+        resp = await agent.run(safe_transcript, **run_kwargs)
         reply_text = sanitize_reply_text(resp.text or "", user_message=safe_transcript)
     except Exception as exc:
         if not is_tool_calling_unsupported_error(exc):
@@ -248,10 +279,17 @@ async def run_shared_room_turn(
             room_area=clean_area,
             weather_summary=weather_summary,
             tools=[],
-            middleware=[grounded_mw],
+            middleware=fallback_middleware,
             knowledge_cutoff=settings.model_knowledge_cutoff,
         )
-        resp = await fallback_agent.run(safe_transcript)
+        if session_store is not None:
+            loaded = await session_store.load_or_create(
+                resolved_session_id,
+                SHARED_ROOM_USER_ID,
+                fallback_agent,
+            )
+            run_kwargs = {"session": loaded.session}
+        resp = await fallback_agent.run(safe_transcript, **run_kwargs)
         reply_text = sanitize_reply_text(resp.text or "", user_message=safe_transcript)
 
     if gate.pending_approval is not None:
@@ -276,6 +314,16 @@ async def run_shared_room_turn(
             tool_calls=gate.calls,
             citations=citations,
             approval_request=appr,
+        )
+
+    if session_store is not None and loaded is not None:
+        await session_store.save(
+            session_id=loaded.session_id,
+            user_id=SHARED_ROOM_USER_ID,
+            session=loaded.session,
+            title=loaded.title or safe_transcript[:80],
+            summary=compaction_mw.summary if compaction_mw is not None else loaded.summary,
+            turn_count=loaded.turn_count + 1,
         )
 
     await ledger.append_receipt(

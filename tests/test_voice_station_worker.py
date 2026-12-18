@@ -599,6 +599,7 @@ async def test_echo_suppression_gates_self_playback_when_barge_in_disabled_and_e
             min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=2,
+            continuation_timeout_frames=0,
         ),
     )
 
@@ -726,6 +727,7 @@ async def test_barge_in_cancels_active_playback_and_starts_new_command_turn(
             min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
+            continuation_timeout_frames=0,
         ),
     )
 
@@ -831,6 +833,7 @@ async def test_proactive_announcement_yields_during_active_turn_and_drops_expire
             min_speech_frames=2,
             end_of_speech_silence_frames=2,
             echo_cooldown_frames=0,
+            continuation_timeout_frames=2,
             playback_poll_interval_seconds=0.5,
         ),
         clock=_clock,
@@ -876,13 +879,18 @@ async def test_proactive_announcement_yields_during_active_turn_and_drops_expire
         await worker.step_once()
         assert port.played_texts == []
 
-        # Now active conversation finishes!
+        # Now active conversation finishes -> enters continuation listening (still yields announcement!)
         port.playback_gate = None
         gate.set()
         await port.playback_finished.wait()
-        # Next step finalizes active reply, drops expired stale announcement, and plays fresh announcement
         now[0] += 1.0
-        for _ in range(3):
+        await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert len(port.played_texts) == 1
+
+        # Once continuation window expires quietly -> drops expired stale announcement and plays fresh announcement
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(4):
             await worker.step_once()
             await asyncio.sleep(0)
 
@@ -1333,6 +1341,7 @@ async def test_worker_live_feedback_cues_immediate_heartbeats_and_clean_logs(
             min_speech_frames=2,
             end_of_speech_silence_frames=2,
             follow_up_timeout_frames=3,
+            continuation_timeout_frames=2,
             echo_cooldown_frames=0,
         ),
         clock=_clock,
@@ -1422,12 +1431,19 @@ async def test_worker_live_feedback_cues_immediate_heartbeats_and_clean_logs(
         assert heartbeats[-1]["last_heard_text"] == "Aegis ơi bật đèn phòng khách"
         assert heartbeats[-1]["last_wake_matched"] is True
 
-        # Finish playback -> immediate transition back to idle
+        # Finish playback -> enters continuation listening, then returns quietly to idle (no error cue)
         gate.set()
         await port.playback_finished.wait()
         await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert heartbeats[-1]["listening_state"] == "listening"
+
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(2):
+            await worker.step_once()
         assert worker.listening_state == "idle"
         assert heartbeats[-1]["listening_state"] == "idle"
+        assert port.cues_played == ["wake", "processing"]
 
         assert any(
             "heard=" in rec.getMessage() and "matched=True" in rec.getMessage()
@@ -1702,8 +1718,11 @@ async def test_worker_segmentation_preroll_min_speech_extended_pause_and_initial
     )
     opts = WorkerOptions(station_id="living_room", echo_cooldown_frames=0)
     assert opts.pre_roll_frames == 10
-    assert opts.min_speech_frames == 12
+    assert opts.min_speech_frames == 6
     assert opts.end_of_speech_silence_frames == 25
+    assert opts.follow_up_timeout_frames == 185
+    assert opts.continuation_timeout_frames == 185
+    assert opts.session_idle_ttl_seconds == 120.0
 
     worker = VoiceStationWorker(port=port, client=client, options=opts)
 
@@ -1721,7 +1740,7 @@ async def test_worker_segmentation_preroll_min_speech_extended_pause_and_initial
 
         await worker.initialize()
 
-        # 1) Transient noise burst shorter than ~0.4s (5 speech frames < 12) is rejected without calling STT
+        # 1) Transient noise burst shorter than ~0.19s (5 speech frames < 6) is rejected without calling STT
         port.mic_frames.extend(_speech_frames(5, vad=0.9) + _silence_frames(25, vad=0.05))
         for _ in range(30):
             await worker.step_once()
@@ -2542,5 +2561,585 @@ async def test_owner_mic_test_end_to_end_captures_levels_vad_and_transcript(
             assert "processing" in port.cues_played
         finally:
             await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_short_wake_activation_with_inter_syllable_dip_vs_click_rejection_and_6s_wake_timeout(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(seen_llm),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    defaults = WorkerOptions(station_id="living_room")
+    assert defaults.min_speech_frames == 6
+    assert defaults.follow_up_timeout_frames == 185
+    assert defaults.continuation_timeout_frames == 185
+    assert defaults.session_idle_ttl_seconds == 120.0
+
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            echo_cooldown_frames=0,
+            continuation_timeout_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+
+        # 1) Isolated transient clicks (< 6 frames / < ~192ms) and sparse clicks are still ignored
+        port.mic_frames.extend(_speech_frames(5, vad=0.92) + _silence_frames(25, vad=0.05))
+        for _ in range(30):
+            await worker.step_once()
+        assert port.transcribe_calls == []
+
+        sparse_clicks: list[AudioFrame] = []
+        for _ in range(6):
+            sparse_clicks.extend(_speech_frames(2, vad=0.92) + _silence_frames(8, vad=0.05))
+        sparse_clicks.extend(_silence_frames(25, vad=0.05))
+        port.mic_frames.extend(sparse_clicks)
+        for _ in range(len(sparse_clicks)):
+            await worker.step_once()
+        assert port.transcribe_calls == []
+
+        # 2) Short 2-syllable wake call (~0.2s active speech with brief 4-frame inter-syllable dip)
+        #    passes segmentation and triggers wake chime -> listening!
+        split_wake = (
+            _speech_frames(2, vad=0.92)
+            + _silence_frames(4, vad=0.05)  # ~128ms inter-syllable dip (< blip_silence_limit=6)
+            + _speech_frames(4, vad=0.92)  # total 6 speech frames (~192ms), density 6/10 = 0.60
+            + _silence_frames(25, vad=0.05)
+        )
+        port.mic_frames.extend(split_wake)
+        port.transcriptions.append("Aegis")
+        for _ in range(len(split_wake)):
+            await worker.step_once()
+
+        assert len(port.transcribe_calls) == 1
+        assert port.cues_played == ["wake"]
+        assert worker.listening_state == "listening"
+
+        # 3) Speaker pauses ~4.8s (150 silence frames, well past old 60-frame / 1.92s cutoff)
+        #    before speaking command -> station is STILL listening and handles the command!
+        port.mic_frames.extend(
+            _silence_frames(150, vad=0.05)
+            + _speech_frames(6, vad=0.92)
+            + _silence_frames(25, vad=0.05)
+        )
+        port.transcriptions.append("Mấy giờ rồi")
+        for _ in range(150 + 6 + 25):
+            await worker.step_once()
+
+        assert len(seen_llm) == 1
+        assert "Mấy giờ rồi" in seen_llm[0]
+        assert port.cues_played == ["wake", "processing"]
+        assert port.synthesized_calls[0]["engine"] == "piper"
+
+        # 4) Wake-only call with full 185-frame (~5.92s) silence plays "error" cue only on timeout
+        port.cues_played.clear()
+        wake_frames = _speech_frames(6, vad=0.92) + _silence_frames(25, vad=0.05)
+        port.mic_frames.extend(wake_frames)
+        port.transcriptions.append("Aegis")
+        for _ in range(len(wake_frames)):
+            await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert port.cues_played == ["wake"]
+
+        port.mic_frames.extend(_silence_frames(184, vad=0.05))
+        for _ in range(184):
+            await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert port.cues_played == ["wake"]
+
+        port.mic_frames.extend(_silence_frames(1, vad=0.05))
+        await worker.step_once()
+        assert worker.listening_state == "idle"
+        assert port.cues_played == ["wake", "error"]
+    finally:
+        await worker.aclose()
+
+
+@pytest.mark.asyncio
+async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets_after_expiry(
+    tmp_path: Path,
+) -> None:
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    seen_llm: list[str] = []
+    seen_payloads: list[list[dict[str, Any]]] = []
+
+    def _make_history_chat_client() -> OpenAIChatCompletionClient:
+        import json
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path.endswith("/chat/completions"):
+                payload = json.loads(request.content.decode("utf-8"))
+                msgs = list(payload.get("messages") or [])
+                seen_payloads.append(msgs)
+                user_text = ""
+                for m in reversed(msgs):
+                    if m.get("role") == "user":
+                        user_text = str(m.get("content") or "")
+                        break
+                seen_llm.append(user_text)
+                return httpx.Response(
+                    200,
+                    json={
+                        "id": "chatcmpl-vs-sess",
+                        "object": "chat.completion",
+                        "created": 1700000001,
+                        "model": "fake-local-llm",
+                        "choices": [
+                            {
+                                "index": 0,
+                                "message": {"role": "assistant", "content": f"Đã nhận: {user_text}"},
+                                "finish_reason": "stop",
+                            }
+                        ],
+                    },
+                )
+            return httpx.Response(404, json={"detail": "not found"})
+
+        http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        async_openai = AsyncOpenAI(
+            api_key="test-key",
+            base_url="http://fake-llm.local/v1",
+            http_client=http_client,
+        )
+        return OpenAIChatCompletionClient(model="fake-local-llm", async_client=async_openai)
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_history_chat_client(),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    submitted_sessions: list[tuple[str | None, str]] = []
+    orig_submit = client.submit_turn
+
+    async def _tracking_submit(
+        *,
+        station_id: str,
+        room_area: str,
+        transcript: str,
+        session_id: str | None = None,
+    ) -> Any:
+        resp = await orig_submit(
+            station_id=station_id,
+            room_area=room_area,
+            transcript=transcript,
+            session_id=session_id,
+        )
+        submitted_sessions.append((session_id, resp.session_id))
+        return resp
+
+    client.submit_turn = _tracking_submit  # type: ignore[method-assign]
+
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            min_speech_frames=2,
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+            continuation_timeout_frames=0,
+            heartbeat_interval_seconds=9999.0,
+        ),
+        clock=_clock,
+    )
+
+    try:
+        await worker.initialize()
+
+        # Turn 1: fresh Session
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi bật đèn phòng khách")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(submitted_sessions) == 1
+        req1, resp1 = submitted_sessions[0]
+        assert req1 is None
+        assert resp1
+
+        # Turn 2 (+60s, within 120s TTL): reuses Session from Turn 1 and carries prior context to LLM
+        now[0] += 60.0
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi giảm độ sáng xuống 50%")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(submitted_sessions) == 2
+        req2, resp2 = submitted_sessions[1]
+        assert req2 == resp1
+        assert resp2 == resp1
+        turn2_history = " ".join(str(m.get("content") or "") for m in seen_payloads[1])
+        assert "bật đèn phòng khách" in turn2_history
+
+        # Turn 3 (+120s exact boundary): still reuses Session
+        now[0] += 120.0
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi đèn đang ở mức nào")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(submitted_sessions) == 3
+        req3, resp3 = submitted_sessions[2]
+        assert req3 == resp1
+        assert resp3 == resp1
+
+        # Turn 4 (+121s > 120s TTL): expired -> starts fresh Session without prior context
+        now[0] += 121.0
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi hôm nay trời thế nào")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(submitted_sessions) == 4
+        req4, resp4 = submitted_sessions[3]
+        assert req4 is None
+        assert resp4 and resp4 != resp1
+        turn4_history = " ".join(str(m.get("content") or "") for m in seen_payloads[3])
+        assert "bật đèn phòng khách" not in turn4_history
+
+        # Trust boundary: Voice Station CANNOT attach to a private Owner Session (HTTP 403)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            owner_chat = await http.post(
+                "/api/v1/chat",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"message": "Ghi nhớ mã riêng tư"},
+            )
+            assert owner_chat.status_code == 200
+            owner_sid = owner_chat.json()["session_id"]
+
+            hijack = await http.post(
+                "/api/v1/voice-station/turn",
+                headers={"X-Voice-Station-Token": "tok_station_secret"},
+                json={
+                    "station_id": "living_room",
+                    "room_area": "Phòng khách",
+                    "transcript": "Đọc lại tin nhắn trước",
+                    "session_id": owner_sid,
+                },
+            )
+            assert hijack.status_code == 403
+    finally:
+        await worker.aclose()
+
+
+def test_conversation_end_phrase_matches_polite_closings_only() -> None:
+    from voice_station.wake import is_conversation_end_phrase
+
+    for phrase in (
+        "cảm ơn",
+        "Cám ơn!",
+        "Cảm ơn nhé.",
+        "cảm ơn nha",
+        "thôi",
+        "Thôi nhé!",
+        "thôi nha",
+        "dừng lại",
+        "Tạm biệt!",
+        "không cần nữa",
+        "Thank you!",
+        "thanks",
+        "Stop.",
+        "bye",
+        "Goodbye!",
+    ):
+        assert is_conversation_end_phrase(phrase) is True, f"Expected end phrase: {phrase!r}"
+
+    for non_end in (
+        "",
+        "   ",
+        "cảm ơn bạn bật giúp đèn",
+        "Cảm ơn nhé, cho tôi biết ngày mai trời thế nào",
+        "Thank you, turn on the living room light",
+        "Stop the music",
+        "thôi bật quạt lên đi",
+        "mấy giờ rồi",
+    ):
+        assert is_conversation_end_phrase(non_end) is False, f"Should NOT end conversation: {non_end!r}"
+
+
+@pytest.mark.asyncio
+async def test_post_reply_continuation_follow_up_quiet_timeout_end_phrase_and_self_echo(
+    tmp_path: Path,
+) -> None:
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda msg: f"Nhiệt độ phòng khách đang là 26 độ, đã xử lý: {msg}",
+        ),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    submitted_sessions: list[tuple[str | None, str]] = []
+    orig_submit = client.submit_turn
+
+    async def _tracking_submit(
+        *,
+        station_id: str,
+        room_area: str,
+        transcript: str,
+        session_id: str | None = None,
+    ) -> Any:
+        resp = await orig_submit(
+            station_id=station_id,
+            room_area=room_area,
+            transcript=transcript,
+            session_id=session_id,
+        )
+        submitted_sessions.append((session_id, resp.session_id))
+        return resp
+
+    client.submit_turn = _tracking_submit  # type: ignore[method-assign]
+
+    heartbeats: list[dict[str, Any]] = []
+    orig_hb = client.send_heartbeat
+
+    async def _tracking_hb(payload: dict[str, Any]) -> dict[str, Any]:
+        heartbeats.append(dict(payload))
+        return await orig_hb(payload)
+
+    client.send_heartbeat = _tracking_hb  # type: ignore[method-assign]
+
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            min_speech_frames=2,
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=2,
+            continuation_timeout_frames=5,
+            playback_poll_interval_seconds=0.5,
+            heartbeat_interval_seconds=9999.0,
+        ),
+        clock=_clock,
+    )
+
+    try:
+        await worker.initialize()
+
+        # 1) Turn 1: wake + command -> after reply finishes, station enters continuation listening
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi phòng khách bao nhiêu độ")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert len(seen_llm) == 1
+        assert len(port.played_texts) == 1
+        assert worker.listening_state == "listening"
+        assert worker.active_conversation is True
+        assert port.cues_played == ["wake", "processing"]
+        first_sid = submitted_sessions[0][1]
+        assert first_sid
+
+        # 2) Echo cooldown (2 frames) absorbs residual mic frames without burning continuation timeout
+        port.mic_frames.extend(_speech_frames(2, vad=0.95))
+        for _ in range(2):
+            await worker.step_once()
+        assert len(port.transcribe_calls) == 1  # cooldown gated before STT
+        assert worker.listening_state == "listening"
+
+        # 3) Residual self-echo right after cooldown is silently ignored without calling Core or aborting!
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Nhiệt độ phòng khách đang là 26 độ")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 1  # NOT sent to Assistant Core!
+        assert worker.listening_state == "listening"
+        assert worker.active_conversation is True
+        assert "error" not in port.cues_played
+
+        # 4) Queued Proactive Announcement yields while continuation listening is active!
+        ann = app.state.voice_station_hub.enqueue_playback(
+            "living_room",
+            "Thông báo cửa sân sau vừa mở.",
+            kind="proactive_announcement",
+            ttl_seconds=120.0,
+        )
+        now[0] += 1.0
+        await worker.step_once()
+        assert len(port.played_texts) == 1  # yielded!
+        assert worker.listening_state == "listening"
+
+        # 5) Direct follow-up WITHOUT repeating wake name reuses same Session (no wake cue!)
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Vậy bật quạt lên nhé")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert len(seen_llm) == 2
+        assert "Vậy bật quạt lên nhé" in seen_llm[1]
+        assert port.cues_played == ["processing"]  # no wake chime, no error cue
+        assert submitted_sessions[1][0] == first_sid
+        assert submitted_sessions[1][1] == first_sid
+        assert worker.listening_state == "listening"
+
+        # Drain 2 echo cooldown frames
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(2):
+            await worker.step_once()
+
+        # 6) Follow-up WITH wake prefix strips wake prefix and still reuses same Session
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi tăng tốc độ quạt lên mức 2")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 3
+        assert "tăng tốc độ quạt lên mức 2" in seen_llm[2]
+        assert "aegis" not in seen_llm[2].lower()
+        assert submitted_sessions[2][0] == first_sid
+
+        # Drain 2 echo cooldown frames
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(2):
+            await worker.step_once()
+
+        # 7) Polite end phrase ("Cảm ơn nhé!") ends quietly -> idle (no Core call, no error cue),
+        #    resets active Session, AND allows the yielded Proactive Announcement to play!
+        port.cues_played.clear()
+        hb_before_end = len(heartbeats)
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Cảm ơn nhé!")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert len(seen_llm) == 3  # NO Assistant Core call!
+        assert port.cues_played == []  # NO error cue!
+        assert worker.listening_state == "idle"
+        assert worker.active_conversation is False
+        assert any(h["listening_state"] == "idle" for h in heartbeats[hb_before_end:])
+
+        # Yielded Proactive Announcement now plays immediately on next step since station is idle!
+        await worker.step_once()
+        assert ann["text"] in port.played_texts
+
+        # Drain cooldown from announcement playback
+        port.mic_frames.extend(_silence_frames(2, vad=0.05))
+        for _ in range(2):
+            await worker.step_once()
+
+        # 8) Next turn after polite end phrase starts a FRESH Session (even though < 120s elapsed!)
+        now[0] += 5.0
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi mấy giờ rồi")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 4
+        assert submitted_sessions[3][0] is None
+        second_sid = submitted_sessions[3][1]
+        assert second_sid and second_sid != first_sid
+        assert worker.listening_state == "listening"
+
+        # Drain 2 echo cooldown frames, then stay silent for 5 continuation frames -> QUIET return to idle!
+        port.cues_played.clear()
+        port.mic_frames.extend(_silence_frames(2 + 5, vad=0.05))
+        for _ in range(2 + 5):
+            await worker.step_once()
+        assert worker.listening_state == "idle"
+        assert worker.active_conversation is False
+        assert port.cues_played == []  # NO error cue on continuation timeout!
+
+        # 9) After quiet timeout (within 120s), Session is STILL preserved on the next wake turn,
+        #    and an empty STT result during continuation also returns quietly without error cue!
+        now[0] += 10.0
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi hôm nay thứ mấy")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 5
+        assert submitted_sessions[4][0] == second_sid
+        assert worker.listening_state == "listening"
+
+        port.cues_played.clear()
+        port.mic_frames.extend(
+            _silence_frames(2, vad=0.05)  # echo cooldown
+            + _speech_frames(2, vad=0.9)
+            + _silence_frames(2, vad=0.05)
+        )
+        port.transcriptions.append("")  # empty STT during continuation
+        for _ in range(6):
+            await worker.step_once()
+        assert worker.listening_state == "idle"
+        assert port.cues_played == []  # quiet return, NO error cue!
+    finally:
+        await worker.aclose()
+
+
+
+
 
 

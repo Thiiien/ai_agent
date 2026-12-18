@@ -9,6 +9,32 @@ _LEADING_GREETINGS: frozenset[str] = frozenset(
     {"hey", "hay", "ok", "okay", "hi", "hello", "nay", "oi", "e", "a", "chao", "ban", "em", "anh", "chi", "bac"}
 )
 _TRAILING_VOCATIVES: frozenset[str] = frozenset({"oi", "a", "nha", "nhe"})
+_CONVERSATION_END_PHRASES: frozenset[str] = frozenset(
+    {
+        "cam on",
+        "cam on a",
+        "cam on nhe",
+        "cam on nha",
+        "cam on nhieu",
+        "cam on ban",
+        "cam on ban nhe",
+        "cam on ban nha",
+        "thoi",
+        "thoi a",
+        "thoi nhe",
+        "thoi nha",
+        "dung lai",
+        "tam biet",
+        "tam biet nhe",
+        "tam biet nha",
+        "khong can nua",
+        "thank you",
+        "thanks",
+        "stop",
+        "bye",
+        "goodbye",
+    }
+)
 _TOKEN_RE = re.compile(r"\S+")
 
 
@@ -187,3 +213,10 @@ def is_probable_self_echo(spoken_transcript: str, currently_speaking_text: str) 
         return False
     overlap = sum(1 for w in heard_words if w in playing_words)
     return (overlap / len(heard_words)) >= 0.8
+
+
+def is_conversation_end_phrase(transcript: str) -> bool:
+    """Return True when the entire utterance is a standalone polite end-of-conversation phrase."""
+    norm = normalize_text(transcript)
+    return bool(norm and norm in _CONVERSATION_END_PHRASES)
+

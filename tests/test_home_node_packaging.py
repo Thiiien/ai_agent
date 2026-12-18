@@ -100,14 +100,14 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
         "voice-station must persist voice models volume"
     )
 
-    # Ollama local-llm profile keeps models resident in RAM and enables CPU-friendly tuning
+    # Ollama local-llm profile keeps models warm in RAM (30m default) and enables CPU-friendly tuning
     ollama_env = services["ollama"].get("environment") or {}
-    assert ollama_env.get("OLLAMA_KEEP_ALIVE") == "${OLLAMA_KEEP_ALIVE:--1}"
+    assert ollama_env.get("OLLAMA_KEEP_ALIVE") == "${OLLAMA_KEEP_ALIVE:-30m}"
     assert ollama_env.get("OLLAMA_FLASH_ATTENTION") == "${OLLAMA_FLASH_ATTENTION:-1}"
     assert ollama_env.get("OLLAMA_NUM_PARALLEL") == "${OLLAMA_NUM_PARALLEL:-2}"
 
     core_env = services["assistant-core"].get("environment") or {}
-    assert core_env.get("LOCAL_LLM_KEEP_ALIVE") == "${LOCAL_LLM_KEEP_ALIVE:--1}"
+    assert core_env.get("LOCAL_LLM_KEEP_ALIVE") == "${LOCAL_LLM_KEEP_ALIVE:-30m}"
 
     # Dedicated Linux audio overlay passes through /dev/snd and read-write PulseAudio/PipeWire socket
     assert COMPOSE_AUDIO_PATH.is_file(), f"Missing Linux audio Compose overlay: {COMPOSE_AUDIO_PATH}"
@@ -169,8 +169,8 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
         assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
 
     expected_ollama_defaults = {
-        "LOCAL_LLM_KEEP_ALIVE": "-1",
-        "OLLAMA_KEEP_ALIVE": "-1",
+        "LOCAL_LLM_KEEP_ALIVE": "30m",
+        "OLLAMA_KEEP_ALIVE": "30m",
         "OLLAMA_FLASH_ATTENTION": "1",
         "OLLAMA_NUM_PARALLEL": "2",
     }
@@ -405,8 +405,9 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         ".onnx",
         "VOICE_STATION_CPU_THREADS",
         "VOICE_STATION_TOKEN",
-        "LOCAL_LLM_KEEP_ALIVE",
-        "OLLAMA_KEEP_ALIVE",
+        "LOCAL_LLM_KEEP_ALIVE=30m",
+        '"OLLAMA_KEEP_ALIVE", "30m"',
+        "-1",
         "OLLAMA_FLASH_ATTENTION",
         "OLLAMA_NUM_PARALLEL",
         "ai-agent-llm",
@@ -421,6 +422,8 @@ def test_home_node_setup_guides_document_required_topics() -> None:
     ):
         assert expected_snippet in guide, f"HOME_NODE_GUIDE.md must document '{expected_snippet}'"
     assert "Modelfile.ai-agent-llm" not in guide
+    assert "LOCAL_LLM_KEEP_ALIVE=-1" not in guide
+    assert '"OLLAMA_KEEP_ALIVE", "-1"' not in guide
 
     assert MODELFILE_PATH.is_file(), f"Missing Modelfile: {MODELFILE_PATH}"
     modelfile_lines = {line.strip() for line in MODELFILE_PATH.read_text(encoding="utf-8").splitlines()}

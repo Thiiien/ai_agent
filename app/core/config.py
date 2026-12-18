@@ -107,7 +107,7 @@ class Settings(BaseSettings):
     )
     local_llm_timeout_seconds: float = 180.0
     local_llm_keep_alive: str = Field(
-        default="-1",
+        default="30m",
         validation_alias=AliasChoices("local_llm_keep_alive", "LOCAL_LLM_KEEP_ALIVE"),
     )
     embedding_connect_timeout_seconds: float = Field(

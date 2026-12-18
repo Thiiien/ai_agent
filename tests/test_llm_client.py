@@ -78,7 +78,10 @@ def test_build_local_chat_client_returns_maf_client() -> None:
     assert agent.name == "PersonalAssistant"
 
 
-async def test_warmup_ollama_models_preloads_only_chat_model() -> None:
+async def test_warmup_ollama_models_preloads_only_chat_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("LOCAL_LLM_KEEP_ALIVE", raising=False)
     called_paths: list[tuple[str, dict[str, object]]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -86,19 +89,20 @@ async def test_warmup_ollama_models_preloads_only_chat_model() -> None:
         return httpx.Response(200, json={"done": True})
 
     settings = Settings(_env_file=None)
-    assert settings.local_llm_keep_alive == "-1"
+    assert settings.local_llm_keep_alive == "30m"
     await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
     assert called_paths == [
         (
             "/api/generate",
-            {"model": "ai-agent-llm", "prompt": "", "keep_alive": -1},
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "30m"},
         )
     ]
-    assert type(called_paths[0][1]["keep_alive"]) is int
+    assert type(called_paths[0][1]["keep_alive"]) is str
 
 
 async def test_warmup_ollama_models_honors_custom_keep_alive_and_rejects_invalid_values() -> None:
     for configured, expected_json in (
+        ("-1", -1),
         ("0", 0),
         ("15m", "15m"),
         ("1.5h", "1.5h"),
@@ -156,8 +160,12 @@ async def test_warmup_ollama_models_logs_warning_on_http_error(
     assert any("ai-agent-llm" in rec.message and "400" in rec.message for rec in caplog.records)
 
 
-def test_startup_and_owner_model_switch_warmup_use_configured_keep_alive(tmp_path) -> None:
-    """Startup lifespan and Owner Console model switch both warm Ollama with configured LOCAL_LLM_KEEP_ALIVE."""
+def test_startup_and_owner_model_switch_warmup_use_default_keep_alive(
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Startup lifespan and Owner Console model switch both warm Ollama with default LOCAL_LLM_KEEP_ALIVE ('30m')."""
+    monkeypatch.delenv("LOCAL_LLM_KEEP_ALIVE", raising=False)
     import threading
     import time
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -214,7 +222,6 @@ def test_startup_and_owner_model_switch_warmup_use_configured_keep_alive(tmp_pat
         settings = Settings(
             _env_file=None,
             LOCAL_LLM_BASE_URL=f"http://127.0.0.1:{port}/v1",
-            LOCAL_LLM_KEEP_ALIVE="15m",
             data_dir=tmp_path / "data",
             sandbox_dir=tmp_path / "data" / "workspace_sandbox",
         )
@@ -234,8 +241,8 @@ def test_startup_and_owner_model_switch_warmup_use_configured_keep_alive(tmp_pat
             assert getattr(app.state, "warmup_task", None) is not None
 
         assert warmup_payloads == [
-            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "15m"},
-            {"model": "qwen2.5:3b", "prompt": "", "keep_alive": "15m"},
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "30m"},
+            {"model": "qwen2.5:3b", "prompt": "", "keep_alive": "30m"},
         ]
     finally:
         server.shutdown()

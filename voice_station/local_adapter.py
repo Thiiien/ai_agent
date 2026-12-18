@@ -187,10 +187,22 @@ class _OnnxSileroVad:
         inputs_by_name = {inp.name: inp for inp in self._session.get_inputs()}
         input_names = set(inputs_by_name)
         self._window_samples = FRAME_SAMPLES
+        self._input_name = "x" if "x" in input_names else "input"
+        audio_input = inputs_by_name.get(self._input_name)
+        raw_audio_shape = getattr(audio_input, "shape", None) if audio_input is not None else None
+        fixed_audio_len = (
+            int(raw_audio_shape[-1])
+            if isinstance(raw_audio_shape, (list, tuple))
+            and raw_audio_shape
+            and isinstance(raw_audio_shape[-1], int)
+            and not isinstance(raw_audio_shape[-1], bool)
+            and raw_audio_shape[-1] > 0
+            else None
+        )
 
         if "state" in input_names:
             self._schema = "v5"
-            self._context_size = 64
+            self._context_size = 0 if fixed_audio_len == FRAME_SAMPLES else 64
             state_shape = _resolve_tensor_shape(inputs_by_name["state"].shape, (2, 1, 128))
             self._state: Any = np.zeros(state_shape, dtype=np.float32)
             self._h: Any = None
@@ -204,10 +216,13 @@ class _OnnxSileroVad:
             self._c = np.zeros(c_shape, dtype=np.float32)
             self._state = None
         elif {"h", "c"}.issubset(input_names):
-            self._schema = "v6"
-            self._context_size = 64
-            h_shape = _resolve_tensor_shape(inputs_by_name["h"].shape, (1, 1, 128))
-            c_shape = _resolve_tensor_shape(inputs_by_name["c"].shape, (1, 1, 128))
+            # k2-fsa/sherpa-onnx silero_vad.onnx uses ('x', [1, 512], 'h' [2,1,64], 'c' [2,1,64]) without sr/context;
+            # faster-whisper silero_vad_v6.onnx uses ('input', [1, 576], 'h' [1,1,128], 'c' [1,1,128]) with 64-sample context.
+            self._schema = "v4_sherpa" if (self._input_name == "x" or fixed_audio_len == FRAME_SAMPLES) else "v6"
+            self._context_size = 0 if self._schema == "v4_sherpa" else 64
+            default_hc = (2, 1, 64) if self._schema == "v4_sherpa" else (1, 1, 128)
+            h_shape = _resolve_tensor_shape(inputs_by_name["h"].shape, default_hc)
+            c_shape = _resolve_tensor_shape(inputs_by_name["c"].shape, default_hc)
             self._h = np.zeros(h_shape, dtype=np.float32)
             self._c = np.zeros(c_shape, dtype=np.float32)
             self._state = None
@@ -235,7 +250,7 @@ class _OnnxSileroVad:
             out, self._state = self._session.run(
                 None,
                 {
-                    "input": window,
+                    self._input_name: window,
                     "state": self._state,
                     "sr": np.array(int(sample_rate), dtype=np.int64),
                 },
@@ -244,7 +259,7 @@ class _OnnxSileroVad:
             out, self._h, self._c = self._session.run(
                 None,
                 {
-                    "input": window,
+                    self._input_name: window,
                     "sr": np.array(int(sample_rate), dtype=np.int64),
                     "h": self._h,
                     "c": self._c,
@@ -253,7 +268,7 @@ class _OnnxSileroVad:
         else:
             out, self._h, self._c = self._session.run(
                 None,
-                {"input": window, "h": self._h, "c": self._c},
+                {self._input_name: window, "h": self._h, "c": self._c},
             )
         prob = float(np.asarray(out).reshape(-1)[0])
         return min(1.0, max(0.0, prob))
@@ -297,6 +312,7 @@ class LocalAudioSpeechAdapter:
         self._vad_model: Any = None
         self._vad_loaded: bool = False
         self._vad_backend: str = "unloaded"
+        self._vad_error_logged: bool = False
         self._sherpa_recognizer: Any = None
         self._sherpa_fallback_reason: str = ""
         self._whisper_models: dict[str, Any] = {}
@@ -510,7 +526,9 @@ class LocalAudioSpeechAdapter:
             prob = model(samples, frame.sample_rate)
             return float(prob.item() if hasattr(prob, "item") else prob)
         except Exception as exc:  # noqa: BLE001
-            logger.debug("Silero VAD inference fallback: %s", exc)
+            if not self._vad_error_logged:
+                self._vad_error_logged = True
+                logger.warning("ONNX Silero VAD inference failed (%s); falling back to RMS energy VAD.", exc)
             return _rms_energy_probability(frame.pcm16)
 
     @staticmethod

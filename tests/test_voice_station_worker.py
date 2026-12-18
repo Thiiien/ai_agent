@@ -1941,6 +1941,50 @@ def test_local_adapter_onnx_silero_vad_pytorch_free_v5_v6_and_rms_fallback(
         }
     ]
 
+    # 2b) Silero v4 sherpa-onnx release schema (k2-fsa/sherpa-onnx silero_vad.onnx: x [1, 512], h/c [2, 1, 64], no sr)
+    seen_sherpa_vad_calls: list[dict[str, Any]] = []
+
+    class _FakeSherpaVadSession:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            _ = (path, kwargs)
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [
+                _FakeInput("x", [1, 512]),
+                _FakeInput("h", [2, 1, 64]),
+                _FakeInput("c", [2, 1, 64]),
+            ]
+
+        def run(self, outputs: Any, feed: dict[str, Any]) -> list[Any]:
+            _ = outputs
+            seen_sherpa_vad_calls.append(
+                {
+                    "keys": sorted(feed.keys()),
+                    "x_shape": tuple(feed["x"].shape),
+                    "h_shape": tuple(feed["h"].shape),
+                    "c_shape": tuple(feed["c"].shape),
+                }
+            )
+            return [
+                np.array([[0.91]], dtype=np.float32),
+                np.zeros((2, 1, 64), dtype=np.float32),
+                np.zeros((2, 1, 64), dtype=np.float32),
+            ]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort(_FakeSherpaVadSession))
+    adapter_sherpa_vad = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
+    assert abs(adapter_sherpa_vad.speech_probability(frame) - 0.91) < 1e-5
+    assert adapter_sherpa_vad._vad_backend == "onnx_silero"
+    assert adapter_sherpa_vad._vad_model._schema == "v4_sherpa"
+    assert seen_sherpa_vad_calls == [
+        {
+            "keys": ["c", "h", "x"],
+            "x_shape": (1, 512),
+            "h_shape": (2, 1, 64),
+            "c_shape": (2, 1, 64),
+        }
+    ]
+
     # 3) Silero v6 schema (faster-whisper bundled silero_vad_v6.onnx: input [batch, 576], h/c [1, batch, 128], no sr)
     seen_v6_calls: list[dict[str, Any]] = []
     fw_assets_dir = tmp_path / "fw_assets"

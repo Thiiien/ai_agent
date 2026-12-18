@@ -22,13 +22,13 @@ cp .env.home-node.example .env.home-node
 chmod 600 .env.home-node
 ```
 
-Edit `.env.home-node` and replace every `<CHANGE_ME_...>` placeholder with strong random secrets (at least 16–32 chars). Keep `VOICE_STATION_CPU_THREADS=2` on CPU-only mini-PCs and verify `AUDIO_UID=$(id -u)`.
+Edit `.env.home-node` and replace every `<CHANGE_ME_...>` placeholder with strong random secrets (at least 16–32 chars). Keep `VOICE_STATION_CPU_THREADS=4` on multi-core CPU-only mini-PCs (lower to `2` on dual-core hosts) and verify `AUDIO_UID=$(id -u)`.
 
 > **Security Note:** `Assistant Core` refuses to bind `BACKEND_HOST=0.0.0.0` until an **Owner** token is configured (via `API_TOKENS=owner:...` in `.env.home-node` or `python -m app.security.reset_owner_key`).
 
-## 2. Place Offline Piper Vietnamese Voice Model
+## 2. Place Offline Speech Models (Sherpa-ONNX & Piper)
 
-Copy your Piper `.onnx` + `.onnx.json` model pair into the `aegis_voice_models` volume under `piper/` (see [docs/HOME_NODE_GUIDE.md](../../docs/HOME_NODE_GUIDE.md) for download instructions):
+Copy your offline Sherpa-ONNX Vietnamese Zipformer + `silero_vad.onnx` models into `sherpa/` and your Piper `.onnx` + `.onnx.json` voice pair into `piper/` inside the `aegis_voice_models` volume (see [docs/HOME_NODE_GUIDE.md](../../docs/HOME_NODE_GUIDE.md) for download instructions):
 
 ```bash
 docker compose --env-file .env.home-node build

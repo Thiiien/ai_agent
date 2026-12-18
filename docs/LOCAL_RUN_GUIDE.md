@@ -2,7 +2,7 @@
 
 Tài liệu này hướng dẫn từng bước khởi chạy trọn bộ hệ thống **Home Node** cục bộ gồm: **Ollama** (LLM cục bộ), **Docker Home Assistant**, **Home Assistant `Device Bridge`** (`127.0.0.1:9120`), **Assistant Core** (`127.0.0.1:8001`), **Voice Station** cục bộ (`python -m voice_station`) và ứng dụng **`Companion Device`** trên điện thoại Android qua USB (`adb reverse`).
 
-> **Mới — Hướng dẫn đầy đủ cho Home Node, Voice Station & Linux Appliance:** xem [docs/HOME_NODE_GUIDE.md](./HOME_NODE_GUIDE.md) để cài `[voice]` (Silero VAD, `faster-whisper`, Piper TTS tiếng Việt), cấu hình tên đánh thức/Mic/Loa trong **Owner Console**, tối ưu CPU (`VOICE_STATION_CPU_THREADS=2`), chọn loa hội nghị có AEC cho barge-in, và triển khai Ubuntu/Debian bằng Docker Compose + `systemd` tại [deploy/home-node/](../deploy/home-node/README.md).
+> **Mới — Hướng dẫn đầy đủ cho Home Node, Voice Station & Linux Appliance:** xem [docs/HOME_NODE_GUIDE.md](./HOME_NODE_GUIDE.md) để cài `[voice]` (ONNX Silero VAD không cần PyTorch, `sherpa-onnx` Zipformer tiếng Việt / `faster-whisper`, Piper TTS tiếng Việt), cấu hình tên đánh thức/Mic/Loa trong **Owner Console**, tối ưu CPU (`VOICE_STATION_CPU_THREADS=4`), chọn loa hội nghị có AEC cho barge-in, và triển khai Ubuntu/Debian bằng Docker Compose + `systemd` tại [deploy/home-node/](../deploy/home-node/README.md).
 
 ---
 

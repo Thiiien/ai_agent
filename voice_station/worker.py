@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from voice_station.client import PlaybackItem, StationConfig, VoiceStationCoreClient
+from voice_station.local_adapter import format_stt_engine_label
 from voice_station.port import AudioDeviceInfo, AudioFrame, AudioSpeechPort
 from voice_station.wake import WakeMatch, is_probable_self_echo, match_wake_name
 
@@ -87,6 +88,7 @@ class VoiceStationWorker:
 
         self._opened_input_device: str | None = None
         self._opened_output_device: str | None = None
+        self._cached_sherpa_ready: bool | None = None
         self._last_heartbeat_epoch: float = 0.0
         self._last_reported_snapshot: tuple[Any, ...] | None = None
         self._last_poll_epoch: float = 0.0
@@ -97,6 +99,8 @@ class VoiceStationWorker:
         self._speech_buffer: bytearray = bytearray()
         self._speech_sample_rate: int = 16000
         self._speech_frame_count: int = 0
+        self._speech_span_frames: int = 0
+        self._buffered_frame_count: int = 0
         self._trailing_silence_frames: int = 0
         self._awaiting_follow_up: bool = False
         self._follow_up_idle_frames: int = 0
@@ -149,6 +153,8 @@ class VoiceStationWorker:
     def _reset_speech_buffer(self, *, clear_pre_roll: bool = False) -> None:
         self._speech_buffer.clear()
         self._speech_frame_count = 0
+        self._speech_span_frames = 0
+        self._buffered_frame_count = 0
         self._trailing_silence_frames = 0
         if clear_pre_roll:
             self._pre_roll_frames.clear()
@@ -209,6 +215,10 @@ class VoiceStationWorker:
         try:
             cfg = await self.client.fetch_config(self.options.station_id)
             self.config = cfg
+            if cfg.stt_model != prev.stt_model:
+                self._cached_sherpa_ready = None
+                if hasattr(self.port, "active_stt_engine"):
+                    self.port.active_stt_engine = ""
             devices_changed = (
                 cfg.input_device != prev.input_device
                 or cfg.output_device != prev.output_device
@@ -227,12 +237,39 @@ class VoiceStationWorker:
             await self._push_heartbeat_if_changed(_allow_config_refresh=False)
         return self.config
 
+    def _is_sherpa_vi_ready(self) -> bool:
+        probe_fn = getattr(self.port, "probe_capabilities", None)
+        if not callable(probe_fn):
+            return True
+        if self._cached_sherpa_ready is None:
+            try:
+                caps = probe_fn()
+            except Exception:  # noqa: BLE001
+                return True
+            deps = caps.get("dependencies") if isinstance(caps, dict) else {}
+            self._cached_sherpa_ready = bool(
+                isinstance(caps, dict)
+                and caps.get("sherpa_vi_model_ready")
+                and isinstance(deps, dict)
+                and deps.get("sherpa_onnx")
+            )
+        return self._cached_sherpa_ready
+
+    def _resolve_active_stt_engine(self) -> str:
+        active = str(getattr(self.port, "active_stt_engine", "") or "").strip()
+        if active:
+            return active
+        if self.config.stt_model == "sherpa-vi" and not self._is_sherpa_vi_ready():
+            return format_stt_engine_label("base", is_fallback=True)
+        return format_stt_engine_label(self.config.stt_model)
+
     def _live_snapshot(self) -> tuple[Any, ...]:
         return (
             self.listening_state,
             self.active_conversation,
             self.mic_available,
             self.speaker_available,
+            self._resolve_active_stt_engine(),
             self.last_error,
             self.last_heard_text,
             self.last_wake_matched,
@@ -241,13 +278,7 @@ class VoiceStationWorker:
         )
 
     def _build_heartbeat_payload(self) -> dict[str, Any]:
-        stt_label = (
-            "sherpa-onnx:zipformer-vi-30M(int8)"
-            if self.config.stt_model == "sherpa-vi"
-            else f"faster-whisper:{self.config.stt_model}(int8)"
-        )
-        if getattr(self.port, "active_stt_engine", ""):
-            stt_label = str(self.port.active_stt_engine)
+        stt_label = self._resolve_active_stt_engine()
         tts_label = self.config.tts_engine
         if self.config.tts_voice:
             tts_label = f"{self.config.tts_engine}:{self.config.tts_voice}"
@@ -323,6 +354,7 @@ class VoiceStationWorker:
         )
 
     async def initialize(self) -> None:
+        self._cached_sherpa_ready = None
         await self.refresh_config(_push_heartbeat=False)
         self._probe_and_open_hardware(force_reopen=True)
         await self.send_heartbeat_and_sync()
@@ -340,6 +372,21 @@ class VoiceStationWorker:
                 terms.append(cleaned)
         return ", ".join(terms)
 
+    def _finalize_utterance_if_valid(self) -> tuple[bytes, int] | None:
+        min_speech = max(1, self.options.min_speech_frames)
+        is_valid = (
+            self._speech_frame_count >= min_speech
+            and self._speech_span_frames > 0
+            and (self._speech_frame_count / self._speech_span_frames) >= 0.35
+        )
+        if not is_valid:
+            self._reset_speech_buffer()
+            return None
+        pcm = bytes(self._speech_buffer)
+        sr = self._speech_sample_rate
+        self._reset_speech_buffer()
+        return pcm, sr
+
     def _consume_vad_frame(
         self,
         frame: AudioFrame,
@@ -356,30 +403,46 @@ class VoiceStationWorker:
                 self._speech_sample_rate = frame.sample_rate
                 for chunk in self._pre_roll_frames:
                     self._speech_buffer.extend(chunk)
+                    self._buffered_frame_count += 1
                 self._pre_roll_frames.clear()
+                self._speech_span_frames = 1
+            else:
+                self._pre_roll_frames.clear()
+                self._speech_span_frames += self._trailing_silence_frames + 1
             self._speech_buffer.extend(frame.pcm16)
+            self._buffered_frame_count += 1
             self._speech_frame_count += 1
             self._trailing_silence_frames = 0
-            if self._speech_frame_count >= self.options.max_utterance_frames:
-                pcm = bytes(self._speech_buffer)
-                sr = self._speech_sample_rate
-                self._reset_speech_buffer()
-                return pcm, sr
+            if self._buffered_frame_count >= self.options.max_utterance_frames:
+                return self._finalize_utterance_if_valid()
             return None
+
+        # Keep pre-roll fresh during silence (even while waiting to close a burst) so the
+        # next utterance retains leading context right after a discarded or closed burst.
+        if self.options.pre_roll_frames > 0:
+            self._pre_roll_frames.append(frame.pcm16)
 
         if self._speech_frame_count > 0:
             self._speech_buffer.extend(frame.pcm16)
+            self._buffered_frame_count += 1
             self._trailing_silence_frames += 1
-            if self._trailing_silence_frames >= self.options.end_of_speech_silence_frames:
-                if self._speech_frame_count < max(1, self.options.min_speech_frames):
-                    self._reset_speech_buffer()
-                    return None
-                pcm = bytes(self._speech_buffer)
-                sr = self._speech_sample_rate
+
+            # Drop tiny (<4 frame) transient clicks after a brief silence gap so sparse clicks
+            # cannot accumulate across long intervals to reach min_speech_frames.
+            blip_speech_limit = min(4, max(0, self.options.min_speech_frames - 1))
+            blip_silence_limit = min(4, max(1, self.options.end_of_speech_silence_frames))
+            if (
+                self._speech_frame_count < blip_speech_limit
+                and self._trailing_silence_frames >= blip_silence_limit
+            ):
                 self._reset_speech_buffer()
-                return pcm, sr
-        elif self.options.pre_roll_frames > 0:
-            self._pre_roll_frames.append(frame.pcm16)
+                return None
+
+            if (
+                self._trailing_silence_frames >= self.options.end_of_speech_silence_frames
+                or self._buffered_frame_count >= self.options.max_utterance_frames
+            ):
+                return self._finalize_utterance_if_valid()
         return None
 
     async def _ack_announcement_item(
@@ -621,6 +684,8 @@ class VoiceStationWorker:
         if not transcript:
             if self._awaiting_follow_up:
                 await self._abort_follow_up_with_error("empty")
+            else:
+                await self._push_heartbeat_if_changed()
             return
 
         if self._awaiting_follow_up:
@@ -666,8 +731,10 @@ class VoiceStationWorker:
             )
         ).strip()
         if not transcript:
+            await self._push_heartbeat_if_changed()
             return
         if is_probable_self_echo(transcript, active.text):
+            await self._push_heartbeat_if_changed()
             return
 
         match = await self._match_and_record_wake(transcript)

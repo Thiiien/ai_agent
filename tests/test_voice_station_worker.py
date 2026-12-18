@@ -1784,23 +1784,35 @@ def test_local_adapter_onnx_silero_vad_pytorch_free_v5_v6_and_rms_fallback(
 
     from voice_station.local_adapter import LocalAudioSpeechAdapter
 
-    # 1) Sherpa directory silero_vad.onnx (v5 schema: input/state/sr) runs via onnxruntime with ZERO torch
-    sherpa_dir = tmp_path / "sherpa"
-    sherpa_dir.mkdir(parents=True, exist_ok=True)
-    vad_file = sherpa_dir / "silero_vad.onnx"
-    vad_file.write_bytes(b"fake-silero-v5")
-
-    seen_v5_calls: list[dict[str, Any]] = []
-
     class _FakeInput:
         def __init__(self, name: str, shape: list[Any]) -> None:
             self.name = name
             self.shape = shape
 
+    class _FakeSessionOptions:
+        inter_op_num_threads: int = 1
+        intra_op_num_threads: int = 1
+        enable_cpu_mem_arena: bool = False
+        log_severity_level: int = 4
+
+    def _make_fake_ort(session_cls: type[Any]) -> types.ModuleType:
+        mod = types.ModuleType("onnxruntime")
+        mod.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
+        mod.InferenceSession = session_cls  # type: ignore[attr-defined]
+        return mod
+
+    sherpa_dir = tmp_path / "sherpa"
+    sherpa_dir.mkdir(parents=True, exist_ok=True)
+    vad_file = sherpa_dir / "silero_vad.onnx"
+    vad_file.write_bytes(b"fake-silero")
+    frame = AudioFrame(pcm16=b"\x10\x00" * 512, sample_rate=16000)
+
+    # 1) Silero v5 schema (input [batch, 576], state [2, batch, 128], sr [])
+    seen_v5_calls: list[dict[str, Any]] = []
+
     class _FakeV5Session:
         def __init__(self, path: str, **kwargs: Any) -> None:
-            self.path = path
-            _ = kwargs
+            _ = (path, kwargs)
 
         def get_inputs(self) -> list[_FakeInput]:
             return [
@@ -1813,48 +1825,165 @@ def test_local_adapter_onnx_silero_vad_pytorch_free_v5_v6_and_rms_fallback(
             _ = output_names
             seen_v5_calls.append(
                 {
+                    "keys": sorted(feed.keys()),
                     "input_shape": tuple(feed["input"].shape),
                     "state_shape": tuple(feed["state"].shape),
                     "sr": int(feed["sr"]),
                 }
             )
-            new_state = np.ones((2, 1, 128), dtype=np.float32) * 0.25
-            return [np.array([[0.82]], dtype=np.float32), new_state]
+            return [np.array([[0.82]], dtype=np.float32), np.ones((2, 1, 128), dtype=np.float32) * 0.25]
 
-    class _FakeSessionOptions:
-        inter_op_num_threads: int = 1
-        intra_op_num_threads: int = 1
-        enable_cpu_mem_arena: bool = False
-        log_severity_level: int = 4
-
-    fake_ort = types.ModuleType("onnxruntime")
-    fake_ort.SessionOptions = _FakeSessionOptions  # type: ignore[attr-defined]
-    fake_ort.InferenceSession = _FakeV5Session  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "onnxruntime", fake_ort)
-
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort(_FakeV5Session))
     adapter_v5 = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
-    frame = AudioFrame(pcm16=b"\x10\x00" * 512, sample_rate=16000)
-    prob = adapter_v5.speech_probability(frame)
-    assert abs(prob - 0.82) < 1e-5
+    assert abs(adapter_v5.speech_probability(frame) - 0.82) < 1e-5
     assert adapter_v5._vad_backend == "onnx_silero"
-    assert seen_v5_calls == [{"input_shape": (1, 576), "state_shape": (2, 1, 128), "sr": 16000}]
+    assert adapter_v5._vad_model._schema == "v5"
+    assert seen_v5_calls == [
+        {
+            "keys": ["input", "sr", "state"],
+            "input_shape": (1, 576),
+            "state_shape": (2, 1, 128),
+            "sr": 16000,
+        }
+    ]
+    assert adapter_v5.probe_capabilities()["onnx_vad_ready"] is True
 
-    # 2) Real bundled faster_whisper silero_vad_v6.onnx works with real onnxruntime (no torch) if available
-    monkeypatch.undo()
+    # 2) Silero v4 schema (k2-fsa/sherpa-onnx silero_vad.onnx: input [batch, 512], sr [], h/c [2, batch, 64])
+    seen_v4_calls: list[dict[str, Any]] = []
+
+    class _FakeV4Session:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            _ = (path, kwargs)
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [
+                _FakeInput("input", ["batch", 512]),
+                _FakeInput("sr", []),
+                _FakeInput("h", [2, "batch", 64]),
+                _FakeInput("c", [2, "batch", 64]),
+            ]
+
+        def run(self, output_names: Any, feed: dict[str, Any]) -> list[Any]:
+            _ = output_names
+            seen_v4_calls.append(
+                {
+                    "keys": sorted(feed.keys()),
+                    "input_shape": tuple(feed["input"].shape),
+                    "h_shape": tuple(feed["h"].shape),
+                    "c_shape": tuple(feed["c"].shape),
+                    "sr": int(feed["sr"]),
+                }
+            )
+            return [
+                np.array([[0.74]], dtype=np.float32),
+                np.zeros((2, 1, 64), dtype=np.float32),
+                np.zeros((2, 1, 64), dtype=np.float32),
+            ]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort(_FakeV4Session))
+    adapter_v4 = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
+    assert abs(adapter_v4.speech_probability(frame) - 0.74) < 1e-5
+    assert adapter_v4._vad_backend == "onnx_silero"
+    assert adapter_v4._vad_model._schema == "v4"
+    assert seen_v4_calls == [
+        {
+            "keys": ["c", "h", "input", "sr"],
+            "input_shape": (1, 512),
+            "h_shape": (2, 1, 64),
+            "c_shape": (2, 1, 64),
+            "sr": 16000,
+        }
+    ]
+
+    # 3) Silero v6 schema (faster-whisper bundled silero_vad_v6.onnx: input [batch, 576], h/c [1, batch, 128], no sr)
+    seen_v6_calls: list[dict[str, Any]] = []
+    fw_assets_dir = tmp_path / "fw_assets"
+    fw_assets_dir.mkdir(parents=True, exist_ok=True)
+    (fw_assets_dir / "silero_vad_v6.onnx").write_bytes(b"fake-silero-v6")
+
+    fake_fw = types.ModuleType("faster_whisper")
+    fake_fw_utils = types.ModuleType("faster_whisper.utils")
+    fake_fw_utils.get_assets_path = lambda: str(fw_assets_dir)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", fake_fw_utils)
+
+    class _FakeV6Session:
+        def __init__(self, path: str, **kwargs: Any) -> None:
+            _ = (path, kwargs)
+
+        def get_inputs(self) -> list[_FakeInput]:
+            return [
+                _FakeInput("input", ["batch", 576]),
+                _FakeInput("h", [1, "batch", 128]),
+                _FakeInput("c", [1, "batch", 128]),
+            ]
+
+        def run(self, output_names: Any, feed: dict[str, Any]) -> list[Any]:
+            _ = output_names
+            seen_v6_calls.append(
+                {
+                    "keys": sorted(feed.keys()),
+                    "input_shape": tuple(feed["input"].shape),
+                    "h_shape": tuple(feed["h"].shape),
+                    "c_shape": tuple(feed["c"].shape),
+                }
+            )
+            return [
+                np.array([[0.12]], dtype=np.float32),
+                np.zeros((1, 1, 128), dtype=np.float32),
+                np.zeros((1, 1, 128), dtype=np.float32),
+            ]
+
+    monkeypatch.setitem(sys.modules, "onnxruntime", _make_fake_ort(_FakeV6Session))
     adapter_v6 = LocalAudioSpeechAdapter(sherpa_models_dir=tmp_path / "empty_sherpa")
     silent_frame = AudioFrame(pcm16=b"\x00\x00" * 512, sample_rate=16000)
-    prob_silent = adapter_v6.speech_probability(silent_frame)
-    assert 0.0 <= prob_silent < 0.2
+    assert abs(adapter_v6.speech_probability(silent_frame) - 0.12) < 1e-5
     assert adapter_v6._vad_backend == "onnx_silero"
+    assert adapter_v6._vad_model._schema == "v6"
+    assert seen_v6_calls == [
+        {
+            "keys": ["c", "h", "input"],
+            "input_shape": (1, 576),
+            "h_shape": (1, 1, 128),
+            "c_shape": (1, 1, 128),
+        }
+    ]
 
-    # 3) When onnxruntime and silero_vad are unavailable, gracefully falls back to RMS energy VAD
+    # 4) When onnxruntime is unavailable, onnx_vad_ready is False and adapter falls back cleanly to RMS VAD
     monkeypatch.setitem(sys.modules, "onnxruntime", None)
-    monkeypatch.setitem(sys.modules, "silero_vad", None)
-    adapter_rms = LocalAudioSpeechAdapter(sherpa_models_dir=tmp_path / "empty_sherpa")
+    adapter_rms = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
+    assert adapter_rms.probe_capabilities()["onnx_vad_ready"] is False
     assert adapter_rms.speech_probability(silent_frame) == 0.0
     loud_frame = AudioFrame(pcm16=b"\x00\x20" * 512, sample_rate=16000)
     assert adapter_rms.speech_probability(loud_frame) > 0.5
     assert adapter_rms._vad_backend == "rms"
+
+
+class _FakeWhisperSeg:
+    def __init__(self, text: str) -> None:
+        self.text = text
+
+
+def _make_fake_whisper_module(
+    calls: list[dict[str, Any]],
+    outputs: list[str],
+) -> Any:
+    import types
+
+    class _FakeWhisperModel:
+        def __init__(self, model_size: str, **kwargs: Any) -> None:
+            self.model_size = model_size
+            self.kwargs = kwargs
+
+        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[_FakeWhisperSeg], Any]:
+            _ = audio
+            calls.append({"size": self.model_size, **kwargs})
+            text = outputs.pop(0) if len(outputs) > 1 else outputs[0]
+            return ([_FakeWhisperSeg(text)], None)
+
+    mod = types.ModuleType("faster_whisper")
+    mod.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
+    return mod
 
 
 @pytest.mark.asyncio
@@ -1911,23 +2040,11 @@ async def test_local_adapter_sherpa_vi_decoding_and_missing_model_fallback(
     monkeypatch.setitem(sys.modules, "sherpa_onnx", fake_sherpa)
 
     whisper_calls: list[dict[str, Any]] = []
-
-    class _FakeSeg:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class _FakeWhisperModel:
-        def __init__(self, model_size: str, **kwargs: Any) -> None:
-            self.model_size = model_size
-            self.kwargs = kwargs
-
-        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[_FakeSeg], Any]:
-            whisper_calls.append({"size": self.model_size, **kwargs})
-            return ([_FakeSeg("Aegis ơi mở quạt")], None)
-
-    fake_fw = types.ModuleType("faster_whisper")
-    fake_fw.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        _make_fake_whisper_module(whisper_calls, ["Aegis ơi mở quạt"]),
+    )
 
     adapter = LocalAudioSpeechAdapter(
         sherpa_models_dir=sherpa_dir,
@@ -1967,18 +2084,20 @@ async def test_local_adapter_whisper_small_vad_filter_initial_prompt_and_halluci
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import sys
-    import types
 
     from voice_station.local_adapter import LocalAudioSpeechAdapter, filter_stt_hallucination
 
-    # Direct unit checks on hallucination filter (Vietnamese + English YouTube spam vs real commands)
+    # Direct unit checks on hallucination filter (Vietnamese + English YouTube spam vs real commands & polite follow-ups)
     for hallucination in (
         "Hãy subscribe cho kênh Ghiền Mì Gõ để không bỏ lỡ những video hấp dẫn",
+        "Subscribe cho kênh Ghiền Mì Gõ",
         "Đừng quên đăng ký kênh và nhấn chuông thông báo nhé",
         "Cảm ơn các bạn đã theo dõi và hẹn gặp lại!",
         "Thank you for watching!",
         "Thanks for watching.",
+        "Please subscribe",
         "Subtitles by the Amara.org community",
+        "amara.org",
         "Please like and subscribe to my channel",
     ):
         assert filter_stt_hallucination(hallucination) == "", f"Should suppress: {hallucination}"
@@ -1987,9 +2106,16 @@ async def test_local_adapter_whisper_small_vad_filter_initial_prompt_and_halluci
         "Aegis ơi bật đèn phòng khách",
         "Aegis ơi cảm ơn bạn nhé",
         "Aegis ơi mở kênh tin tức hôm nay",
+        "Aegis ơi tìm kênh ghiền mì gõ",
+        "Aegis ơi mở La La School",
+        "Aegis ơi dịch câu thank you for watching",
+        "Cảm ơn",
+        "Hẹn gặp lại",
+        "Thank you",
+        "Thanks",
         "What time is it right now?",
     ):
-        assert filter_stt_hallucination(real_cmd) == real_cmd
+        assert filter_stt_hallucination(real_cmd) == real_cmd, f"Should keep: {real_cmd}"
 
     # End-to-end Whisper 'small' path: vad_filter=True, condition_on_previous_text=False, initial_prompt, hallucination dropped
     recorded: list[dict[str, Any]] = []
@@ -1997,23 +2123,11 @@ async def test_local_adapter_whisper_small_vad_filter_initial_prompt_and_halluci
         "Hãy subscribe cho kênh Ghiền Mì Gõ để không bỏ lỡ những video hấp dẫn",
         "Aegis ơi kiểm tra nhiệt độ phòng khách",
     ]
-
-    class _FakeSeg:
-        def __init__(self, text: str) -> None:
-            self.text = text
-
-    class _FakeWhisperModel:
-        def __init__(self, model_size: str, **kwargs: Any) -> None:
-            self.model_size = model_size
-            self.kwargs = kwargs
-
-        def transcribe(self, audio: Any, **kwargs: Any) -> tuple[list[_FakeSeg], Any]:
-            recorded.append({"size": self.model_size, **kwargs})
-            return ([_FakeSeg(scripted_outputs.pop(0))], None)
-
-    fake_fw = types.ModuleType("faster_whisper")
-    fake_fw.WhisperModel = _FakeWhisperModel  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "faster_whisper", fake_fw)
+    monkeypatch.setitem(
+        sys.modules,
+        "faster_whisper",
+        _make_fake_whisper_module(recorded, scripted_outputs),
+    )
 
     adapter = LocalAudioSpeechAdapter(whisper_cache_dir=tmp_path / "whisper")
     pcm = b"\x01\x02" * 512
@@ -2043,6 +2157,277 @@ async def test_local_adapter_whisper_small_vad_filter_initial_prompt_and_halluci
     assert recorded[1]["initial_prompt"] is None
 
 
+@pytest.mark.asyncio
+async def test_worker_segmentation_preserves_preroll_after_short_burst_and_rejects_sparse_clicks(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            echo_cooldown_frames=0,
+            max_utterance_frames=80,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+
+        # (a) Short discarded burst (5 speech frames < 12) followed by 25 tagged silence frames
+        #     MUST still populate pre-roll so an utterance starting on the very next frame keeps pre-roll!
+        burst = _speech_frames(5, vad=0.9)
+        trailing_silence = [
+            AudioFrame(pcm16=bytes([100 + i]) * 1024, sample_rate=16000, vad_hint=0.05)
+            for i in range(25)
+        ]
+        real_speech = [
+            AudioFrame(pcm16=b"\xcc" * 1024, sample_rate=16000, vad_hint=0.92)
+            for _ in range(12)
+        ]
+        end_silence = _silence_frames(25, vad=0.05)
+
+        seq_a = burst + trailing_silence + real_speech + end_silence
+        port.mic_frames.extend(seq_a)
+        port.transcriptions.append("Aegis ơi bật đèn")
+        for _ in range(len(seq_a)):
+            await worker.step_once()
+
+        assert len(port.transcribe_calls) == 1
+        captured_pcm = port.transcribe_calls[0]["pcm16"]
+        expected_preroll = b"".join(f.pcm16 for f in trailing_silence[-10:])
+        assert captured_pcm.startswith(expected_preroll)
+        assert len(captured_pcm) == (10 + 12 + 25) * 1024
+
+        # (b) Sparse isolated clicks (2 speech frames every 15 silence frames x 10) NEVER trigger STT
+        port.transcribe_calls.clear()
+        sparse_small_clicks: list[AudioFrame] = []
+        for _ in range(10):
+            sparse_small_clicks.extend(_speech_frames(2, vad=0.92))
+            sparse_small_clicks.extend(_silence_frames(15, vad=0.05))
+        sparse_small_clicks.extend(_silence_frames(25, vad=0.05))
+        port.mic_frames.extend(sparse_small_clicks)
+        for _ in range(len(sparse_small_clicks)):
+            await worker.step_once()
+        assert port.transcribe_calls == []
+
+        # (c) Larger sparse bursts (4 speech frames every 15 silence frames x 8) stay bounded by
+        #     max_utterance_frames (80) and are discarded by speech-density check without calling STT
+        sparse_medium_bursts: list[AudioFrame] = []
+        for _ in range(8):
+            sparse_medium_bursts.extend(_speech_frames(4, vad=0.92))
+            sparse_medium_bursts.extend(_silence_frames(15, vad=0.05))
+        sparse_medium_bursts.extend(_silence_frames(25, vad=0.05))
+        port.mic_frames.extend(sparse_medium_bursts)
+        max_seen_buffered = 0
+        for _ in range(len(sparse_medium_bursts)):
+            await worker.step_once()
+            max_seen_buffered = max(max_seen_buffered, worker._buffered_frame_count)
+        assert max_seen_buffered < worker.options.max_utterance_frames
+        assert port.transcribe_calls == []
+    finally:
+        await worker.aclose()
 
 
+@pytest.mark.asyncio
+async def test_worker_reports_sherpa_fallback_before_first_utterance_and_resets_on_hot_reload(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    heartbeats: list[dict[str, Any]] = []
+    orig_send_hb = client.send_heartbeat
+
+    async def _tracking_hb(payload: dict[str, Any]) -> dict[str, Any]:
+        heartbeats.append(dict(payload))
+        return await orig_send_hb(payload)
+
+    client.send_heartbeat = _tracking_hb  # type: ignore[method-assign]
+
+    # Adapter has missing Sherpa model dir -> should report fallback even before first utterance
+    adapter = LocalAudioSpeechAdapter(
+        sherpa_models_dir=tmp_path / "missing_sherpa",
+        whisper_cache_dir=tmp_path / "whisper_cache",
+    )
+    monkeypatch.setattr(
+        adapter,
+        "list_input_devices",
+        lambda: [AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+    )
+    monkeypatch.setattr(
+        adapter,
+        "list_output_devices",
+        lambda: [AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    monkeypatch.setattr(adapter, "open_input", lambda device_id="": None)
+    monkeypatch.setattr(adapter, "open_output", lambda device_id="": None)
+
+    worker = VoiceStationWorker(
+        port=adapter,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            heartbeat_interval_seconds=9999.0,
+            min_speech_frames=2,
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+        assert worker.config.stt_model == "sherpa-vi"
+        assert heartbeats[-1]["active_stt_engine"] == "faster-whisper:base(int8,fallback)"
+
+        # When transcribe() executes and transitions active_stt_engine (e.g. includes t=4),
+        # _live_snapshot() detects the engine label change and pushes an immediate heartbeat.
+        whisper_calls: list[dict[str, Any]] = []
+        monkeypatch.setitem(
+            sys.modules,
+            "faster_whisper",
+            _make_fake_whisper_module(whisper_calls, [""]),
+        )
+        hb_before_stt = len(heartbeats)
+        await worker._handle_utterance(b"\x01\x02" * 512, 16000)
+        assert len(heartbeats) == hb_before_stt + 1
+        assert heartbeats[-1]["active_stt_engine"] == "faster-whisper:base(int8,t=4,fallback)"
+
+        # Owner switches stt_model to "small" -> hot-reload resets port.active_stt_engine and pushes heartbeat
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            upd = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"stt_model": "small"},
+            )
+            assert upd.status_code == 200
+
+        hb_before_reload = len(heartbeats)
+        await worker.refresh_config()
+        assert adapter.active_stt_engine == ""
+        assert len(heartbeats) == hb_before_reload + 1
+        assert heartbeats[-1]["active_stt_engine"] == "faster-whisper:small(int8)"
+    finally:
+        await worker.aclose()
+
+
+def test_local_adapter_sherpa_and_vad_paths_reject_boundary_escapes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import os
+    import sys
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    sherpa_dir = tmp_path / "sherpa"
+    sherpa_dir.mkdir(parents=True, exist_ok=True)
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+
+    outside_vad = outside_dir / "silero_vad.onnx"
+    outside_vad.write_bytes(b"outside-vad")
+    for fname in (
+        "encoder-epoch-12-avg-8.int8.onnx",
+        "decoder-epoch-12-avg-8.onnx",
+        "joiner-epoch-12-avg-8.int8.onnx",
+        "tokens.txt",
+    ):
+        (outside_dir / fname).write_bytes(b"outside-model")
+
+    # Disable bundled faster-whisper fallback so _resolve_onnx_vad_model_path only inspects sherpa_models_dir
+    monkeypatch.setitem(sys.modules, "faster_whisper", None)
+    monkeypatch.setitem(sys.modules, "faster_whisper.utils", None)
+
+    # 1) Escaping subdirectory link (real symlink on POSIX or directory junction on Windows)
+    link_subdir = sherpa_dir / "escaped_subdir"
+    created_dir_link = False
+    try:
+        os.symlink(outside_dir, link_subdir, target_is_directory=True)
+        created_dir_link = True
+    except OSError:
+        if os.name == "nt":
+            import _winapi
+
+            _winapi.CreateJunction(str(outside_dir), str(link_subdir))
+            created_dir_link = True
+    assert created_dir_link is True
+
+    adapter = LocalAudioSpeechAdapter(sherpa_models_dir=sherpa_dir)
+    assert adapter._resolve_sherpa_vi_files() is None
+    assert adapter._resolve_onnx_vad_model_path() is None
+
+    # 2) Escaping file-level symlinks (direct silero_vad.onnx and transducer tokens/onnx inside sherpa_dir)
+    in_dir_vad = sherpa_dir / "silero_vad.onnx"
+    in_dir_tokens = sherpa_dir / "tokens.txt"
+    in_dir_enc = sherpa_dir / "encoder.int8.onnx"
+    in_dir_dec = sherpa_dir / "decoder.onnx"
+    in_dir_join = sherpa_dir / "joiner.int8.onnx"
+    for p in (in_dir_vad, in_dir_tokens, in_dir_enc, in_dir_dec, in_dir_join):
+        p.write_bytes(b"placeholder")
+
+    orig_resolve = Path.resolve
+    resolved_sherpa_dir = orig_resolve(sherpa_dir)
+    escape_map = {
+        str(resolved_sherpa_dir / "silero_vad.onnx"): outside_vad,
+        str(resolved_sherpa_dir / "encoder.int8.onnx"): outside_dir / "encoder-epoch-12-avg-8.int8.onnx",
+    }
+    escape_hits = 0
+
+    def _escaping_resolve(self: Path, strict: bool = False) -> Path:
+        nonlocal escape_hits
+        target = escape_map.get(str(self))
+        if target is not None:
+            escape_hits += 1
+            return orig_resolve(target, strict=strict)
+        return orig_resolve(self, strict=strict)
+
+    monkeypatch.setattr(Path, "resolve", _escaping_resolve)
+    assert adapter._resolve_onnx_vad_model_path() is None
+    assert adapter._resolve_sherpa_vi_files() is None
+    assert escape_hits >= 2
 

@@ -25,40 +25,64 @@ def _clamp_cpu_threads(raw: int) -> int:
     return max(1, min(int(raw), 8))
 
 
-_HALLUCINATION_SUBSTRINGS: tuple[str, ...] = (
-    # Vietnamese Whisper YouTube / subtitle hallucinations
+def format_stt_engine_label(
+    model: str,
+    *,
+    cpu_threads: int | None = None,
+    is_fallback: bool = False,
+) -> str:
+    clean_model = str(model or "sherpa-vi").strip().lower()
+    meta: list[str] = ["int8"]
+    if cpu_threads is not None:
+        meta.append(f"t={int(cpu_threads)}")
+    if is_fallback:
+        meta.append("fallback")
+    details = ",".join(meta)
+    if clean_model == "sherpa-vi":
+        return f"sherpa-onnx:zipformer-vi-30M({details})"
+    clean_size = clean_model if clean_model in ("small", "base", "tiny") else "base"
+    return f"faster-whisper:{clean_size}({details})"
+
+
+_HALLUCINATION_PREFIXES: tuple[str, ...] = (
+    # Vietnamese Whisper YouTube / subtitle boilerplate
     "hay subscribe cho kenh",
     "subscribe cho kenh",
-    "ghien mi go",
-    "la la school",
+    "dung quen dang ky kenh",
+    "hay dang ky kenh",
     "dang ky kenh",
+    "dung quen bam chuong",
+    "dung quen nhan chuong",
+    "hay bam chuong thong bao",
+    "hay nhan chuong thong bao",
     "bam chuong thong bao",
     "nhan chuong thong bao",
     "cam on cac ban da theo doi",
     "cam on ban da theo doi",
+    "xin cam on cac ban da theo doi",
     "cam on cac ban da xem",
+    "xin cam on cac ban da xem",
     "cam on da xem video",
     "hen gap lai cac ban o video",
     "phu de boi",
-    # English Whisper YouTube / subtitle hallucinations
+    # English Whisper YouTube / subtitle boilerplate
     "thank you for watching",
     "thanks for watching",
     "please subscribe",
+    "please like and subscribe",
     "subscribe to my channel",
     "like and subscribe",
     "subtitles by",
     "transcribed by",
     "captioned by",
-    "amara org",
 )
 
 _HALLUCINATION_EXACT: frozenset[str] = frozenset(
     {
         "subscribe",
-        "thank you",
-        "thanks",
-        "cam on",
-        "hen gap lai",
+        "amara org",
+        "ghien mi go",
+        "la la school",
     }
 )
 
@@ -81,7 +105,7 @@ def filter_stt_hallucination(text: str) -> str:
         return ""
     if norm in _HALLUCINATION_EXACT:
         return ""
-    if any(phrase in norm for phrase in _HALLUCINATION_SUBSTRINGS):
+    if any(norm.startswith(prefix) for prefix in _HALLUCINATION_PREFIXES):
         return ""
     return raw
 
@@ -118,11 +142,22 @@ def _rms_energy_probability(pcm16: bytes) -> float:
     return min(1.0, max(0.0, rms * 12.0))
 
 
+def _resolve_tensor_shape(raw_shape: Any, default: tuple[int, ...]) -> tuple[int, ...]:
+    if not isinstance(raw_shape, (list, tuple)) or len(raw_shape) != len(default):
+        return default
+    return tuple(
+        int(dim) if isinstance(dim, int) and not isinstance(dim, bool) and dim > 0 else fallback
+        for dim, fallback in zip(raw_shape, default)
+    )
+
+
 class _OnnxSileroVad:
     """PyTorch-free streaming Silero VAD running directly on onnxruntime.
 
-    Supports both standard Silero v5 ONNX models (`input`, `state`, `sr`) and
-    the Silero v6 ONNX model bundled with `faster-whisper` (`input`, `h`, `c`).
+    Supports all three Silero ONNX schemas by inspecting model input names and shapes:
+    - v5 (`input`, `state`, `sr`): 64-sample context + 512 samples, `state` [2, 1, 128]
+    - v4 (`input`, `sr`, `h`, `c`, e.g. k2-fsa/sherpa-onnx): 512 samples, `h`/`c` [2, 1, 64]
+    - v6 (`input`, `h`, `c`, bundled with `faster-whisper`): 64-sample context + 512 samples, `h`/`c` [1, 1, 128]
     """
 
     def __init__(self, model_path: Path) -> None:
@@ -140,19 +175,37 @@ class _OnnxSileroVad:
             providers=["CPUExecutionProvider"],
             sess_options=opts,
         )
-        input_names = {inp.name for inp in self._session.get_inputs()}
-        self._schema = "v6" if {"h", "c"}.issubset(input_names) else "v5"
-        self._context_size = 64
+        inputs_by_name = {inp.name: inp for inp in self._session.get_inputs()}
+        input_names = set(inputs_by_name)
         self._window_samples = FRAME_SAMPLES
-        self._context = np.zeros(self._context_size, dtype=np.float32)
-        if self._schema == "v6":
-            self._h = np.zeros((1, 1, 128), dtype=np.float32)
-            self._c = np.zeros((1, 1, 128), dtype=np.float32)
+
+        if "state" in input_names:
+            self._schema = "v5"
+            self._context_size = 64
+            state_shape = _resolve_tensor_shape(inputs_by_name["state"].shape, (2, 1, 128))
+            self._state: Any = np.zeros(state_shape, dtype=np.float32)
+            self._h: Any = None
+            self._c: Any = None
+        elif {"h", "c"}.issubset(input_names) and "sr" in input_names:
+            self._schema = "v4"
+            self._context_size = 0
+            h_shape = _resolve_tensor_shape(inputs_by_name["h"].shape, (2, 1, 64))
+            c_shape = _resolve_tensor_shape(inputs_by_name["c"].shape, (2, 1, 64))
+            self._h = np.zeros(h_shape, dtype=np.float32)
+            self._c = np.zeros(c_shape, dtype=np.float32)
+            self._state = None
+        elif {"h", "c"}.issubset(input_names):
+            self._schema = "v6"
+            self._context_size = 64
+            h_shape = _resolve_tensor_shape(inputs_by_name["h"].shape, (1, 1, 128))
+            c_shape = _resolve_tensor_shape(inputs_by_name["c"].shape, (1, 1, 128))
+            self._h = np.zeros(h_shape, dtype=np.float32)
+            self._c = np.zeros(c_shape, dtype=np.float32)
             self._state = None
         else:
-            self._h = None
-            self._c = None
-            self._state = np.zeros((2, 1, 128), dtype=np.float32)
+            raise ValueError(f"Unsupported Silero VAD ONNX input schema: {sorted(input_names)}")
+
+        self._context = np.zeros(self._context_size, dtype=np.float32)
 
     def __call__(self, samples: Any, sample_rate: int = SAMPLE_RATE) -> float:
         import numpy as np
@@ -163,15 +216,13 @@ class _OnnxSileroVad:
         elif arr.size > self._window_samples:
             arr = arr[: self._window_samples]
 
-        window = np.concatenate([self._context, arr]).reshape(1, -1).astype(np.float32, copy=False)
-        self._context = arr[-self._context_size :].copy()
-
-        if self._schema == "v6":
-            out, self._h, self._c = self._session.run(
-                None,
-                {"input": window, "h": self._h, "c": self._c},
-            )
+        if self._context_size > 0:
+            window = np.concatenate([self._context, arr]).reshape(1, -1).astype(np.float32, copy=False)
+            self._context = arr[-self._context_size :].copy()
         else:
+            window = arr.reshape(1, -1).astype(np.float32, copy=False)
+
+        if self._schema == "v5":
             out, self._state = self._session.run(
                 None,
                 {
@@ -179,6 +230,21 @@ class _OnnxSileroVad:
                     "state": self._state,
                     "sr": np.array(int(sample_rate), dtype=np.int64),
                 },
+            )
+        elif self._schema == "v4":
+            out, self._h, self._c = self._session.run(
+                None,
+                {
+                    "input": window,
+                    "sr": np.array(int(sample_rate), dtype=np.int64),
+                    "h": self._h,
+                    "c": self._c,
+                },
+            )
+        else:
+            out, self._h, self._c = self._session.run(
+                None,
+                {"input": window, "h": self._h, "c": self._c},
             )
         prob = float(np.asarray(out).reshape(-1)[0])
         return min(1.0, max(0.0, prob))
@@ -414,19 +480,12 @@ class LocalAudioSpeechAdapter:
                 logger.info("Loaded PyTorch-free ONNX Silero VAD from %s", vad_path.name)
                 return self._vad_model
             except Exception as exc:  # noqa: BLE001
-                logger.info("ONNX Silero VAD init failed (%s); checking fallbacks.", exc)
+                logger.info("ONNX Silero VAD init failed (%s); falling back to RMS energy VAD.", exc)
+        else:
+            logger.info("ONNX Silero VAD model not found; falling back to RMS energy VAD.")
 
-        try:
-            from silero_vad import load_silero_vad  # type: ignore[import-not-found]
-
-            self._vad_model = load_silero_vad(onnx=True)
-            self._vad_backend = "silero_vad"
-            logger.info("Loaded silero_vad ONNX package backend.")
-            return self._vad_model
-        except Exception as exc:  # noqa: BLE001
-            logger.info("Silero VAD unavailable (%s); falling back to RMS energy VAD.", exc)
-            self._vad_model = None
-            self._vad_backend = "rms"
+        self._vad_model = None
+        self._vad_backend = "rms"
         return self._vad_model
 
     def speech_probability(self, frame: AudioFrame) -> float:
@@ -516,7 +575,7 @@ class LocalAudioSpeechAdapter:
             return None, f"Failed to initialize Sherpa-ONNX Zipformer-vi recognizer: {exc}"
 
         self._sherpa_recognizer = recognizer
-        self.active_stt_engine = f"sherpa-onnx:zipformer-vi-30M(int8,t={self.cpu_threads})"
+        self.active_stt_engine = format_stt_engine_label("sherpa-vi", cpu_threads=self.cpu_threads)
         return recognizer, ""
 
     def _get_whisper_model(self, model_size: str, *, is_fallback: bool = False) -> Any:
@@ -524,8 +583,9 @@ class LocalAudioSpeechAdapter:
         clean_size = raw_size if raw_size in ("small", "base", "tiny") else "base"
         cached = self._whisper_models.get(clean_size)
         if cached is not None:
-            suffix = ",fallback" if is_fallback else ""
-            self.active_stt_engine = f"faster-whisper:{clean_size}(int8,t={self.cpu_threads}{suffix})"
+            self.active_stt_engine = format_stt_engine_label(
+                clean_size, cpu_threads=self.cpu_threads, is_fallback=is_fallback
+            )
             return cached
         try:
             from faster_whisper import WhisperModel  # type: ignore[import-not-found]
@@ -543,8 +603,9 @@ class LocalAudioSpeechAdapter:
             download_root=str(self.whisper_cache_dir),
         )
         self._whisper_models[clean_size] = model
-        suffix = ",fallback" if is_fallback else ""
-        self.active_stt_engine = f"faster-whisper:{clean_size}(int8,t={self.cpu_threads}{suffix})"
+        self.active_stt_engine = format_stt_engine_label(
+            clean_size, cpu_threads=self.cpu_threads, is_fallback=is_fallback
+        )
         return model
 
     async def transcribe(
@@ -572,7 +633,9 @@ class LocalAudioSpeechAdapter:
                     stream = recognizer.create_stream()
                     stream.accept_waveform(int(sample_rate), audio_f32)
                     recognizer.decode_stream(stream)
-                    self.active_stt_engine = f"sherpa-onnx:zipformer-vi-30M(int8,t={self.cpu_threads})"
+                    self.active_stt_engine = format_stt_engine_label(
+                        "sherpa-vi", cpu_threads=self.cpu_threads
+                    )
                     return str(getattr(stream.result, "text", "") or "").strip()
                 if reason != self._sherpa_fallback_reason:
                     self._sherpa_fallback_reason = reason
@@ -773,7 +836,6 @@ class LocalAudioSpeechAdapter:
             "onnxruntime",
             "sherpa_onnx",
             "faster_whisper",
-            "silero_vad",
             "edge_tts",
         ):
             try:
@@ -806,7 +868,9 @@ class LocalAudioSpeechAdapter:
             "whisper_cache_dir": str(self.whisper_cache_dir),
             "sherpa_models_dir": str(self.sherpa_models_dir),
             "sherpa_vi_model_ready": self._resolve_sherpa_vi_files() is not None,
-            "onnx_vad_ready": self._resolve_onnx_vad_model_path() is not None,
+            "onnx_vad_ready": bool(
+                deps["onnxruntime"] and self._resolve_onnx_vad_model_path() is not None
+            ),
             "dependencies": deps,
             "input_devices": in_devs,
             "output_devices": out_devs,

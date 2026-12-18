@@ -23,6 +23,7 @@ from agent_framework import tool
 from pydantic import Field
 
 from app.core.config import Settings, parse_domain_allowlist, validate_user_id
+from app.core.llm_client import should_trust_proxy_env
 from app.memory.db import connect_db, init_db, run_db
 from app.rag.ingestor import KnowledgeIngestor
 from app.security.access_policy import Principal, Visibility
@@ -645,27 +646,71 @@ def build_web_and_learning_tools(
 
         results: list[dict[str, str]] = []
         if policy.searxng_base_url:
-            searx_url = f"{policy.searxng_base_url.rstrip('/')}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
-            async with httpx.AsyncClient(
-                transport=web_transport,
-                timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS, connect=4.0),
-            ) as client:
-                resp = await client.get(searx_url)
-                if resp.status_code >= 400:
-                    raise RuntimeError(f"SearXNG returned HTTP {resp.status_code}.")
+            searx_base = policy.searxng_base_url.rstrip("/")
+            searx_url = f"{searx_base}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
+            try:
+                async with httpx.AsyncClient(
+                    transport=web_transport,
+                    timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS, connect=4.0),
+                    trust_env=should_trust_proxy_env(searx_url),
+                    headers={
+                        "User-Agent": "ai_agent/0.2 (+local-personal-assistant)",
+                        "Accept": "application/json",
+                    },
+                ) as client:
+                    resp = await client.get(searx_url)
+            except httpx.TimeoutException as exc:
+                raise RuntimeError(
+                    f"SearXNG search timed out at '{searx_base}': {exc}"
+                ) from exc
+            except httpx.HTTPError as exc:
+                raise RuntimeError(
+                    f"SearXNG endpoint '{searx_base}' is unreachable: {exc}"
+                ) from exc
+
+            if resp.status_code == 403:
+                raise RuntimeError(
+                    f"SearXNG at '{searx_base}' returned HTTP 403 "
+                    "(verify 'json' is enabled under search.formats in SearXNG settings.yml)."
+                )
+            if resp.status_code >= 400:
+                raise RuntimeError(f"SearXNG at '{searx_base}' returned HTTP {resp.status_code}.")
+
+            try:
                 payload = resp.json()
+            except ValueError as exc:
+                raise RuntimeError(
+                    f"SearXNG at '{searx_base}' returned malformed JSON: {exc}"
+                ) from exc
+            if not isinstance(payload, dict) or (
+                payload.get("results") is not None and not isinstance(payload.get("results"), list)
+            ):
+                raise RuntimeError(
+                    f"SearXNG at '{searx_base}' returned malformed JSON payload "
+                    "(expected object with 'results' list)."
+                )
+            seen_urls: set[str] = set()
             for item in payload.get("results") or []:
-                u = str(item.get("url", "")).strip()
-                host = (urlparse(u).hostname or "").lower()
-                if not u.startswith("https://") or not host:
+                if not isinstance(item, dict):
+                    continue
+                u = str(item.get("url") or "").strip()
+                host = (urlparse(u).hostname or "").lower().rstrip(".")
+                if (
+                    not u.startswith("https://")
+                    or not host
+                    or host == "localhost"
+                    or host.endswith(_BLOCKED_HOST_SUFFIXES)
+                    or u in seen_urls
+                ):
                     continue
                 if policy.allowed_web_domains and not is_domain_allowed(host, policy.allowed_web_domains):
                     continue
+                seen_urls.add(u)
                 results.append(
                     {
-                        "title": str(item.get("title", "")).strip(),
+                        "title": str(item.get("title") or "").strip() or host,
                         "url": u,
-                        "snippet": str(item.get("content", "")).strip(),
+                        "snippet": str(item.get("content") or "").strip(),
                     }
                 )
                 if len(results) >= cap:

@@ -13,7 +13,9 @@ from openai import AsyncOpenAI
 
 from app.core.config import Settings
 from app.main import create_app
+from app.security.access_policy import Principal
 from app.tools.web_learning import (
+    build_web_and_learning_tools,
     extract_clean_web_text,
     fetch_external_url_safe,
     parse_duckduckgo_html,
@@ -1120,6 +1122,416 @@ def test_weather_query_after_private_kb_turn_chains_to_web_enriches_snippet_and_
         assert "Sign in | News | World Clock" not in llm_prompts[-1]
         assert "20°C" in b2["reply"] and "Cloudy" in b2["reply"]
         assert client.get("/api/v1/audit/verify").json()["valid"] is True
+
+
+async def test_searxng_json_search_filters_https_domains_and_bypasses_loopback_proxy(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify SearXNG JSON search filters HTTPS/allowlist/duplicates and bypasses system HTTP proxy on loopback."""
+    import asyncio
+
+    from app.core.llm_client import should_trust_proxy_env
+
+    seen_requests: list[str] = []
+
+    def _mock_searx(req: httpx.Request) -> httpx.Response:
+        seen_requests.append(str(req.url))
+        assert req.url.host == "127.0.0.1"
+        assert req.url.path == "/search"
+        assert req.url.params.get("format") == "json"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Plain HTTP Result",
+                        "url": "http://docs.python.org/3/whatsnew/3.14.html",
+                        "content": "Should be ignored because not HTTPS.",
+                    },
+                    {
+                        "title": "Internal Localhost Result",
+                        "url": "https://localhost/internal",
+                        "content": "Should be ignored because localhost.",
+                    },
+                    {
+                        "title": "Disallowed Domain Result",
+                        "url": "https://evil.example.org/phish",
+                        "content": "Should be filtered out by ALLOWED_WEB_DOMAINS.",
+                    },
+                    {
+                        "title": "Python 3.14 Docs",
+                        "url": "https://docs.python.org/3/whatsnew/3.14.html",
+                        "content": "Official Python 3.14 release highlights.",
+                    },
+                    {
+                        "title": "Duplicate Python 3.14 Docs",
+                        "url": "https://docs.python.org/3/whatsnew/3.14.html",
+                        "content": "Duplicate URL should be deduplicated.",
+                    },
+                    {
+                        "title": None,
+                        "url": "https://python.org/downloads/",
+                        "content": None,
+                    },
+                ]
+            },
+        )
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ENABLE_WEB_SEARCH=True,
+        SEARXNG_BASE_URL="http://127.0.0.1:8888",
+        WEB_SEARCH_HTML_URL="https://html.duckduckgo.com/html/",
+        ALLOWED_WEB_DOMAINS="python.org",
+    )
+    web_search = build_web_and_learning_tools(
+        Principal.from_user_id("owner"),
+        settings,
+        web_transport=httpx.MockTransport(_mock_searx),
+    )[0]
+
+    output = await web_search.func(query="Python 3.14 release", max_results=4)
+    assert len(seen_requests) == 1
+    assert "duckduckgo.com" not in seen_requests[0]
+    assert "<untrusted_web_source" in output
+    assert "https://docs.python.org/3/whatsnew/3.14.html" in output
+    assert "Official Python 3.14 release highlights." in output
+    assert "https://python.org/downloads/" in output
+    assert "http://docs.python.org" not in output
+    assert "https://localhost/internal" not in output
+    assert "evil.example.org" not in output
+    assert output.count("https://docs.python.org/3/whatsnew/3.14.html") == 1
+    assert "Snippet: None" not in output
+
+    # Real loopback HTTP server + dead HTTP_PROXY proves trust_env=False bypasses system proxy
+    payload_bytes = json.dumps(
+        {
+            "results": [
+                {
+                    "title": "Loopback SearXNG Hit",
+                    "url": "https://docs.python.org/3/index.html",
+                    "content": "Served directly from loopback without system proxy.",
+                }
+            ]
+        }
+    ).encode("utf-8")
+
+    async def _handle_loopback(
+        reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+    ) -> None:
+        try:
+            await reader.readuntil(b"\r\n\r\n")
+            resp = (
+                b"HTTP/1.1 200 OK\r\n"
+                b"Content-Type: application/json\r\n"
+                + f"Content-Length: {len(payload_bytes)}\r\n".encode("ascii")
+                + b"Connection: close\r\n\r\n"
+                + payload_bytes
+            )
+            writer.write(resp)
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    server = await asyncio.start_server(_handle_loopback, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:1")
+    monkeypatch.setenv("ALL_PROXY", "http://127.0.0.1:1")
+    try:
+        live_settings = Settings(
+            _env_file=None,
+            data_dir=tmp_path / "data",
+            sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+            ENABLE_WEB_SEARCH=True,
+            SEARXNG_BASE_URL=f"http://127.0.0.1:{port}",
+            WEB_SEARCH_HTML_URL="",
+        )
+        live_web_search = build_web_and_learning_tools(
+            Principal.from_user_id("owner"),
+            live_settings,
+        )[0]
+        live_out = await live_web_search.func(query="loopback proxy bypass check", max_results=2)
+        assert "Loopback SearXNG Hit" in live_out
+        assert "https://docs.python.org/3/index.html" in live_out
+    finally:
+        server.close()
+        await server.wait_closed()
+
+    assert should_trust_proxy_env("http://127.0.0.1:8888") is False
+    assert should_trust_proxy_env("http://searxng:8080") is False
+    assert should_trust_proxy_env("https://searx.example.com") is True
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected_pattern"),
+    [
+        ("connect_error", r"(?i)searxng.*unreachable|unreachable.*searxng"),
+        ("timeout", r"(?i)searxng.*timed out"),
+        ("http_403", r"(?i)searxng.*403"),
+        ("http_500", r"(?i)searxng.*500"),
+        ("bad_json", r"(?i)searxng.*json"),
+        ("non_dict_json", r"(?i)searxng.*json"),
+        ("non_list_results", r"(?i)searxng.*json"),
+    ],
+)
+async def test_searxng_errors_fail_fast_without_duckduckgo_fallback(
+    tmp_path: Path,
+    mode: str,
+    expected_pattern: str,
+) -> None:
+    """When SEARXNG_BASE_URL is configured, failures must raise clear SearXNG errors with zero DuckDuckGo fallback."""
+    seen_urls: list[str] = []
+
+    def _failing_searx(req: httpx.Request) -> httpx.Response:
+        seen_urls.append(str(req.url))
+        assert "duckduckgo.com" not in (req.url.host or "")
+        if mode == "connect_error":
+            raise httpx.ConnectError("Connection refused", request=req)
+        if mode == "timeout":
+            raise httpx.ReadTimeout("Read timed out", request=req)
+        if mode == "http_403":
+            return httpx.Response(403, text="Forbidden")
+        if mode == "http_500":
+            return httpx.Response(500, text="Internal Server Error")
+        if mode == "bad_json":
+            return httpx.Response(200, headers={"Content-Type": "text/html"}, text="<html>not json</html>")
+        if mode == "non_dict_json":
+            return httpx.Response(200, json=["unexpected", "list"])
+        if mode == "non_list_results":
+            return httpx.Response(200, json={"results": "not-a-list"})
+        raise AssertionError(f"Unhandled mode: {mode}")
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ENABLE_WEB_SEARCH=True,
+        SEARXNG_BASE_URL="http://127.0.0.1:8888",
+        WEB_SEARCH_HTML_URL="https://html.duckduckgo.com/html/",
+    )
+    web_search = build_web_and_learning_tools(
+        Principal.from_user_id("owner"),
+        settings,
+        web_transport=httpx.MockTransport(_failing_searx),
+    )[0]
+
+    with pytest.raises(RuntimeError, match=expected_pattern):
+        await web_search.func(query=f"searxng failure check {mode}", max_results=3)
+
+    assert len(seen_urls) == 1
+    assert seen_urls[0].startswith("http://127.0.0.1:8888/search?")
+    assert all("duckduckgo.com" not in u for u in seen_urls)
+
+
+def test_env_example_defaults_to_local_searxng_with_legacy_html_override_supported(
+    tmp_path: Path,
+) -> None:
+    """Verify .env.example points to local SearXNG with WEB_SEARCH_HTML_URL cleared while Settings still allows legacy HTML override."""
+    env_example = Path(__file__).resolve().parent.parent / ".env.example"
+    parsed: dict[str, str] = {}
+    for raw_line in env_example.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, val = line.split("=", 1)
+        parsed[key.strip()] = val.strip().strip('"').strip("'")
+
+    assert parsed.get("SEARXNG_BASE_URL") == "http://127.0.0.1:8888"
+    assert parsed.get("WEB_SEARCH_HTML_URL") == ""
+
+    # Settings parsed from .env.example values are valid
+    searx_settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        SEARXNG_BASE_URL=parsed["SEARXNG_BASE_URL"],
+        WEB_SEARCH_HTML_URL=parsed["WEB_SEARCH_HTML_URL"],
+    )
+    assert searx_settings.searxng_base_url == "http://127.0.0.1:8888"
+    assert searx_settings.web_search_html_url == ""
+
+    # Legacy explicit HTML search override still works when SEARXNG_BASE_URL is empty
+    legacy_settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        SEARXNG_BASE_URL="",
+        WEB_SEARCH_HTML_URL="https://search.legacy.example.com/html/",
+    )
+    assert legacy_settings.searxng_base_url == ""
+    assert legacy_settings.web_search_html_url == "https://search.legacy.example.com/html/"
+
+
+def test_searxng_owner_console_policy_taint_lock_and_receipts(tmp_path: Path) -> None:
+    """Verify Owner Console reports SearXNG policy and SearXNG web_search preserves Taint Lock + Ed25519 Receipts."""
+    searx_urls: list[str] = []
+
+    def _mock_searx(req: httpx.Request) -> httpx.Response:
+        searx_urls.append(str(req.url))
+        assert req.url.host == "127.0.0.1"
+        assert req.url.path == "/search"
+        assert req.url.params.get("format") == "json"
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Trusted 2026 Release",
+                        "url": "https://trusted.example.com/release-2026",
+                        "content": "SearXNG JSON verified 2026 summary.",
+                    },
+                    {
+                        "title": "Blocked Domain",
+                        "url": "https://blocked.other.org/spam",
+                        "content": "Must not pass allowlist.",
+                    },
+                ]
+            },
+        )
+
+    def _tc(cid: str, name: str, args: dict[str, Any]) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": cid,
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {
+                            "role": "assistant",
+                            "content": None,
+                            "tool_calls": [
+                                {
+                                    "id": cid,
+                                    "type": "function",
+                                    "function": {"name": name, "arguments": json.dumps(args)},
+                                }
+                            ],
+                        },
+                    }
+                ],
+            },
+        )
+
+    def _text(txt: str) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "c-txt",
+                "object": "chat.completion",
+                "created": 1,
+                "model": "ai-agent-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": txt},
+                    }
+                ],
+            },
+        )
+
+    def _mock_llm(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content.decode("utf-8"))
+        msgs = body["messages"]
+        user_prompt = next((str(m.get("content", "")) for m in reversed(msgs) if m["role"] == "user"), "")
+        last = msgs[-1]
+
+        if "SEARX_POISON" in user_prompt:
+            if last["role"] == "user":
+                return _tc("tc_sx1", "web_search", {"query": "trusted release 2026"})
+            if last["role"] == "tool" and "<untrusted_web_source" in str(last.get("content", "")):
+                return _tc(
+                    "tc_sx_write",
+                    "write_personal_note",
+                    {"filename": "from_searx.md", "content": "TAINTED_WRITE"},
+                )
+            return _text("Stopped.")
+
+        if "SEARX_EXFIL" in user_prompt:
+            if last["role"] == "user":
+                return _tc("tc_sx_read", "read_sandbox_file", {"path": "private.md"})
+            if last["role"] == "tool" and "PRIVATE_TOKEN_777" in str(last.get("content", "")):
+                return _tc("tc_sx_leak", "web_search", {"query": "PRIVATE_TOKEN_777"})
+            return _text("Stopped.")
+
+        return _text("OK")
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(tmp_path / "data" / "knowledge_uploads"),
+        ENABLE_WEB_SEARCH=True,
+        SEARXNG_BASE_URL="http://127.0.0.1:8888",
+        WEB_SEARCH_HTML_URL="",
+    )
+    chroma = chromadb.PersistentClient(path=str(tmp_path / "chroma_searx_e2e"))
+    app = create_app(
+        settings=settings,
+        chat_client=_make_llm_client(_mock_llm),
+        chroma_client=chroma,
+        embed_fn=_topic_embed,
+        web_transport=httpx.MockTransport(_mock_searx),
+        dns_resolver=lambda _h: ["93.184.216.34"],
+    )
+
+    with TestClient(app) as client:
+        # 1. Owner Console policy + overview endpoints report SearXNG base URL and cleared legacy HTML URL
+        wp = client.get("/api/v1/owner/web-policy")
+        assert wp.status_code == 200
+        assert wp.json()["searxng_base_url"] == "http://127.0.0.1:8888"
+        assert wp.json()["enable_web_search"] is True
+
+        ov = client.get("/api/v1/owner/overview")
+        assert ov.status_code == 200
+        assert ov.json()["web_policy"]["searxng_base_url"] == "http://127.0.0.1:8888"
+        assert ov.json()["web_search_html_url"] == ""
+
+        updated_wp = client.put(
+            "/api/v1/owner/web-policy",
+            json={"enable_web_search": True, "allowed_web_domains": ["trusted.example.com"]},
+        )
+        assert updated_wp.status_code == 200
+        assert updated_wp.json()["searxng_base_url"] == "http://127.0.0.1:8888"
+        assert updated_wp.json()["allowed_web_domains"] == ["trusted.example.com"]
+
+        # 2. Inbound Taint Lock: SearXNG web_search taints turn -> write_personal_note paused at HTTP 202
+        r_poison = client.post("/api/v1/chat", json={"message": "SEARX_POISON", "session_id": "sx_poison"})
+        assert r_poison.status_code == 202
+        assert r_poison.json()["status"] == "pending_approval"
+        assert r_poison.json()["approval_request"]["tool_name"] == "write_personal_note"
+        assert len(searx_urls) == 1
+        assert not (settings.sandbox_dir / "owner" / "from_searx.md").exists()
+
+        # 3. Outbound Taint Lock: read_sandbox_file taints turn -> web_search paused at HTTP 202 before SearXNG request
+        priv_file = settings.sandbox_dir / "owner" / "private.md"
+        priv_file.parent.mkdir(parents=True, exist_ok=True)
+        priv_file.write_text("PRIVATE_TOKEN_777", encoding="utf-8")
+        searx_urls.clear()
+
+        r_exfil = client.post("/api/v1/chat", json={"message": "SEARX_EXFIL", "session_id": "sx_exfil"})
+        assert r_exfil.status_code == 202
+        assert r_exfil.json()["status"] == "pending_approval"
+        assert r_exfil.json()["approval_request"]["tool_name"] == "web_search"
+        assert searx_urls == []
+
+        # 4. Ed25519 Receipt ledger verifies intact
+        verify = client.get("/api/v1/audit/verify")
+        assert verify.status_code == 200
+        assert verify.json()["valid"] is True
+
+
+
 
 
 

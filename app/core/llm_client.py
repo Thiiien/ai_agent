@@ -47,15 +47,15 @@ _SHARED_HTTP_CLIENTS: dict[bool, httpx.AsyncClient] = {}
 
 
 def should_trust_proxy_env(raw_url: str) -> bool:
-    """Bypass system HTTP proxies for loopback, .local, and private LAN inference/bridge endpoints."""
-    host = (urlparse(raw_url).hostname or "").strip().lower()
+    """Bypass system HTTP proxies for loopback, .local, single-label internal, and private LAN endpoints."""
+    host = (urlparse(raw_url).hostname or "").strip().lower().rstrip(".")
     if not host or host == "localhost" or host.endswith(".local"):
         return False
     try:
         addr = ipaddress.ip_address(host)
         return not (addr.is_loopback or addr.is_private or addr.is_link_local)
     except ValueError:
-        return True
+        return "." in host
 
 
 def _effective_connect_timeout(raw_url: str, configured_seconds: float) -> float:

@@ -5,7 +5,9 @@ import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-_LEADING_GREETINGS: frozenset[str] = frozenset({"hey", "ok", "okay", "hi", "hello", "nay", "oi", "em", "anh", "chi", "bac"})
+_LEADING_GREETINGS: frozenset[str] = frozenset(
+    {"hey", "hay", "ok", "okay", "hi", "hello", "nay", "oi", "e", "a", "chao", "ban", "em", "anh", "chi", "bac"}
+)
 _TRAILING_VOCATIVES: frozenset[str] = frozenset({"oi", "a", "nha", "nhe"})
 _TOKEN_RE = re.compile(r"\S+")
 

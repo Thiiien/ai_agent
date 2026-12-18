@@ -95,6 +95,15 @@ def _normalize_hallucination_key(text: str) -> str:
     return " ".join(cleaned.split())
 
 
+def _clean_stt_transcript(text: str) -> str:
+    """Strip special decoder tokens (e.g. <unk>, <) and discard punctuation-only noise."""
+    cleaned = re.sub(r"<[^>]*>|[<>]", " ", str(text or ""))
+    cleaned = " ".join(cleaned.split()).strip()
+    if not cleaned or not any(ch.isalnum() for ch in cleaned):
+        return ""
+    return cleaned
+
+
 def filter_stt_hallucination(text: str) -> str:
     """Discard common Whisper YouTube/subtitle hallucination boilerplate without touching real commands."""
     raw = str(text or "").strip()
@@ -636,7 +645,7 @@ class LocalAudioSpeechAdapter:
                     self.active_stt_engine = format_stt_engine_label(
                         "sherpa-vi", cpu_threads=self.cpu_threads
                     )
-                    return str(getattr(stream.result, "text", "") or "").strip()
+                    return _clean_stt_transcript(str(getattr(stream.result, "text", "") or ""))
                 if reason != self._sherpa_fallback_reason:
                     self._sherpa_fallback_reason = reason
                     logger.warning(
@@ -659,7 +668,7 @@ class LocalAudioSpeechAdapter:
                 without_timestamps=True,
             )
             raw_text = " ".join(str(seg.text or "").strip() for seg in segments).strip()
-            return filter_stt_hallucination(raw_text)
+            return filter_stt_hallucination(_clean_stt_transcript(raw_text))
 
         return await asyncio.to_thread(_run_stt)
 

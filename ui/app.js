@@ -2125,7 +2125,7 @@ function renderStationTargetSelectors(stations) {
     return;
   }
   voiceUiState.stationSelectorSignature = signature;
-  for (const id of ["vs-test-speak-station", "vs-test-ann-station"]) {
+  for (const id of ["vs-test-mic-station", "vs-test-speak-station", "vs-test-ann-station"]) {
     const sel = $(id);
     if (!sel) continue;
     const prev = sel.value || "";
@@ -2642,6 +2642,81 @@ function bindVoiceEvents() {
     } catch (err) {
       setInlineFeedback("vs-proactive-feedback", `Lỗi lưu quy tắc: ${err.message}`, "danger");
       showToast(`Lỗi lưu quy tắc Proactive Announcement: ${err.message}`);
+    }
+  });
+
+  $("vs-test-mic-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const resBox = $("vs-test-mic-result");
+    const btn = $("vs-test-mic-btn");
+    const stationId = $("vs-test-mic-station").value.trim() || null;
+    const durationSeconds = Number($("vs-test-mic-duration").value) || 4;
+
+    btn.disabled = true;
+    resBox.className = "alert alert-neutral";
+    resBox.textContent = "Đang gửi lệnh tới Voice Station...";
+    try {
+      const startRes = await apiFetch("/api/v1/voice-station/test-mic", {
+        method: "POST",
+        body: { station_id: stationId, duration_seconds: durationSeconds },
+      });
+      let test = startRes.test || {};
+      const testId = test.test_id;
+      resBox.textContent = `Đã xếp lệnh thử micro (${durationSeconds} giây) cho '${test.station_id || "station"}' — chờ nghe tiếng chuông rồi nói vào micro...`;
+
+      const deadline = Date.now() + (durationSeconds + 20) * 1000;
+      while (testId && Date.now() < deadline && (test.status === "queued" || test.status === "recording")) {
+        if (test.status === "recording") {
+          resBox.className = "alert alert-warn";
+          resBox.textContent = `Đang ghi âm ${durationSeconds} giây trên '${test.station_id}' — hãy nói tự nhiên vào micro PC ngay bây giờ...`;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 450));
+        const pollRes = await apiFetch(`/api/v1/voice-station/test-mic/${encodeURIComponent(testId)}`);
+        test = pollRes.test || test;
+      }
+
+      if (test.status === "completed") {
+        const peakPct = Math.round((Number(test.peak_level) || 0) * 100);
+        const rmsPct = Math.round((Number(test.rms_level) || 0) * 100);
+        const vadPct = Math.round((Number(test.max_vad_prob) || 0) * 100);
+        const hasText = Boolean(test.transcript);
+        const wakeCls = test.wake_matched ? "badge-ok" : "badge-neutral";
+        const wakeText = test.wake_matched
+          ? `Khớp tên đánh thức (${test.matched_phrase || test.wake_name || "OK"})`
+          : `Chưa chứa tên đánh thức '${test.wake_name || "Aegis"}'`;
+        resBox.className = `alert ${hasText ? "alert-ok" : "alert-warn"}`;
+        resBox.innerHTML = `
+          <div class="row wrap gap-sm">
+            <strong>Kết quả thử Micro:</strong>
+            <span class="badge ${peakPct >= 3 ? "badge-ok" : "badge-warn"}">Âm lượng đỉnh: ${peakPct}% (TB: ${rmsPct}%)</span>
+            <span class="badge ${vadPct >= 45 ? "badge-ok" : "badge-warn"}">VAD tiếng nói: ${vadPct}%</span>
+            <span class="badge badge-neutral">STT: ${escapeHtml(String(test.stt_latency_ms || 0))}ms</span>
+            <span class="badge ${wakeCls}">${escapeHtml(wakeText)}</span>
+          </div>
+          <div class="small"><strong>STT nhận được:</strong> ${
+            hasText
+              ? `<code>${escapeHtml(test.transcript)}</code>`
+              : `<span class="muted">(Không nhận ra chữ nào — kiểm tra âm lượng micro hoặc chọn lại cổng Input phía trên)</span>`
+          }</div>
+          <div class="small muted">Động cơ: <code>${escapeHtml(test.stt_engine || "—")}</code> · Voice Station: <code>${escapeHtml(
+            test.station_id || "—"
+          )}</code></div>
+        `;
+        showToast(hasText ? `Micro OK — STT nhận được: "${test.transcript}"` : "Đã xong thử micro nhưng chưa nhận ra lời nói.");
+      } else {
+        resBox.className = "alert alert-danger";
+        resBox.textContent = `Thử micro chưa hoàn tất (${test.status || "timeout"}): ${
+          test.error || "Voice Station không phản hồi kịp. Kiểm tra trạm đang trực tuyến."
+        }`;
+      }
+      const stRes = await apiFetch("/api/v1/voice-station/stations");
+      renderVoiceStations(stRes.stations || []);
+    } catch (err) {
+      resBox.className = "alert alert-danger";
+      resBox.textContent = `Lỗi thử micro: ${err.message}`;
+      showToast(`Lỗi thử micro: ${err.message}`);
+    } finally {
+      btn.disabled = false;
     }
   });
 

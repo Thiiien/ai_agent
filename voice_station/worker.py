@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import math
+import struct
 import time
 from collections import deque
 from collections.abc import Callable
@@ -110,6 +112,8 @@ class VoiceStationWorker:
         self._active_playback: _ActivePlayback | None = None
         self._pending_announcements: list[PlaybackItem] = []
         self._pending_announcement_ids: set[str] = set()
+        self._pending_mic_test: dict[str, Any] | None = None
+        self._handled_mic_test_ids: set[str] = set()
 
     def now(self) -> float:
         return float(self._clock())
@@ -770,6 +774,144 @@ class VoiceStationWorker:
                 self._pending_announcements.append(item)
                 self._pending_announcement_ids.add(item.item_id)
 
+        pending_mic = getattr(self.client, "last_pending_mic_test", None)
+        if isinstance(pending_mic, dict):
+            tid = str(pending_mic.get("test_id") or "").strip()
+            if tid and tid not in self._handled_mic_test_ids:
+                self._pending_mic_test = dict(pending_mic)
+
+    async def _run_mic_test(self, test_req: dict[str, Any]) -> None:
+        test_id = str(test_req.get("test_id") or "").strip()
+        if not test_id:
+            return
+        self._handled_mic_test_ids.add(test_id)
+        if len(self._handled_mic_test_ids) > 64:
+            self._handled_mic_test_ids.clear()
+            self._handled_mic_test_ids.add(test_id)
+
+        duration = max(1.5, min(8.0, float(test_req.get("duration_seconds") or 4.0)))
+        report_fn = getattr(self.client, "report_mic_test", None)
+        if not callable(report_fn):
+            return
+
+        if not self.mic_available:
+            await self._play_cue_safe("error")
+            await report_fn(
+                self.options.station_id,
+                test_id,
+                {
+                    "status": "failed",
+                    "wake_name": self.config.wake_name,
+                    "stt_engine": self._resolve_active_stt_engine(),
+                    "error": self.last_error or "Micro không khả dụng trên trạm Voice Station.",
+                },
+            )
+            return
+
+        prev_state = self.listening_state
+        self.listening_state = "listening"
+        self._reset_speech_buffer(clear_pre_roll=True)
+        await self._push_heartbeat_if_changed()
+        try:
+            await report_fn(self.options.station_id, test_id, {"status": "recording"})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to mark mic test %s recording: %s", test_id, exc)
+
+        await self._play_cue_safe("wake")
+
+        target_frames = max(1, int(round(duration / 0.032)))
+        collected = bytearray()
+        sample_rate = 16000
+        peak_abs = 0
+        sum_sq = 0.0
+        total_samples = 0
+        max_vad = 0.0
+        started_wall = time.monotonic()
+        frames_read = 0
+        empty_reads = 0
+
+        while frames_read < target_frames and (time.monotonic() - started_wall) < (duration + 1.0):
+            frame = await self.port.read_mic_frame(self.options.frame_timeout_seconds)
+            if frame is None:
+                empty_reads += 1
+                if empty_reads > max(20, target_frames):
+                    break
+                continue
+            empty_reads = 0
+            frames_read += 1
+            sample_rate = frame.sample_rate
+            collected.extend(frame.pcm16)
+            n = len(frame.pcm16) // 2
+            if n > 0:
+                samples = struct.unpack(f"<{n}h", frame.pcm16[: n * 2])
+                for s in samples:
+                    a = -s if s < 0 else s
+                    if a > peak_abs:
+                        peak_abs = a
+                    sum_sq += float(s * s)
+                total_samples += n
+            prob = float(self.port.speech_probability(frame))
+            if prob > max_vad:
+                max_vad = prob
+
+        peak_level = min(1.0, peak_abs / 32768.0) if total_samples > 0 else 0.0
+        rms_level = min(1.0, math.sqrt(sum_sq / total_samples) / 32768.0) if total_samples > 0 else 0.0
+
+        self.listening_state = "processing"
+        await self._push_heartbeat_if_changed()
+        await self._play_cue_safe("processing")
+
+        transcript = ""
+        stt_ms = 0
+        err_msg = ""
+        if collected:
+            t0 = time.perf_counter()
+            try:
+                transcript = (
+                    await self.port.transcribe(
+                        bytes(collected),
+                        sample_rate,
+                        language=self.config.language,
+                        model=self.config.stt_model,
+                        initial_prompt=self._build_initial_prompt(),
+                    )
+                ).strip()
+            except Exception as exc:  # noqa: BLE001
+                err_msg = f"Lỗi STT: {exc}"[:300]
+                logger.warning("Mic test STT failed: %s", exc)
+            stt_ms = int(round((time.perf_counter() - t0) * 1000))
+
+        match = match_wake_name(transcript, self.config.wake_name, self.config.wake_aliases)
+        if transcript:
+            self._record_heard(
+                transcript,
+                matched=match.matched,
+                prev_state="processing",
+                next_state=prev_state,
+            )
+
+        payload: dict[str, Any] = {
+            "status": "failed" if err_msg else "completed",
+            "peak_level": peak_level,
+            "rms_level": rms_level,
+            "max_vad_prob": max(0.0, min(1.0, max_vad)),
+            "transcript": _truncate_preview(transcript),
+            "stt_latency_ms": stt_ms,
+            "stt_engine": self._resolve_active_stt_engine(),
+            "wake_name": self.config.wake_name,
+            "wake_matched": match.matched if transcript else False,
+            "matched_phrase": match.matched_phrase,
+            "error": err_msg,
+        }
+        try:
+            await report_fn(self.options.station_id, test_id, payload)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to report mic test %s result: %s", test_id, exc)
+        finally:
+            self._reset_speech_buffer(clear_pre_roll=True)
+            self.listening_state = self._compute_idle_state()
+            await self._push_heartbeat_if_changed()
+
     async def _dispatch_next_announcement_if_idle(self) -> None:
         if (
             self.active_conversation
@@ -813,6 +955,17 @@ class VoiceStationWorker:
                 await asyncio.sleep(0)
             if self._active_playback is not None and self._active_playback.task.done():
                 await self._finalize_playback(apply_echo_cooldown=True)
+            return
+
+        # Idle (not speaking): run pending Owner-triggered mic test before other background tasks
+        if (
+            self._pending_mic_test is not None
+            and not self.active_conversation
+            and not self._awaiting_follow_up
+        ):
+            mic_test = self._pending_mic_test
+            self._pending_mic_test = None
+            await self._run_mic_test(mic_test)
             return
 
         # Idle (not speaking): dispatch queued proactive announcements if no active turn

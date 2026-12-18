@@ -922,6 +922,35 @@
           </div>
 
           <!-- One-Click Live Test Actions -->
+          <div class="card stack">
+            <h3>Thử Micro &amp; Nhận diện STT trực tiếp (<code>POST /api/v1/voice-station/test-mic</code>)</h3>
+            <p class="muted small">
+              Ghi âm trực tiếp từ đúng micro của <strong>Voice Station</strong> trên PC (không cần gọi tên đánh thức) để kiểm tra mức âm lượng micro, xác suất giọng nói ONNX Silero VAD, văn bản STT nhận ra và độ khớp với tên đánh thức hiện tại.
+            </p>
+            <form id="vs-test-mic-form" class="stack">
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="vs-test-mic-station">Voice Station đích</label>
+                  <select id="vs-test-mic-station">
+                    <option value="">Tự động chọn Voice Station trực tuyến</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="vs-test-mic-duration">Thời lượng ghi âm thử (giây)</label>
+                  <select id="vs-test-mic-duration">
+                    <option value="3">3 giây</option>
+                    <option value="4" selected>4 giây (khuyến nghị)</option>
+                    <option value="6">6 giây</option>
+                  </select>
+                </div>
+              </div>
+              <div class="row end">
+                <button type="submit" id="vs-test-mic-btn" class="btn btn-primary">Thử Micro ngay</button>
+              </div>
+            </form>
+            <div id="vs-test-mic-result" class="alert alert-neutral hidden" role="status"></div>
+          </div>
+
           <div class="grid-2">
             <div class="card stack">
               <h3>Thử giọng nói (<code>POST /api/v1/voice-station/test-speak</code>)</h3>

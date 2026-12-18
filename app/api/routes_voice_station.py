@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import JSONResponse
@@ -110,6 +110,29 @@ class TestSpeakRequest(BaseModel):
         max_length=2000,
     )
     ttl_seconds: float = Field(default=DEFAULT_PLAYBACK_TTL_SECONDS, ge=5.0, le=600.0)
+
+
+class MicTestStartRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    station_id: str | None = Field(default=None, max_length=64)
+    duration_seconds: float = Field(default=4.0, ge=1.5, le=8.0)
+
+
+class MicTestReportRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: Literal["recording", "completed", "failed"]
+    peak_level: float = Field(default=0.0, ge=0.0, le=1.0)
+    rms_level: float = Field(default=0.0, ge=0.0, le=1.0)
+    max_vad_prob: float = Field(default=0.0, ge=0.0, le=1.0)
+    transcript: str = Field(default="", max_length=240)
+    stt_latency_ms: int = Field(default=0, ge=0, le=120000)
+    stt_engine: str = Field(default="", max_length=80)
+    wake_name: str = Field(default="", max_length=64)
+    wake_matched: bool | None = None
+    matched_phrase: str = Field(default="", max_length=64)
+    error: str = Field(default="", max_length=300)
 
 
 class TestAnnouncementRequest(BaseModel):
@@ -385,7 +408,80 @@ async def poll_station_playback(
         "station_id": station_id,
         "items": items,
         "expired_dropped": dropped,
+        "pending_mic_test": hub.peek_pending_mic_test(station_id),
     }
+
+
+@router.post("/test-mic")
+async def start_voice_station_mic_test(
+    req: MicTestStartRequest | None = None,
+    _owner: Principal = Depends(require_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    body = req or MicTestStartRequest()
+    try:
+        test = hub.enqueue_mic_test(
+            body.station_id,
+            duration_seconds=body.duration_seconds,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    return {"status": "queued", "test": test}
+
+
+@router.get("/test-mic/{test_id}")
+async def get_voice_station_mic_test(
+    test_id: str,
+    _owner: Principal = Depends(require_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    test = hub.get_mic_test(test_id)
+    if test is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Mic test '{test_id}' not found",
+        )
+    return {"test": test}
+
+
+@router.post("/stations/{station_id}/mic-tests/{test_id}")
+async def report_voice_station_mic_test(
+    station_id: str,
+    test_id: str,
+    req: MicTestReportRequest,
+    _caller: Principal = Depends(require_voice_station_or_owner),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+) -> dict[str, Any]:
+    try:
+        test = hub.update_mic_test(
+            station_id,
+            test_id,
+            status=req.status,
+            peak_level=req.peak_level,
+            rms_level=req.rms_level,
+            max_vad_prob=req.max_vad_prob,
+            transcript=req.transcript,
+            stt_latency_ms=req.stt_latency_ms,
+            stt_engine=req.stt_engine,
+            wake_name=req.wake_name,
+            wake_matched=req.wake_matched,
+            matched_phrase=req.matched_phrase,
+            error=req.error,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(exc),
+        ) from exc
+    if test is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Mic test '{test_id}' not found for station '{station_id}'",
+        )
+    return {"status": test["status"], "test": test}
 
 
 @router.post("/stations/{station_id}/playback/{item_id}/ack")

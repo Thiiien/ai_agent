@@ -121,6 +121,7 @@ class VoiceStationCoreClient:
             timeout=timeout_seconds,
             transport=transport,
         )
+        self.last_pending_mic_test: dict[str, Any] | None = None
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -177,11 +178,28 @@ class VoiceStationCoreClient:
         )
         resp.raise_for_status()
         body = resp.json()
+        pending_mic = body.get("pending_mic_test")
+        self.last_pending_mic_test = dict(pending_mic) if isinstance(pending_mic, dict) else None
         return [
             PlaybackItem.from_dict(item)
             for item in (body.get("items") or [])
             if isinstance(item, dict)
         ]
+
+    async def report_mic_test(
+        self,
+        station_id: str,
+        test_id: str,
+        payload: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        resp = await self._http.post(
+            f"/api/v1/voice-station/stations/{station_id}/mic-tests/{test_id}",
+            json=payload,
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        return dict(resp.json())
 
     async def ack_playback(
         self,

@@ -86,6 +86,10 @@ def test_owner_console_serves_home_node_voice_station_ui_contract(tmp_path: Path
         # 2. Live station status section & refresh button
         assert 'id="vs-stations-list"' in html
         assert 'id="vs-refresh-btn"' in html
+        assert 'id="vs-test-mic-form"' in html
+        assert 'id="vs-test-mic-btn"' in html
+        assert 'id="vs-test-mic-result"' in html
+        assert "/api/v1/voice-station/test-mic" in js
 
         # 3. Voice Station settings form controls & online-TTS privacy note
         for control_id in (

@@ -2431,3 +2431,116 @@ def test_local_adapter_sherpa_and_vad_paths_reject_boundary_escapes(
     assert adapter._resolve_sherpa_vi_files() is None
     assert escape_hits >= 2
 
+
+def test_wake_matching_accepts_vietnamese_hey_variants_and_strips_decoder_junk() -> None:
+    from voice_station.local_adapter import _clean_stt_transcript
+    from voice_station.wake import match_wake_name
+
+    for spoken in ("HAY THIỆN", "Chào Thiện ơi bật đèn", "Ê Thiện bây giờ là mấy giờ"):
+        m = match_wake_name(spoken, "Thiện", [])
+        assert m.matched is True, f"Expected '{spoken}' to match wake_name='Thiện'"
+
+    assert _clean_stt_transcript("<") == ""
+    assert _clean_stt_transcript("<unk> <> ...") == ""
+    assert _clean_stt_transcript("<unk> BẠN ƠI BÂY GIỜ LÀ MẤY GIỜ") == "BẠN ƠI BÂY GIỜ LÀ MẤY GIỜ"
+
+
+@pytest.mark.asyncio
+async def test_owner_mic_test_end_to_end_captures_levels_vad_and_transcript(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    now_holder = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now_holder[0]
+
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+
+    async with httpx.AsyncClient(
+        transport=transport,
+        base_url="http://testserver",
+        headers={"Authorization": "Bearer tok_owner"},
+    ) as owner_http:
+        put_resp = await owner_http.put(
+            "/api/v1/voice-station/settings",
+            json={"wake_name": "Thiện", "stt_model": "sherpa-vi"},
+        )
+        assert put_resp.status_code == 200
+
+        # Non-Owner User is denied 403 on test-mic endpoints
+        non_owner_resp = await owner_http.post(
+            "/api/v1/voice-station/test-mic",
+            headers={"Authorization": "Bearer tok_alice"},
+            json={"station_id": "living_room", "duration_seconds": 2.0},
+        )
+        assert non_owner_resp.status_code == 403
+
+        port = FakeAudioSpeechPort(
+            input_devices=[AudioDeviceInfo(id="0", name="Test Mic", is_default=True)],
+            output_devices=[AudioDeviceInfo(id="1", name="Test Speaker", is_default=True)],
+            mic_frames=[
+                AudioFrame(pcm16=b"\x00\x20" * 512, sample_rate=16000, vad_hint=0.92)
+                for _ in range(70)
+            ],
+            transcriptions=["HAY THIỆN BÂY GIỜ LÀ MẤY GIỜ"],
+            active_stt_engine="sherpa-onnx:zipformer-vi-30M(int8,t=4)",
+        )
+        client = VoiceStationCoreClient(
+            base_url="http://testserver",
+            token="tok_station_secret",
+            transport=transport,
+        )
+        worker = VoiceStationWorker(
+            client=client,
+            port=port,
+            options=WorkerOptions(
+                station_id="living_room",
+                room_area="Phòng khách",
+                heartbeat_interval_seconds=60.0,
+                playback_poll_interval_seconds=0.5,
+            ),
+            clock=_clock,
+        )
+        try:
+            await worker.initialize()
+
+            start_resp = await owner_http.post(
+                "/api/v1/voice-station/test-mic",
+                json={"station_id": "living_room", "duration_seconds": 2.0},
+            )
+            assert start_resp.status_code == 200
+            test_id = start_resp.json()["test"]["test_id"]
+
+            now_holder[0] += 1.0
+            await worker.step_once()
+
+            result_resp = await owner_http.get(f"/api/v1/voice-station/test-mic/{test_id}")
+            assert result_resp.status_code == 200
+            test_data = result_resp.json()["test"]
+            assert test_data["status"] == "completed"
+            assert test_data["transcript"] == "HAY THIỆN BÂY GIỜ LÀ MẤY GIỜ"
+            assert test_data["wake_matched"] is True
+            assert test_data["wake_name"] == "Thiện"
+            assert test_data["peak_level"] > 0.2
+            assert test_data["rms_level"] > 0.2
+            assert test_data["max_vad_prob"] >= 0.9
+            assert "wake" in port.cues_played
+            assert "processing" in port.cues_played
+        finally:
+            await worker.aclose()
+
+

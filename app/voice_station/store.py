@@ -391,6 +391,48 @@ class PlaybackQueueItem:
         }
 
 
+@dataclass(slots=True)
+class MicTestRecord:
+    test_id: str
+    station_id: str
+    duration_seconds: float
+    created_epoch: float
+    expires_epoch: float
+    created_at: str
+    status: str = "queued"
+    completed_at: str = ""
+    peak_level: float = 0.0
+    rms_level: float = 0.0
+    max_vad_prob: float = 0.0
+    transcript: str = ""
+    stt_latency_ms: int = 0
+    stt_engine: str = ""
+    wake_name: str = ""
+    wake_matched: bool | None = None
+    matched_phrase: str = ""
+    error: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "test_id": self.test_id,
+            "station_id": self.station_id,
+            "duration_seconds": self.duration_seconds,
+            "status": self.status,
+            "created_at": self.created_at,
+            "completed_at": self.completed_at,
+            "peak_level": round(self.peak_level, 4),
+            "rms_level": round(self.rms_level, 4),
+            "max_vad_prob": round(self.max_vad_prob, 4),
+            "transcript": self.transcript,
+            "stt_latency_ms": self.stt_latency_ms,
+            "stt_engine": self.stt_engine,
+            "wake_name": self.wake_name,
+            "wake_matched": self.wake_matched,
+            "matched_phrase": self.matched_phrase,
+            "error": self.error,
+        }
+
+
 # shortcut: single-process in-memory station registry/queue, upgrade to SQLite/Redis if running multi-worker Assistant Core
 class VoiceStationHub:
     """In-memory multi-room station registry and per-station playback queue."""
@@ -405,6 +447,7 @@ class VoiceStationHub:
         self.online_ttl_seconds = max(5.0, float(online_ttl_seconds))
         self._stations: dict[str, StationRecord] = {}
         self._queues: dict[str, list[PlaybackQueueItem]] = {}
+        self._mic_tests: dict[str, MicTestRecord] = {}
 
     def now(self) -> float:
         return float(self._clock())
@@ -601,6 +644,100 @@ class VoiceStationHub:
                 popped.status = clean_status
                 return popped.to_dict()
         return None
+
+    def enqueue_mic_test(
+        self,
+        station_id: str | None = None,
+        *,
+        duration_seconds: float = 4.0,
+        ttl_seconds: float = 30.0,
+    ) -> dict[str, Any]:
+        target_sid = self.resolve_target_station_id(station_id)
+        dur = float(duration_seconds)
+        if not math.isfinite(dur) or dur < 1.5 or dur > 8.0:
+            raise ValueError("duration_seconds must be between 1.5 and 8.0")
+        now_epoch = self.now()
+        for rec in self._mic_tests.values():
+            if rec.station_id == target_sid and rec.status == "queued":
+                rec.status = "expired"
+        test = MicTestRecord(
+            test_id=f"mt_{uuid4().hex[:10]}",
+            station_id=target_sid,
+            duration_seconds=dur,
+            created_epoch=now_epoch,
+            expires_epoch=now_epoch + max(5.0, float(ttl_seconds)),
+            created_at=_epoch_to_utc_iso(now_epoch),
+        )
+        self._mic_tests[test.test_id] = test
+        if len(self._mic_tests) > 64:
+            oldest_key = next(iter(self._mic_tests))
+            self._mic_tests.pop(oldest_key, None)
+        return test.to_dict()
+
+    def _expire_mic_test_if_needed(self, rec: MicTestRecord, now_epoch: float) -> None:
+        if rec.status in ("queued", "recording") and rec.expires_epoch <= now_epoch:
+            rec.status = "expired"
+            rec.error = rec.error or "Voice Station did not respond before mic test expired."
+
+    def get_mic_test(self, test_id: str) -> dict[str, Any] | None:
+        rec = self._mic_tests.get(str(test_id or "").strip())
+        if rec is None:
+            return None
+        self._expire_mic_test_if_needed(rec, self.now())
+        return rec.to_dict()
+
+    def peek_pending_mic_test(self, station_id: str) -> dict[str, Any] | None:
+        clean_id = validate_station_id(station_id)
+        now_epoch = self.now()
+        for rec in reversed(list(self._mic_tests.values())):
+            if rec.station_id != clean_id:
+                continue
+            self._expire_mic_test_if_needed(rec, now_epoch)
+            if rec.status == "queued":
+                return rec.to_dict()
+        return None
+
+    def update_mic_test(
+        self,
+        station_id: str,
+        test_id: str,
+        *,
+        status: str,
+        peak_level: float = 0.0,
+        rms_level: float = 0.0,
+        max_vad_prob: float = 0.0,
+        transcript: str = "",
+        stt_latency_ms: int = 0,
+        stt_engine: str = "",
+        wake_name: str = "",
+        wake_matched: bool | None = None,
+        matched_phrase: str = "",
+        error: str = "",
+    ) -> dict[str, Any] | None:
+        clean_id = validate_station_id(station_id)
+        clean_status = str(status or "").strip().lower()
+        if clean_status not in ("recording", "completed", "failed"):
+            raise ValueError(f"Invalid mic test status '{status}'")
+        rec = self._mic_tests.get(str(test_id or "").strip())
+        if rec is None or rec.station_id != clean_id:
+            return None
+        now_epoch = self.now()
+        rec.status = clean_status
+        if clean_status == "recording":
+            rec.expires_epoch = max(rec.expires_epoch, now_epoch + rec.duration_seconds + 20.0)
+        else:
+            rec.completed_at = _epoch_to_utc_iso(now_epoch)
+            rec.peak_level = max(0.0, min(1.0, float(peak_level)))
+            rec.rms_level = max(0.0, min(1.0, float(rms_level)))
+            rec.max_vad_prob = max(0.0, min(1.0, float(max_vad_prob)))
+            rec.transcript = " ".join(str(transcript or "").split()).strip()[:MAX_LIVE_PREVIEW_CHARS]
+            rec.stt_latency_ms = max(0, int(stt_latency_ms))
+            rec.stt_engine = str(stt_engine or "").strip()[:80]
+            rec.wake_name = str(wake_name or "").strip()[:64]
+            rec.wake_matched = wake_matched
+            rec.matched_phrase = str(matched_phrase or "").strip()[:64]
+            rec.error = str(error or "").strip()[:300]
+        return rec.to_dict()
 
     def get_station(self, station_id: str) -> dict[str, Any] | None:
         clean_id = validate_station_id(station_id)

@@ -26,6 +26,18 @@ DEPLOY_README_PATH = DEPLOY_DIR / "README.md"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_local.ps1"
 HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
 LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
+MODELFILE_PATH = REPO_ROOT / "Modelfile.ai-agent"
+
+
+def _parse_env_template(path: Path) -> dict[str, str]:
+    env_keys: dict[str, str] = {}
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        env_keys[k.strip()] = v.strip().strip('"').strip("'")
+    return env_keys
 
 
 def _normalize_depends_on(raw: Any) -> dict[str, dict[str, Any]]:
@@ -134,15 +146,7 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
 
 def test_linux_env_example_template_complete_and_secret_free() -> None:
     assert ENV_EXAMPLE_PATH.is_file(), f"Missing env template: {ENV_EXAMPLE_PATH}"
-    text = ENV_EXAMPLE_PATH.read_text(encoding="utf-8")
-
-    env_keys: dict[str, str] = {}
-    for raw_line in text.splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        env_keys[k.strip()] = v.strip().strip('"').strip("'")
+    env_keys = _parse_env_template(ENV_EXAMPLE_PATH)
 
     required_keys = (
         "BACKEND_HOST",
@@ -164,23 +168,18 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
     for key in required_keys:
         assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
 
-    assert env_keys["LOCAL_LLM_KEEP_ALIVE"] == "-1"
-    assert env_keys["OLLAMA_KEEP_ALIVE"] == "-1"
-    assert env_keys["OLLAMA_FLASH_ATTENTION"] == "1"
-    assert env_keys["OLLAMA_NUM_PARALLEL"] == "2"
-
-    # Root .env.example must expose the same keep-alive and Ollama CPU defaults
-    root_env_keys: dict[str, str] = {}
-    for raw_line in (REPO_ROOT / ".env.example").read_text(encoding="utf-8").splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        k, v = line.split("=", 1)
-        root_env_keys[k.strip()] = v.strip().strip('"').strip("'")
-    assert root_env_keys.get("LOCAL_LLM_KEEP_ALIVE") == "-1"
-    assert root_env_keys.get("OLLAMA_KEEP_ALIVE") == "-1"
-    assert root_env_keys.get("OLLAMA_FLASH_ATTENTION") == "1"
-    assert root_env_keys.get("OLLAMA_NUM_PARALLEL") == "2"
+    expected_ollama_defaults = {
+        "LOCAL_LLM_KEEP_ALIVE": "-1",
+        "OLLAMA_KEEP_ALIVE": "-1",
+        "OLLAMA_FLASH_ATTENTION": "1",
+        "OLLAMA_NUM_PARALLEL": "2",
+    }
+    for template_path in (ENV_EXAMPLE_PATH, REPO_ROOT / ".env.example"):
+        parsed = _parse_env_template(template_path)
+        for key, expected_val in expected_ollama_defaults.items():
+            assert parsed.get(key) == expected_val, (
+                f"Expected {key}={expected_val!r} in {template_path.name}, got {parsed.get(key)!r}"
+            )
 
     # Secret fields must only hold safe placeholders, never real tokens
     for secret_key in (
@@ -411,6 +410,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "OLLAMA_FLASH_ATTENTION",
         "OLLAMA_NUM_PARALLEL",
         "ai-agent-llm",
+        "Modelfile.ai-agent",
         "num_thread 4",
         "num_ctx 3072",
         "Owner Console",
@@ -420,6 +420,18 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "docker-compose.audio.yml",
     ):
         assert expected_snippet in guide, f"HOME_NODE_GUIDE.md must document '{expected_snippet}'"
+    assert "Modelfile.ai-agent-llm" not in guide
+
+    assert MODELFILE_PATH.is_file(), f"Missing Modelfile: {MODELFILE_PATH}"
+    modelfile_lines = {line.strip() for line in MODELFILE_PATH.read_text(encoding="utf-8").splitlines()}
+    for required_line in (
+        "FROM qwen2.5:3b",
+        "PARAMETER num_thread 4",
+        "PARAMETER num_ctx 3072",
+        "PARAMETER num_predict 512",
+        "PARAMETER temperature 0.2",
+    ):
+        assert required_line in modelfile_lines, f"Modelfile.ai-agent missing '{required_line}'"
 
 
 async def test_bridge_heartbeat_loop_registers_when_core_starts_after_bridge() -> None:

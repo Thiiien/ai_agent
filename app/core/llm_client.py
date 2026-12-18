@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import ipaddress
 import json
+import logging
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
@@ -20,7 +21,7 @@ from app.memory.db import connect_db, init_db, run_db
 
 ACTIVE_CHAT_MODEL_SETTING_KEY = "active_chat_model"
 EMBED_CACHE_MAX = 256
-OLLAMA_KEEP_ALIVE = "-1"
+logger = logging.getLogger(__name__)
 _TOOL_UNSUPPORTED_MARKERS: tuple[str, ...] = (
     "does not support tools",
     "does not support tool",
@@ -534,55 +535,61 @@ async def inspect_ollama_runtime(
     }
 
 
-def resolve_ollama_keep_alive(settings: Settings) -> str:
-    return validate_ollama_keep_alive(settings.local_llm_keep_alive)
-
-
 async def warmup_ollama_models(
     settings: Settings,
     transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Best-effort Ollama keep_alive pre-load (warms both ports when split; only chat model on single port)."""
-    keep_alive = resolve_ollama_keep_alive(settings)
+    raw_keep_alive = validate_ollama_keep_alive(settings.local_llm_keep_alive)
+    # Ollama's api.Duration.UnmarshalJSON rejects "-1"/"0" as JSON strings (missing unit), requiring JSON ints.
+    keep_alive: int | str = int(raw_keep_alive) if raw_keep_alive in {"-1", "0"} else raw_keep_alive
     root = _ollama_root_url(settings)
     emb_root = _ollama_embedding_root_url(settings)
-    payload = {
-        "model": settings.local_llm_model_id,
-        "prompt": "",
-        "keep_alive": keep_alive,
-    }
-    emb_payload = {
-        "model": settings.local_embedding_model_id,
-        "input": "warmup",
-        "keep_alive": keep_alive,
-    }
-    try:
-        if transport is not None:
-            async with httpx.AsyncClient(
-                timeout=10.0,
-                transport=transport,
-                trust_env=should_trust_proxy_env(root),
-            ) as temp_client:
-                await temp_client.post(f"{root}/api/generate", json=payload)
-            if emb_root != root:
+    targets: list[tuple[str, str, dict[str, Any]]] = [
+        (
+            root,
+            f"{root}/api/generate",
+            {
+                "model": settings.local_llm_model_id,
+                "prompt": "",
+                "keep_alive": keep_alive,
+            },
+        )
+    ]
+    if emb_root != root:
+        targets.append(
+            (
+                emb_root,
+                f"{emb_root}/api/embed",
+                {
+                    "model": settings.local_embedding_model_id,
+                    "input": "warmup",
+                    "keep_alive": keep_alive,
+                },
+            )
+        )
+
+    warmup_timeout = min(30.0, settings.local_llm_timeout_seconds)
+    for base_root, url, body in targets:
+        try:
+            if transport is not None:
                 async with httpx.AsyncClient(
                     timeout=10.0,
                     transport=transport,
-                    trust_env=should_trust_proxy_env(emb_root),
-                ) as emb_client:
-                    await emb_client.post(f"{emb_root}/api/embed", json=emb_payload)
-        else:
-            warmup_timeout = min(30.0, settings.local_llm_timeout_seconds)
-            chat_http = _get_shared_http_client(
-                settings.local_llm_timeout_seconds,
-                trust_env=should_trust_proxy_env(root),
-            )
-            await chat_http.post(f"{root}/api/generate", json=payload, timeout=warmup_timeout)
-            if emb_root != root:
-                emb_http = _get_shared_http_client(
+                    trust_env=should_trust_proxy_env(base_root),
+                ) as client:
+                    resp = await client.post(url, json=body)
+            else:
+                client = _get_shared_http_client(
                     settings.local_llm_timeout_seconds,
-                    trust_env=should_trust_proxy_env(emb_root),
+                    trust_env=should_trust_proxy_env(base_root),
                 )
-                await emb_http.post(f"{emb_root}/api/embed", json=emb_payload, timeout=warmup_timeout)
-    except Exception:  # noqa: BLE001
-        pass
+                resp = await client.post(url, json=body, timeout=warmup_timeout)
+            if resp.status_code >= 400:
+                logger.warning(
+                    "Ollama warmup failed for model '%s' (HTTP %s)",
+                    body["model"],
+                    resp.status_code,
+                )
+        except Exception:  # noqa: BLE001
+            pass

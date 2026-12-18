@@ -10,7 +10,7 @@ from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 USER_ID_PATTERN = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
-OLLAMA_KEEP_ALIVE_PATTERN = re.compile(r"^(?:\d+(?:ns|us|ms|s|m|h))+$")
+OLLAMA_KEEP_ALIVE_PATTERN = re.compile(r"^-?(?:(?:\d+(?:\.\d+)?|\.\d+)(?:ns|us|ms|s|m|h))+$")
 DOMAIN_PATTERN = re.compile(
     r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$"
 )
@@ -43,15 +43,12 @@ def validate_user_id(user_id: str) -> str:
 
 
 def validate_ollama_keep_alive(raw: str) -> str:
-    if not isinstance(raw, str) or any(ord(ch) < 32 for ch in raw):
-        raise ValueError(
-            f"Invalid LOCAL_LLM_KEEP_ALIVE {raw!r}: must be '-1', '0', or an Ollama duration (e.g. '30m', '2h', '600s')"
-        )
-    clean = raw.strip()
-    if clean in {"-1", "0"} or OLLAMA_KEEP_ALIVE_PATTERN.fullmatch(clean):
-        return clean
+    if isinstance(raw, str) and not any(ord(ch) < 32 for ch in raw):
+        clean = raw.strip()
+        if clean in {"-1", "0"} or OLLAMA_KEEP_ALIVE_PATTERN.fullmatch(clean):
+            return clean
     raise ValueError(
-        f"Invalid LOCAL_LLM_KEEP_ALIVE '{raw}': must be '-1', '0', or an Ollama duration (e.g. '30m', '2h', '600s')"
+        f"Invalid LOCAL_LLM_KEEP_ALIVE {raw!r}: must be '-1', '0', or an Ollama duration (e.g. '30m', '1.5h', '-1m')"
     )
 
 

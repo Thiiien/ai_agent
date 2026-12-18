@@ -152,7 +152,7 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
     PARAMETER temperature 0.2
     ```
     ```powershell
-    ollama create ai-agent-llm -f .\Modelfile.ai-agent-llm
+    ollama create ai-agent-llm -f .\Modelfile.ai-agent
     ```
 - **Giới hạn luồng CPU cho STT**: mặc định `VOICE_STATION_CPU_THREADS=4` (giới hạn an toàn `1..8`, có thể hạ xuống `2` trên máy ít nhân) để **Sherpa-ONNX** / `faster-whisper` (`int8`) phản hồi nhanh mà vẫn nhường tài nguyên cho Ollama khi suy luận LLM cục bộ.
 - **Chọn mô hình STT hợp lý**:

@@ -3,14 +3,12 @@ import json
 import httpx
 import pytest
 
-from app.core.config import Settings
+from app.core.config import Settings, validate_ollama_keep_alive
 from app.core.llm_client import (
-    OLLAMA_KEEP_ALIVE,
     build_local_chat_client,
     check_local_llm_health,
     close_chat_client,
     embed_texts,
-    resolve_ollama_keep_alive,
     should_trust_proxy_env,
     warmup_ollama_models,
 )
@@ -88,53 +86,74 @@ async def test_warmup_ollama_models_preloads_only_chat_model() -> None:
         return httpx.Response(200, json={"done": True})
 
     settings = Settings(_env_file=None)
-    assert OLLAMA_KEEP_ALIVE == "-1"
     assert settings.local_llm_keep_alive == "-1"
     await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
     assert called_paths == [
         (
             "/api/generate",
-            {"model": "ai-agent-llm", "prompt": "", "keep_alive": "-1"},
+            {"model": "ai-agent-llm", "prompt": "", "keep_alive": -1},
         )
     ]
+    assert type(called_paths[0][1]["keep_alive"]) is int
 
 
 async def test_warmup_ollama_models_honors_custom_keep_alive_and_rejects_invalid_values() -> None:
-    called_paths: list[tuple[int | None, str, dict[str, object]]] = []
+    for configured, expected_json in (
+        ("0", 0),
+        ("15m", "15m"),
+        ("1.5h", "1.5h"),
+        ("-1m", "-1m"),
+    ):
+        called_paths: list[tuple[int | None, str, dict[str, object]]] = []
 
-    def handler(request: httpx.Request) -> httpx.Response:
-        called_paths.append(
-            (request.url.port, request.url.path, json.loads(request.content.decode("utf-8")))
+        def handler(request: httpx.Request) -> httpx.Response:
+            called_paths.append(
+                (request.url.port, request.url.path, json.loads(request.content.decode("utf-8")))
+            )
+            return httpx.Response(200, json={"done": True})
+
+        settings = Settings(
+            _env_file=None,
+            LOCAL_LLM_BASE_URL="http://127.0.0.1:11434/v1",
+            LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1",
+            LOCAL_LLM_KEEP_ALIVE=configured,
         )
-        return httpx.Response(200, json={"done": True})
+        await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
+        assert called_paths == [
+            (11434, "/api/generate", {"model": "ai-agent-llm", "prompt": "", "keep_alive": expected_json}),
+            (11435, "/api/embed", {"model": "bge-m3", "input": "warmup", "keep_alive": expected_json}),
+        ]
+        assert type(called_paths[0][2]["keep_alive"]) is type(expected_json)
+        assert type(called_paths[1][2]["keep_alive"]) is type(expected_json)
 
-    settings = Settings(
-        _env_file=None,
-        LOCAL_LLM_BASE_URL="http://127.0.0.1:11434/v1",
-        LOCAL_EMBEDDING_BASE_URL="http://127.0.0.1:11435/v1",
-        LOCAL_LLM_KEEP_ALIVE="15m",
-    )
-    await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
-    assert called_paths == [
-        (11434, "/api/generate", {"model": "ai-agent-llm", "prompt": "", "keep_alive": "15m"}),
-        (11435, "/api/embed", {"model": "bge-m3", "input": "warmup", "keep_alive": "15m"}),
-    ]
-
-    for valid in ("-1", "0", "30m", "2h", "600s", "500ms", " 45m "):
+    for valid in ("-1", "0", "15m", "30m", "1.5h", "0.5m", "-1m", "-5m", "2h", "600s", "500ms", " 45m "):
+        assert validate_ollama_keep_alive(valid) == valid.strip()
         cfg = Settings(_env_file=None, LOCAL_LLM_KEEP_ALIVE=valid)
         assert cfg.local_llm_keep_alive == valid.strip()
-        assert resolve_ollama_keep_alive(cfg) == valid.strip()
 
-    for invalid in ("", "   ", "forever", "-2", "-5m", "30d", "10", "30m\n"):
+    for invalid in ("", "   ", "30m\n", "forever", "30d", "-5", "-2", "10", "15min"):
+        with pytest.raises(ValueError):
+            validate_ollama_keep_alive(invalid)
         with pytest.raises(ValueError):
             Settings(_env_file=None, LOCAL_LLM_KEEP_ALIVE=invalid)
 
     mutated = Settings(_env_file=None)
     mutated.local_llm_keep_alive = "forever"
     with pytest.raises(ValueError):
-        resolve_ollama_keep_alive(mutated)
-    with pytest.raises(ValueError):
-        await warmup_ollama_models(mutated, transport=httpx.MockTransport(handler))
+        await warmup_ollama_models(mutated, transport=httpx.MockTransport(lambda _: httpx.Response(200)))
+
+
+async def test_warmup_ollama_models_logs_warning_on_http_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "invalid keep_alive"})
+
+    settings = Settings(_env_file=None)
+    with caplog.at_level("WARNING", logger="app.core.llm_client"):
+        await warmup_ollama_models(settings, transport=httpx.MockTransport(handler))
+
+    assert any("ai-agent-llm" in rec.message and "400" in rec.message for rec in caplog.records)
 
 
 def test_startup_and_owner_model_switch_warmup_use_configured_keep_alive(tmp_path) -> None:

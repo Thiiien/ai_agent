@@ -5,6 +5,7 @@ import logging
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Any
 
 from voice_station.client import PlaybackItem, StationConfig, VoiceStationCoreClient
@@ -12,6 +13,20 @@ from voice_station.port import AudioDeviceInfo, AudioFrame, AudioSpeechPort
 from voice_station.wake import WakeMatch, is_probable_self_echo, match_wake_name
 
 logger = logging.getLogger("voice_station.worker")
+
+_MAX_LIVE_PREVIEW_CHARS = 240
+
+
+def _truncate_preview(raw: str) -> str:
+    return " ".join(str(raw or "").split()).strip()[:_MAX_LIVE_PREVIEW_CHARS]
+
+
+def _epoch_to_utc_iso(epoch_seconds: float) -> str:
+    return (
+        datetime.fromtimestamp(epoch_seconds, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,10 +77,15 @@ class VoiceStationWorker:
         self.listening_state: str = "idle"
         self.active_conversation: bool = False
         self.last_error: str = ""
+        self.last_heard_text: str = ""
+        self.last_wake_matched: bool | None = None
+        self.last_reply_preview: str = ""
+        self.last_heard_at: str = ""
 
         self._opened_input_device: str | None = None
         self._opened_output_device: str | None = None
         self._last_heartbeat_epoch: float = 0.0
+        self._last_reported_snapshot: tuple[Any, ...] | None = None
         self._last_poll_epoch: float = 0.0
         self._stop_event = asyncio.Event()
 
@@ -186,6 +206,19 @@ class VoiceStationWorker:
                 self.last_error = f"Config fetch failed: {exc}"[:300]
         return self.config
 
+    def _live_snapshot(self) -> tuple[Any, ...]:
+        return (
+            self.listening_state,
+            self.active_conversation,
+            self.mic_available,
+            self.speaker_available,
+            self.last_error,
+            self.last_heard_text,
+            self.last_wake_matched,
+            self.last_reply_preview,
+            self.last_heard_at,
+        )
+
     def _build_heartbeat_payload(self) -> dict[str, Any]:
         stt_label = f"faster-whisper:{self.config.stt_model}(int8)"
         if getattr(self.port, "active_stt_engine", ""):
@@ -206,20 +239,59 @@ class VoiceStationWorker:
             "output_devices": [d.to_dict() for d in self.output_devices],
             "active_conversation": self.active_conversation,
             "last_error": self.last_error[:300],
+            "last_heard_text": self.last_heard_text,
+            "last_wake_matched": self.last_wake_matched,
+            "last_reply_preview": self.last_reply_preview,
+            "last_heard_at": self.last_heard_at,
         }
 
     async def send_heartbeat_and_sync(self) -> dict[str, Any] | None:
         self._last_heartbeat_epoch = self.now()
+        snapshot = self._live_snapshot()
         try:
             resp = await self.client.send_heartbeat(self._build_heartbeat_payload())
         except Exception as exc:  # noqa: BLE001
             logger.warning("Voice Station heartbeat failed: %s", exc)
             return None
 
+        self._last_reported_snapshot = snapshot
         remote_updated = str(resp.get("config_updated_at") or "")
         if remote_updated and remote_updated != self.config.updated_at:
             await self.refresh_config()
+            if self._live_snapshot() != self._last_reported_snapshot:
+                await self._push_heartbeat_if_changed()
         return resp
+
+    async def _push_heartbeat_if_changed(self) -> None:
+        if self._live_snapshot() != self._last_reported_snapshot:
+            await self.send_heartbeat_and_sync()
+
+    async def _play_cue_safe(self, cue_name: str) -> None:
+        if not self.speaker_available:
+            return
+        try:
+            await self.port.play_cue(cue_name, output_device=self.config.output_device)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to play %s cue: %s", cue_name, exc)
+
+    def _record_heard(
+        self,
+        transcript: str,
+        *,
+        matched: bool,
+        prev_state: str,
+        next_state: str,
+    ) -> None:
+        self.last_heard_text = _truncate_preview(transcript)
+        self.last_wake_matched = matched
+        self.last_heard_at = _epoch_to_utc_iso(self.now())
+        logger.info(
+            "Voice Station heard=%r matched=%s state=%s->%s",
+            self.last_heard_text,
+            matched,
+            prev_state,
+            next_state,
+        )
 
     async def initialize(self) -> None:
         await self.refresh_config()
@@ -272,7 +344,12 @@ class VoiceStationWorker:
         finally:
             self._pending_announcement_ids.discard(item.item_id)
 
-    async def _finalize_playback(self, *, apply_echo_cooldown: bool = True) -> None:
+    async def _finalize_playback(
+        self,
+        *,
+        apply_echo_cooldown: bool = True,
+        push_heartbeat: bool = True,
+    ) -> None:
         active = self._active_playback
         if active is None:
             return
@@ -298,6 +375,8 @@ class VoiceStationWorker:
         if active.item is not None:
             ack_status = "played" if completed else "cancelled"
             await self._ack_announcement_item(active.item, ack_status)
+        if push_heartbeat:
+            await self._push_heartbeat_if_changed()
 
     async def _cancel_active_playback(self) -> None:
         active = self._active_playback
@@ -313,7 +392,7 @@ class VoiceStationWorker:
                 await active.task
             except (asyncio.CancelledError, Exception):  # noqa: BLE001
                 pass
-        await self._finalize_playback(apply_echo_cooldown=False)
+        await self._finalize_playback(apply_echo_cooldown=False, push_heartbeat=False)
 
     async def _start_playback(
         self,
@@ -332,6 +411,7 @@ class VoiceStationWorker:
                     await self._ack_announcement_item(item, "cancelled")
                 else:
                     self._pending_announcement_ids.discard(item.item_id)
+            await self._push_heartbeat_if_changed()
             return
 
         if item is not None and item.item_id:
@@ -340,6 +420,7 @@ class VoiceStationWorker:
         self.listening_state = "speaking"
         if is_conversation_reply:
             self.active_conversation = True
+            self.last_reply_preview = _truncate_preview(clean_text)
         self._reset_speech_buffer()
 
         cancel_event = asyncio.Event()
@@ -364,6 +445,7 @@ class VoiceStationWorker:
                 self.active_conversation = False
             self.listening_state = self._compute_idle_state()
             await self._ack_announcement_item(item, "cancelled")
+            await self._push_heartbeat_if_changed()
             return
 
         self._active_playback = _ActivePlayback(
@@ -373,6 +455,7 @@ class VoiceStationWorker:
             item=item,
             is_conversation_reply=is_conversation_reply,
         )
+        await self._push_heartbeat_if_changed()
         # Let playback task begin executing (and finish immediately if non-blocking)
         await asyncio.sleep(0)
         if self._active_playback is not None and self._active_playback.task.done():
@@ -384,6 +467,8 @@ class VoiceStationWorker:
             return
         self.active_conversation = True
         self.listening_state = "processing"
+        await self._push_heartbeat_if_changed()
+        await self._play_cue_safe("processing")
         try:
             turn = await self.client.submit_turn(
                 station_id=self.options.station_id,
@@ -395,20 +480,22 @@ class VoiceStationWorker:
             logger.warning("Voice Station turn failed: %s", exc)
             self.active_conversation = False
             self.listening_state = self._compute_idle_state()
+            await self._play_cue_safe("error")
+            await self._push_heartbeat_if_changed()
             return
+
+        if turn.reply:
+            self.last_reply_preview = _truncate_preview(turn.reply)
 
         if turn.reply and self.speaker_available:
             await self._start_playback(turn.reply, is_conversation_reply=True)
         else:
             self.active_conversation = False
             self.listening_state = self._compute_idle_state()
+            await self._push_heartbeat_if_changed()
 
     async def _begin_wake_match(self, match: WakeMatch) -> None:
-        if self.speaker_available:
-            try:
-                await self.port.play_cue("wake", output_device=self.config.output_device)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Failed to play wake cue: %s", exc)
+        await self._play_cue_safe("wake")
 
         if match.command:
             await self._execute_command_turn(match.command)
@@ -417,6 +504,7 @@ class VoiceStationWorker:
             self._follow_up_idle_frames = 0
             self.active_conversation = True
             self.listening_state = "listening"
+            await self._push_heartbeat_if_changed()
 
     async def _handle_utterance(self, pcm16: bytes, sample_rate: int) -> None:
         transcript = (
@@ -429,12 +517,21 @@ class VoiceStationWorker:
         ).strip()
         if not transcript:
             if self._awaiting_follow_up:
+                prev_state = self.listening_state
                 self._awaiting_follow_up = False
                 self.active_conversation = False
                 self.listening_state = self._compute_idle_state()
+                logger.info(
+                    "Voice Station follow-up empty state=%s->%s",
+                    prev_state,
+                    self.listening_state,
+                )
+                await self._play_cue_safe("error")
+                await self._push_heartbeat_if_changed()
             return
 
         if self._awaiting_follow_up:
+            prev_state = self.listening_state
             self._awaiting_follow_up = False
             self._follow_up_idle_frames = 0
             wake_check = match_wake_name(
@@ -443,16 +540,22 @@ class VoiceStationWorker:
                 self.config.wake_aliases,
             )
             command = wake_check.command if (wake_check.matched and wake_check.command) else transcript
+            self._record_heard(transcript, matched=True, prev_state=prev_state, next_state="processing")
             await self._execute_command_turn(command)
             return
 
+        prev_state = self.listening_state
         match = match_wake_name(
             transcript,
             self.config.wake_name,
             self.config.wake_aliases,
         )
         if not match.matched:
+            self._record_heard(transcript, matched=False, prev_state=prev_state, next_state=prev_state)
+            await self._push_heartbeat_if_changed()
             return
+        next_state = "processing" if match.command else "listening"
+        self._record_heard(transcript, matched=True, prev_state=prev_state, next_state=next_state)
         await self._begin_wake_match(match)
 
     async def _handle_playback_mic_frame(self, frame: AudioFrame) -> None:
@@ -483,15 +586,20 @@ class VoiceStationWorker:
         if is_probable_self_echo(transcript, active.text):
             return
 
+        prev_state = self.listening_state
         match = match_wake_name(
             transcript,
             self.config.wake_name,
             self.config.wake_aliases,
         )
         if not match.matched:
+            self._record_heard(transcript, matched=False, prev_state=prev_state, next_state=prev_state)
+            await self._push_heartbeat_if_changed()
             return
 
         # Valid wake-name barge-in! Stop active playback immediately and start the new turn.
+        next_state = "processing" if match.command else "listening"
+        self._record_heard(transcript, matched=True, prev_state=prev_state, next_state=next_state)
         await self._cancel_active_playback()
         await self._begin_wake_match(match)
 
@@ -587,10 +695,18 @@ class VoiceStationWorker:
             if float(self.port.speech_probability(frame)) < self.config.vad_threshold:
                 self._follow_up_idle_frames += 1
                 if self._follow_up_idle_frames >= self.options.follow_up_timeout_frames:
+                    prev_state = self.listening_state
                     self._awaiting_follow_up = False
                     self._follow_up_idle_frames = 0
                     self.active_conversation = False
                     self.listening_state = self._compute_idle_state()
+                    logger.info(
+                        "Voice Station follow-up timed out state=%s->%s",
+                        prev_state,
+                        self.listening_state,
+                    )
+                    await self._play_cue_safe("error")
+                    await self._push_heartbeat_if_changed()
                 return
 
         utterance = self._consume_vad_frame(frame, self.config.vad_threshold)

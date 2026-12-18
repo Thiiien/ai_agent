@@ -23,15 +23,22 @@ def _clamp_cpu_threads(raw: int) -> int:
     return max(1, min(int(raw), 8))
 
 
-def _generate_chime_pcm16(sample_rate: int = 16000) -> bytes:
-    """Generate a subtle two-note ascending chime (no external audio assets required)."""
+_CUE_PATTERNS: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "wake": ((660.0, 0.065, 0.18), (880.0, 0.085, 0.18)),
+    "processing": ((520.0, 0.070, 0.14),),
+    "error": ((390.0, 0.080, 0.18), (280.0, 0.100, 0.18)),
+}
+
+
+def _generate_cue_pcm16(cue_name: str, sample_rate: int = 16000) -> bytes:
+    """Synthesize a short PCM16 acoustic cue (wake, processing, or error) with no external assets."""
+    notes = _CUE_PATTERNS.get(str(cue_name or "").strip().lower(), _CUE_PATTERNS["wake"])
     buf = bytearray()
-    notes = ((660.0, 0.065), (880.0, 0.085))
-    for freq, duration in notes:
+    for freq, duration, amplitude in notes:
         n_samples = int(sample_rate * duration)
         for i in range(n_samples):
             env = math.sin(math.pi * i / max(1, n_samples - 1))
-            val = int(0.18 * env * math.sin(2.0 * math.pi * freq * i / sample_rate) * 32767)
+            val = int(amplitude * env * math.sin(2.0 * math.pi * freq * i / sample_rate) * 32767)
             buf.extend(struct.pack("<h", max(-32768, min(32767, val))))
     return bytes(buf)
 
@@ -84,7 +91,9 @@ class LocalAudioSpeechAdapter:
         self._vad_loaded: bool = False
         self._whisper_models: dict[str, Any] = {}
         self._piper_voices: dict[str, Any] = {}
-        self._chime_pcm16: bytes = _generate_chime_pcm16(self.sample_rate)
+        self._cue_pcm16: dict[str, bytes] = {
+            name: _generate_cue_pcm16(name, self.sample_rate) for name in _CUE_PATTERNS
+        }
 
     def _import_sounddevice(self) -> Any:
         if self._sd is not None:
@@ -453,10 +462,11 @@ class LocalAudioSpeechAdapter:
         return True
 
     async def play_cue(self, cue_name: str, *, output_device: str = "") -> None:
-        _ = cue_name
+        key = str(cue_name or "").strip().lower()
+        pcm = self._cue_pcm16.get(key, self._cue_pcm16["wake"])
         await asyncio.to_thread(
             self._play_pcm16_sync,
-            self._chime_pcm16,
+            pcm,
             self.sample_rate,
             cancel_event=None,
             output_device=output_device,

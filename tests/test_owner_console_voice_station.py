@@ -150,6 +150,33 @@ def test_owner_console_serves_home_node_voice_station_ui_contract(tmp_path: Path
         assert "shared_room" in js
         assert "Voice Station — Không gian chung" in js
 
+        # 6b. Live Monitor auto-refresh (1.5s, visibility-aware, non-overlapping), Vietnamese phase badges, and "Vừa nghe thấy" box
+        assert "visibilitychange" in js
+        assert "visibilityState" in js
+        assert "1500" in js
+        for vi_label in (
+            "Đang trực mic",
+            "Đang chờ câu lệnh",
+            "Đang chờ Assistant phản hồi...",
+            "Đang phát loa",
+            "Đang tắt mic",
+            "Thiếu thiết bị âm thanh",
+            "Vừa nghe thấy",
+            "Khớp tên đánh thức",
+            "Chưa khớp tên đánh thức",
+        ):
+            assert vi_label in js, f"Missing live monitor Vietnamese label in ui/app.js: {vi_label}"
+        for field_name in (
+            "last_heard_text",
+            "last_wake_matched",
+            "last_reply_preview",
+            "last_heard_at",
+        ):
+            assert field_name in js, f"Missing live monitor field binding in ui/app.js: {field_name}"
+        assert re.search(r"escapeHtml\(\s*st\.last_heard_text\s*\)", js)
+        assert re.search(r"escapeHtml\(\s*st\.last_reply_preview\s*\)", js)
+        assert ".station-heard-box" in css_resp.text
+
         # 7. Extract only the new #tab-voice HTML slice and verify zero glossary _Avoid_ terms
         m = re.search(r'<section id="tab-voice".*?</section>', html, flags=re.DOTALL)
         assert m is not None
@@ -204,11 +231,15 @@ def test_owner_console_voice_station_workflow_and_non_owner_denial(tmp_path: Pat
                 "active_tts_engine": "piper",
                 "input_devices": [{"id": "usb_mic_1", "name": "USB Speakerphone Mic", "is_default": True}],
                 "output_devices": [{"id": "usb_spk_1", "name": "USB Speakerphone Out", "is_default": True}],
+                "last_heard_text": "Aegis ơi mở đèn phòng khách",
+                "last_wake_matched": True,
+                "last_reply_preview": "Đã bật đèn phòng khách.",
+                "last_heard_at": "2026-12-18T01:40:00Z",
             },
         )
         assert hb.status_code == 200
 
-        # 3. Owner reads live station cards
+        # 3. Owner reads live station cards (including ephemeral live monitor fields)
         stations_res = client.get("/api/v1/voice-station/stations", headers=owner_headers)
         assert stations_res.status_code == 200
         stations = stations_res.json()["stations"]
@@ -223,6 +254,10 @@ def test_owner_console_voice_station_workflow_and_non_owner_denial(tmp_path: Pat
         assert st["pending_playback_count"] == 0
         assert st["input_devices"][0]["id"] == "usb_mic_1"
         assert st["output_devices"][0]["id"] == "usb_spk_1"
+        assert st["last_heard_text"] == "Aegis ơi mở đèn phòng khách"
+        assert st["last_wake_matched"] is True
+        assert st["last_reply_preview"] == "Đã bật đèn phòng khách."
+        assert st["last_heard_at"] == "2026-12-18T01:40:00Z"
 
         # 4. Owner reads & saves Voice Station settings (including edge_tts + privacy mute)
         vs_init = client.get("/api/v1/voice-station/settings", headers=owner_headers)

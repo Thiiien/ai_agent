@@ -276,6 +276,7 @@ MIN_PLAYBACK_TTL_SECONDS = 5.0
 MAX_PLAYBACK_TTL_SECONDS = 600.0
 DEFAULT_STATION_ID = "living_room"
 MAX_QUEUE_PER_STATION = 64
+MAX_LIVE_PREVIEW_CHARS = 240
 
 PlaybackKind = Literal["test_speak", "proactive_announcement", "reply", "system"]
 PlaybackAckStatus = Literal["played", "dropped_expired", "cancelled"]
@@ -351,6 +352,10 @@ class StationRecord:
     last_error: str
     last_seen_epoch: float
     last_seen_at: str
+    last_heard_text: str = ""
+    last_wake_matched: bool | None = None
+    last_reply_preview: str = ""
+    last_heard_at: str = ""
 
 
 @dataclass(slots=True)
@@ -418,12 +423,19 @@ class VoiceStationHub:
         output_devices: Sequence[dict[str, Any]] | None = None,
         active_conversation: bool = False,
         last_error: str = "",
+        last_heard_text: str = "",
+        last_wake_matched: bool | None = None,
+        last_reply_preview: str = "",
+        last_heard_at: str = "",
     ) -> dict[str, Any]:
         clean_id = validate_station_id(station_id)
         clean_state = str(listening_state or "idle").strip().lower()
         if clean_state not in VALID_LISTENING_STATES:
             raise ValueError(f"Invalid listening_state '{listening_state}'")
         now_epoch = self.now()
+        clean_heard = " ".join(str(last_heard_text or "").split()).strip()[:MAX_LIVE_PREVIEW_CHARS]
+        clean_reply = " ".join(str(last_reply_preview or "").split()).strip()[:MAX_LIVE_PREVIEW_CHARS]
+        clean_heard_at = str(last_heard_at or "").strip()[:64]
         record = StationRecord(
             station_id=clean_id,
             room_area=str(room_area or "").strip()[:120],
@@ -439,6 +451,10 @@ class VoiceStationHub:
             last_error=str(last_error or "").strip()[:300],
             last_seen_epoch=now_epoch,
             last_seen_at=_epoch_to_utc_iso(now_epoch),
+            last_heard_text=clean_heard,
+            last_wake_matched=None if last_wake_matched is None else bool(last_wake_matched),
+            last_reply_preview=clean_reply,
+            last_heard_at=clean_heard_at,
         )
         self._stations[clean_id] = record
         return self._serialize_station(record, now_epoch)
@@ -462,6 +478,10 @@ class VoiceStationHub:
             "active_conversation": rec.active_conversation if online else False,
             "last_error": rec.last_error,
             "last_seen_at": rec.last_seen_at,
+            "last_heard_text": rec.last_heard_text,
+            "last_wake_matched": rec.last_wake_matched,
+            "last_reply_preview": rec.last_reply_preview,
+            "last_heard_at": rec.last_heard_at,
             "pending_playback_count": pending_count,
         }
 

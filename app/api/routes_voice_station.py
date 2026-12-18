@@ -94,6 +94,10 @@ class StationHeartbeatRequest(BaseModel):
     output_devices: list[dict[str, Any]] = Field(default_factory=list)
     active_conversation: bool = False
     last_error: str = Field(default="", max_length=300)
+    last_heard_text: str = Field(default="", max_length=240)
+    last_wake_matched: bool | None = None
+    last_reply_preview: str = Field(default="", max_length=240)
+    last_heard_at: str = Field(default="", max_length=64)
 
 
 class TestSpeakRequest(BaseModel):
@@ -248,6 +252,10 @@ async def station_heartbeat(
             output_devices=req.output_devices,
             active_conversation=req.active_conversation,
             last_error=req.last_error,
+            last_heard_text=req.last_heard_text,
+            last_wake_matched=req.last_wake_matched,
+            last_reply_preview=req.last_reply_preview,
+            last_heard_at=req.last_heard_at,
         )
     except ValueError as exc:
         raise HTTPException(

@@ -1042,3 +1042,81 @@ def test_voice_station_shared_room_device_control_denial_and_high_risk_escalatio
         assert len(pending_dev_receipts) == 1
         assert denied_dev_receipts[0]["metadata"]["room_area"] == "Phòng khách"
         assert pending_dev_receipts[0]["metadata"]["room_area"] == "Phòng khách"
+
+
+def test_voice_station_live_monitor_fields_are_owner_only_bounded_and_ephemeral(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner,tok_alice:alice",
+        VOICE_STATION_TOKEN="vs_station_secret_token_1234",
+    )
+    app = create_app(settings=settings, embed_fn=_const_embed)
+    owner_hdr = {"Authorization": "Bearer tok_owner"}
+    alice_hdr = {"Authorization": "Bearer tok_alice"}
+    station_hdr = {"Authorization": "Bearer vs_station_secret_token_1234"}
+
+    with TestClient(app) as client:
+        # Heartbeat accepts ephemeral live monitor fields
+        hb = client.post(
+            "/api/v1/voice-station/heartbeat",
+            headers=station_hdr,
+            json={
+                "station_id": "living_room",
+                "room_area": "Phòng khách",
+                "listening_state": "processing",
+                "last_heard_text": "Aegis ơi mấy giờ rồi",
+                "last_wake_matched": True,
+                "last_reply_preview": "Bây giờ là 20 giờ 15 phút.",
+                "last_heard_at": "2026-12-18T01:30:00Z",
+            },
+        )
+        assert hb.status_code == 200
+        st = hb.json()["station"]
+        assert st["last_heard_text"] == "Aegis ơi mấy giờ rồi"
+        assert st["last_wake_matched"] is True
+        assert st["last_reply_preview"] == "Bây giờ là 20 giờ 15 phút."
+        assert st["last_heard_at"] == "2026-12-18T01:30:00Z"
+
+        # Bounds enforced: > 240 chars rejected by request validation
+        too_long = client.post(
+            "/api/v1/voice-station/heartbeat",
+            headers=station_hdr,
+            json={
+                "station_id": "living_room",
+                "last_heard_text": "x" * 241,
+            },
+        )
+        assert too_long.status_code == 422
+
+        # Owner reads live monitor fields via GET /stations
+        owner_stations = client.get("/api/v1/voice-station/stations", headers=owner_hdr)
+        assert owner_stations.status_code == 200
+        listed = owner_stations.json()["stations"]
+        assert len(listed) == 1
+        assert listed[0]["last_heard_text"] == "Aegis ơi mấy giờ rồi"
+        assert listed[0]["last_wake_matched"] is True
+        assert listed[0]["last_reply_preview"] == "Bây giờ là 20 giờ 15 phút."
+        assert listed[0]["last_heard_at"] == "2026-12-18T01:30:00Z"
+
+        # Non-Owner is deterministically rejected with 403
+        assert client.get("/api/v1/voice-station/stations", headers=alice_hdr).status_code == 403
+
+        # None of the ephemeral live monitor strings are persisted to SQLite or audit receipts on disk
+        db_file = data_dir / "ai_agent.db"
+        if db_file.is_file():
+            raw_db = db_file.read_bytes()
+            assert b"Aegis" not in raw_db
+            assert b"20 gi" not in raw_db
+
+    # Fresh app instance over the same data_dir starts with empty in-memory station registry
+    app2 = create_app(settings=settings, embed_fn=_const_embed)
+    with TestClient(app2) as client2:
+        res2 = client2.get("/api/v1/voice-station/stations", headers=owner_hdr)
+        assert res2.status_code == 200
+        assert res2.json()["stations"] == []
+

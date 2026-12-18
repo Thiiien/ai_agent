@@ -137,6 +137,7 @@ async function checkAuthGate() {
 }
 
 function logoutOwner(reason = "") {
+  stopVoiceLivePolling();
   state.token = "";
   sessionStorage.removeItem(TOKEN_STORAGE_KEY);
   checkAuthGate().then(() => {
@@ -351,6 +352,7 @@ async function switchTab(tabName) {
   if (tabName === "users") await loadUsersTab();
   if (tabName === "bridges") await loadBridgesTab();
   if (tabName === "voice") await loadVoiceTab();
+  syncVoiceLivePolling();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1937,9 +1939,13 @@ function bindBridgeEvents() {
 
 /* ---------------- 9. HOME NODE & VOICE STATION ---------------- */
 
+const VOICE_LIVE_POLL_MS = 1500;
+
 const voiceUiState = {
   stations: [],
   connectedDevices: [],
+  pollTimer: null,
+  pollInFlight: false,
 };
 
 function splitTokensInput(raw) {
@@ -1974,6 +1980,80 @@ function listeningStateBadgeClass(listeningState) {
       return "badge-danger";
     default:
       return "badge-neutral";
+  }
+}
+
+function listeningStateLabel(listeningState) {
+  switch (String(listeningState || "idle").toLowerCase()) {
+    case "idle":
+      return "Đang trực mic";
+    case "listening":
+      return "Đang chờ câu lệnh";
+    case "processing":
+      return "Đang chờ Assistant phản hồi...";
+    case "speaking":
+      return "Đang phát loa";
+    case "muted":
+      return "Đang tắt mic";
+    case "degraded":
+      return "Thiếu thiết bị âm thanh";
+    case "offline":
+      return "Ngoại tuyến";
+    default:
+      return String(listeningState || "Đang trực mic");
+  }
+}
+
+function stopVoiceLivePolling() {
+  if (voiceUiState.pollTimer !== null) {
+    clearInterval(voiceUiState.pollTimer);
+    voiceUiState.pollTimer = null;
+  }
+  const badge = $("vs-live-poll-badge");
+  if (badge) {
+    badge.className = "badge badge-neutral";
+    badge.textContent = "Tạm dừng làm mới";
+  }
+}
+
+async function pollVoiceStationsOnce() {
+  if (
+    !state.token ||
+    state.activeTab !== "voice" ||
+    document.visibilityState === "hidden" ||
+    voiceUiState.pollInFlight
+  ) {
+    return;
+  }
+  voiceUiState.pollInFlight = true;
+  try {
+    const res = await apiFetch("/api/v1/voice-station/stations");
+    if (state.activeTab === "voice") {
+      renderVoiceStations(res.stations || []);
+    }
+  } catch {
+    // Transient network errors during background polling are ignored silently
+  } finally {
+    voiceUiState.pollInFlight = false;
+  }
+}
+
+function syncVoiceLivePolling() {
+  const shouldPoll =
+    Boolean(state.token) &&
+    state.activeTab === "voice" &&
+    document.visibilityState !== "hidden";
+  if (!shouldPoll) {
+    stopVoiceLivePolling();
+    return;
+  }
+  if (voiceUiState.pollTimer === null) {
+    voiceUiState.pollTimer = setInterval(pollVoiceStationsOnce, VOICE_LIVE_POLL_MS);
+  }
+  const badge = $("vs-live-poll-badge");
+  if (badge) {
+    badge.className = "badge badge-ok";
+    badge.textContent = "Trực tiếp · 1,5s";
   }
 }
 
@@ -2093,13 +2173,44 @@ function renderVoiceStations(stations) {
         : `<span class="badge badge-danger">Ngoại tuyến</span>`;
       const stateBadge = `<span class="badge ${listeningStateBadgeClass(
         st.listening_state
-      )}">${escapeHtml(st.listening_state || "idle")}</span>`;
+      )}" title="${escapeHtml(st.listening_state || "idle")}">${escapeHtml(
+        listeningStateLabel(st.listening_state)
+      )}</span>`;
       const micBadge = st.mic_available
         ? `<span class="badge badge-ok">Micro: Sẵn sàng</span>`
         : `<span class="badge badge-warn">Micro: Không có</span>`;
       const spkBadge = st.speaker_available
         ? `<span class="badge badge-ok">Loa: Sẵn sàng</span>`
         : `<span class="badge badge-warn">Loa: Không có</span>`;
+      const wakeMatchBadge =
+        st.last_wake_matched === true
+          ? `<span class="badge badge-ok">Khớp tên đánh thức</span>`
+          : st.last_wake_matched === false
+            ? `<span class="badge badge-warn">Chưa khớp tên đánh thức</span>`
+            : "";
+      const heardTime = st.last_heard_at
+        ? `<span class="small muted">${escapeHtml(formatTime(st.last_heard_at))}</span>`
+        : "";
+      const heardBody = st.last_heard_text
+        ? `<div class="station-heard-text">${escapeHtml(st.last_heard_text)}</div>`
+        : `<div class="small muted">Chưa ghi nhận câu nói nào.</div>`;
+      const replyPreviewBlock = st.last_reply_preview
+        ? `<div class="station-reply-preview small"><span class="muted">Phản hồi gần nhất:</span> ${escapeHtml(
+            st.last_reply_preview
+          )}</div>`
+        : "";
+      const heardBox = `
+        <div class="station-heard-box">
+          <div class="row between wrap gap-sm">
+            <div class="row wrap gap-sm">
+              <strong class="small">Vừa nghe thấy</strong>
+              ${wakeMatchBadge}
+            </div>
+            ${heardTime}
+          </div>
+          ${heardBody}
+          ${replyPreviewBlock}
+        </div>`;
       const errBlock = st.last_error
         ? `<div class="alert alert-warn small"><strong>Lỗi gần nhất:</strong> ${escapeHtml(
             st.last_error
@@ -2124,6 +2235,7 @@ function renderVoiceStations(stations) {
               st.pending_playback_count ?? 0
             )}</span>
           </div>
+          ${heardBox}
           <div class="station-meta-grid">
             <div><span class="muted">Tên đánh thức:</span> <code>${escapeHtml(
               st.active_wake_name || "—"
@@ -2359,6 +2471,13 @@ async function loadVoiceTab() {
 function bindVoiceEvents() {
   const form = $("vs-settings-form");
   if (!form) return;
+
+  document.addEventListener("visibilitychange", () => {
+    syncVoiceLivePolling();
+    if (state.token && state.activeTab === "voice" && document.visibilityState !== "hidden") {
+      pollVoiceStationsOnce();
+    }
+  });
 
   $("vs-refresh-btn")?.addEventListener("click", async () => {
     try {

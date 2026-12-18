@@ -681,6 +681,28 @@ input:focus, select:focus, textarea:focus {
   font-size: 12.5px;
 }
 
+.station-heard-box {
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.station-heard-text {
+  font-size: 13.5px;
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.station-reply-preview {
+  padding-top: 4px;
+  border-top: 1px dashed var(--border);
+  word-break: break-word;
+}
+
 @media (max-width: 960px) {
   .console-shell {
     grid-template-columns: 1fr;

@@ -494,7 +494,7 @@ async def test_custom_vietnamese_and_english_wake_names_single_utterance_and_wak
         assert len(seen_llm) == 1
         assert "bật đèn phòng khách giúp tôi" in seen_llm[0]
         assert "aegis" not in seen_llm[0].lower()
-        assert port.cues_played == ["wake"]
+        assert port.cues_played == ["wake", "processing"]
         assert len(port.synthesized_calls) == 1
         assert port.synthesized_calls[0]["engine"] == "piper"  # offline Piper default
         assert len(port.played_texts) == 1
@@ -1216,6 +1216,249 @@ def test_local_adapter_piper_supports_v19_synthesize_wav(
     assert audio.engine == "piper"
     assert audio.sample_rate == 22050
     assert len(audio.pcm16) == 640
+
+
+@pytest.mark.asyncio
+async def test_local_adapter_plays_three_distinct_short_acoustic_cues() -> None:
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    written_streams: list[bytes] = []
+
+    class _FakeOutputStream:
+        def __init__(self, **kwargs: Any) -> None:
+            _ = kwargs
+            self._buf = bytearray()
+
+        def __enter__(self) -> "_FakeOutputStream":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            written_streams.append(bytes(self._buf))
+
+        def write(self, data: bytes) -> None:
+            self._buf.extend(data)
+
+    class _FakeSoundDevice:
+        RawOutputStream = _FakeOutputStream
+
+    adapter = LocalAudioSpeechAdapter(sample_rate=16000)
+    adapter._sd = _FakeSoundDevice()
+
+    for cue in ("wake", "processing", "error", "unknown_fallback"):
+        await adapter.play_cue(cue)
+
+    assert len(written_streams) == 4
+    wake_pcm, proc_pcm, err_pcm, fallback_pcm = written_streams
+
+    # All three cues are non-empty, short (< 0.35s @ 16kHz PCM16), and mutually distinct
+    for pcm in (wake_pcm, proc_pcm, err_pcm):
+        assert len(pcm) > 0
+        assert len(pcm) < int(16000 * 0.35) * 2
+    assert len({wake_pcm, proc_pcm, err_pcm}) == 3
+    assert len(proc_pcm) < len(wake_pcm)
+    assert fallback_pcm == wake_pcm
+
+
+@pytest.mark.asyncio
+async def test_worker_live_feedback_cues_immediate_heartbeats_and_clean_logs(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    import logging
+
+    now = [1_700_000_000.0]
+
+    def _clock() -> float:
+        return now[0]
+
+    seen_llm: list[str] = []
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(
+            seen_llm,
+            reply_factory=lambda msg: f"Đã hoàn tất yêu cầu: {msg}",
+        ),
+        embed_fn=_const_embed,
+        voice_station_clock=_clock,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    heartbeats: list[dict[str, Any]] = []
+    orig_send_hb = client.send_heartbeat
+
+    async def _tracking_hb(payload: dict[str, Any]) -> dict[str, Any]:
+        heartbeats.append(dict(payload))
+        return await orig_send_hb(payload)
+
+    client.send_heartbeat = _tracking_hb  # type: ignore[method-assign]
+
+    gate = asyncio.Event()
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+        playback_gate=gate,
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            room_area="Phòng khách",
+            heartbeat_interval_seconds=9999.0,  # disable periodic heartbeats to prove transition pushes
+            end_of_speech_silence_frames=2,
+            follow_up_timeout_frames=3,
+            echo_cooldown_frames=0,
+        ),
+        clock=_clock,
+    )
+
+    caplog.set_level(logging.INFO, logger="voice_station.worker")
+    try:
+        await worker.initialize()
+        assert len(heartbeats) == 1
+        assert heartbeats[0]["listening_state"] == "idle"
+
+        # A) Silence steps must NOT spam duplicate heartbeats
+        port.mic_frames.extend(_silence_frames(4, vad=0.05))
+        for _ in range(4):
+            await worker.step_once()
+        assert len(heartbeats) == 1
+
+        # B) Non-wake utterance pushes immediate heartbeat with last_heard_text + last_wake_matched=False
+        now[0] += 5.0
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Hôm nay trời mát quá")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert port.cues_played == []
+        assert len(heartbeats) == 2
+        assert heartbeats[-1]["listening_state"] == "idle"
+        assert heartbeats[-1]["last_heard_text"] == "Hôm nay trời mát quá"
+        assert heartbeats[-1]["last_wake_matched"] is False
+        assert heartbeats[-1]["last_heard_at"]
+
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            st_res = await owner_http.get(
+                "/api/v1/voice-station/stations",
+                headers={"Authorization": "Bearer tok_owner"},
+            )
+            st = st_res.json()["stations"][0]
+            assert st["last_heard_text"] == "Hôm nay trời mát quá"
+            assert st["last_wake_matched"] is False
+            assert st["last_heard_at"]
+
+        assert any(
+            "heard=" in rec.getMessage() and "matched=False" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # C) Wake-only utterance plays "wake" and pushes "listening"; follow-up timeout plays "error" and returns to "idle"
+        now[0] += 5.0
+        hb_before_wake = len(heartbeats)
+        port.mic_frames.extend(
+            _speech_frames(2, vad=0.9)
+            + _silence_frames(2, vad=0.05)  # wake-only utterance ends
+            + _silence_frames(3, vad=0.05)  # follow-up timeout triggers
+        )
+        port.transcriptions.append("Aegis")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert port.cues_played == ["wake"]
+        assert worker.listening_state == "listening"
+        assert heartbeats[-1]["listening_state"] == "listening"
+        assert heartbeats[-1]["last_heard_text"] == "Aegis"
+        assert heartbeats[-1]["last_wake_matched"] is True
+
+        for _ in range(3):
+            await worker.step_once()
+
+        assert port.cues_played == ["wake", "error"]
+        assert worker.listening_state == "idle"
+        assert [h["listening_state"] for h in heartbeats[hb_before_wake:]] == ["listening", "idle"]
+
+        # D) Single-utterance wake+command plays "wake" + "processing", pushes processing -> speaking -> idle with reply preview
+        now[0] += 5.0
+        hb_before_cmd = len(heartbeats)
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi bật đèn phòng khách")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert port.cues_played == ["wake", "processing"]
+        assert worker.listening_state == "speaking"
+        assert len(seen_llm) == 1
+        cmd_states = [h["listening_state"] for h in heartbeats[hb_before_cmd:]]
+        assert cmd_states == ["processing", "speaking"]
+        assert "bật đèn phòng khách" in heartbeats[-1]["last_reply_preview"]
+        assert heartbeats[-1]["last_heard_text"] == "Aegis ơi bật đèn phòng khách"
+        assert heartbeats[-1]["last_wake_matched"] is True
+
+        # Finish playback -> immediate transition back to idle
+        gate.set()
+        await port.playback_finished.wait()
+        await worker.step_once()
+        assert worker.listening_state == "idle"
+        assert heartbeats[-1]["listening_state"] == "idle"
+
+        assert any(
+            "heard=" in rec.getMessage() and "matched=True" in rec.getMessage()
+            for rec in caplog.records
+        )
+
+        # E) Turn submission failure plays "error" cue and reports error + idle immediately
+        async def _boom_turn(**kwargs: Any) -> Any:
+            _ = kwargs
+            raise RuntimeError("Core unreachable")
+
+        client.submit_turn = _boom_turn  # type: ignore[method-assign]
+        now[0] += 5.0
+        hb_before_err = len(heartbeats)
+        port.cues_played.clear()
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi tắt quạt")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert port.cues_played == ["wake", "processing", "error"]
+        assert worker.listening_state == "idle"
+        assert [h["listening_state"] for h in heartbeats[hb_before_err:]] == ["processing", "idle"]
+        assert "Core unreachable" in heartbeats[-1]["last_error"]
+    finally:
+        await worker.aclose()
+
+
+def test_cli_suppresses_httpx_and_httpcore_info_logs(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    import logging
+
+    from voice_station.__main__ import main as cli_main
+
+    logging.getLogger("httpx").setLevel(logging.INFO)
+    logging.getLogger("httpcore").setLevel(logging.INFO)
+
+    rc = cli_main(["--core-url", "http://127.0.0.1:8001", "--check-config"])
+    _ = capsys.readouterr()
+    assert rc == 0
+    assert logging.getLogger("httpx").level == logging.WARNING
+    assert logging.getLogger("httpcore").level == logging.WARNING
+
+
 
 
 

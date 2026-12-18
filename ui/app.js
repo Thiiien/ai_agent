@@ -94,7 +94,9 @@ async function apiFetch(path, { method = "GET", body, actAsUser = null, isForm =
   }
   if (!resp.ok) {
     const detail = data?.detail || `HTTP ${resp.status}`;
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -340,6 +342,7 @@ function updateImpersonationBanner() {
 
 async function switchTab(tabName) {
   state.activeTab = tabName;
+  syncVoiceLivePolling();
   document.querySelectorAll(".nav-btn").forEach((btn) => {
     btn.classList.toggle("active", btn.dataset.tab === tabName);
   });
@@ -352,7 +355,6 @@ async function switchTab(tabName) {
   if (tabName === "users") await loadUsersTab();
   if (tabName === "bridges") await loadBridgesTab();
   if (tabName === "voice") await loadVoiceTab();
-  syncVoiceLivePolling();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1946,6 +1948,7 @@ const voiceUiState = {
   connectedDevices: [],
   pollTimer: null,
   pollInFlight: false,
+  stationSelectorSignature: null,
 };
 
 function splitTokensInput(raw) {
@@ -1967,41 +1970,30 @@ function setInlineFeedback(elId, message, variant = "ok") {
   el.textContent = message;
 }
 
-function listeningStateBadgeClass(listeningState) {
-  switch (String(listeningState || "").toLowerCase()) {
-    case "listening":
-    case "processing":
-    case "speaking":
-      return "badge-ok";
-    case "muted":
-    case "degraded":
-      return "badge-warn";
-    case "offline":
-      return "badge-danger";
-    default:
-      return "badge-neutral";
-  }
+const LISTENING_STATE_META = {
+  idle: { badge: "badge-neutral", label: "Đang trực mic" },
+  listening: { badge: "badge-ok", label: "Đang chờ câu lệnh" },
+  processing: { badge: "badge-ok", label: "Đang chờ Assistant phản hồi..." },
+  speaking: { badge: "badge-ok", label: "Đang phát loa" },
+  muted: { badge: "badge-warn", label: "Đang tắt mic" },
+  degraded: { badge: "badge-warn", label: "Thiếu thiết bị âm thanh" },
+  offline: { badge: "badge-danger", label: "Ngoại tuyến" },
+};
+
+function getListeningStateMeta(listeningState) {
+  const key = String(listeningState || "idle").toLowerCase();
+  return (
+    LISTENING_STATE_META[key] || {
+      badge: "badge-neutral",
+      label: String(listeningState || "Đang trực mic"),
+    }
+  );
 }
 
-function listeningStateLabel(listeningState) {
-  switch (String(listeningState || "idle").toLowerCase()) {
-    case "idle":
-      return "Đang trực mic";
-    case "listening":
-      return "Đang chờ câu lệnh";
-    case "processing":
-      return "Đang chờ Assistant phản hồi...";
-    case "speaking":
-      return "Đang phát loa";
-    case "muted":
-      return "Đang tắt mic";
-    case "degraded":
-      return "Thiếu thiết bị âm thanh";
-    case "offline":
-      return "Ngoại tuyến";
-    default:
-      return String(listeningState || "Đang trực mic");
-  }
+function shouldPollVoiceStations() {
+  return Boolean(
+    state.token && state.activeTab === "voice" && document.visibilityState !== "hidden"
+  );
 }
 
 function stopVoiceLivePolling() {
@@ -2017,21 +2009,19 @@ function stopVoiceLivePolling() {
 }
 
 async function pollVoiceStationsOnce() {
-  if (
-    !state.token ||
-    state.activeTab !== "voice" ||
-    document.visibilityState === "hidden" ||
-    voiceUiState.pollInFlight
-  ) {
+  if (!shouldPollVoiceStations() || voiceUiState.pollInFlight) {
     return;
   }
   voiceUiState.pollInFlight = true;
   try {
     const res = await apiFetch("/api/v1/voice-station/stations");
-    if (state.activeTab === "voice") {
+    if (shouldPollVoiceStations()) {
       renderVoiceStations(res.stations || []);
     }
-  } catch {
+  } catch (err) {
+    if (err?.status === 403) {
+      stopVoiceLivePolling();
+    }
     // Transient network errors during background polling are ignored silently
   } finally {
     voiceUiState.pollInFlight = false;
@@ -2039,11 +2029,7 @@ async function pollVoiceStationsOnce() {
 }
 
 function syncVoiceLivePolling() {
-  const shouldPoll =
-    Boolean(state.token) &&
-    state.activeTab === "voice" &&
-    document.visibilityState !== "hidden";
-  if (!shouldPoll) {
+  if (!shouldPollVoiceStations()) {
     stopVoiceLivePolling();
     return;
   }
@@ -2131,13 +2117,21 @@ function readAudioDeviceValue(selectId, customInputId) {
 }
 
 function renderStationTargetSelectors(stations) {
+  const list = stations || [];
+  const signature = list
+    .map((st) => `${st.station_id || ""}\x1f${st.room_area || ""}\x1f${st.online ? 1 : 0}`)
+    .join("\x1e");
+  if (signature === voiceUiState.stationSelectorSignature) {
+    return;
+  }
+  voiceUiState.stationSelectorSignature = signature;
   for (const id of ["vs-test-speak-station", "vs-test-ann-station"]) {
     const sel = $(id);
     if (!sel) continue;
     const prev = sel.value || "";
     sel.innerHTML =
       `<option value="">Tự động chọn Voice Station trực tuyến</option>` +
-      (stations || [])
+      list
         .map((st) => {
           const area = st.room_area ? ` · ${st.room_area}` : "";
           const onlineTag = st.online ? "trực tuyến" : "ngoại tuyến";
@@ -2171,11 +2165,10 @@ function renderVoiceStations(stations) {
       const onlineBadge = st.online
         ? `<span class="badge badge-ok">Trực tuyến</span>`
         : `<span class="badge badge-danger">Ngoại tuyến</span>`;
-      const stateBadge = `<span class="badge ${listeningStateBadgeClass(
-        st.listening_state
-      )}" title="${escapeHtml(st.listening_state || "idle")}">${escapeHtml(
-        listeningStateLabel(st.listening_state)
-      )}</span>`;
+      const stMeta = getListeningStateMeta(st.listening_state);
+      const stateBadge = `<span class="badge ${stMeta.badge}" title="${escapeHtml(
+        st.listening_state || "idle"
+      )}">${escapeHtml(stMeta.label)}</span>`;
       const micBadge = st.mic_available
         ? `<span class="badge badge-ok">Micro: Sẵn sàng</span>`
         : `<span class="badge badge-warn">Micro: Không có</span>`;
@@ -2474,7 +2467,7 @@ function bindVoiceEvents() {
 
   document.addEventListener("visibilitychange", () => {
     syncVoiceLivePolling();
-    if (state.token && state.activeTab === "voice" && document.visibilityState !== "hidden") {
+    if (shouldPollVoiceStations()) {
       pollVoiceStationsOnce();
     }
   });

@@ -1459,7 +1459,199 @@ def test_cli_suppresses_httpx_and_httpcore_info_logs(
     assert logging.getLogger("httpcore").level == logging.WARNING
 
 
+@pytest.mark.asyncio
+async def test_worker_aborts_follow_up_and_pushes_muted_and_degraded_heartbeats(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    heartbeats: list[dict[str, Any]] = []
+    orig_send_hb = client.send_heartbeat
+
+    async def _tracking_hb(payload: dict[str, Any]) -> dict[str, Any]:
+        heartbeats.append(dict(payload))
+        return await orig_send_hb(payload)
+
+    client.send_heartbeat = _tracking_hb  # type: ignore[method-assign]
+
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            heartbeat_interval_seconds=9999.0,
+            end_of_speech_silence_frames=2,
+            follow_up_timeout_frames=5,
+            echo_cooldown_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+        assert heartbeats[-1]["listening_state"] == "idle"
+
+        # Enter follow-up listening and accumulate 1 idle frame
+        port.mic_frames.extend(
+            _speech_frames(2, vad=0.9)
+            + _silence_frames(2, vad=0.05)
+            + _silence_frames(1, vad=0.05)
+        )
+        port.transcriptions.append("Aegis")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert worker._awaiting_follow_up is True
+        assert worker._follow_up_idle_frames == 1
+
+        # Owner mutes station mid-follow-up -> refresh_config aborts follow-up and pushes "muted"
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            res = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"enabled": False},
+            )
+            assert res.status_code == 200
+
+        hb_before_mute = len(heartbeats)
+        await worker.refresh_config()
+        assert worker._awaiting_follow_up is False
+        assert worker._follow_up_idle_frames == 0
+        assert worker.active_conversation is False
+        assert worker.listening_state == "muted"
+        assert [h["listening_state"] for h in heartbeats[hb_before_mute:]] == ["muted"]
+
+        # Re-enable station and enter follow-up again
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as owner_http:
+            res = await owner_http.put(
+                "/api/v1/voice-station/settings",
+                headers={"Authorization": "Bearer tok_owner"},
+                json={"enabled": True},
+            )
+            assert res.status_code == 200
+        await worker.refresh_config()
+        assert worker.listening_state == "idle"
+
+        port.mic_frames.extend(
+            _speech_frames(2, vad=0.9)
+            + _silence_frames(2, vad=0.05)
+            + _silence_frames(1, vad=0.05)
+        )
+        port.transcriptions.append("Aegis")
+        for _ in range(5):
+            await worker.step_once()
+        assert worker.listening_state == "listening"
+        assert worker._awaiting_follow_up is True
+        assert worker._follow_up_idle_frames == 1
+
+        # Mic drops mid-follow-up -> step_once aborts follow-up and pushes "degraded" once
+        hb_before_degraded = len(heartbeats)
+        worker.mic_available = False
+        await worker.step_once()
+        await worker.step_once()
+        assert worker._awaiting_follow_up is False
+        assert worker._follow_up_idle_frames == 0
+        assert worker.active_conversation is False
+        assert worker.listening_state == "degraded"
+        assert [h["listening_state"] for h in heartbeats[hb_before_degraded:]] == ["degraded"]
+    finally:
+        await worker.aclose()
 
 
+@pytest.mark.asyncio
+async def test_worker_plays_error_cue_when_conversation_reply_tts_synthesis_fails(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_fake_chat_client(reply_text="Bây giờ là 9 giờ sáng."),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    heartbeats: list[dict[str, Any]] = []
+    orig_send_hb = client.send_heartbeat
 
+    async def _tracking_hb(payload: dict[str, Any]) -> dict[str, Any]:
+        heartbeats.append(dict(payload))
+        return await orig_send_hb(payload)
+
+    client.send_heartbeat = _tracking_hb  # type: ignore[method-assign]
+
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+
+    async def _failing_synthesize(
+        text: str,
+        *,
+        engine: str = "piper",
+        voice: str = "",
+        language: str = "vi",
+    ) -> SynthesizedAudio:
+        _ = (text, engine, voice, language)
+        raise RuntimeError("Piper voice model corrupt")
+
+    port.synthesize = _failing_synthesize  # type: ignore[method-assign]
+
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            heartbeat_interval_seconds=9999.0,
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+        hb_before = len(heartbeats)
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi mấy giờ rồi")
+        for _ in range(4):
+            await worker.step_once()
+
+        assert port.cues_played == ["wake", "processing", "error"]
+        assert worker.listening_state == "idle"
+        assert worker.active_conversation is False
+        assert "synthesis failed" in worker.last_error.lower()
+        assert [h["listening_state"] for h in heartbeats[hb_before:]] == ["processing", "idle"]
+        assert "synthesis failed" in heartbeats[-1]["last_error"].lower()
+    finally:
+        await worker.aclose()
 

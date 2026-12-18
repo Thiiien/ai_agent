@@ -343,13 +343,16 @@ def _silence_frames(count: int = 4, vad: float = 0.05) -> list[AudioFrame]:
 def _make_tracking_chat_client(
     seen_messages: list[str],
     reply_factory: Any = None,
+    seen_payloads: list[list[dict[str, Any]]] | None = None,
 ) -> OpenAIChatCompletionClient:
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/chat/completions"):
             import json
 
             payload = json.loads(request.content.decode("utf-8"))
-            msgs = payload.get("messages") or []
+            msgs = list(payload.get("messages") or [])
+            if seen_payloads is not None:
+                seen_payloads.append(msgs)
             user_text = ""
             for m in reversed(msgs):
                 if m.get("role") == "user":
@@ -386,6 +389,30 @@ def _make_tracking_chat_client(
         http_client=http_client,
     )
     return OpenAIChatCompletionClient(model="fake-local-llm", async_client=async_openai)
+
+
+def _attach_session_tracker(client: VoiceStationCoreClient) -> list[tuple[str | None, str]]:
+    submitted_sessions: list[tuple[str | None, str]] = []
+    orig_submit = client.submit_turn
+
+    async def _tracking_submit(
+        *,
+        station_id: str,
+        room_area: str,
+        transcript: str,
+        session_id: str | None = None,
+    ) -> Any:
+        resp = await orig_submit(
+            station_id=station_id,
+            room_area=room_area,
+            transcript=transcript,
+            session_id=session_id,
+        )
+        submitted_sessions.append((session_id, resp.session_id))
+        return resp
+
+    client.submit_turn = _tracking_submit  # type: ignore[method-assign]
+    return submitted_sessions
 
 
 @pytest.mark.asyncio
@@ -2693,47 +2720,6 @@ async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets
 
     seen_llm: list[str] = []
     seen_payloads: list[list[dict[str, Any]]] = []
-
-    def _make_history_chat_client() -> OpenAIChatCompletionClient:
-        import json
-
-        def _handler(request: httpx.Request) -> httpx.Response:
-            if request.url.path.endswith("/chat/completions"):
-                payload = json.loads(request.content.decode("utf-8"))
-                msgs = list(payload.get("messages") or [])
-                seen_payloads.append(msgs)
-                user_text = ""
-                for m in reversed(msgs):
-                    if m.get("role") == "user":
-                        user_text = str(m.get("content") or "")
-                        break
-                seen_llm.append(user_text)
-                return httpx.Response(
-                    200,
-                    json={
-                        "id": "chatcmpl-vs-sess",
-                        "object": "chat.completion",
-                        "created": 1700000001,
-                        "model": "fake-local-llm",
-                        "choices": [
-                            {
-                                "index": 0,
-                                "message": {"role": "assistant", "content": f"Đã nhận: {user_text}"},
-                                "finish_reason": "stop",
-                            }
-                        ],
-                    },
-                )
-            return httpx.Response(404, json={"detail": "not found"})
-
-        http_client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
-        async_openai = AsyncOpenAI(
-            api_key="test-key",
-            base_url="http://fake-llm.local/v1",
-            http_client=http_client,
-        )
-        return OpenAIChatCompletionClient(model="fake-local-llm", async_client=async_openai)
-
     data_dir = tmp_path / "data"
     settings = Settings(
         _env_file=None,
@@ -2744,7 +2730,7 @@ async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets
     )
     app = create_app(
         settings=settings,
-        chat_client=_make_history_chat_client(),
+        chat_client=_make_tracking_chat_client(seen_llm, seen_payloads=seen_payloads),
         embed_fn=_const_embed,
         voice_station_clock=_clock,
     )
@@ -2754,26 +2740,7 @@ async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets
         token="tok_station_secret",
         transport=transport,
     )
-    submitted_sessions: list[tuple[str | None, str]] = []
-    orig_submit = client.submit_turn
-
-    async def _tracking_submit(
-        *,
-        station_id: str,
-        room_area: str,
-        transcript: str,
-        session_id: str | None = None,
-    ) -> Any:
-        resp = await orig_submit(
-            station_id=station_id,
-            room_area=room_area,
-            transcript=transcript,
-            session_id=session_id,
-        )
-        submitted_sessions.append((session_id, resp.session_id))
-        return resp
-
-    client.submit_turn = _tracking_submit  # type: ignore[method-assign]
+    submitted_sessions = _attach_session_tracker(client)
 
     port = FakeAudioSpeechPort(
         input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
@@ -2843,7 +2810,10 @@ async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets
         turn4_history = " ".join(str(m.get("content") or "") for m in seen_payloads[3])
         assert "bật đèn phòng khách" not in turn4_history
 
-        # Trust boundary: Voice Station CANNOT attach to a private Owner Session (HTTP 403)
+        # Trust boundary: Voice Station CANNOT attach to a private Owner Session (HTTP 403),
+        # appends a signed 'denied' Receipt (ADR-0001/ADR-0008), AND worker resets stale session on 403!
+        from app.security.receipts import list_recent_receipts
+
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
             owner_chat = await http.post(
                 "/api/v1/chat",
@@ -2864,6 +2834,40 @@ async def test_multi_turn_session_continuity_reuses_session_within_2m_and_resets
                 },
             )
             assert hijack.status_code == 403
+
+            audit = await http.get(
+                "/api/v1/audit/verify",
+                headers={"Authorization": "Bearer tok_owner"},
+            )
+            assert audit.status_code == 200
+            assert audit.json()["valid"] is True
+
+        denied_receipts = [
+            r
+            for r in list_recent_receipts(data_dir / "audit_receipts.jsonl", limit=100)
+            if r.get("tool_name") == "voice_station_session_access"
+            and r.get("outcome") == "denied"
+            and r.get("session_id") == owner_sid
+            and r.get("user_id") == "shared_room"
+        ]
+        assert len(denied_receipts) == 1
+
+        # Worker stale-session recovery: 403 clears _active_session_id so next turn succeeds immediately
+        worker._active_session_id = owner_sid
+        worker._last_turn_epoch = now[0]
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi thử phiên bị lỗi")
+        for _ in range(4):
+            await worker.step_once()
+        assert worker._active_session_id is None
+
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi bật đèn bếp")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(submitted_sessions) == 5
+        assert submitted_sessions[4][0] is None
+        assert submitted_sessions[4][1].startswith("voice:")
     finally:
         await worker.aclose()
 
@@ -2936,26 +2940,7 @@ async def test_post_reply_continuation_follow_up_quiet_timeout_end_phrase_and_se
         token="tok_station_secret",
         transport=transport,
     )
-    submitted_sessions: list[tuple[str | None, str]] = []
-    orig_submit = client.submit_turn
-
-    async def _tracking_submit(
-        *,
-        station_id: str,
-        room_area: str,
-        transcript: str,
-        session_id: str | None = None,
-    ) -> Any:
-        resp = await orig_submit(
-            station_id=station_id,
-            room_area=room_area,
-            transcript=transcript,
-            session_id=session_id,
-        )
-        submitted_sessions.append((session_id, resp.session_id))
-        return resp
-
-    client.submit_turn = _tracking_submit  # type: ignore[method-assign]
+    submitted_sessions = _attach_session_tracker(client)
 
     heartbeats: list[dict[str, Any]] = []
     orig_hb = client.send_heartbeat
@@ -3135,6 +3120,143 @@ async def test_post_reply_continuation_follow_up_quiet_timeout_end_phrase_and_se
             await worker.step_once()
         assert worker.listening_state == "idle"
         assert port.cues_played == []  # quiet return, NO error cue!
+    finally:
+        await worker.aclose()
+
+
+def test_self_echo_uses_token_overlap_and_preserves_short_replies() -> None:
+    from voice_station.wake import is_probable_self_echo
+
+    # Word-token matching never matches inside another word (even with min_words=1)
+    assert is_probable_self_echo("thoi", "thoitiet", min_words=1) is False
+    assert is_probable_self_echo("on", "salon", min_words=1) is False
+
+    # Short 1-3 word replies & confirmations are NOT falsely dropped as self-echo
+    for short_reply in ("Có", "Không", "Thôi", "Bật đèn", "Bật điều hòa", "Có, bật điều hòa"):
+        assert (
+            is_probable_self_echo(short_reply, "Bạn có muốn tôi bật điều hòa không?") is False
+        ), f"Should NOT treat {short_reply!r} as self-echo"
+    assert is_probable_self_echo("Thôi", "Thời tiết hôm nay nắng nhẹ") is False
+
+    # Genuine multi-word residual playback echoes ARE rejected
+    assert (
+        is_probable_self_echo(
+            "tám giờ sáng trời nắng nhẹ",
+            "Hiện tại là tám giờ sáng trời nắng nhẹ",
+        )
+        is True
+    )
+    assert (
+        is_probable_self_echo(
+            "Nhiệt độ phòng khách đang là 26 độ",
+            "Nhiệt độ phòng khách đang là 26 độ, đã xử lý yêu cầu.",
+        )
+        is True
+    )
+
+
+@pytest.mark.asyncio
+async def test_continuation_end_phrase_and_short_followups_not_swallowed_by_self_echo(
+    tmp_path: Path,
+) -> None:
+    seen_llm: list[str] = []
+    replies = [
+        "Bạn có muốn tôi bật điều hòa không?",
+        "Thời tiết hôm nay nắng nhẹ, thời gian cập nhật lúc 8 giờ sáng.",
+        "Đã bật điều hòa phòng khách lên 25 độ.",
+    ]
+
+    def _reply_for(_msg: str) -> str:
+        return replies.pop(0) if replies else "Đã xong."
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        API_TOKENS="tok_owner:owner",
+        VOICE_STATION_TOKEN="tok_station_secret",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_tracking_chat_client(seen_llm, reply_factory=_reply_for),
+        embed_fn=_const_embed,
+    )
+    transport = httpx.ASGITransport(app=app)
+    client = VoiceStationCoreClient(
+        base_url="http://testserver",
+        token="tok_station_secret",
+        transport=transport,
+    )
+    submitted_sessions = _attach_session_tracker(client)
+    port = FakeAudioSpeechPort(
+        input_devices=[AudioDeviceInfo(id="mic-0", name="Mic", is_default=True)],
+        output_devices=[AudioDeviceInfo(id="spk-0", name="Speaker", is_default=True)],
+    )
+    worker = VoiceStationWorker(
+        port=port,
+        client=client,
+        options=WorkerOptions(
+            station_id="living_room",
+            min_speech_frames=2,
+            end_of_speech_silence_frames=2,
+            echo_cooldown_frames=0,
+            continuation_timeout_frames=10,
+            heartbeat_interval_seconds=9999.0,
+        ),
+    )
+
+    try:
+        await worker.initialize()
+
+        # Turn 1: assistant asks "Bạn có muốn tôi bật điều hòa không?"
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi phòng nóng quá")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 1
+        assert worker.listening_state == "listening"
+        sid1 = submitted_sessions[0][1]
+
+        # (b1) Short follow-up "Có" is submitted to Assistant Core (NOT dropped as self-echo!)
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Có")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 2
+        assert seen_llm[1] == "Có"
+        assert submitted_sessions[1][0] == sid1
+        # Reply 2 mentions "Thời tiết ... thời gian ..."
+        assert worker.listening_state == "listening"
+
+        # (a) Saying "Thôi" after a reply mentioning "thời tiết" / "thời gian" cleanly ends
+        #     the conversation and resets _active_session_id without calling Assistant Core!
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Thôi")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 2  # NOT sent to Assistant Core
+        assert worker.listening_state == "idle"
+        assert worker.active_conversation is False
+        assert worker._active_session_id is None
+
+        # (b2) Fresh turn asking "Bạn có muốn tôi bật điều hòa không?" -> "Bật điều hòa" submitted!
+        replies.insert(0, "Bạn có muốn tôi bật điều hòa không?")
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Aegis ơi kiểm tra nhiệt độ")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 3
+        sid2 = submitted_sessions[2][1]
+        assert sid2 != sid1
+
+        port.mic_frames.extend(_speech_frames(2, vad=0.9) + _silence_frames(2, vad=0.05))
+        port.transcriptions.append("Bật điều hòa")
+        for _ in range(4):
+            await worker.step_once()
+        assert len(seen_llm) == 4
+        assert seen_llm[3] == "Bật điều hòa"
+        assert submitted_sessions[3][0] == sid2
     finally:
         await worker.aclose()
 

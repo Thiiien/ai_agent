@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
@@ -199,20 +200,28 @@ def match_wake_name(
     return WakeMatch(matched=False)
 
 
-def is_probable_self_echo(spoken_transcript: str, currently_speaking_text: str) -> bool:
-    """Detect when a mic transcript during playback is merely our own TTS output."""
-    norm_heard = normalize_text(spoken_transcript)
-    norm_playing = normalize_text(currently_speaking_text)
-    if not norm_heard or not norm_playing:
+def is_probable_self_echo(
+    spoken_transcript: str,
+    currently_speaking_text: str,
+    *,
+    min_words: int = 4,
+) -> bool:
+    """Detect when a mic transcript is merely a residual echo of our own TTS output."""
+    heard_words = normalize_text(spoken_transcript).split()
+    playing_words = normalize_text(currently_speaking_text).split()
+    n = len(heard_words)
+    if n < max(1, min_words) or not playing_words:
         return False
-    if norm_heard in norm_playing:
-        return True
-    heard_words = norm_heard.split()
-    playing_words = set(norm_playing.split())
-    if not heard_words:
-        return False
-    overlap = sum(1 for w in heard_words if w in playing_words)
-    return (overlap / len(heard_words)) >= 0.8
+    heard_counts = Counter(heard_words)
+    if len(playing_words) <= n:
+        overlap = sum((heard_counts & Counter(playing_words)).values())
+        return (overlap / n) >= 0.8
+    for start in range(len(playing_words) - n + 1):
+        window_counts = Counter(playing_words[start : start + n])
+        overlap = sum((heard_counts & window_counts).values())
+        if (overlap / n) >= 0.8:
+            return True
+    return False
 
 
 def is_conversation_end_phrase(transcript: str) -> bool:

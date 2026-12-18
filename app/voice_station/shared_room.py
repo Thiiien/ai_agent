@@ -236,40 +236,42 @@ async def run_shared_room_turn(
         user_question_hint=safe_transcript,
     )
 
-    reply_text = ""
-    compaction_mw = (
-        RollingContextMiddleware(chat_client, allow_llm_summary=False)
-        if session_store is not None
-        else None
-    )
-    agent_middleware: list[Any] = [gate, grounded_mw]
-    fallback_middleware: list[Any] = [grounded_mw]
-    if compaction_mw is not None:
-        agent_middleware.insert(0, compaction_mw)
-        fallback_middleware.insert(0, compaction_mw)
+    store = session_store or SessionStore(settings.data_dir / "ai_agent.db")
+    await run_db(init_db, store.db_path)
 
+    reply_text = ""
+    compaction_mw = RollingContextMiddleware(chat_client, allow_llm_summary=False)
     agent = create_shared_room_assistant(
         chat_client,
         room_area=clean_area,
         weather_summary=weather_summary,
         tools=tools,
-        middleware=agent_middleware,
+        middleware=[compaction_mw, gate, grounded_mw],
         knowledge_cutoff=settings.model_knowledge_cutoff,
     )
-    loaded = None
-    if session_store is not None:
-        await run_db(init_db, session_store.db_path)
-        loaded = await session_store.load_or_create(
+    try:
+        loaded = await store.load_or_create(
             resolved_session_id,
             SHARED_ROOM_USER_ID,
             agent,
         )
-        if compaction_mw is not None:
-            compaction_mw.summary = loaded.summary
+    except PermissionError as exc:
+        await ledger.append_receipt(
+            receipt_type="agent.tool_call.v1",
+            user_id=SHARED_ROOM_USER_ID,
+            session_id=resolved_session_id,
+            tool_name="voice_station_session_access",
+            risk_tier="high",
+            outcome="denied",
+            args_obj={"station_id": clean_station_id, "session_id": resolved_session_id},
+            result_obj=str(exc),
+            metadata={**station_meta, "reason": "cross_user_session_denied"},
+        )
+        raise
+    compaction_mw.summary = loaded.summary
 
-    run_kwargs: dict[str, Any] = {"session": loaded.session} if loaded is not None else {}
     try:
-        resp = await agent.run(safe_transcript, **run_kwargs)
+        resp = await agent.run(safe_transcript, session=loaded.session)
         reply_text = sanitize_reply_text(resp.text or "", user_message=safe_transcript)
     except Exception as exc:
         if not is_tool_calling_unsupported_error(exc):
@@ -279,17 +281,15 @@ async def run_shared_room_turn(
             room_area=clean_area,
             weather_summary=weather_summary,
             tools=[],
-            middleware=fallback_middleware,
+            middleware=[compaction_mw, grounded_mw],
             knowledge_cutoff=settings.model_knowledge_cutoff,
         )
-        if session_store is not None:
-            loaded = await session_store.load_or_create(
-                resolved_session_id,
-                SHARED_ROOM_USER_ID,
-                fallback_agent,
-            )
-            run_kwargs = {"session": loaded.session}
-        resp = await fallback_agent.run(safe_transcript, **run_kwargs)
+        loaded = await store.load_or_create(
+            resolved_session_id,
+            SHARED_ROOM_USER_ID,
+            fallback_agent,
+        )
+        resp = await fallback_agent.run(safe_transcript, session=loaded.session)
         reply_text = sanitize_reply_text(resp.text or "", user_message=safe_transcript)
 
     if gate.pending_approval is not None:
@@ -316,15 +316,14 @@ async def run_shared_room_turn(
             approval_request=appr,
         )
 
-    if session_store is not None and loaded is not None:
-        await session_store.save(
-            session_id=loaded.session_id,
-            user_id=SHARED_ROOM_USER_ID,
-            session=loaded.session,
-            title=loaded.title or safe_transcript[:80],
-            summary=compaction_mw.summary if compaction_mw is not None else loaded.summary,
-            turn_count=loaded.turn_count + 1,
-        )
+    await store.save(
+        session_id=loaded.session_id,
+        user_id=SHARED_ROOM_USER_ID,
+        session=loaded.session,
+        title=loaded.title or safe_transcript[:80],
+        summary=compaction_mw.summary,
+        turn_count=loaded.turn_count + 1,
+    )
 
     await ledger.append_receipt(
         receipt_type="agent.tool_call.v1",

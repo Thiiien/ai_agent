@@ -9,7 +9,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, Literal
 
 from voice_station.client import PlaybackItem, StationConfig, VoiceStationCoreClient
 from voice_station.local_adapter import format_stt_engine_label
@@ -111,8 +111,7 @@ class VoiceStationWorker:
         self._speech_span_frames: int = 0
         self._buffered_frame_count: int = 0
         self._trailing_silence_frames: int = 0
-        self._awaiting_follow_up: bool = False
-        self._follow_up_mode: str = ""
+        self._follow_up_mode: Literal["", "wake", "continuation"] = ""
         self._follow_up_idle_frames: int = 0
         self._echo_cooldown_remaining: int = 0
         self._last_spoken_reply_text: str = ""
@@ -216,15 +215,21 @@ class VoiceStationWorker:
         if not self.active_conversation and self._active_playback is None:
             self.listening_state = self._compute_idle_state()
 
+    @property
+    def _awaiting_follow_up(self) -> bool:
+        return bool(self._follow_up_mode)
+
+    def _clear_follow_up_state(self) -> None:
+        self._follow_up_mode = ""
+        self._follow_up_idle_frames = 0
+        self._last_spoken_reply_text = ""
+
     def _abort_follow_up_if_unavailable(self) -> None:
         if self._active_playback is not None:
             return
         self._reset_speech_buffer(clear_pre_roll=True)
         if self._awaiting_follow_up:
-            self._awaiting_follow_up = False
-            self._follow_up_mode = ""
-            self._follow_up_idle_frames = 0
-            self._last_spoken_reply_text = ""
+            self._clear_follow_up_state()
             self.active_conversation = False
         if not self.active_conversation:
             self.listening_state = self._compute_idle_state()
@@ -518,7 +523,6 @@ class VoiceStationWorker:
             )
             if enter_continuation:
                 self._last_spoken_reply_text = active.text
-                self._awaiting_follow_up = True
                 self._follow_up_mode = "continuation"
                 self._follow_up_idle_frames = 0
                 self.active_conversation = True
@@ -647,6 +651,10 @@ class VoiceStationWorker:
                 session_id=session_id,
             )
         except Exception as exc:  # noqa: BLE001
+            resp = getattr(exc, "response", None)
+            if getattr(resp, "status_code", None) in (403, 404):
+                self._active_session_id = None
+                self._last_turn_epoch = 0.0
             self.last_error = f"Turn failed: {exc}"[:300]
             logger.warning("Voice Station turn failed: %s", exc)
             self.active_conversation = False
@@ -672,16 +680,11 @@ class VoiceStationWorker:
         await self._play_cue_safe("wake")
 
         if match.command:
-            self._awaiting_follow_up = False
-            self._follow_up_mode = ""
-            self._follow_up_idle_frames = 0
-            self._last_spoken_reply_text = ""
+            self._clear_follow_up_state()
             await self._execute_command_turn(match.command)
         else:
-            self._awaiting_follow_up = True
+            self._clear_follow_up_state()
             self._follow_up_mode = "wake"
-            self._follow_up_idle_frames = 0
-            self._last_spoken_reply_text = ""
             self.active_conversation = True
             self.listening_state = "listening"
             await self._push_heartbeat_if_changed()
@@ -694,10 +697,7 @@ class VoiceStationWorker:
         reset_session: bool = False,
     ) -> None:
         prev_state = self.listening_state
-        self._awaiting_follow_up = False
-        self._follow_up_mode = ""
-        self._follow_up_idle_frames = 0
-        self._last_spoken_reply_text = ""
+        self._clear_follow_up_state()
         if reset_session:
             self._active_session_id = None
             self._last_turn_epoch = 0.0
@@ -763,9 +763,6 @@ class VoiceStationWorker:
             prev_state = self.listening_state
             is_continuation = self._follow_up_mode == "continuation"
             if is_continuation:
-                if is_probable_self_echo(transcript, self._last_spoken_reply_text):
-                    await self._push_heartbeat_if_changed()
-                    return
                 if is_conversation_end_phrase(transcript):
                     next_state = self._compute_idle_state()
                     self._record_heard(
@@ -779,6 +776,9 @@ class VoiceStationWorker:
                         play_error_cue=False,
                         reset_session=True,
                     )
+                    return
+                if is_probable_self_echo(transcript, self._last_spoken_reply_text):
+                    await self._push_heartbeat_if_changed()
                     return
 
             wake_check = match_wake_name(
@@ -796,10 +796,7 @@ class VoiceStationWorker:
                 await self._begin_wake_match(wake_check)
                 return
 
-            self._awaiting_follow_up = False
-            self._follow_up_mode = ""
-            self._follow_up_idle_frames = 0
-            self._last_spoken_reply_text = ""
+            self._clear_follow_up_state()
             command = wake_check.command if (wake_check.matched and wake_check.command) else transcript
             self._record_heard(transcript, matched=True, prev_state=prev_state, next_state="processing")
             await self._execute_command_turn(command)

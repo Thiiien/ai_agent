@@ -1033,7 +1033,25 @@ def test_voice_station_shared_room_device_control_denial_and_high_risk_escalatio
             json={"decision": "approve", "reason": "Confirmed on phone"},
         )
         assert decide.status_code == 200
+        assert decide.json()["session_id"] == f"approval:{appr['approval_id']}"
         assert ("front_door_lock", {"action": "turn_off", "value": None}) in executed_bridge_actions
+
+        # Owner approval MUST NOT claim the shared_room voice:* Session: Turn 2 reuses it cleanly (200 OK)
+        high_sid = high_body["session_id"]
+        assert high_sid.startswith("voice:")
+        r_after_approval = client.post(
+            "/api/v1/voice-station/turn",
+            headers=station_hdr,
+            json={
+                "station_id": "living_room",
+                "room_area": "Phòng khách",
+                "transcript": "Bật đèn phòng khách",
+                "session_id": high_sid,
+            },
+        )
+        assert r_after_approval.status_code == 200
+        assert r_after_approval.json()["status"] == "completed"
+        assert r_after_approval.json()["session_id"] == high_sid
 
         # 5. Verify ReceiptLedger integrity + station metadata on tool denials & escalations
         audit = client.get("/api/v1/audit/verify", headers=owner_hdr)

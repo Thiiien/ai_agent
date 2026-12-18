@@ -1747,8 +1747,8 @@ async def test_worker_segmentation_preroll_min_speech_extended_pause_and_initial
     assert opts.pre_roll_frames == 10
     assert opts.min_speech_frames == 6
     assert opts.end_of_speech_silence_frames == 25
-    assert opts.follow_up_timeout_frames == 185
-    assert opts.continuation_timeout_frames == 185
+    assert opts.follow_up_timeout_frames == 250
+    assert opts.continuation_timeout_frames == 200
     assert opts.session_idle_ttl_seconds == 120.0
 
     worker = VoiceStationWorker(port=port, client=client, options=opts)
@@ -2664,8 +2664,8 @@ async def test_short_wake_activation_with_inter_syllable_dip_vs_click_rejection_
     )
     defaults = WorkerOptions(station_id="living_room")
     assert defaults.min_speech_frames == 6
-    assert defaults.follow_up_timeout_frames == 185
-    assert defaults.continuation_timeout_frames == 185
+    assert defaults.follow_up_timeout_frames == 250
+    assert defaults.continuation_timeout_frames == 200
     assert defaults.session_idle_ttl_seconds == 120.0
 
     worker = VoiceStationWorker(
@@ -2739,8 +2739,8 @@ async def test_short_wake_activation_with_inter_syllable_dip_vs_click_rejection_
         assert worker.listening_state == "listening"
         assert port.cues_played == ["wake"]
 
-        port.mic_frames.extend(_silence_frames(184, vad=0.05))
-        for _ in range(184):
+        port.mic_frames.extend(_silence_frames(249, vad=0.05))
+        for _ in range(249):
             await worker.step_once()
         assert worker.listening_state == "listening"
         assert port.cues_played == ["wake"]
@@ -2751,6 +2751,16 @@ async def test_short_wake_activation_with_inter_syllable_dip_vs_click_rejection_
         assert port.cues_played == ["wake", "error"]
     finally:
         await worker.aclose()
+
+
+def test_local_adapter_drain_input_discards_stale_buffered_frames() -> None:
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    adapter = LocalAudioSpeechAdapter()
+    for _ in range(5):
+        adapter._input_queue.put_nowait(b"\x00\x00" * 512)
+    assert adapter.drain_input() == 5
+    assert adapter.drain_input() == 0
 
 
 @pytest.mark.asyncio

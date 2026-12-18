@@ -49,8 +49,8 @@ class WorkerOptions:
     min_speech_frames: int = 6  # ~192ms active speech floor for short wake calls
     end_of_speech_silence_frames: int = 25  # ~800ms (~0.8s) natural pause tolerance
     max_utterance_frames: int = 250
-    follow_up_timeout_frames: int = 185  # ~5.92s @ 32ms/frame after wake chime
-    continuation_timeout_frames: int = 185  # ~5.92s @ 32ms/frame after spoken reply (0 disables)
+    follow_up_timeout_frames: int = 250  # ~8.0s @ 32ms/frame after wake chime
+    continuation_timeout_frames: int = 200  # ~6.4s @ 32ms/frame after spoken reply (0 disables)
     session_idle_ttl_seconds: float = 120.0
     echo_cooldown_frames: int = 3
     barge_in_vad_floor: float = 0.5
@@ -522,6 +522,9 @@ class VoiceStationWorker:
                 and self.options.continuation_timeout_frames > 0
             )
             if enter_continuation:
+                drain_fn = getattr(self.port, "drain_input", None)
+                if callable(drain_fn):
+                    drain_fn()
                 self._last_spoken_reply_text = active.text
                 self._follow_up_mode = "continuation"
                 self._follow_up_idle_frames = 0
@@ -683,6 +686,9 @@ class VoiceStationWorker:
             self._clear_follow_up_state()
             await self._execute_command_turn(match.command)
         else:
+            drain_fn = getattr(self.port, "drain_input", None)
+            if callable(drain_fn):
+                drain_fn()
             self._clear_follow_up_state()
             self._follow_up_mode = "wake"
             self.active_conversation = True

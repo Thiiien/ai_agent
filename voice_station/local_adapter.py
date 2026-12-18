@@ -437,6 +437,17 @@ class LocalAudioSpeechAdapter:
     def open_output(self, device_id: str = "") -> None:
         self._output_device_index = self._resolve_device_index(device_id, is_input=False)
 
+    def drain_input(self) -> int:
+        """Discard stale buffered mic frames accumulated while STT/TTS/cue ran."""
+        dropped = 0
+        while True:
+            try:
+                self._input_queue.get_nowait()
+                dropped += 1
+            except queue.Empty:
+                break
+        return dropped
+
     def _close_input(self) -> None:
         if self._input_stream is not None:
             try:
@@ -445,11 +456,7 @@ class LocalAudioSpeechAdapter:
             except Exception:  # noqa: BLE001
                 pass
             self._input_stream = None
-        while not self._input_queue.empty():
-            try:
-                self._input_queue.get_nowait()
-            except queue.Empty:
-                break
+        self.drain_input()
 
     def close(self) -> None:
         self.stop_playback()

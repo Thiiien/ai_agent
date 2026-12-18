@@ -347,7 +347,10 @@ class LocalAudioSpeechAdapter:
 
     def _synthesize_piper_sync(self, text: str, voice: str) -> SynthesizedAudio:
         try:
-            from piper.voice import PiperVoice  # type: ignore[import-not-found]
+            try:
+                from piper_tts.voice import PiperVoice  # type: ignore[import-not-found]
+            except ImportError:
+                from piper.voice import PiperVoice  # type: ignore[import-not-found]
         except Exception as exc:  # noqa: BLE001
             raise RuntimeError(
                 "Offline TTS library 'piper-tts' is not installed (install with: pip install -e '.[voice]')"
@@ -362,7 +365,10 @@ class LocalAudioSpeechAdapter:
 
         buf = io.BytesIO()
         with wave.open(buf, "wb") as wav_file:
-            piper_voice.synthesize(text, wav_file)
+            if hasattr(piper_voice, "synthesize_wav"):
+                piper_voice.synthesize_wav(text, wav_file)
+            else:
+                piper_voice.synthesize(text, wav_file)
         buf.seek(0)
         with wave.open(buf, "rb") as wav_in:
             sr = wav_in.getframerate()

@@ -1176,4 +1176,47 @@ def test_local_adapter_piper_model_path_rejects_traversal_and_absolute_paths(
             adapter._resolve_piper_model_path(bad_voice)
 
 
+def test_local_adapter_piper_supports_v19_synthesize_wav(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+    import wave
+
+    from voice_station.local_adapter import LocalAudioSpeechAdapter
+
+    models_dir = tmp_path / "piper"
+    models_dir.mkdir(parents=True, exist_ok=True)
+    model_path = models_dir / "vi_VN-vais1000-medium.onnx"
+    model_path.write_bytes(b"fake-onnx")
+
+    class _FakePiperVoice:
+        @classmethod
+        def load(cls, path: str) -> "_FakePiperVoice":
+            return cls()
+
+        def synthesize(self, text: str) -> list[bytes]:
+            raise AssertionError("piper-tts >= 1.3 must call synthesize_wav, not synthesize(text, wav_file)")
+
+        def synthesize_wav(self, text: str, wav_file: wave.Wave_write) -> None:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(22050)
+            wav_file.writeframes(b"\x01\x00" * 320)
+
+    fake_pkg = types.ModuleType("piper_tts")
+    fake_voice_mod = types.ModuleType("piper_tts.voice")
+    fake_voice_mod.PiperVoice = _FakePiperVoice  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "piper_tts", fake_pkg)
+    monkeypatch.setitem(sys.modules, "piper_tts.voice", fake_voice_mod)
+
+    adapter = LocalAudioSpeechAdapter(piper_models_dir=models_dir)
+    audio = adapter._synthesize_piper_sync("Xin chào", "vi_VN-vais1000-medium")
+    assert audio.engine == "piper"
+    assert audio.sample_rate == 22050
+    assert len(audio.pcm16) == 640
+
+
+
 

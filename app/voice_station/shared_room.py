@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any, Literal
 
 from app.api.schemas import ApprovalRequestDTO, CitationDTO, ToolCallDTO
@@ -122,6 +123,7 @@ def create_shared_room_assistant(
         "- Avoid markdown tables, bullet walls, XML tags, or code blocks.",
         "- You only have access to shared/public household info, public Knowledge Base documents, time, outdoor weather, and public Connected Devices authorized for this room.",
         "- NEVER claim access to private user notes, personal memory, private tasks, or mobile device notifications.",
+        f"- Current local date and time: {datetime.now().astimezone().strftime('%Y-%m-%d %H:%M %Z')}.",
         f"- General reference knowledge is current up to {knowledge_cutoff}.",
     ]
     if room_area.strip():

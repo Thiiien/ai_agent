@@ -407,7 +407,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "VOICE_STATION_TOKEN",
         "LOCAL_LLM_KEEP_ALIVE=30m",
         '"OLLAMA_KEEP_ALIVE", "30m"',
-        "-1",
+        "đặt `-1`",
         "OLLAMA_FLASH_ATTENTION",
         "OLLAMA_NUM_PARALLEL",
         "ai-agent-llm",

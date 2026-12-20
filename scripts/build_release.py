@@ -159,9 +159,15 @@ def _export_linux_images(
 
 
 def build_linux_release(args: argparse.Namespace) -> list[Path]:
-    version = validate_version(args.version or read_project_version())
-    registry = (args.registry or DEFAULT_REGISTRY).strip().rstrip("/")
-    tag = (args.tag or DEFAULT_TAG).strip()
+    explicit_version = args.version is not None
+    version = validate_version(args.version if explicit_version else read_project_version())
+    registry = (DEFAULT_REGISTRY if args.registry is None else args.registry).strip().rstrip("/")
+    if args.tag is not None:
+        tag = args.tag.strip()
+    elif explicit_version:
+        tag = version
+    else:
+        tag = DEFAULT_TAG
     if not registry or any(ch.isspace() for ch in registry):
         raise ValueError(f"Invalid container image registry: {args.registry!r}")
     if not tag or any(ch.isspace() for ch in tag):
@@ -251,7 +257,7 @@ def _collect_directory_entries(base_dir: Path, rel_root: str) -> list[tuple[str,
 
 
 def build_windows_release(args: argparse.Namespace) -> list[Path]:
-    version = validate_version(args.version or read_project_version())
+    version = validate_version(args.version if args.version is not None else read_project_version())
     output_dir = Path(args.output_dir).resolve()
     bundle_name = f"aegis-home-node-windows-{version}"
 
@@ -317,8 +323,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--tag",
-        default=DEFAULT_TAG,
-        help=f"Container image tag for Linux bundles (default: {DEFAULT_TAG}).",
+        default=None,
+        help=f"Container image tag for Linux bundles (defaults to --version when provided, otherwise {DEFAULT_TAG}).",
     )
     parser.add_argument(
         "--export-images",

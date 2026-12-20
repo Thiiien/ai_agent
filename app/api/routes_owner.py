@@ -284,6 +284,7 @@ async def owner_overview(
         "soul_prompt": load_prompt_file(
             "SOUL.md",
             knowledge_cutoff=settings.model_knowledge_cutoff,
+            configured_root=settings.aegis_runtime_dir,
         ),
     }
 
@@ -312,6 +313,7 @@ async def owner_models_status(
         "soul_prompt": load_prompt_file(
             "SOUL.md",
             knowledge_cutoff=settings.model_knowledge_cutoff,
+            configured_root=settings.aegis_runtime_dir,
         ),
     }
 

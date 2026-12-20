@@ -61,8 +61,9 @@ def load_prompt_file(
     *,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
     max_plan_steps: int = 4,
+    configured_root: str | Path | None = None,
 ) -> str:
-    target = resolve_runtime_dir("prompts") / filename
+    target = resolve_runtime_dir("prompts", configured_root=configured_root) / filename
     raw = _read_prompt_cached(str(target), target.stat().st_mtime_ns)
     return (
         raw.replace("{{MODEL_KNOWLEDGE_CUTOFF}}", knowledge_cutoff)

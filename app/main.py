@@ -260,7 +260,7 @@ def create_app(
     application.include_router(weather_router)
     application.include_router(voice_station_router)
 
-    ui_dir = resolve_runtime_dir("ui")
+    ui_dir = resolve_runtime_dir("ui", configured_root=resolved_settings.aegis_runtime_dir)
     if ui_dir.is_dir():
         @application.get("/", include_in_schema=False)
         async def root_redirect() -> RedirectResponse:

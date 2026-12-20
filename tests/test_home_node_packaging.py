@@ -55,6 +55,40 @@ def _normalize_depends_on(raw: Any) -> dict[str, dict[str, Any]]:
     return {}
 
 
+def _load_build_release_module() -> Any:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_release", BUILD_RELEASE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _assert_compose_service_images(services: dict[str, Any], registry: str, tag: str) -> None:
+    expected = {
+        "ha-bridge": f"{registry}/aegis-home-node-runtime:{tag}",
+        "assistant-core": f"{registry}/aegis-home-node-runtime:{tag}",
+        "voice-station": f"{registry}/aegis-home-node-voice:{tag}",
+    }
+    for svc, expected_img in expected.items():
+        actual = (services.get(svc) or {}).get("image")
+        assert actual == expected_img, f"Service '{svc}' image must be '{expected_img}', got '{actual}'"
+
+
+def _assert_sourceless_entries(rel_entries: set[str], label: str) -> None:
+    for rel in rel_entries:
+        parts = rel.split("/")
+        name = parts[-1]
+        assert not rel.endswith(".py"), f"[{label}] Source file leaked into bundle: {rel}"
+        assert name.lower() != "pyproject.toml", f"[{label}] pyproject.toml leaked into bundle: {rel}"
+        assert ".git" not in parts, f"[{label}] Git file leaked into bundle: {rel}"
+        assert "data" not in parts, f"[{label}] Runtime data leaked into bundle: {rel}"
+        assert name not in {"Dockerfile", "docker-compose.build.yml", ".env", ".env.home-node", ".env.ha.local"}, (
+            f"[{label}] Forbidden file leaked into bundle: {rel}"
+        )
+
+
 def test_searxng_settings_config_enables_json_curated_engines_and_no_static_secret() -> None:
     assert SEARXNG_SETTINGS_PATH.is_file(), f"Missing SearXNG settings: {SEARXNG_SETTINGS_PATH}"
 
@@ -279,9 +313,7 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
         rendered_services = rendered.get("services") or {}
         rendered_searx_env = (rendered_services.get("searxng") or {}).get("environment") or {}
         assert rendered_searx_env.get("SEARXNG_SECRET") == "<CHANGE_ME_SEARXNG_SECRET>"
-        assert (rendered_services.get("ha-bridge") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-runtime:latest"
-        assert (rendered_services.get("assistant-core") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-runtime:latest"
-        assert (rendered_services.get("voice-station") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-voice:latest"
+        _assert_compose_service_images(rendered_services, "ghcr.io/thiiien", "latest")
 
         # Verify overridden AEGIS_IMAGE_REGISTRY / AEGIS_IMAGE_TAG render cleanly
         override_env = dict(compose_env)
@@ -302,9 +334,7 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
             f"docker compose config override render failed:\n{proc_override.stderr}\n{proc_override.stdout}"
         )
         rendered_override = (yaml.safe_load(proc_override.stdout) or {}).get("services") or {}
-        assert (rendered_override.get("ha-bridge") or {}).get("image") == "registry.local/aegis/aegis-home-node-runtime:v1.2.3"
-        assert (rendered_override.get("assistant-core") or {}).get("image") == "registry.local/aegis/aegis-home-node-runtime:v1.2.3"
-        assert (rendered_override.get("voice-station") or {}).get("image") == "registry.local/aegis/aegis-home-node-voice:v1.2.3"
+        _assert_compose_service_images(rendered_override, "registry.local/aegis", "v1.2.3")
 
 
 def test_linux_env_example_template_complete_and_secret_free() -> None:
@@ -902,7 +932,39 @@ def test_runtime_assets_resolve_via_env_override_and_cwd_outside_source_checkout
     assert r_cwd_ui.status_code == 200
     assert "cwd-wheel-owner-console" in r_cwd_ui.text
 
-    # 4. Missing ui/ everywhere degrades gracefully without crashing create_app
+    # 4. AEGIS_RUNTIME_DIR configured inside .env file (with OS env unset) resolves both ui/ and prompts/
+    dotenv_bundle = tmp_path / "dotenv_bundle"
+    (dotenv_bundle / "ui").mkdir(parents=True)
+    (dotenv_bundle / "prompts").mkdir(parents=True)
+    (dotenv_bundle / "ui" / "index.html").write_text(
+        "<html><body><!-- dotenv-bundle-owner-console --></body></html>",
+        encoding="utf-8",
+    )
+    (dotenv_bundle / "prompts" / "SOUL.md").write_text(
+        "Dotenv Soul {{MODEL_KNOWLEDGE_CUTOFF}}",
+        encoding="utf-8",
+    )
+    dotenv_cwd = tmp_path / "dotenv_cwd"
+    dotenv_cwd.mkdir()
+    (dotenv_cwd / ".env").write_text(f"AEGIS_RUNTIME_DIR={dotenv_bundle}\n", encoding="utf-8")
+    monkeypatch.delenv("AEGIS_RUNTIME_DIR", raising=False)
+    monkeypatch.chdir(dotenv_cwd)
+
+    dotenv_settings = Settings(data_dir=tmp_path / "data_dotenv", sandbox_dir=tmp_path / "sb_dotenv")
+    assert dotenv_settings.aegis_runtime_dir == str(dotenv_bundle)
+    assert resolve_runtime_dir("ui", configured_root=dotenv_settings.aegis_runtime_dir) == (dotenv_bundle / "ui").resolve()
+    assert resolve_runtime_dir("prompts") == (dotenv_bundle / "prompts").resolve()
+    assert load_prompt_file("SOUL.md", knowledge_cutoff="11/2026") == "Dotenv Soul 11/2026"
+    assert (
+        load_prompt_file("SOUL.md", knowledge_cutoff="12/2026", configured_root=dotenv_settings.aegis_runtime_dir)
+        == "Dotenv Soul 12/2026"
+    )
+    dotenv_client = TestClient(create_app(settings=dotenv_settings, chat_client=object()))
+    r_dotenv_ui = dotenv_client.get("/ui/")
+    assert r_dotenv_ui.status_code == 200
+    assert "dotenv-bundle-owner-console" in r_dotenv_ui.text
+
+    # 5. Missing ui/ everywhere degrades gracefully without crashing create_app
     empty_cwd = tmp_path / "empty_cwd"
     empty_cwd.mkdir()
     monkeypatch.chdir(empty_cwd)
@@ -1092,15 +1154,7 @@ def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_p
     )
 
     # Explicitly assert zero source, build, git, runtime data, or secret entries leaked
-    for rel in rel_entries:
-        parts = rel.split("/")
-        name = parts[-1]
-        assert not rel.endswith(".py"), f"Source file leaked into bundle: {rel}"
-        assert ".git" not in parts, f"Git file leaked into bundle: {rel}"
-        assert "data" not in parts, f"Runtime data leaked into bundle: {rel}"
-        assert name not in {"Dockerfile", "docker-compose.build.yml", ".env", ".env.home-node", ".env.ha.local"}, (
-            f"Forbidden file leaked into bundle: {rel}"
-        )
+    _assert_sourceless_entries(rel_entries, "linux")
 
     # 2. Unpack into a completely isolated directory with no parent repo and validate with docker compose
     unpacked_root = tmp_path / "unpacked"
@@ -1108,6 +1162,9 @@ def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_p
         zf.extractall(unpacked_root)
     unpacked_bundle = unpacked_root / bundle_name
     assert unpacked_bundle.is_dir()
+    default_env = _parse_env_template(unpacked_bundle / ".env.home-node.example")
+    assert default_env["AEGIS_IMAGE_REGISTRY"] == "ghcr.io/thiiien"
+    assert default_env["AEGIS_IMAGE_TAG"] == "latest"
 
     docker_cli = shutil.which("docker")
     if docker_cli:
@@ -1186,18 +1243,40 @@ def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_p
         )
         assert proc_custom_cfg.returncode == 0, proc_custom_cfg.stderr
         rendered_svcs = (yaml.safe_load(proc_custom_cfg.stdout) or {}).get("services") or {}
-        assert (rendered_svcs.get("ha-bridge") or {}).get("image") == "registry.example/aegis/aegis-home-node-runtime:v2.3.4"
-        assert (rendered_svcs.get("assistant-core") or {}).get("image") == "registry.example/aegis/aegis-home-node-runtime:v2.3.4"
-        assert (rendered_svcs.get("voice-station") or {}).get("image") == "registry.example/aegis/aegis-home-node-voice:v2.3.4"
+        _assert_compose_service_images(rendered_svcs, "registry.example/aegis", "v2.3.4")
+
+    # 4. Passing --version without --tag propagates the validated version as AEGIS_IMAGE_TAG
+    proc_ver_tag = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_RELEASE_SCRIPT),
+            "--target",
+            "linux",
+            "--version",
+            "v2.5.0",
+            "--output-dir",
+            str(out_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_ver_tag.returncode == 0, proc_ver_tag.stderr
+    ver_zip = out_dir / "aegis-home-node-linux-v2.5.0.zip"
+    assert ver_zip.is_file()
+    ver_unpacked = tmp_path / "unpacked_ver_tag"
+    with zipfile.ZipFile(ver_zip, "r") as zf:
+        zf.extractall(ver_unpacked)
+    ver_env = _parse_env_template(ver_unpacked / "aegis-home-node-linux-v2.5.0" / ".env.home-node.example")
+    assert ver_env["AEGIS_IMAGE_TAG"] == "v2.5.0"
 
 
-def test_build_release_safety_guard_blocks_source_secrets_and_build_files() -> None:
-    import importlib.util
-
-    spec = importlib.util.spec_from_file_location("build_release", BUILD_RELEASE_SCRIPT)
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+def test_build_release_safety_guard_and_validators(tmp_path: Path) -> None:
+    mod = _load_build_release_module()
 
     for allowed in (
         "docker-compose.yml",
@@ -1234,6 +1313,95 @@ def test_build_release_safety_guard_blocks_source_secrets_and_build_files() -> N
     ):
         with pytest.raises(ValueError):
             mod.validate_archive_entry(forbidden)
+
+    for valid_ver in ("0.1.0", "v1.2.3", "v1.2.3-rc.1", "2026.05_1"):
+        assert mod.validate_version(f" {valid_ver} ") == valid_ver
+
+    for bad_ver in ("", "   ", "../evil", "1..2", "v1/2", "-v1", ".v1", "v1 2", "v1;rm"):
+        with pytest.raises(ValueError, match="Invalid release version"):
+            mod.validate_version(bad_ver)
+
+    parser = mod.build_parser()
+    for bad_registry in ("", "   ", "bad registry", "/"):
+        args = parser.parse_args(["--target", "linux", "--registry", bad_registry, "--output-dir", str(tmp_path)])
+        with pytest.raises(ValueError, match="Invalid container image registry"):
+            mod.build_linux_release(args)
+
+    for bad_tag in ("", "   ", "v1 2"):
+        args = parser.parse_args(["--target", "linux", "--tag", bad_tag, "--output-dir", str(tmp_path)])
+        with pytest.raises(ValueError, match="Invalid container image tag"):
+            mod.build_linux_release(args)
+
+
+def test_build_release_export_linux_images_mocked_and_missing_docker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    mod = _load_build_release_module()
+
+    calls: list[tuple[list[str], dict[str, str]]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((list(cmd), dict(kwargs.get("env") or {})))
+        assert kwargs.get("check") is True
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(mod.shutil, "which", lambda name: "/usr/bin/docker" if name == "docker" else None)
+    monkeypatch.setattr(mod.subprocess, "run", _fake_run)
+
+    parser = mod.build_parser()
+    args = parser.parse_args(
+        [
+            "--target",
+            "linux",
+            "--version",
+            "v3.4.5",
+            "--registry",
+            "registry.local/aegis/",
+            "--output-dir",
+            str(tmp_path),
+            "--export-images",
+        ]
+    )
+    artifacts = mod.build_linux_release(args)
+    expected_zip = (tmp_path / "aegis-home-node-linux-v3.4.5.zip").resolve()
+    expected_tar = (tmp_path / "aegis-home-node-linux-v3.4.5-images.tar").resolve()
+    assert artifacts == [expected_zip, expected_tar]
+    assert len(calls) == 2
+
+    build_cmd, build_env = calls[0]
+    assert build_cmd == [
+        "/usr/bin/docker",
+        "compose",
+        "-f",
+        str(DEPLOY_DIR / "docker-compose.yml"),
+        "-f",
+        str(DEPLOY_DIR / "docker-compose.build.yml"),
+        "build",
+    ]
+    assert build_env["AEGIS_IMAGE_REGISTRY"] == "registry.local/aegis"
+    assert build_env["AEGIS_IMAGE_TAG"] == "v3.4.5"
+
+    save_cmd, save_env = calls[1]
+    assert save_cmd == [
+        "/usr/bin/docker",
+        "save",
+        "-o",
+        str(expected_tar),
+        "registry.local/aegis/aegis-home-node-runtime:v3.4.5",
+        "registry.local/aegis/aegis-home-node-voice:v3.4.5",
+    ]
+    assert save_env["AEGIS_IMAGE_TAG"] == "v3.4.5"
+
+    # Missing docker CLI fails clearly
+    monkeypatch.setattr(mod.shutil, "which", lambda _name: None)
+    with pytest.raises(RuntimeError, match="Docker CLI not found"):
+        mod._export_linux_images(
+            output_dir=tmp_path,
+            bundle_name="aegis-home-node-linux-v3.4.5",
+            registry="registry.local/aegis",
+            tag="v3.4.5",
+        )
 
 
 def test_build_release_windows_and_all_targets_are_sourceless(tmp_path: Path) -> None:
@@ -1295,16 +1463,7 @@ def test_build_release_windows_and_all_targets_are_sourceless(tmp_path: Path) ->
         f"Unexpected Windows bundle contents.\nMissing: {expected_all - rel_entries}\nExtra: {rel_entries - expected_all}"
     )
 
-    for rel in rel_entries:
-        parts = rel.split("/")
-        name = parts[-1]
-        assert not rel.endswith(".py"), f"Source file leaked into Windows bundle: {rel}"
-        assert name.lower() != "pyproject.toml", f"pyproject.toml leaked into Windows bundle: {rel}"
-        assert ".git" not in parts, f"Git file leaked into Windows bundle: {rel}"
-        assert "data" not in parts, f"Runtime data leaked into Windows bundle: {rel}"
-        assert name not in {"Dockerfile", "docker-compose.build.yml", ".env", ".env.home-node", ".env.ha.local"}, (
-            f"Forbidden file leaked into Windows bundle: {rel}"
-        )
+    _assert_sourceless_entries(rel_entries, "windows")
 
     # --target all builds both Linux and Windows bundles for the requested version
     all_out_dir = tmp_path / "releases_all"
@@ -1381,9 +1540,10 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
             f"[{label}] Unexpected service startup order {positions} in:\n{out}"
         )
 
-    # 1. dry-run from unpacked bundle outside repo
+    # 1. Freshly unpacked bundle dry-run WITHOUT -PythonExe (no .venv created yet)
+    assert not (bundle_dir / ".venv").exists()
     proc_dry = subprocess.run(
-        ["cmd.exe", "/c", r"scripts\run_local.cmd", "dry-run", "-PythonExe", sys.executable],
+        ["cmd.exe", "/c", r"scripts\run_local.cmd", "dry-run"],
         cwd=str(bundle_dir),
         capture_output=True,
         text=True,
@@ -1398,8 +1558,9 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
     _assert_order(proc_dry.stdout, "unpacked dry-run")
     assert "settings_exists=True" in proc_dry.stdout
     assert f"runtime_dir={bundle_dir}" in proc_dry.stdout
+    assert "dry-run (venv not created yet)" in proc_dry.stdout
 
-    # 2. setup -DryRun detects bundled wheel install instead of editable -e ".[voice]"
+    # 2. Freshly unpacked bundle setup -DryRun -SkipDevice WITHOUT -PythonExe detects bundled wheel
     proc_setup = subprocess.run(
         [
             "cmd.exe",
@@ -1408,8 +1569,6 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
             "setup",
             "-DryRun",
             "-SkipDevice",
-            "-PythonExe",
-            sys.executable,
         ],
         cwd=str(bundle_dir),
         capture_output=True,
@@ -1427,11 +1586,48 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
         f"Expected bundled wheel install spec '{wheel_name}[voice]' in setup DryRun output:\n{proc_setup.stdout}"
     )
     assert '-e ".[voice]"' not in proc_setup.stdout and "-e '.[voice]'" not in proc_setup.stdout
+    assert "dry-run (venv not created yet)" in proc_setup.stdout
     _assert_order(proc_setup.stdout, "unpacked setup -DryRun")
     assert not (bundle_dir / ".env").exists(), "DryRun setup must not write .env"
     assert not (bundle_dir / "data").exists(), "DryRun setup must not create data/"
+    assert not (bundle_dir / ".venv").exists(), "DryRun setup must not create .venv/"
 
-    # 3. Developer source checkout keeps editable -e ".[voice]" behavior
+    # 3. Missing install-source directory (no pyproject.toml and no dist\ai_agent-*.whl)
+    missing_dir = tmp_path / "missing_source_bundle"
+    (missing_dir / "scripts").mkdir(parents=True)
+    shutil.copy2(LAUNCHER_CMD_PATH, missing_dir / "scripts" / "run_local.cmd")
+    shutil.copy2(LAUNCHER_PATH, missing_dir / "scripts" / "run_local.ps1")
+    proc_missing_dry = subprocess.run(
+        ["cmd.exe", "/c", r"scripts\run_local.cmd", "setup", "-DryRun", "-SkipDevice"],
+        cwd=str(missing_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_missing_dry.returncode == 0, (
+        f"Missing-source setup -DryRun failed:\nSTDOUT:\n{proc_missing_dry.stdout}\nSTDERR:\n{proc_missing_dry.stderr}"
+    )
+    assert "missing package source (no pyproject.toml or dist\\ai_agent-*.whl)" in proc_missing_dry.stdout
+
+    proc_missing_real = subprocess.run(
+        ["cmd.exe", "/c", r"scripts\run_local.cmd", "setup", "-SkipDevice"],
+        cwd=str(missing_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_missing_real.returncode != 0
+    combined_missing = proc_missing_real.stdout + proc_missing_real.stderr
+    assert "Neither pyproject.toml nor a bundled dist\\ai_agent-*.whl was found" in combined_missing
+    assert not (missing_dir / ".venv").exists()
+
+    # 4. Developer source checkout keeps editable -e ".[voice]" behavior
     proc_dev_setup = subprocess.run(
         [
             "cmd.exe",
@@ -1454,7 +1650,7 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
     assert proc_dev_setup.returncode == 0, proc_dev_setup.stderr
     assert '-e ".[voice]"' in proc_dev_setup.stdout or "-e '.[voice]'" in proc_dev_setup.stdout
 
-    # 4. Assistant Core launch explicitly passes AEGIS_RUNTIME_DIR = $RepoRoot
+    # 5. Assistant Core launch explicitly passes AEGIS_RUNTIME_DIR = $RepoRoot
     ps_text = LAUNCHER_PATH.read_text(encoding="utf-8")
     assert '"AEGIS_RUNTIME_DIR"' in ps_text and "$RepoRoot" in ps_text
 
@@ -1537,8 +1733,19 @@ def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> 
             f"Target '{target}' must push '{expected_img}' to ghcr.io, got tags: {tags_str!r}"
         )
 
-    # Build sourceless Linux & Windows bundles via build_release.py --target all
+    # Metadata resolution reuses scripts.build_release version helpers (no inline tomllib/regex duplication)
     run_blocks = [str(s.get("run", "")) for s in all_steps if "run" in s]
+    assert any(
+        "scripts.build_release" in block
+        and "read_project_version" in block
+        and "validate_version" in block
+        for block in run_blocks
+    ), "Workflow metadata step must reuse read_project_version and validate_version from scripts/build_release.py"
+    assert not any("tomllib" in block for block in run_blocks), (
+        "Workflow must not duplicate inline tomllib version parsing"
+    )
+
+    # Build sourceless Linux & Windows bundles via build_release.py --target all
     assert any(
         "scripts/build_release.py" in block and "--target all" in block
         for block in run_blocks
@@ -1549,7 +1756,7 @@ def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> 
     assert artifact_steps, "Workflow must upload generated release zip bundles as workflow artifacts"
     assert any("dist/releases" in str((s.get("with") or {}).get("path", "")) for s in artifact_steps)
 
-    # Publish GitHub Release on v* tag pushes
+    # Publish GitHub Release on BOTH v* tag pushes and manual workflow_dispatch with explicit tag_name
     release_steps = [
         s for s in all_steps
         if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
@@ -1558,6 +1765,8 @@ def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> 
     assert release_steps, "Workflow must publish release bundles to a GitHub Release"
     assert any(
         "refs/tags/v" in str(s.get("if", ""))
+        and "workflow_dispatch" in str(s.get("if", ""))
+        and (s.get("with") or {}).get("tag_name") == "${{ needs.publish-images.outputs.version }}"
         and "dist/releases" in str((s.get("with") or {}).get("files", ""))
         for s in release_steps
-    ), "GitHub Release upload step must run on v* tag pushes and attach dist/releases/*.zip"
+    ), "GitHub Release upload step must run for v* tag pushes and workflow_dispatch with explicit tag_name and dist/releases/*.zip"

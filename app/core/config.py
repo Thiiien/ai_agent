@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Literal
 
+from dotenv import dotenv_values
 from pydantic import AliasChoices, Field, PrivateAttr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -20,9 +21,23 @@ _LOOPBACK_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "testclient"}
 _PACKAGE_ROOT = Path(__file__).resolve().parents[2]
 
 
-def resolve_runtime_dir(subdir: str) -> Path:
+def _read_dotenv_value(env_path: Path, key: str) -> str:
+    if not env_path.is_file():
+        return ""
+    val = dotenv_values(env_path, encoding="utf-8").get(key)
+    return val.strip() if isinstance(val, str) else ""
+
+
+def resolve_runtime_dir(
+    subdir: str,
+    configured_root: str | Path | None = None,
+) -> Path:
     candidates: list[Path] = []
-    runtime_root = os.environ.get("AEGIS_RUNTIME_DIR", "").strip()
+    runtime_root = str(configured_root).strip() if configured_root is not None else ""
+    if not runtime_root:
+        runtime_root = os.environ.get("AEGIS_RUNTIME_DIR", "").strip()
+    if not runtime_root and configured_root is None:
+        runtime_root = _read_dotenv_value(Path.cwd() / ".env", "AEGIS_RUNTIME_DIR")
     if runtime_root:
         candidates.append(Path(runtime_root).expanduser() / subdir)
     candidates.append(_PACKAGE_ROOT / subdir)
@@ -150,6 +165,10 @@ class Settings(BaseSettings):
         validation_alias=AliasChoices("model_knowledge_cutoff", "MODEL_KNOWLEDGE_CUTOFF"),
     )
 
+    aegis_runtime_dir: str = Field(
+        default="",
+        validation_alias=AliasChoices("aegis_runtime_dir", "AEGIS_RUNTIME_DIR"),
+    )
     data_dir: Path = Path("./data")
     sandbox_dir: Path = Path("./data/workspace_sandbox")
     allowed_ingest_dirs_raw: str = Field(

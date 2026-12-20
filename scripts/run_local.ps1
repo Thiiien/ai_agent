@@ -358,9 +358,6 @@ function Resolve-LoopbackPort {
 
 function Resolve-BundledWheel {
     param([string]$RootDir)
-    if (Test-Path (Join-Path $RootDir "pyproject.toml")) {
-        return $null
-    }
     $distDir = Join-Path $RootDir "dist"
     if (-not (Test-Path $distDir)) {
         return $null
@@ -404,15 +401,15 @@ $effectiveNumParallel = if ($envMain.ContainsKey("OLLAMA_NUM_PARALLEL") -and $en
 if ($Setup) {
     Write-Host "[SETUP] First-time Windows Home Node setup..."
     $hasSourceProject = Test-Path (Join-Path $RepoRoot "pyproject.toml")
-    $bundledWheel = Resolve-BundledWheel -RootDir $RepoRoot
-    if ($bundledWheel) {
-        $installMode = "wheel"
-        $installSpec = "$($bundledWheel.FullName)[voice]"
-        $installLabel = "bundled wheel '$installSpec'"
-    } elseif ($hasSourceProject) {
+    $bundledWheel = if ($hasSourceProject) { $null } else { Resolve-BundledWheel -RootDir $RepoRoot }
+    if ($hasSourceProject) {
         $installMode = "editable"
         $installSpec = ".[voice]"
         $installLabel = "-e '.[voice]'"
+    } elseif ($bundledWheel) {
+        $installMode = "wheel"
+        $installSpec = "$($bundledWheel.FullName)[voice]"
+        $installLabel = "bundled wheel '$installSpec'"
     } else {
         $installMode = "missing"
         $installSpec = ""
@@ -462,7 +459,8 @@ if ($Setup) {
     }
 }
 
-if (-not (Test-Path $VenvPython)) {
+$venvReady = Test-Path $VenvPython
+if (-not $venvReady -and -not $DryRun) {
     throw "Python virtualenv not found at $VenvPython. Run '.\scripts\run_local.cmd setup' or create .venv first (see docs/HOME_NODE_GUIDE.md)."
 }
 
@@ -916,66 +914,72 @@ if (-not $SkipVoiceStation) {
         }
     }
 
-    $probe = Invoke-VoiceStationProbe -PythonPath $VenvPython -VoiceEnv $voiceEnv
-    $voiceDegraded = $false
-    $degradedReason = ""
-    if (-not $probe.ok) {
-        $voiceDegraded = $true
-        $degradedReason = $probe.error
-    } else {
-        $caps = $probe.data.capabilities
-        $hasSd = [bool]$caps.dependencies.sounddevice
-        $inCount = if ($null -ne $caps.input_devices) { @($caps.input_devices).Count } else { 0 }
-        $outCount = if ($null -ne $caps.output_devices) { @($caps.output_devices).Count } else { 0 }
-        $audioErr = "$($caps.audio_error)".Trim()
-        if ((-not $hasSd) -or $audioErr -or ($inCount -eq 0) -or ($outCount -eq 0)) {
-            $voiceDegraded = $true
-            if ($audioErr) {
-                $degradedReason = $audioErr
-            } elseif (-not $hasSd) {
-                $degradedReason = "optional [voice] dependencies not installed (pip install -e `".[voice]`")"
-            } else {
-                $degradedReason = "no microphone or speaker detected (inputs=$inCount, outputs=$outCount)"
-            }
-        }
-    }
-
-    if ($voiceDegraded) {
-        Write-Warning "  Voice Station degraded-no-audio: $degradedReason"
-        Write-Host "  HINT: Assistant Core & Home Assistant remain healthy. Install optional voice deps or attach mic/speaker (see docs/HOME_NODE_GUIDE.md)."
-    }
-
-    if ($DryRun) {
-        $dryState = if ($voiceDegraded) { "dry-run (degraded-no-audio)" } else { "dry-run (audio-ready)" }
+    if ($DryRun -and -not $venvReady) {
+        $dryState = "dry-run (venv not created yet)"
         Write-Host "  DRY-RUN: Would launch 'python -m voice_station' targeting http://127.0.0.1:$CorePort (token=$voiceTokenSource, state=$dryState)"
         $serviceStatus["Voice Station"] = $dryState
     } else {
-        $existingVsPid = if ($pids.ContainsKey("voice_station")) { [int]$pids["voice_station"] } else { 0 }
-        $existingVsProc = if ($existingVsPid -gt 0) { Get-Process -Id $existingVsPid -ErrorAction SilentlyContinue } else { $null }
-        if ($existingVsProc) {
-            Write-Host "  OK: Voice Station is already running (PID $existingVsPid)"
-            $serviceStatus["Voice Station"] = if ($voiceDegraded) { "degraded-no-audio (PID $existingVsPid)" } else { "ready (PID $existingVsPid)" }
+        $probe = Invoke-VoiceStationProbe -PythonPath $VenvPython -VoiceEnv $voiceEnv
+        $voiceDegraded = $false
+        $degradedReason = ""
+        if (-not $probe.ok) {
+            $voiceDegraded = $true
+            $degradedReason = $probe.error
         } else {
-            $vsOut = Join-Path $LogDir "voice_station.out.log"
-            $vsErr = Join-Path $LogDir "voice_station.err.log"
-            $vsProc = Start-ProcessWithEnv `
-                -FilePath $VenvPython `
-                -ArgumentList @("-m", "voice_station") `
-                -WorkingDirectory $RepoRoot `
-                -StdOutPath $vsOut `
-                -StdErrPath $vsErr `
-                -ExtraEnv $voiceEnv
-            $pids["voice_station"] = $vsProc.Id
-            Start-Sleep -Milliseconds 800
-            if ($vsProc.HasExited) {
-                Write-Warning "  Voice Station exited early (code $($vsProc.ExitCode)). Check $vsErr"
-                $serviceStatus["Voice Station"] = "exited (code $($vsProc.ExitCode); check $vsErr)"
-            } elseif ($voiceDegraded) {
-                Write-Host "  OK: Voice Station started in degraded-no-audio mode (PID $($vsProc.Id))"
-                $serviceStatus["Voice Station"] = "degraded-no-audio (PID $($vsProc.Id))"
+            $caps = $probe.data.capabilities
+            $hasSd = [bool]$caps.dependencies.sounddevice
+            $inCount = if ($null -ne $caps.input_devices) { @($caps.input_devices).Count } else { 0 }
+            $outCount = if ($null -ne $caps.output_devices) { @($caps.output_devices).Count } else { 0 }
+            $audioErr = "$($caps.audio_error)".Trim()
+            if ((-not $hasSd) -or $audioErr -or ($inCount -eq 0) -or ($outCount -eq 0)) {
+                $voiceDegraded = $true
+                if ($audioErr) {
+                    $degradedReason = $audioErr
+                } elseif (-not $hasSd) {
+                    $degradedReason = "optional [voice] dependencies not installed (pip install -e `".[voice]`")"
+                } else {
+                    $degradedReason = "no microphone or speaker detected (inputs=$inCount, outputs=$outCount)"
+                }
+            }
+        }
+
+        if ($voiceDegraded) {
+            Write-Warning "  Voice Station degraded-no-audio: $degradedReason"
+            Write-Host "  HINT: Assistant Core & Home Assistant remain healthy. Install optional voice deps or attach mic/speaker (see docs/HOME_NODE_GUIDE.md)."
+        }
+
+        if ($DryRun) {
+            $dryState = if ($voiceDegraded) { "dry-run (degraded-no-audio)" } else { "dry-run (audio-ready)" }
+            Write-Host "  DRY-RUN: Would launch 'python -m voice_station' targeting http://127.0.0.1:$CorePort (token=$voiceTokenSource, state=$dryState)"
+            $serviceStatus["Voice Station"] = $dryState
+        } else {
+            $existingVsPid = if ($pids.ContainsKey("voice_station")) { [int]$pids["voice_station"] } else { 0 }
+            $existingVsProc = if ($existingVsPid -gt 0) { Get-Process -Id $existingVsPid -ErrorAction SilentlyContinue } else { $null }
+            if ($existingVsProc) {
+                Write-Host "  OK: Voice Station is already running (PID $existingVsPid)"
+                $serviceStatus["Voice Station"] = if ($voiceDegraded) { "degraded-no-audio (PID $existingVsPid)" } else { "ready (PID $existingVsPid)" }
             } else {
-                Write-Host "  OK: Voice Station started (PID $($vsProc.Id))"
-                $serviceStatus["Voice Station"] = "ready (PID $($vsProc.Id))"
+                $vsOut = Join-Path $LogDir "voice_station.out.log"
+                $vsErr = Join-Path $LogDir "voice_station.err.log"
+                $vsProc = Start-ProcessWithEnv `
+                    -FilePath $VenvPython `
+                    -ArgumentList @("-m", "voice_station") `
+                    -WorkingDirectory $RepoRoot `
+                    -StdOutPath $vsOut `
+                    -StdErrPath $vsErr `
+                    -ExtraEnv $voiceEnv
+                $pids["voice_station"] = $vsProc.Id
+                Start-Sleep -Milliseconds 800
+                if ($vsProc.HasExited) {
+                    Write-Warning "  Voice Station exited early (code $($vsProc.ExitCode)). Check $vsErr"
+                    $serviceStatus["Voice Station"] = "exited (code $($vsProc.ExitCode); check $vsErr)"
+                } elseif ($voiceDegraded) {
+                    Write-Host "  OK: Voice Station started in degraded-no-audio mode (PID $($vsProc.Id))"
+                    $serviceStatus["Voice Station"] = "degraded-no-audio (PID $($vsProc.Id))"
+                } else {
+                    Write-Host "  OK: Voice Station started (PID $($vsProc.Id))"
+                    $serviceStatus["Voice Station"] = "ready (PID $($vsProc.Id))"
+                }
             }
         }
     }

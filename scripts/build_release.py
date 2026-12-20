@@ -1,0 +1,262 @@
+"""Build sourceless Aegis Home Node release bundles."""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+import zipfile
+from pathlib import Path
+from typing import Callable
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEPLOY_HOME_NODE_DIR = REPO_ROOT / "deploy" / "home-node"
+DEFAULT_OUTPUT_DIR = REPO_ROOT / "dist" / "releases"
+DEFAULT_REGISTRY = "ghcr.io/thiiien"
+DEFAULT_TAG = "latest"
+
+_FORBIDDEN_DIRS = frozenset(
+    {".git", "data", "__pycache__", ".venv", ".scratch", "tests", ".pytest_cache"}
+)
+_FORBIDDEN_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pyd", ".pem", ".key"})
+_FORBIDDEN_NAMES = frozenset(
+    {"Dockerfile", "docker-compose.build.yml", "id_rsa", "id_ed25519"}
+)
+_SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def read_project_version(repo_root: Path = REPO_ROOT) -> str:
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    version = str(pyproject.get("project", {}).get("version", "")).strip()
+    if not version:
+        raise ValueError("Missing [project].version in pyproject.toml")
+    return version
+
+
+def validate_version(version: str) -> str:
+    cleaned = version.strip()
+    if not _SAFE_VERSION_RE.match(cleaned) or ".." in cleaned:
+        raise ValueError(f"Invalid release version: {version!r}")
+    return cleaned
+
+
+def validate_archive_entry(rel_path: str) -> str:
+    """Reject source trees, build definitions, git metadata, runtime data, or secret files."""
+    norm = rel_path.replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or norm.endswith("/"):
+        raise ValueError(f"Invalid archive entry path: {rel_path!r}")
+    parts = norm.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"Unsafe relative path in release archive: {rel_path!r}")
+
+    lower_parts = [part.lower() for part in parts]
+    for bad_dir in _FORBIDDEN_DIRS:
+        if bad_dir in lower_parts:
+            raise ValueError(f"Forbidden directory '{bad_dir}' in release archive: {norm}")
+
+    name = parts[-1]
+    lower_name = name.lower()
+    if name in _FORBIDDEN_NAMES or lower_name == "dockerfile":
+        raise ValueError(f"Forbidden file '{name}' in release archive: {norm}")
+
+    suffix = Path(name).suffix.lower()
+    if suffix in _FORBIDDEN_SUFFIXES:
+        raise ValueError(f"Forbidden file extension '{suffix}' in release archive: {norm}")
+
+    if (lower_name == ".env" or lower_name.startswith(".env.")) and not lower_name.endswith(".example"):
+        raise ValueError(f"Forbidden environment/secret file '{name}' in release archive: {norm}")
+
+    return norm
+
+
+def _render_env_template(template_text: str, *, registry: str, tag: str) -> str:
+    lines: list[str] = []
+    seen_registry = False
+    seen_tag = False
+    for line in template_text.splitlines():
+        if line.startswith("AEGIS_IMAGE_REGISTRY="):
+            lines.append(f"AEGIS_IMAGE_REGISTRY={registry}")
+            seen_registry = True
+        elif line.startswith("AEGIS_IMAGE_TAG="):
+            lines.append(f"AEGIS_IMAGE_TAG={tag}")
+            seen_tag = True
+        else:
+            lines.append(line)
+    if not seen_registry:
+        lines.append(f"AEGIS_IMAGE_REGISTRY={registry}")
+    if not seen_tag:
+        lines.append(f"AEGIS_IMAGE_TAG={tag}")
+    return "\n".join(lines) + "\n"
+
+
+def _write_validated_zip(
+    zip_path: Path,
+    root_prefix: str,
+    files: list[tuple[str, bytes]],
+) -> Path:
+    zip_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_zip = zip_path.with_suffix(".zip.tmp")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            for rel_path, content in files:
+                safe_rel = validate_archive_entry(rel_path)
+                zf.writestr(f"{root_prefix}/{safe_rel}", content)
+        tmp_zip.replace(zip_path)
+    except Exception:
+        tmp_zip.unlink(missing_ok=True)
+        raise
+    return zip_path
+
+
+def _export_linux_images(
+    *,
+    output_dir: Path,
+    bundle_name: str,
+    registry: str,
+    tag: str,
+) -> Path:
+    docker_cli = shutil.which("docker")
+    if not docker_cli:
+        raise RuntimeError("Docker CLI not found on PATH; cannot run --export-images")
+
+    compose_file = DEPLOY_HOME_NODE_DIR / "docker-compose.yml"
+    build_overlay = DEPLOY_HOME_NODE_DIR / "docker-compose.build.yml"
+    runtime_image = f"{registry}/aegis-home-node-runtime:{tag}"
+    voice_image = f"{registry}/aegis-home-node-voice:{tag}"
+    tar_path = output_dir / f"{bundle_name}-images.tar"
+
+    env = dict(os.environ)
+    env["AEGIS_IMAGE_REGISTRY"] = registry
+    env["AEGIS_IMAGE_TAG"] = tag
+
+    subprocess.run(
+        [
+            docker_cli,
+            "compose",
+            "-f",
+            str(compose_file),
+            "-f",
+            str(build_overlay),
+            "build",
+        ],
+        cwd=str(REPO_ROOT),
+        env=env,
+        check=True,
+    )
+    subprocess.run(
+        [docker_cli, "save", "-o", str(tar_path), runtime_image, voice_image],
+        cwd=str(REPO_ROOT),
+        env=env,
+        check=True,
+    )
+    return tar_path
+
+
+def build_linux_release(args: argparse.Namespace) -> list[Path]:
+    version = validate_version(args.version or read_project_version())
+    registry = (args.registry or DEFAULT_REGISTRY).strip().rstrip("/")
+    tag = (args.tag or DEFAULT_TAG).strip()
+    if not registry or any(ch.isspace() for ch in registry):
+        raise ValueError(f"Invalid container image registry: {args.registry!r}")
+    if not tag or any(ch.isspace() for ch in tag):
+        raise ValueError(f"Invalid container image tag: {args.tag!r}")
+    output_dir = Path(args.output_dir).resolve()
+    bundle_name = f"aegis-home-node-linux-{version}"
+
+    asset_sources: list[tuple[str, Path]] = [
+        ("docker-compose.yml", DEPLOY_HOME_NODE_DIR / "docker-compose.yml"),
+        ("docker-compose.audio.yml", DEPLOY_HOME_NODE_DIR / "docker-compose.audio.yml"),
+        (".env.home-node.example", DEPLOY_HOME_NODE_DIR / ".env.home-node.example"),
+        ("searxng/settings.yml", DEPLOY_HOME_NODE_DIR / "searxng" / "settings.yml"),
+        ("Modelfile.ai-agent", REPO_ROOT / "Modelfile.ai-agent"),
+        ("systemd/aegis-home-node.service", DEPLOY_HOME_NODE_DIR / "systemd" / "aegis-home-node.service"),
+        ("README.md", DEPLOY_HOME_NODE_DIR / "README.md"),
+    ]
+
+    entries: list[tuple[str, bytes]] = []
+    for rel_path, src_path in asset_sources:
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Required release asset missing: {src_path}")
+        if rel_path == ".env.home-node.example":
+            rendered = _render_env_template(
+                src_path.read_text(encoding="utf-8"),
+                registry=registry,
+                tag=tag,
+            )
+            entries.append((rel_path, rendered.encode("utf-8")))
+        else:
+            entries.append((rel_path, src_path.read_bytes()))
+
+    zip_path = _write_validated_zip(output_dir / f"{bundle_name}.zip", bundle_name, entries)
+    artifacts = [zip_path]
+
+    if args.export_images:
+        tar_path = _export_linux_images(
+            output_dir=output_dir,
+            bundle_name=bundle_name,
+            registry=registry,
+            tag=tag,
+        )
+        artifacts.append(tar_path)
+
+    return artifacts
+
+
+BUILDERS: dict[str, Callable[[argparse.Namespace], list[Path]]] = {
+    "linux": build_linux_release,
+}
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Build sourceless Aegis Home Node release bundles.",
+    )
+    parser.add_argument(
+        "--target",
+        required=True,
+        choices=sorted(BUILDERS.keys()),
+        help="Release bundle target platform.",
+    )
+    parser.add_argument(
+        "--version",
+        default=None,
+        help="Release version string (defaults to [project].version in pyproject.toml).",
+    )
+    parser.add_argument(
+        "--output-dir",
+        default=str(DEFAULT_OUTPUT_DIR),
+        help="Output directory for generated release archives (default: dist/releases).",
+    )
+    parser.add_argument(
+        "--registry",
+        default=DEFAULT_REGISTRY,
+        help=f"Container image registry prefix for Linux bundles (default: {DEFAULT_REGISTRY}).",
+    )
+    parser.add_argument(
+        "--tag",
+        default=DEFAULT_TAG,
+        help=f"Container image tag for Linux bundles (default: {DEFAULT_TAG}).",
+    )
+    parser.add_argument(
+        "--export-images",
+        action="store_true",
+        help="Build and docker-save runtime and voice-station images to an offline .tar archive beside the Linux bundle.",
+    )
+    return parser
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    artifacts = BUILDERS[args.target](args)
+    for artifact in artifacts:
+        print(artifact)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

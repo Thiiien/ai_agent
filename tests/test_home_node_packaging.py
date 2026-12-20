@@ -7,6 +7,8 @@ import os
 import shutil
 import subprocess
 import sys
+import tomllib
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,7 @@ from bridges.sdk.bridge import AegisDeviceBridge
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEPLOY_DIR = REPO_ROOT / "deploy" / "home-node"
 COMPOSE_PATH = DEPLOY_DIR / "docker-compose.yml"
+COMPOSE_BUILD_PATH = DEPLOY_DIR / "docker-compose.build.yml"
 COMPOSE_AUDIO_PATH = DEPLOY_DIR / "docker-compose.audio.yml"
 SEARXNG_SETTINGS_PATH = DEPLOY_DIR / "searxng" / "settings.yml"
 ENV_EXAMPLE_PATH = DEPLOY_DIR / ".env.home-node.example"
@@ -29,6 +32,7 @@ LAUNCHER_CMD_PATH = REPO_ROOT / "scripts" / "run_local.cmd"
 HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
 LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
 MODELFILE_PATH = REPO_ROOT / "Modelfile.ai-agent"
+BUILD_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "build_release.py"
 
 
 def _parse_env_template(path: Path) -> dict[str, str]:
@@ -178,6 +182,9 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
 
     deploy_readme = DEPLOY_README_PATH.read_text(encoding="utf-8")
     assert "docker-compose.audio.yml" in deploy_readme
+    assert "docker-compose.build.yml" in deploy_readme
+    assert "pull" in deploy_readme
+    assert "docker load -i" in deploy_readme
     assert "127.0.0.1:9120/ha/events" in deploy_readme
     assert "http://searxng:8080" in deploy_readme
     assert "searxng/settings.yml" in deploy_readme
@@ -186,21 +193,51 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     volumes = data.get("volumes")
     assert isinstance(volumes, dict) and len(volumes) >= 2
 
-    # Dockerfile targets referenced by compose must exist
+    # Base docker-compose.yml must be sourceless: prebuilt configurable images, no build: blocks, no ../.. or Dockerfile
+    compose_raw = COMPOSE_PATH.read_text(encoding="utf-8")
+    assert "../.." not in compose_raw, "base docker-compose.yml must not reference parent repository paths (../..)"
+    assert "Dockerfile" not in compose_raw, "base docker-compose.yml must not reference Dockerfile"
+
+    expected_image_templates = {
+        "ha-bridge": "${AEGIS_IMAGE_REGISTRY:-ghcr.io/thiiien}/aegis-home-node-runtime:${AEGIS_IMAGE_TAG:-latest}",
+        "assistant-core": "${AEGIS_IMAGE_REGISTRY:-ghcr.io/thiiien}/aegis-home-node-runtime:${AEGIS_IMAGE_TAG:-latest}",
+        "voice-station": "${AEGIS_IMAGE_REGISTRY:-ghcr.io/thiiien}/aegis-home-node-voice:${AEGIS_IMAGE_TAG:-latest}",
+    }
+    for svc, expected_img in expected_image_templates.items():
+        assert "build" not in services[svc], f"base docker-compose.yml service '{svc}' must not define build:"
+        assert services[svc].get("image") == expected_img, (
+            f"Service '{svc}' image must be '{expected_img}', got '{services[svc].get('image')}'"
+        )
+
+    # Developer/CI build overlay defines build targets matching deploy/home-node/Dockerfile
+    assert COMPOSE_BUILD_PATH.is_file(), f"Missing dev/CI Compose build overlay: {COMPOSE_BUILD_PATH}"
+    build_data = yaml.safe_load(COMPOSE_BUILD_PATH.read_text(encoding="utf-8"))
+    assert isinstance(build_data, dict)
+    build_services = build_data.get("services")
+    assert isinstance(build_services, dict)
     dockerfile_text = DOCKERFILE_PATH.read_text(encoding="utf-8")
-    for svc in ("ha-bridge", "assistant-core", "voice-station"):
-        build_cfg = services[svc].get("build")
-        if isinstance(build_cfg, dict) and build_cfg.get("target"):
-            target = str(build_cfg["target"])
-            assert f"AS {target}" in dockerfile_text or f"as {target}" in dockerfile_text, (
-                f"Dockerfile missing build target '{target}' referenced by service '{svc}'"
-            )
+    expected_build_targets = {
+        "ha-bridge": "runtime",
+        "assistant-core": "runtime",
+        "voice-station": "voice-station",
+    }
+    for svc, expected_target in expected_build_targets.items():
+        assert svc in build_services, f"docker-compose.build.yml missing service '{svc}'"
+        build_cfg = build_services[svc].get("build")
+        assert isinstance(build_cfg, dict), f"docker-compose.build.yml service '{svc}' must define build mapping"
+        assert build_cfg.get("context") == "../.."
+        assert build_cfg.get("dockerfile") == "deploy/home-node/Dockerfile"
+        assert build_cfg.get("target") == expected_target
+        assert f"AS {expected_target}" in dockerfile_text or f"as {expected_target}" in dockerfile_text, (
+            f"Dockerfile missing build target '{expected_target}' referenced by service '{svc}'"
+        )
 
     docker_cli = shutil.which("docker")
     if docker_cli:
         for base_args in (
             ["--env-file", str(ENV_EXAMPLE_PATH), "-f", str(COMPOSE_PATH)],
             ["-f", str(COMPOSE_PATH)],
+            ["--env-file", str(ENV_EXAMPLE_PATH), "-f", str(COMPOSE_PATH), "-f", str(COMPOSE_BUILD_PATH)],
         ):
             for extra_args in ([], ["--profile", "local-llm"]):
                 proc = subprocess.run(
@@ -217,9 +254,11 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
                     f"docker compose {base_args} {extra_args} config failed (rc={proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
                 )
 
-        # Verify env_file supplies SEARXNG_SECRET to searxng even when invoked without --env-file
+        # Verify default image rendering & env_file SEARXNG_SECRET even when invoked without --env-file
         compose_env = dict(os.environ)
         compose_env.pop("SEARXNG_SECRET", None)
+        compose_env.pop("AEGIS_IMAGE_REGISTRY", None)
+        compose_env.pop("AEGIS_IMAGE_TAG", None)
         compose_env["HOME_NODE_ENV_FILE"] = ENV_EXAMPLE_PATH.name
         proc_render = subprocess.run(
             [docker_cli, "compose", "-f", str(COMPOSE_PATH), "config"],
@@ -236,8 +275,35 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
             f"docker compose config render failed:\n{proc_render.stderr}\n{proc_render.stdout}"
         )
         rendered = yaml.safe_load(proc_render.stdout)
-        rendered_searx_env = ((rendered.get("services") or {}).get("searxng") or {}).get("environment") or {}
+        rendered_services = rendered.get("services") or {}
+        rendered_searx_env = (rendered_services.get("searxng") or {}).get("environment") or {}
         assert rendered_searx_env.get("SEARXNG_SECRET") == "<CHANGE_ME_SEARXNG_SECRET>"
+        assert (rendered_services.get("ha-bridge") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-runtime:latest"
+        assert (rendered_services.get("assistant-core") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-runtime:latest"
+        assert (rendered_services.get("voice-station") or {}).get("image") == "ghcr.io/thiiien/aegis-home-node-voice:latest"
+
+        # Verify overridden AEGIS_IMAGE_REGISTRY / AEGIS_IMAGE_TAG render cleanly
+        override_env = dict(compose_env)
+        override_env["AEGIS_IMAGE_REGISTRY"] = "registry.local/aegis"
+        override_env["AEGIS_IMAGE_TAG"] = "v1.2.3"
+        proc_override = subprocess.run(
+            [docker_cli, "compose", "-f", str(COMPOSE_PATH), "config"],
+            cwd=str(REPO_ROOT),
+            env=override_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        assert proc_override.returncode == 0, (
+            f"docker compose config override render failed:\n{proc_override.stderr}\n{proc_override.stdout}"
+        )
+        rendered_override = (yaml.safe_load(proc_override.stdout) or {}).get("services") or {}
+        assert (rendered_override.get("ha-bridge") or {}).get("image") == "registry.local/aegis/aegis-home-node-runtime:v1.2.3"
+        assert (rendered_override.get("assistant-core") or {}).get("image") == "registry.local/aegis/aegis-home-node-runtime:v1.2.3"
+        assert (rendered_override.get("voice-station") or {}).get("image") == "registry.local/aegis/aegis-home-node-voice:v1.2.3"
 
 
 def test_linux_env_example_template_complete_and_secret_free() -> None:
@@ -245,6 +311,8 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
     env_keys = _parse_env_template(ENV_EXAMPLE_PATH)
 
     required_keys = (
+        "AEGIS_IMAGE_REGISTRY",
+        "AEGIS_IMAGE_TAG",
         "BACKEND_HOST",
         "BACKEND_PORT",
         "LOCAL_LLM_KEEP_ALIVE",
@@ -266,6 +334,8 @@ def test_linux_env_example_template_complete_and_secret_free() -> None:
     )
     for key in required_keys:
         assert key in env_keys, f"Missing required template key '{key}' in .env.home-node.example"
+    assert env_keys["AEGIS_IMAGE_REGISTRY"] == "ghcr.io/thiiien"
+    assert env_keys["AEGIS_IMAGE_TAG"] == "latest"
     assert env_keys["SEARXNG_BASE_URL"] == "http://searxng:8080"
     assert env_keys["WEB_SEARCH_HTML_URL"] == ""
 
@@ -965,3 +1035,188 @@ def test_dockerignore_excludes_sensitive_and_bloat_paths_while_keeping_dockerfil
                 assert not _is_dockerignored(rel_child, rules), (
                     f".dockerignore must not exclude runtime file '{rel_child}' copied by Dockerfile"
                 )
+
+
+def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_path: Path) -> None:
+    assert BUILD_RELEASE_SCRIPT.is_file(), f"Missing release packager script: {BUILD_RELEASE_SCRIPT}"
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    default_version = str(pyproject["project"]["version"])
+
+    # 1. Default invocation uses pyproject.toml version and writes a sourceless Linux zip
+    out_dir = tmp_path / "releases"
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_RELEASE_SCRIPT), "--target", "linux", "--output-dir", str(out_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"build_release.py --target linux failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+    bundle_name = f"aegis-home-node-linux-{default_version}"
+    zip_path = out_dir / f"{bundle_name}.zip"
+    assert zip_path.is_file(), f"Expected release archive at {zip_path}"
+
+    expected_rel_files = {
+        "docker-compose.yml",
+        "docker-compose.audio.yml",
+        ".env.home-node.example",
+        "searxng/settings.yml",
+        "Modelfile.ai-agent",
+        "systemd/aegis-home-node.service",
+        "README.md",
+    }
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries = [name for name in zf.namelist() if not name.endswith("/")]
+
+    assert entries, "Release zip archive must not be empty"
+    prefix = f"{bundle_name}/"
+    assert all(entry.startswith(prefix) for entry in entries), (
+        f"All zip entries must live under '{prefix}', got: {entries}"
+    )
+    rel_entries = {entry[len(prefix):] for entry in entries}
+    assert rel_entries == expected_rel_files, (
+        f"Unexpected Linux bundle contents.\nMissing: {expected_rel_files - rel_entries}\nExtra: {rel_entries - expected_rel_files}"
+    )
+
+    # Explicitly assert zero source, build, git, runtime data, or secret entries leaked
+    for rel in rel_entries:
+        parts = rel.split("/")
+        name = parts[-1]
+        assert not rel.endswith(".py"), f"Source file leaked into bundle: {rel}"
+        assert ".git" not in parts, f"Git file leaked into bundle: {rel}"
+        assert "data" not in parts, f"Runtime data leaked into bundle: {rel}"
+        assert name not in {"Dockerfile", "docker-compose.build.yml", ".env", ".env.home-node", ".env.ha.local"}, (
+            f"Forbidden file leaked into bundle: {rel}"
+        )
+
+    # 2. Unpack into a completely isolated directory with no parent repo and validate with docker compose
+    unpacked_root = tmp_path / "unpacked"
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        zf.extractall(unpacked_root)
+    unpacked_bundle = unpacked_root / bundle_name
+    assert unpacked_bundle.is_dir()
+
+    docker_cli = shutil.which("docker")
+    if docker_cli:
+        for compose_files in (
+            ["-f", "docker-compose.yml"],
+            ["-f", "docker-compose.yml", "-f", "docker-compose.audio.yml"],
+        ):
+            proc_cfg = subprocess.run(
+                [docker_cli, "compose", "--env-file", ".env.home-node.example", *compose_files, "config", "-q"],
+                cwd=str(unpacked_bundle),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=20,
+                check=False,
+            )
+            assert proc_cfg.returncode == 0, (
+                f"Standalone unpacked docker compose {compose_files} config failed (rc={proc_cfg.returncode}):\n"
+                f"STDERR:\n{proc_cfg.stderr}\nSTDOUT:\n{proc_cfg.stdout}"
+            )
+
+    # 3. Custom --version, --registry, and --tag stamp the bundled .env.home-node.example cleanly
+    proc_custom = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_RELEASE_SCRIPT),
+            "--target",
+            "linux",
+            "--version",
+            "2.3.4",
+            "--registry",
+            "registry.example/aegis",
+            "--tag",
+            "v2.3.4",
+            "--output-dir",
+            str(out_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_custom.returncode == 0, (
+        f"Custom build_release.py failed:\nSTDOUT:\n{proc_custom.stdout}\nSTDERR:\n{proc_custom.stderr}"
+    )
+    custom_bundle_name = "aegis-home-node-linux-2.3.4"
+    custom_zip = out_dir / f"{custom_bundle_name}.zip"
+    assert custom_zip.is_file()
+
+    custom_unpacked = tmp_path / "unpacked_custom"
+    with zipfile.ZipFile(custom_zip, "r") as zf:
+        zf.extractall(custom_unpacked)
+    custom_dir = custom_unpacked / custom_bundle_name
+    custom_env = _parse_env_template(custom_dir / ".env.home-node.example")
+    assert custom_env["AEGIS_IMAGE_REGISTRY"] == "registry.example/aegis"
+    assert custom_env["AEGIS_IMAGE_TAG"] == "v2.3.4"
+
+    if docker_cli:
+        clean_env = dict(os.environ)
+        clean_env.pop("AEGIS_IMAGE_REGISTRY", None)
+        clean_env.pop("AEGIS_IMAGE_TAG", None)
+        proc_custom_cfg = subprocess.run(
+            [docker_cli, "compose", "--env-file", ".env.home-node.example", "-f", "docker-compose.yml", "config"],
+            cwd=str(custom_dir),
+            env=clean_env,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=20,
+            check=False,
+        )
+        assert proc_custom_cfg.returncode == 0, proc_custom_cfg.stderr
+        rendered_svcs = (yaml.safe_load(proc_custom_cfg.stdout) or {}).get("services") or {}
+        assert (rendered_svcs.get("ha-bridge") or {}).get("image") == "registry.example/aegis/aegis-home-node-runtime:v2.3.4"
+        assert (rendered_svcs.get("assistant-core") or {}).get("image") == "registry.example/aegis/aegis-home-node-runtime:v2.3.4"
+        assert (rendered_svcs.get("voice-station") or {}).get("image") == "registry.example/aegis/aegis-home-node-voice:v2.3.4"
+
+
+def test_build_release_safety_guard_blocks_source_secrets_and_build_files() -> None:
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("build_release", BUILD_RELEASE_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    for allowed in (
+        "docker-compose.yml",
+        "docker-compose.audio.yml",
+        ".env.home-node.example",
+        ".env.example",
+        "searxng/settings.yml",
+        "Modelfile.ai-agent",
+        "systemd/aegis-home-node.service",
+        "README.md",
+    ):
+        mod.validate_archive_entry(allowed)
+
+    for forbidden in (
+        "app/main.py",
+        "helper.pyc",
+        ".git/config",
+        "Dockerfile",
+        "deploy/home-node/Dockerfile",
+        "docker-compose.build.yml",
+        ".env",
+        ".env.home-node",
+        ".env.ha.local",
+        "data/ai_agent.db",
+        "certs/private.key",
+    ):
+        with pytest.raises(ValueError):
+            mod.validate_archive_entry(forbidden)

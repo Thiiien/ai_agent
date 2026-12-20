@@ -1,0 +1,21 @@
+# Developer / CI build overlay for building Aegis Home Node images from a source checkout.
+# Usage (from deploy/home-node):
+#   docker compose -f docker-compose.yml -f docker-compose.build.yml build
+services:
+  ha-bridge:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: runtime
+
+  assistant-core:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: runtime
+
+  voice-station:
+    build:
+      context: ../..
+      dockerfile: deploy/home-node/Dockerfile
+      target: voice-station

@@ -1,6 +1,6 @@
 # Aegis Home Node — Linux Appliance Deployment Bundle
 
-This directory packages the **Home Node** services for always-on Ubuntu/Debian hardware:
+This directory packages the **Home Node** services for always-on Ubuntu/Debian hardware using prebuilt container images (no Git or Python source code required on the appliance host):
 
 1. **Home Assistant** (`homeassistant`, `network_mode: host` for mDNS, Matter, and Bluetooth LE discovery)
 2. **Home Assistant Device Bridge** (`ha-bridge`, published loopback-only on `127.0.0.1:9120` so host-networked Home Assistant can post `/ha/events` to `http://127.0.0.1:9120/ha/events`)
@@ -13,7 +13,7 @@ This directory packages the **Home Node** services for always-on Ubuntu/Debian h
 
 - Docker Engine + Docker Compose v2 plugin (`docker compose version`)
 - Audio subsystem (PipeWire or PulseAudio) with your service user in the `audio` group (`sudo usermod -aG audio $USER`)
-- Repository cloned to `/opt/aegis` (adjust paths in `systemd/aegis-home-node.service` if installed elsewhere)
+- Unpack this bundle to `/opt/aegis/deploy/home-node` (or adjust `WorkingDirectory` and env paths in `systemd/aegis-home-node.service`)
 
 ## 1. Configure Environment Secrets
 
@@ -23,20 +23,29 @@ cp .env.home-node.example .env.home-node
 chmod 600 .env.home-node
 ```
 
-Edit `.env.home-node` and replace every `<CHANGE_ME_...>` placeholder with strong random secrets (at least 16–32 chars). Keep `VOICE_STATION_CPU_THREADS=4` on multi-core CPU-only mini-PCs (lower to `2` on dual-core hosts) and verify `AUDIO_UID=$(id -u)`.
+Edit `.env.home-node` and replace every `<CHANGE_ME_...>` placeholder with strong random secrets (at least 16–32 chars). Set `AEGIS_IMAGE_REGISTRY` / `AEGIS_IMAGE_TAG` if using a pinned release tag or private registry, keep `VOICE_STATION_CPU_THREADS=4` on multi-core CPU-only mini-PCs (lower to `2` on dual-core hosts), and verify `AUDIO_UID=$(id -u)`.
 
 > **Security Note:** `Assistant Core` refuses to bind `BACKEND_HOST=0.0.0.0` until an **Owner** token is configured (via `API_TOKENS=owner:...` in `.env.home-node` or `python -m app.security.reset_owner_key`).
 
-## 2. Place Offline Speech Models (Sherpa-ONNX & Piper)
+## 2. Deploy Prebuilt Images (Online or Offline)
 
-Copy your offline Sherpa-ONNX Vietnamese Zipformer + `silero_vad.onnx` models into `sherpa/` and your Piper `.onnx` + `.onnx.json` voice pair into `piper/` inside the `aegis_voice_models` volume (see [docs/HOME_NODE_GUIDE.md](../../docs/HOME_NODE_GUIDE.md) for download instructions):
+### Online (GHCR / Registry)
 
 ```bash
-docker compose --env-file .env.home-node build
+docker compose --env-file .env.home-node pull
 # On Linux hosts WITH microphone/speaker (/dev/snd + PipeWire/PulseAudio):
 docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml up -d
 # On headless Linux hosts WITHOUT /dev/snd (degraded-no-audio mode):
 docker compose --env-file .env.home-node up -d
+```
+
+### Offline / Air-Gapped Image Archive
+
+Transfer the exported image `.tar` archive alongside the bundle and load it before starting Compose:
+
+```bash
+docker load -i aegis-home-node-linux-<version>-images.tar
+docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml up -d
 ```
 
 To also run Ollama inside Docker:
@@ -45,7 +54,18 @@ To also run Ollama inside Docker:
 docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.audio.yml --profile local-llm up -d
 ```
 
-## 3. Verify Health & Audio Passthrough
+### Local Developer Source Builds (Repository Checkout Only)
+
+Developers building images locally from the source repository can layer `docker-compose.build.yml`:
+
+```bash
+docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.build.yml build
+docker compose --env-file .env.home-node -f docker-compose.yml -f docker-compose.build.yml up -d
+```
+
+## 3. Place Offline Speech Models & Verify Health
+
+Copy your offline Sherpa-ONNX Vietnamese Zipformer + `silero_vad.onnx` models into `sherpa/` and your Piper `.onnx` + `.onnx.json` voice pair into `piper/` inside the `aegis_voice_models` volume, then verify service health:
 
 ```bash
 docker compose --env-file .env.home-node ps

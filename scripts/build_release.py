@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import os
 import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 import zipfile
 from pathlib import Path
@@ -24,7 +26,7 @@ _FORBIDDEN_DIRS = frozenset(
 )
 _FORBIDDEN_SUFFIXES = frozenset({".py", ".pyc", ".pyo", ".pyd", ".pem", ".key"})
 _FORBIDDEN_NAMES = frozenset(
-    {"Dockerfile", "docker-compose.build.yml", "id_rsa", "id_ed25519"}
+    {"dockerfile", "docker-compose.build.yml", "pyproject.toml", "id_rsa", "id_ed25519"}
 )
 _SAFE_VERSION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
@@ -60,7 +62,7 @@ def validate_archive_entry(rel_path: str) -> str:
 
     name = parts[-1]
     lower_name = name.lower()
-    if name in _FORBIDDEN_NAMES or lower_name == "dockerfile":
+    if lower_name in _FORBIDDEN_NAMES:
         raise ValueError(f"Forbidden file '{name}' in release archive: {norm}")
 
     suffix = Path(name).suffix.lower()
@@ -206,8 +208,85 @@ def build_linux_release(args: argparse.Namespace) -> list[Path]:
     return artifacts
 
 
+def _build_python_wheel(repo_root: Path, wheel_dir: Path) -> Path:
+    cmd = [
+        sys.executable,
+        "-m",
+        "pip",
+        "wheel",
+        "--no-deps",
+        "--wheel-dir",
+        str(wheel_dir),
+    ]
+    if importlib.util.find_spec("setuptools") is not None:
+        cmd.append("--no-build-isolation")
+    cmd.append(str(repo_root))
+
+    transient_dirs = [repo_root / "build", repo_root / "ai_agent.egg-info"]
+    preexisting = {path for path in transient_dirs if path.exists()}
+    try:
+        subprocess.run(cmd, cwd=str(repo_root), check=True)
+    finally:
+        for path in transient_dirs:
+            if path not in preexisting and path.exists():
+                shutil.rmtree(path, ignore_errors=True)
+
+    wheels = sorted(wheel_dir.glob("*.whl"))
+    if len(wheels) != 1:
+        raise RuntimeError(f"Expected exactly 1 built wheel in {wheel_dir}, found: {[w.name for w in wheels]}")
+    return wheels[0]
+
+
+def _collect_directory_entries(base_dir: Path, rel_root: str) -> list[tuple[str, bytes]]:
+    if not base_dir.is_dir():
+        raise FileNotFoundError(f"Required release asset directory missing: {base_dir}")
+    collected: list[tuple[str, bytes]] = []
+    for path in sorted(base_dir.rglob("*")):
+        if path.is_file():
+            rel = f"{rel_root}/{path.relative_to(base_dir).as_posix()}"
+            collected.append((rel, path.read_bytes()))
+    if not collected:
+        raise FileNotFoundError(f"Required release asset directory is empty: {base_dir}")
+    return collected
+
+
+def build_windows_release(args: argparse.Namespace) -> list[Path]:
+    version = validate_version(args.version or read_project_version())
+    output_dir = Path(args.output_dir).resolve()
+    bundle_name = f"aegis-home-node-windows-{version}"
+
+    entries: list[tuple[str, bytes]] = []
+    with tempfile.TemporaryDirectory(prefix="aegis-wheel-") as tmp_dir:
+        wheel_path = _build_python_wheel(REPO_ROOT, Path(tmp_dir))
+        entries.append((f"dist/{wheel_path.name}", wheel_path.read_bytes()))
+
+    entries.extend(_collect_directory_entries(REPO_ROOT / "ui", "ui"))
+    entries.extend(_collect_directory_entries(REPO_ROOT / "prompts", "prompts"))
+
+    fixed_sources: list[tuple[str, Path]] = [
+        ("scripts/run_local.cmd", REPO_ROOT / "scripts" / "run_local.cmd"),
+        ("scripts/run_local.ps1", REPO_ROOT / "scripts" / "run_local.ps1"),
+        (".env.example", REPO_ROOT / ".env.example"),
+        ("Modelfile.ai-agent", REPO_ROOT / "Modelfile.ai-agent"),
+        ("deploy/home-node/searxng/settings.yml", DEPLOY_HOME_NODE_DIR / "searxng" / "settings.yml"),
+    ]
+    for rel_path, src_path in fixed_sources:
+        if not src_path.is_file():
+            raise FileNotFoundError(f"Required release asset missing: {src_path}")
+        entries.append((rel_path, src_path.read_bytes()))
+
+    zip_path = _write_validated_zip(output_dir / f"{bundle_name}.zip", bundle_name, entries)
+    return [zip_path]
+
+
+def build_all_releases(args: argparse.Namespace) -> list[Path]:
+    return build_linux_release(args) + build_windows_release(args)
+
+
 BUILDERS: dict[str, Callable[[argparse.Namespace], list[Path]]] = {
+    "all": build_all_releases,
     "linux": build_linux_release,
+    "windows": build_windows_release,
 }
 
 

@@ -356,6 +356,22 @@ function Resolve-LoopbackPort {
     return $FallbackPort
 }
 
+function Resolve-BundledWheel {
+    param([string]$RootDir)
+    if (Test-Path (Join-Path $RootDir "pyproject.toml")) {
+        return $null
+    }
+    $distDir = Join-Path $RootDir "dist"
+    if (-not (Test-Path $distDir)) {
+        return $null
+    }
+    $wheels = @(Get-ChildItem -Path $distDir -Filter "ai_agent-*.whl" -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending)
+    if ($wheels.Count -gt 0) {
+        return $wheels[0]
+    }
+    return $null
+}
+
 if ($Stop) {
     Stop-TrackedProcesses
     exit 0
@@ -387,9 +403,27 @@ $effectiveNumParallel = if ($envMain.ContainsKey("OLLAMA_NUM_PARALLEL") -and $en
 
 if ($Setup) {
     Write-Host "[SETUP] First-time Windows Home Node setup..."
-    if ($DryRun) {
-        Write-Host "  DRY-RUN: Would ensure .venv exists, install '.[voice]', create .env from .env.example if missing, and set Windows User env (OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel)."
+    $hasSourceProject = Test-Path (Join-Path $RepoRoot "pyproject.toml")
+    $bundledWheel = Resolve-BundledWheel -RootDir $RepoRoot
+    if ($bundledWheel) {
+        $installMode = "wheel"
+        $installSpec = "$($bundledWheel.FullName)[voice]"
+        $installLabel = "bundled wheel '$installSpec'"
+    } elseif ($hasSourceProject) {
+        $installMode = "editable"
+        $installSpec = ".[voice]"
+        $installLabel = "-e '.[voice]'"
     } else {
+        $installMode = "missing"
+        $installSpec = ""
+        $installLabel = "missing package source (no pyproject.toml or dist\ai_agent-*.whl)"
+    }
+    if ($DryRun) {
+        Write-Host "  DRY-RUN: Would ensure .venv exists, install $installLabel, create .env from .env.example if missing, and set Windows User env (OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel)."
+    } else {
+        if ($installMode -eq "missing") {
+            throw "Neither pyproject.toml nor a bundled dist\ai_agent-*.whl was found in $RepoRoot."
+        }
         if (-not (Test-Path $VenvPython)) {
             $sysPy = Get-Command python -ErrorAction SilentlyContinue
             if (-not $sysPy) {
@@ -401,9 +435,20 @@ if ($Setup) {
         }
         $pipExe = Join-Path (Split-Path $VenvPython -Parent) "pip.exe"
         if (Test-Path $pipExe) {
-            Write-Host "  Installing project with [voice] dependencies..."
-            & $pipExe install -e ".[voice]"
-            if ($LASTEXITCODE -ne 0) { throw "pip install -e '.[voice]' failed (exit $LASTEXITCODE)" }
+            if ($installMode -eq "wheel") {
+                Write-Host "  Installing bundled wheel with [voice] dependencies ($($bundledWheel.Name))..."
+                & $pipExe install $installSpec
+                if ($LASTEXITCODE -ne 0) { throw "pip install '$installSpec' failed (exit $LASTEXITCODE)" }
+            } else {
+                Write-Host "  Installing project with [voice] dependencies..."
+                Push-Location $RepoRoot
+                try {
+                    & $pipExe install -e ".[voice]"
+                    if ($LASTEXITCODE -ne 0) { throw "pip install -e '.[voice]' failed (exit $LASTEXITCODE)" }
+                } finally {
+                    Pop-Location
+                }
+            }
         }
         if (-not (Test-Path $envPath) -and (Test-Path $envExamplePath)) {
             Copy-Item $envExamplePath $envPath
@@ -818,7 +863,7 @@ $setCoreSearxngEnv = (
 
 if ($DryRun) {
     $searxDryInfo = if ($legacyHtmlOverride) { "legacy-html-override" } elseif ($setCoreSearxngEnv) { "http://127.0.0.1:$SearxngPort" } elseif ($envMain.ContainsKey("SEARXNG_BASE_URL") -and $envMain["SEARXNG_BASE_URL"]) { $envMain["SEARXNG_BASE_URL"] } else { "unset" }
-    Write-Host "  DRY-RUN: Would launch 'python -m app.main' on 127.0.0.1:$CorePort (port_open=$coreAlreadyUp, voice_token=$voiceTokenSource, searxng=$searxDryInfo)"
+    Write-Host "  DRY-RUN: Would launch 'python -m app.main' on 127.0.0.1:$CorePort (port_open=$coreAlreadyUp, voice_token=$voiceTokenSource, searxng=$searxDryInfo, runtime_dir=$RepoRoot)"
     $serviceStatus["Assistant Core"] = if ($coreAlreadyUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
 } elseif ($coreAlreadyUp) {
     Write-Host "  OK: Assistant Core is already listening on 127.0.0.1:$CorePort"
@@ -826,7 +871,9 @@ if ($DryRun) {
 } else {
     $coreOut = Join-Path $LogDir "assistant_core.out.log"
     $coreErr = Join-Path $LogDir "assistant_core.err.log"
-    $coreExtraEnv = @{}
+    $coreExtraEnv = @{
+        "AEGIS_RUNTIME_DIR" = $RepoRoot
+    }
     if ($voiceToken) {
         $coreExtraEnv["VOICE_STATION_TOKEN"] = $voiceToken
     }

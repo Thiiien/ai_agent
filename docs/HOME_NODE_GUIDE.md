@@ -196,3 +196,34 @@ Khi chuyển từ PC Windows thử nghiệm sang máy tính mini-PC chạy Ubunt
 - [deploy/home-node/.env.home-node.example](../deploy/home-node/.env.home-node.example): mẫu biến môi trường an toàn (không chứa bí mật thật).
 - [deploy/home-node/systemd/aegis-home-node.service](../deploy/home-node/systemd/aegis-home-node.service): unit `systemd` tự động khởi động lại sau sự cố hoặc mất điện (`Restart=on-failure`, `WantedBy=multi-user.target`).
 - [deploy/home-node/README.md](../deploy/home-node/README.md): hướng dẫn cài đặt từng bước trên Ubuntu/Debian.
+
+---
+
+## 8. Triển khai không cần mã nguồn (Sourceless Release Bundles — Online & Offline)
+
+Bạn có thể triển khai trọn bộ **Home Node** trên máy Linux hoặc Windows sạch mà **không cần `git clone` mã nguồn** hay sao chép tệp `.py`/`.env` nội bộ:
+
+### 8.1. Trực tuyến qua GitHub Releases & GHCR (Khuyến nghị)
+Mỗi khi gắn thẻ phát hành `v*` (hoặc chạy thủ công workflow `.github/workflows/release-home-node.yml`), GitHub Actions tự động:
+- Build & đẩy 2 container image lên GHCR (`ghcr.io/<owner>/aegis-home-node-runtime:<version>` và `ghcr.io/<owner>/aegis-home-node-voice:<version>`).
+- Đóng gói và đính kèm 2 gói phát hành không mã nguồn lên **GitHub Releases**:
+  - **Linux Appliance**: `aegis-home-node-linux-<version>.zip` — giải nén, sao chép `.env.home-node.example` thành `.env.home-node`, rồi chạy `docker compose --env-file .env.home-node pull && docker compose --env-file .env.home-node up -d`.
+  - **Windows PC**: `aegis-home-node-windows-<version>.zip` (gồm bánh xe biên dịch `dist/ai_agent-*.whl`, giao diện **Owner Console** `ui/`, `prompts/`, `scripts/run_local.cmd`, `Modelfile.ai-agent`, `deploy/home-node/searxng/settings.yml`) — giải nén vào bất kỳ thư mục nào rồi chạy:
+    ```cmd
+    scripts\run_local.cmd setup
+    ```
+    Launcher tự phát hiện gói không mã nguồn (không có `pyproject.toml`, có `dist\ai_agent-*.whl`), tạo `.venv`, cài đặt `dist\ai_agent-*.whl[voice]`, thiết lập `AEGIS_RUNTIME_DIR` cho **Assistant Core** và khởi chạy toàn bộ ngăn xếp.
+
+### 8.2. Đóng gói & triển khai nội bộ / offline (`scripts/build_release.py`)
+Trên máy phát triển, tạo gói phát hành Linux, Windows hoặc cả hai tại `dist/releases/`:
+
+```powershell
+# Đóng gói đồng thời Linux (.zip) và Windows wheel bundle (.zip)
+.\.venv\Scripts\python.exe scripts\build_release.py --target all --version v0.1.0 --registry ghcr.io/thiiien --tag v0.1.0
+
+# Đóng gói riêng Windows wheel bundle
+.\.venv\Scripts\python.exe scripts\build_release.py --target windows
+
+# Đóng gói Linux kèm tệp image .tar cho máy không có Internet (chép sang máy đích rồi chạy docker load -i)
+.\.venv\Scripts\python.exe scripts\build_release.py --target linux --export-images
+```

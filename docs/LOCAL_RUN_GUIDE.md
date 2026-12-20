@@ -94,6 +94,11 @@ scripts\run_local.cmd stop-all
 
 Log chạy nền được ghi tại `data/logs/ollama_*.log`, `data/logs/ha_bridge.*.log`, `data/logs/assistant_core.*.log` và `data/logs/voice_station.*.log`.
 
+### Chạy trên PC Windows sạch không cần mã nguồn (Windows Release Bundle)
+Nếu muốn cài đặt trên PC Windows khác mà không cần `git clone` repo:
+1. Tải `aegis-home-node-windows-<version>.zip` từ **GitHub Releases** (hoặc tự đóng gói offline bằng `python scripts/build_release.py --target windows`).
+2. Giải nén vào thư mục tùy chọn rồi chạy `scripts\run_local.cmd setup` — script tự cài đặt từ gói `dist\ai_agent-*.whl[voice]` đi kèm thay vì cài editable từ mã nguồn, đồng thời gắn `AEGIS_RUNTIME_DIR` để **Assistant Core** tải đúng giao diện **Owner Console** (`ui/`) và `prompts/`.
+
 ---
 
 ## 4. Chạy thủ công từng bước (khi cần xem log trực tiếp trên từng terminal)

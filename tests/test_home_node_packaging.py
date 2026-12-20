@@ -33,6 +33,7 @@ HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
 LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
 MODELFILE_PATH = REPO_ROOT / "Modelfile.ai-agent"
 BUILD_RELEASE_SCRIPT = REPO_ROOT / "scripts" / "build_release.py"
+RELEASE_WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "release-home-node.yml"
 
 
 def _parse_env_template(path: Path) -> dict[str, str]:
@@ -724,7 +725,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
 
     # Cross-linked from LOCAL_RUN_GUIDE.md
     assert "HOME_NODE_GUIDE.md" in local_guide
-    for expected_local_snippet in ("SearXNG", "127.0.0.1:8888", "SkipSearxng"):
+    for expected_local_snippet in ("SearXNG", "127.0.0.1:8888", "SkipSearxng", "aegis-home-node-windows-", "build_release.py"):
         assert expected_local_snippet in local_guide, (
             f"LOCAL_RUN_GUIDE.md must document '{expected_local_snippet}'"
         )
@@ -758,6 +759,11 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "http://searxng:8080",
         "deploy/home-node",
         "docker-compose.audio.yml",
+        "build_release.py",
+        "aegis-home-node-windows-",
+        "aegis-home-node-linux-",
+        "ghcr.io/",
+        "GitHub Releases",
     ):
         assert expected_snippet in guide, f"HOME_NODE_GUIDE.md must document '{expected_snippet}'"
     assert "Modelfile.ai-agent-llm" not in guide
@@ -1199,15 +1205,23 @@ def test_build_release_safety_guard_blocks_source_secrets_and_build_files() -> N
         ".env.home-node.example",
         ".env.example",
         "searxng/settings.yml",
+        "deploy/home-node/searxng/settings.yml",
         "Modelfile.ai-agent",
         "systemd/aegis-home-node.service",
         "README.md",
+        "dist/ai_agent-0.1.0-py3-none-any.whl",
+        "ui/index.html",
+        "prompts/SOUL.md",
+        "scripts/run_local.cmd",
+        "scripts/run_local.ps1",
     ):
         mod.validate_archive_entry(allowed)
 
     for forbidden in (
         "app/main.py",
         "helper.pyc",
+        "pyproject.toml",
+        "PYPROJECT.TOML",
         ".git/config",
         "Dockerfile",
         "deploy/home-node/Dockerfile",
@@ -1220,3 +1234,330 @@ def test_build_release_safety_guard_blocks_source_secrets_and_build_files() -> N
     ):
         with pytest.raises(ValueError):
             mod.validate_archive_entry(forbidden)
+
+
+def test_build_release_windows_and_all_targets_are_sourceless(tmp_path: Path) -> None:
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    default_version = str(pyproject["project"]["version"])
+
+    out_dir = tmp_path / "releases"
+    proc = subprocess.run(
+        [sys.executable, str(BUILD_RELEASE_SCRIPT), "--target", "windows", "--output-dir", str(out_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert proc.returncode == 0, (
+        f"build_release.py --target windows failed (rc={proc.returncode}):\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    )
+
+    bundle_name = f"aegis-home-node-windows-{default_version}"
+    zip_path = out_dir / f"{bundle_name}.zip"
+    assert zip_path.is_file(), f"Expected Windows release archive at {zip_path}"
+
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        entries = [name for name in zf.namelist() if not name.endswith("/")]
+
+    assert entries, "Windows release zip archive must not be empty"
+    prefix = f"{bundle_name}/"
+    assert all(entry.startswith(prefix) for entry in entries), (
+        f"All zip entries must live under '{prefix}', got: {entries}"
+    )
+    rel_entries = {entry[len(prefix):] for entry in entries}
+
+    wheel_entries = [rel for rel in rel_entries if rel.startswith("dist/ai_agent-") and rel.endswith(".whl")]
+    assert len(wheel_entries) == 1, f"Expected exactly 1 dist/ai_agent-*.whl entry, got: {wheel_entries}"
+
+    expected_ui = {
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "ui").rglob("*")
+        if p.is_file()
+    }
+    expected_prompts = {
+        p.relative_to(REPO_ROOT).as_posix()
+        for p in (REPO_ROOT / "prompts").rglob("*")
+        if p.is_file()
+    }
+    required_fixed = {
+        "ui/index.html",
+        "scripts/run_local.cmd",
+        "scripts/run_local.ps1",
+        ".env.example",
+        "Modelfile.ai-agent",
+        "deploy/home-node/searxng/settings.yml",
+    }
+    expected_all = required_fixed | expected_ui | expected_prompts | set(wheel_entries)
+    assert rel_entries == expected_all, (
+        f"Unexpected Windows bundle contents.\nMissing: {expected_all - rel_entries}\nExtra: {rel_entries - expected_all}"
+    )
+
+    for rel in rel_entries:
+        parts = rel.split("/")
+        name = parts[-1]
+        assert not rel.endswith(".py"), f"Source file leaked into Windows bundle: {rel}"
+        assert name.lower() != "pyproject.toml", f"pyproject.toml leaked into Windows bundle: {rel}"
+        assert ".git" not in parts, f"Git file leaked into Windows bundle: {rel}"
+        assert "data" not in parts, f"Runtime data leaked into Windows bundle: {rel}"
+        assert name not in {"Dockerfile", "docker-compose.build.yml", ".env", ".env.home-node", ".env.ha.local"}, (
+            f"Forbidden file leaked into Windows bundle: {rel}"
+        )
+
+    # --target all builds both Linux and Windows bundles for the requested version
+    all_out_dir = tmp_path / "releases_all"
+    proc_all = subprocess.run(
+        [
+            sys.executable,
+            str(BUILD_RELEASE_SCRIPT),
+            "--target",
+            "all",
+            "--version",
+            "v1.4.0",
+            "--registry",
+            "ghcr.io/example",
+            "--tag",
+            "v1.4.0",
+            "--output-dir",
+            str(all_out_dir),
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert proc_all.returncode == 0, (
+        f"build_release.py --target all failed (rc={proc_all.returncode}):\nSTDOUT:\n{proc_all.stdout}\nSTDERR:\n{proc_all.stderr}"
+    )
+    assert (all_out_dir / "aegis-home-node-linux-v1.4.0.zip").is_file()
+    assert (all_out_dir / "aegis-home-node-windows-v1.4.0.zip").is_file()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows unpacked sourceless bundle launcher verification")
+def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path: Path) -> None:
+    out_dir = tmp_path / "releases"
+    proc_build = subprocess.run(
+        [sys.executable, str(BUILD_RELEASE_SCRIPT), "--target", "windows", "--output-dir", str(out_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert proc_build.returncode == 0, f"build_release.py failed:\n{proc_build.stdout}\n{proc_build.stderr}"
+
+    zips = list(out_dir.glob("aegis-home-node-windows-*.zip"))
+    assert len(zips) == 1
+    unpacked_root = tmp_path / "unpacked"
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        zf.extractall(unpacked_root)
+
+    bundle_dirs = [p for p in unpacked_root.iterdir() if p.is_dir()]
+    assert len(bundle_dirs) == 1
+    bundle_dir = bundle_dirs[0]
+    assert not (bundle_dir / "pyproject.toml").exists()
+    bundled_wheels = list((bundle_dir / "dist").glob("ai_agent-*.whl"))
+    assert len(bundled_wheels) == 1
+    wheel_name = bundled_wheels[0].name
+
+    def _assert_order(out: str, label: str) -> None:
+        positions = [
+            out.find("Ollama LLM"),
+            out.find("Home Assistant"),
+            out.find("Home Assistant Bridge"),
+            out.find("SearXNG"),
+            out.find("Assistant Core"),
+            out.find("Voice Station"),
+        ]
+        assert all(pos != -1 for pos in positions), f"[{label}] Missing startup stage in output:\n{out}"
+        assert positions == sorted(positions) and len(set(positions)) == len(positions), (
+            f"[{label}] Unexpected service startup order {positions} in:\n{out}"
+        )
+
+    # 1. dry-run from unpacked bundle outside repo
+    proc_dry = subprocess.run(
+        ["cmd.exe", "/c", r"scripts\run_local.cmd", "dry-run", "-PythonExe", sys.executable],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_dry.returncode == 0, (
+        f"Unpacked bundle dry-run failed (rc={proc_dry.returncode}):\nSTDOUT:\n{proc_dry.stdout}\nSTDERR:\n{proc_dry.stderr}"
+    )
+    _assert_order(proc_dry.stdout, "unpacked dry-run")
+    assert "settings_exists=True" in proc_dry.stdout
+    assert f"runtime_dir={bundle_dir}" in proc_dry.stdout
+
+    # 2. setup -DryRun detects bundled wheel install instead of editable -e ".[voice]"
+    proc_setup = subprocess.run(
+        [
+            "cmd.exe",
+            "/c",
+            r"scripts\run_local.cmd",
+            "setup",
+            "-DryRun",
+            "-SkipDevice",
+            "-PythonExe",
+            sys.executable,
+        ],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_setup.returncode == 0, (
+        f"Unpacked bundle setup -DryRun failed (rc={proc_setup.returncode}):\nSTDOUT:\n{proc_setup.stdout}\nSTDERR:\n{proc_setup.stderr}"
+    )
+    assert "[SETUP]" in proc_setup.stdout
+    assert f"{wheel_name}[voice]" in proc_setup.stdout, (
+        f"Expected bundled wheel install spec '{wheel_name}[voice]' in setup DryRun output:\n{proc_setup.stdout}"
+    )
+    assert '-e ".[voice]"' not in proc_setup.stdout and "-e '.[voice]'" not in proc_setup.stdout
+    _assert_order(proc_setup.stdout, "unpacked setup -DryRun")
+    assert not (bundle_dir / ".env").exists(), "DryRun setup must not write .env"
+    assert not (bundle_dir / "data").exists(), "DryRun setup must not create data/"
+
+    # 3. Developer source checkout keeps editable -e ".[voice]" behavior
+    proc_dev_setup = subprocess.run(
+        [
+            "cmd.exe",
+            "/c",
+            r"scripts\run_local.cmd",
+            "setup",
+            "-DryRun",
+            "-SkipDevice",
+            "-PythonExe",
+            sys.executable,
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_dev_setup.returncode == 0, proc_dev_setup.stderr
+    assert '-e ".[voice]"' in proc_dev_setup.stdout or "-e '.[voice]'" in proc_dev_setup.stdout
+
+    # 4. Assistant Core launch explicitly passes AEGIS_RUNTIME_DIR = $RepoRoot
+    ps_text = LAUNCHER_PATH.read_text(encoding="utf-8")
+    assert '"AEGIS_RUNTIME_DIR"' in ps_text and "$RepoRoot" in ps_text
+
+
+def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> None:
+    assert RELEASE_WORKFLOW_PATH.is_file(), f"Missing release workflow: {RELEASE_WORKFLOW_PATH}"
+
+    data = yaml.safe_load(RELEASE_WORKFLOW_PATH.read_text(encoding="utf-8"))
+    assert isinstance(data, dict)
+
+    # PyYAML 1.1 parses bare `on:` as boolean True
+    triggers = data.get("on") if "on" in data else data.get(True)
+    assert isinstance(triggers, dict), "Workflow must define triggers mapping"
+
+    push_cfg = triggers.get("push")
+    assert isinstance(push_cfg, dict) and "v*" in (push_cfg.get("tags") or []), (
+        "Workflow must trigger on push tags matching 'v*'"
+    )
+
+    dispatch_cfg = triggers.get("workflow_dispatch")
+    assert isinstance(dispatch_cfg, dict), "Workflow must support workflow_dispatch"
+    dispatch_inputs = dispatch_cfg.get("inputs") or {}
+    assert "version" in dispatch_inputs, "workflow_dispatch must accept optional 'version' input"
+    assert dispatch_inputs["version"].get("required") is False
+    assert dispatch_inputs["version"].get("type") == "string"
+
+    # Least-privilege permissions
+    top_perms = data.get("permissions")
+    assert top_perms == {}, "Top-level permissions should default-deny ({})"
+
+    jobs = data.get("jobs")
+    assert isinstance(jobs, dict) and jobs, "Workflow must define jobs"
+
+    all_steps: list[dict[str, Any]] = []
+    saw_packages_write = False
+    saw_contents_write = False
+    for job_name, job_cfg in jobs.items():
+        assert isinstance(job_cfg, dict)
+        perms = job_cfg.get("permissions")
+        assert isinstance(perms, dict), f"Job '{job_name}' must declare explicit least-privilege permissions"
+        assert set(perms.keys()) <= {"contents", "packages"}, (
+            f"Job '{job_name}' requests unexpected permissions: {perms}"
+        )
+        if perms.get("packages") == "write":
+            saw_packages_write = True
+        if perms.get("contents") == "write":
+            saw_contents_write = True
+        steps = job_cfg.get("steps") or []
+        assert isinstance(steps, list)
+        all_steps.extend(step for step in steps if isinstance(step, dict))
+
+    assert saw_packages_write, "Workflow must grant packages: write to push GHCR images"
+    assert saw_contents_write, "Workflow must grant contents: write to publish GitHub Releases"
+
+    # GHCR login step
+    login_steps = [s for s in all_steps if str(s.get("uses", "")).startswith("docker/login-action@")]
+    assert login_steps, "Workflow must log in to GHCR via docker/login-action"
+    assert any((s.get("with") or {}).get("registry") == "ghcr.io" for s in login_steps)
+
+    # Both runtime and voice-station image targets built from deploy/home-node/Dockerfile and pushed to GHCR
+    build_push_steps = [s for s in all_steps if str(s.get("uses", "")).startswith("docker/build-push-action@")]
+    targets_seen: dict[str, dict[str, Any]] = {}
+    for step in build_push_steps:
+        step_with = step.get("with") or {}
+        target = str(step_with.get("target", ""))
+        if target:
+            targets_seen[target] = step_with
+
+    assert "runtime" in targets_seen, "Workflow must build & push 'runtime' target"
+    assert "voice-station" in targets_seen, "Workflow must build & push 'voice-station' target"
+    for target, expected_img in (
+        ("runtime", "aegis-home-node-runtime"),
+        ("voice-station", "aegis-home-node-voice"),
+    ):
+        cfg = targets_seen[target]
+        assert cfg.get("file") == "deploy/home-node/Dockerfile"
+        assert cfg.get("push") is True
+        tags_str = str(cfg.get("tags", ""))
+        assert "ghcr.io/" in tags_str and expected_img in tags_str, (
+            f"Target '{target}' must push '{expected_img}' to ghcr.io, got tags: {tags_str!r}"
+        )
+
+    # Build sourceless Linux & Windows bundles via build_release.py --target all
+    run_blocks = [str(s.get("run", "")) for s in all_steps if "run" in s]
+    assert any(
+        "scripts/build_release.py" in block and "--target all" in block
+        for block in run_blocks
+    ), "Workflow must run scripts/build_release.py --target all"
+
+    # Upload workflow artifacts
+    artifact_steps = [s for s in all_steps if str(s.get("uses", "")).startswith("actions/upload-artifact@")]
+    assert artifact_steps, "Workflow must upload generated release zip bundles as workflow artifacts"
+    assert any("dist/releases" in str((s.get("with") or {}).get("path", "")) for s in artifact_steps)
+
+    # Publish GitHub Release on v* tag pushes
+    release_steps = [
+        s for s in all_steps
+        if str(s.get("uses", "")).startswith("softprops/action-gh-release@")
+        or "gh release" in str(s.get("run", ""))
+    ]
+    assert release_steps, "Workflow must publish release bundles to a GitHub Release"
+    assert any(
+        "refs/tags/v" in str(s.get("if", ""))
+        and "dist/releases" in str((s.get("with") or {}).get("files", ""))
+        for s in release_steps
+    ), "GitHub Release upload step must run on v* tag pushes and attach dist/releases/*.zip"

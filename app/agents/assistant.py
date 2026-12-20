@@ -9,7 +9,7 @@ from typing import Any
 from app.api.schemas import CitationDTO
 from app.bridges.store import BridgeStore
 from app.bridges.tools import build_connected_device_tools
-from app.core.config import Settings
+from app.core.config import Settings, resolve_runtime_dir
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.tools import build_companion_device_tools
 from app.memory.memory_store import MemoryStore, build_memory_tools
@@ -31,8 +31,6 @@ from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
 from app.tools.tasks_time import build_tasks_time_tools
 from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web_policy
-
-_PROMPTS_DIR = Path(__file__).resolve().parents[2] / "prompts"
 
 # Preserve backward-compatible alias used by callers/tests
 TurnToolTracker = RiskGateMiddleware
@@ -64,7 +62,7 @@ def load_prompt_file(
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
     max_plan_steps: int = 4,
 ) -> str:
-    target = _PROMPTS_DIR / filename
+    target = resolve_runtime_dir("prompts") / filename
     raw = _read_prompt_cached(str(target), target.stat().st_mtime_ns)
     return (
         raw.replace("{{MODEL_KNOWLEDGE_CUTOFF}}", knowledge_cutoff)

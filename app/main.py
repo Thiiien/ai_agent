@@ -4,7 +4,6 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
-from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
@@ -23,7 +22,7 @@ from app.api.routes_sessions import router as sessions_router
 from app.api.routes_voice_station import router as voice_station_router
 from app.api.routes_weather import router as weather_router
 from app.bridges.store import BridgeStore
-from app.core.config import Settings, is_loopback_host
+from app.core.config import Settings, is_loopback_host, resolve_runtime_dir
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.core.llm_client import (
@@ -48,7 +47,6 @@ from app.voice_station.proactive import (
 from app.voice_station.store import VoiceStationHub
 
 logger = logging.getLogger(__name__)
-_UI_DIR = Path(__file__).resolve().parent.parent / "ui"
 
 
 def ensure_lan_bind_allowed(
@@ -262,14 +260,15 @@ def create_app(
     application.include_router(weather_router)
     application.include_router(voice_station_router)
 
-    if _UI_DIR.is_dir():
+    ui_dir = resolve_runtime_dir("ui")
+    if ui_dir.is_dir():
         @application.get("/", include_in_schema=False)
         async def root_redirect() -> RedirectResponse:
             return RedirectResponse(url="/ui/")
 
         application.mount(
             "/ui",
-            StaticFiles(directory=str(_UI_DIR), html=True),
+            StaticFiles(directory=str(ui_dir), html=True),
             name="owner_console",
         )
 

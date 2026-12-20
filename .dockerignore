@@ -1,0 +1,33 @@
+# Version control & local planning
+.git/
+.gitignore
+.scratch/
+
+# Local virtual environments & Python caches/artifacts
+.venv/
+.pytest_cache/
+**/__pycache__/
+**/*.py[cod]
+dist/
+build/
+*.egg-info/
+
+# Runtime databases, models, logs, and secret environment files
+data/
+logs/
+*.log
+.env
+.env.*
+**/.env
+**/.env.*
+!.env.example
+!deploy/home-node/.env.home-node.example
+
+# Tests, Companion Device mobile project, and editor/agent tooling
+tests/
+aegis_companion/
+.agents/
+.claude/
+.cursor/
+.vscode/
+.idea/

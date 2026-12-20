@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import os
 import re
 from pathlib import Path
 from typing import Any, Literal
@@ -16,6 +17,20 @@ DOMAIN_PATTERN = re.compile(
 )
 _BLOCKED_DOMAIN_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa", ".localhost")
 _LOOPBACK_HOST_NAMES = frozenset({"localhost", "127.0.0.1", "::1", "testclient"})
+_PACKAGE_ROOT = Path(__file__).resolve().parents[2]
+
+
+def resolve_runtime_dir(subdir: str) -> Path:
+    candidates: list[Path] = []
+    runtime_root = os.environ.get("AEGIS_RUNTIME_DIR", "").strip()
+    if runtime_root:
+        candidates.append(Path(runtime_root).expanduser() / subdir)
+    candidates.append(_PACKAGE_ROOT / subdir)
+    candidates.append(Path.cwd() / subdir)
+    for candidate in candidates:
+        if candidate.is_dir():
+            return candidate.resolve()
+    return candidates[0].resolve()
 
 
 def is_loopback_host(raw_host: str) -> bool:

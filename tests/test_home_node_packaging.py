@@ -746,3 +746,222 @@ async def test_bridge_heartbeat_loop_registers_when_core_starts_after_bridge() -
             await task
 
     assert events[:2] == ["registered", "heartbeat"]
+
+
+def test_runtime_assets_resolve_via_env_override_and_cwd_outside_source_checkout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from fastapi.testclient import TestClient
+
+    import app.core.config as config_mod
+    from app.agents.assistant import load_prompt_file
+    from app.core.config import Settings, resolve_runtime_dir
+    from app.main import create_app
+
+    # 1. Default developer source checkout resolves repo ui/ and prompts/
+    monkeypatch.delenv("AEGIS_RUNTIME_DIR", raising=False)
+    assert resolve_runtime_dir("ui") == (REPO_ROOT / "ui").resolve()
+    assert resolve_runtime_dir("prompts") == (REPO_ROOT / "prompts").resolve()
+
+    # 2. Explicit AEGIS_RUNTIME_DIR overrides source checkout for Owner Console and Assistant prompts
+    env_bundle = tmp_path / "env_bundle"
+    (env_bundle / "ui").mkdir(parents=True)
+    (env_bundle / "prompts").mkdir(parents=True)
+    (env_bundle / "ui" / "index.html").write_text(
+        "<html><body><!-- env-bundle-owner-console --></body></html>",
+        encoding="utf-8",
+    )
+    (env_bundle / "prompts" / "SOUL.md").write_text(
+        "Bundle ENV Soul {{MODEL_KNOWLEDGE_CUTOFF}} steps={{MAX_PLAN_STEPS}}",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AEGIS_RUNTIME_DIR", str(env_bundle))
+
+    assert resolve_runtime_dir("ui") == (env_bundle / "ui").resolve()
+    assert resolve_runtime_dir("prompts") == (env_bundle / "prompts").resolve()
+    assert (
+        load_prompt_file("SOUL.md", knowledge_cutoff="05/2026", max_plan_steps=6)
+        == "Bundle ENV Soul 05/2026 steps=6"
+    )
+
+    env_settings = Settings(_env_file=None, data_dir=tmp_path / "data_env", sandbox_dir=tmp_path / "sb_env")
+    env_client = TestClient(create_app(settings=env_settings, chat_client=object()))
+    r_env_root = env_client.get("/", follow_redirects=False)
+    assert r_env_root.status_code in (302, 307)
+    assert r_env_root.headers["location"] == "/ui/"
+    r_env_ui = env_client.get("/ui/")
+    assert r_env_ui.status_code == 200
+    assert "env-bundle-owner-console" in r_env_ui.text
+
+    # 3. Simulated wheel install (no package-adjacent ui/ or prompts/) falls back cleanly to CWD
+    fake_site_packages = tmp_path / "venv_site_packages"
+    fake_site_packages.mkdir()
+    monkeypatch.setattr(config_mod, "_PACKAGE_ROOT", fake_site_packages)
+    monkeypatch.delenv("AEGIS_RUNTIME_DIR", raising=False)
+
+    cwd_bundle = tmp_path / "unpacked_release"
+    (cwd_bundle / "ui").mkdir(parents=True)
+    (cwd_bundle / "prompts").mkdir(parents=True)
+    (cwd_bundle / "ui" / "index.html").write_text(
+        "<html><body><!-- cwd-wheel-owner-console --></body></html>",
+        encoding="utf-8",
+    )
+    (cwd_bundle / "prompts" / "SOUL.md").write_text(
+        "Wheel CWD Soul {{MODEL_KNOWLEDGE_CUTOFF}}",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(cwd_bundle)
+
+    assert resolve_runtime_dir("ui") == (cwd_bundle / "ui").resolve()
+    assert resolve_runtime_dir("prompts") == (cwd_bundle / "prompts").resolve()
+    assert load_prompt_file("SOUL.md", knowledge_cutoff="09/2026") == "Wheel CWD Soul 09/2026"
+
+    cwd_settings = Settings(_env_file=None, data_dir=tmp_path / "data_cwd", sandbox_dir=tmp_path / "sb_cwd")
+    cwd_client = TestClient(create_app(settings=cwd_settings, chat_client=object()))
+    r_cwd_root = cwd_client.get("/", follow_redirects=False)
+    assert r_cwd_root.status_code in (302, 307)
+    assert r_cwd_root.headers["location"] == "/ui/"
+    r_cwd_ui = cwd_client.get("/ui/")
+    assert r_cwd_ui.status_code == 200
+    assert "cwd-wheel-owner-console" in r_cwd_ui.text
+
+    # 4. Missing ui/ everywhere degrades gracefully without crashing create_app
+    empty_cwd = tmp_path / "empty_cwd"
+    empty_cwd.mkdir()
+    monkeypatch.chdir(empty_cwd)
+    empty_settings = Settings(_env_file=None, data_dir=tmp_path / "data_empty", sandbox_dir=tmp_path / "sb_empty")
+    empty_client = TestClient(create_app(settings=empty_settings, chat_client=object()))
+    assert empty_client.get("/ui/").status_code == 404
+
+
+def _dockerignore_pattern_to_regex(pattern: str) -> Any:
+    import re
+
+    pat = pattern.strip().lstrip("/")
+    if pat.startswith("./"):
+        pat = pat[2:]
+    pat = pat.rstrip("/")
+    out: list[str] = ["^"]
+    i = 0
+    n = len(pat)
+    while i < n:
+        if pat[i : i + 3] == "**/":
+            out.append("(?:.*/)?")
+            i += 3
+        elif pat[i : i + 2] == "**":
+            out.append(".*")
+            i += 2
+        elif pat[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pat[i] == "?":
+            out.append("[^/]")
+            i += 1
+        elif pat[i] == "[":
+            end = pat.find("]", i + 1)
+            if end != -1:
+                out.append(pat[i : end + 1])
+                i = end + 1
+            else:
+                out.append(re.escape(pat[i]))
+                i += 1
+        else:
+            out.append(re.escape(pat[i]))
+            i += 1
+    out.append("$")
+    return re.compile("".join(out))
+
+
+def _is_dockerignored(rel_path: str, rules: list[tuple[bool, Any]]) -> bool:
+    norm = rel_path.replace("\\", "/").lstrip("/")
+    while norm.startswith("./"):
+        norm = norm[2:]
+    norm = norm.rstrip("/")
+    parts = norm.split("/")
+    prefixes = ["/".join(parts[:idx]) for idx in range(1, len(parts) + 1)]
+    ignored = False
+    for negated, regex in rules:
+        if negated:
+            if regex.match(norm):
+                ignored = False
+        elif any(regex.match(prefix) for prefix in prefixes):
+            ignored = True
+    return ignored
+
+
+def test_dockerignore_excludes_sensitive_and_bloat_paths_while_keeping_dockerfile_inputs() -> None:
+    dockerignore_path = REPO_ROOT / ".dockerignore"
+    assert dockerignore_path.is_file(), f"Missing repository .dockerignore: {dockerignore_path}"
+
+    rules: list[tuple[bool, Any]] = []
+    for raw_line in dockerignore_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        pat = line[1:].strip() if negated else line
+        if pat:
+            rules.append((negated, _dockerignore_pattern_to_regex(pat)))
+
+    must_exclude = (
+        ".venv",
+        ".venv/Scripts/python.exe",
+        "data",
+        "data/ai_agent.db",
+        "data/voice_models/piper/vi.onnx",
+        ".env",
+        ".env.ha.local",
+        "deploy/home-node/.env.home-node",
+        ".git",
+        ".git/config",
+        ".scratch",
+        ".scratch/aegis-sourceless-deployment/issues/01-wheel-safe-assets-and-dockerignore.md",
+        ".pytest_cache",
+        "__pycache__",
+        "app/__pycache__/main.cpython-313.pyc",
+        "app/main.pyc",
+        "tests",
+        "tests/test_home_node_packaging.py",
+        "aegis_companion",
+        "aegis_companion/build/app.apk",
+        "dist",
+        "build",
+        "ai_agent.egg-info",
+        ".agents",
+        ".claude",
+        ".cursor",
+    )
+    for path in must_exclude:
+        assert _is_dockerignored(path, rules), f".dockerignore must exclude '{path}'"
+
+    # Safe example templates remain unignored
+    for safe_template in (".env.example", "deploy/home-node/.env.home-node.example"):
+        assert not _is_dockerignored(safe_template, rules), (
+            f".dockerignore should keep safe example template '{safe_template}'"
+        )
+
+    # Every COPY source in deploy/home-node/Dockerfile (and real source/asset files inside it) must NOT be excluded
+    copied_sources: list[str] = []
+    for raw_line in DOCKERFILE_PATH.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line.upper().startswith("COPY "):
+            continue
+        tokens = [tok for tok in line.split()[1:] if not tok.startswith("--")]
+        copied_sources.extend(tokens[:-1])
+
+    assert copied_sources, "Expected COPY instructions in deploy/home-node/Dockerfile"
+    for src in copied_sources:
+        assert not _is_dockerignored(src, rules), f".dockerignore must not exclude Dockerfile COPY input '{src}'"
+        full_src = REPO_ROOT / src
+        assert full_src.exists(), f"Dockerfile COPY source missing in repo: {src}"
+        if full_src.is_dir():
+            for child in full_src.rglob("*"):
+                if not child.is_file():
+                    continue
+                if "__pycache__" in child.parts or child.suffix in {".pyc", ".pyo", ".pyd"}:
+                    continue
+                rel_child = child.relative_to(REPO_ROOT).as_posix()
+                assert not _is_dockerignored(rel_child, rules), (
+                    f".dockerignore must not exclude runtime file '{rel_child}' copied by Dockerfile"
+                )

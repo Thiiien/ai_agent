@@ -57,6 +57,12 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "search_device_contacts": "low",
     "set_device_alarm_or_timer": "low",
     "launch_device_app_or_map": "low",
+    "schedule_routine": "medium",
+    "list_scheduled_routines": "low",
+    "pause_scheduled_routine": "medium",
+    "resume_scheduled_routine": "medium",
+    "cancel_scheduled_routine": "medium",
+    "run_morning_digest_now": "medium",
 }
 
 _COMPANION_DEVICE_TOOLS = frozenset(
@@ -88,6 +94,11 @@ _LOCAL_MUTATION_TOOLS = frozenset(
         "delete_sandbox_file",
         "control_connected_device",
         "create_device_calendar_event",
+        "schedule_routine",
+        "pause_scheduled_routine",
+        "resume_scheduled_routine",
+        "cancel_scheduled_routine",
+        "run_morning_digest_now",
     }
 )
 _ALWAYS_PRIVATE_READ_TOOLS = frozenset(

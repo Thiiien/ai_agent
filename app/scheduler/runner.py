@@ -11,11 +11,6 @@ from uuid import uuid4
 
 from agent_framework import MiddlewareTermination
 
-from app.agents.assistant import (
-    assistant_session_tools,
-    create_personal_assistant,
-    format_profile_context,
-)
 from app.core.config import Settings
 from app.core.reasoning import sanitize_reply_text
 from app.memory.memory_store import MemoryStore
@@ -200,6 +195,12 @@ class RoutineScheduler:
         self,
         ctx: RoutineExecutionContext,
     ) -> RoutineExecutionResult:
+        from app.agents.assistant import (
+            assistant_session_tools,
+            create_personal_assistant,
+            format_profile_context,
+        )
+
         if self.chat_client is None:
             return RoutineExecutionResult(
                 full_output="",
@@ -240,6 +241,8 @@ class RoutineScheduler:
                 knowledge_retriever=self.knowledge_retriever,
                 risk_gate=gate,
                 user_question_hint=ctx.routine.prompt,
+                routine_store=self.routine_store,
+                routine_scheduler=self,
             ) as tools:
                 agent = create_personal_assistant(
                     self.chat_client,

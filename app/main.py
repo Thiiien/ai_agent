@@ -37,6 +37,7 @@ from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import EmbedFn, KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
+from app.scheduler.digest import MorningDigestComposer
 from app.scheduler.runner import DEFAULT_POLL_INTERVAL_SECONDS, RoutineScheduler
 from app.scheduler.store import RoutineStore
 from app.security.receipts import ReceiptLedger
@@ -190,6 +191,22 @@ def create_app(
             app.state.warmup_task = warmup_task
 
         app.state.routine_store = RoutineStore(db_path)
+        morning_digest_composer = getattr(app.state, "morning_digest_composer", None)
+        if not isinstance(morning_digest_composer, MorningDigestComposer):
+            morning_digest_composer = MorningDigestComposer(
+                settings=resolved_settings,
+                db_path=db_path,
+                bridge_store=app.state.bridge_store,
+                approval_store=app.state.approval_store,
+                user_store=app.state.user_store,
+                weather_summary_provider=lambda: latest_weather_summary_from_state(app.state),
+            )
+            app.state.morning_digest_composer = morning_digest_composer
+        else:
+            morning_digest_composer.bridge_store = app.state.bridge_store
+            morning_digest_composer.approval_store = app.state.approval_store
+            morning_digest_composer.user_store = app.state.user_store
+
         routine_scheduler = getattr(app.state, "routine_scheduler", None)
         if not isinstance(routine_scheduler, RoutineScheduler):
             routine_scheduler = RoutineScheduler(
@@ -213,6 +230,7 @@ def create_app(
             routine_scheduler.knowledge_retriever = getattr(app.state, "knowledge_retriever", None)
             routine_scheduler.voice_station_hub = app.state.voice_station_hub
             routine_scheduler.chat_client = app.state.chat_client
+        routine_scheduler.register_handler("morning_digest", morning_digest_composer.handle_routine)
         if enable_scheduler:
             routine_scheduler.start()
         try:
@@ -273,7 +291,16 @@ def create_app(
         initial_proactive_engine.handle_bridge_alert,
     ]
     application.state.routine_store = RoutineStore(db_file)
-    application.state.routine_scheduler = RoutineScheduler(
+    initial_digest_composer = MorningDigestComposer(
+        settings=resolved_settings,
+        db_path=db_file,
+        bridge_store=application.state.bridge_store,
+        approval_store=application.state.approval_store,
+        user_store=application.state.user_store,
+        weather_summary_provider=lambda: latest_weather_summary_from_state(application.state),
+    )
+    application.state.morning_digest_composer = initial_digest_composer
+    initial_routine_scheduler = RoutineScheduler(
         settings=resolved_settings,
         routine_store=application.state.routine_store,
         receipt_ledger=application.state.receipt_ledger,
@@ -284,6 +311,8 @@ def create_app(
         poll_interval_seconds=scheduler_poll_interval,
         clock=scheduler_clock,
     )
+    initial_routine_scheduler.register_handler("morning_digest", initial_digest_composer.handle_routine)
+    application.state.routine_scheduler = initial_routine_scheduler
     if chroma_client is not None or embed_fn is not None:
         ingestor = KnowledgeIngestor(
             resolved_settings,

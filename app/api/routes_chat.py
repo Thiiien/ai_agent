@@ -625,6 +625,9 @@ async def chat_sync(
                     user_question_hint=safe_message,
                     companion_hub=companion_hub,
                     companion_device_id=target_comp_did,
+                    routine_store=getattr(request.app.state, "routine_store", None),
+                    routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
+                    morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                 ) as tools:
                     if exec_mode == "workflow_plan":
                         wf_ctx = _build_workflow_context(loaded, profile_ctx)
@@ -1000,6 +1003,9 @@ async def chat_stream(
                         user_question_hint=safe_message,
                         companion_hub=companion_hub,
                         companion_device_id=target_comp_did,
+                        routine_store=getattr(request.app.state, "routine_store", None),
+                        routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
+                        morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                     ) as tools:
                         if exec_mode == "workflow_plan":
                             wf_ctx = _build_workflow_context(loaded, profile_ctx)

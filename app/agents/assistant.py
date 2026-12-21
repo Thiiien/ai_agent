@@ -20,6 +20,8 @@ from app.rag.retriever import (
     build_knowledge_tools,
     make_sandbox_sync_hook,
 )
+from app.scheduler.store import RoutineStore
+from app.scheduler.tools import build_scheduler_tools
 from app.security.access_policy import Principal
 from app.security.risk_gate import (
     TOOL_RISK_TIERS,
@@ -31,6 +33,7 @@ from app.tools.mcp_bridge import owner_mcp_tools_context
 from app.tools.notes_files import NoteChangedHook, build_notes_tools
 from app.tools.tasks_time import build_tasks_time_tools
 from app.tools.web_learning import build_web_and_learning_tools, get_runtime_web_policy
+from app.voice_station.shared_room import SHARED_ROOM_USER_ID
 
 # Preserve backward-compatible alias used by callers/tests
 TurnToolTracker = RiskGateMiddleware
@@ -85,6 +88,9 @@ async def assistant_session_tools(
     user_question_hint: str = "",
     companion_hub: CompanionRealtimeHub | None = None,
     companion_device_id: str | None = None,
+    routine_store: RoutineStore | None = None,
+    routine_scheduler: Any | None = None,
+    morning_digest_composer: Any | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
@@ -132,6 +138,16 @@ async def assistant_session_tools(
     bridge_store = BridgeStore(db_path)
     if include_disabled_web_tools or await bridge_store.has_authorized_devices(user):
         core_tools.extend(build_connected_device_tools(user, settings, bridge_store))
+    if user.user_id != SHARED_ROOM_USER_ID:
+        core_tools.extend(
+            build_scheduler_tools(
+                user,
+                settings,
+                routine_store=routine_store or RoutineStore(db_path),
+                routine_scheduler=routine_scheduler,
+                morning_digest_composer=morning_digest_composer,
+            )
+        )
     if user.impersonated_by is None and companion_hub is not None:
         core_tools.extend(
             build_companion_device_tools(

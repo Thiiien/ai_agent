@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, HTTPException, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 
 from app.agents.assistant import assistant_session_tools, create_personal_assistant
 from app.api.deps import (
@@ -60,6 +60,7 @@ async def list_pending_approvals(
 async def decide_approval(
     approval_id: str,
     req: ApprovalDecisionRequest,
+    request: Request,
     x_companion_device_id: Annotated[
         str | None, Header(alias="X-Companion-Device-Id")
     ] = None,
@@ -190,6 +191,9 @@ async def decide_approval(
             include_disabled_web_tools=True,
             companion_hub=companion_hub,
             companion_device_id=companion_did,
+            routine_store=getattr(request.app.state, "routine_store", None),
+            routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
+            morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
         ) as tools:
             by_name = {t.name: t for t in tools}
             target_tool = by_name.get(tool_name)

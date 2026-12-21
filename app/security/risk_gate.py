@@ -63,6 +63,11 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "resume_scheduled_routine": "medium",
     "cancel_scheduled_routine": "medium",
     "run_morning_digest_now": "medium",
+    "list_google_calendar_events": "low",
+    "create_google_calendar_event": "medium",
+    "list_google_tasks": "low",
+    "create_google_task": "medium",
+    "list_unread_gmail_summaries": "low",
 }
 
 _COMPANION_DEVICE_TOOLS = frozenset(
@@ -83,6 +88,20 @@ _COMPANION_PRIVATE_READ_TOOLS = frozenset(
     }
 )
 
+_GOOGLE_PRIVATE_READ_TOOLS = frozenset(
+    {
+        "list_google_calendar_events",
+        "list_google_tasks",
+        "list_unread_gmail_summaries",
+    }
+)
+_GOOGLE_WRITE_TOOLS = frozenset(
+    {
+        "create_google_calendar_event",
+        "create_google_task",
+    }
+)
+
 _WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
 _LOCAL_MUTATION_TOOLS = frozenset(
     {
@@ -94,6 +113,8 @@ _LOCAL_MUTATION_TOOLS = frozenset(
         "delete_sandbox_file",
         "control_connected_device",
         "create_device_calendar_event",
+        "create_google_calendar_event",
+        "create_google_task",
         "schedule_routine",
         "pause_scheduled_routine",
         "resume_scheduled_routine",
@@ -108,6 +129,7 @@ _ALWAYS_PRIVATE_READ_TOOLS = frozenset(
         "recall_user_facts",
         "run_morning_digest_now",
         *_COMPANION_PRIVATE_READ_TOOLS,
+        *_GOOGLE_PRIVATE_READ_TOOLS,
     }
 )
 _SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
@@ -218,6 +240,7 @@ def session_has_untrusted_external_history(session: Any) -> bool:
                 if (
                     "<untrusted_web_source" in res
                     or "<untrusted_notification" in res
+                    or "<untrusted_gmail_summary" in res
                     or "[Nguồn ngoài không tin cậy / Taint Lock]" in res
                 ):
                     return True
@@ -555,6 +578,13 @@ class RiskGateMiddleware(FunctionMiddleware):
             res_str = _stringify_result(raw_res)
             if mark_web_tainted or fn_name in _WEB_EGRESS_TOOLS:
                 self.untrusted_web_tainted = True
+            elif fn_name in _GOOGLE_PRIVATE_READ_TOOLS:
+                self.private_data_tainted = True
+                if fn_name == "list_unread_gmail_summaries" or "<untrusted_gmail_summary" in res_str:
+                    self.untrusted_web_tainted = True
+                    self.untrusted_external_tainted = True
+            elif fn_name in _GOOGLE_WRITE_TOOLS:
+                self.private_data_tainted = True
             elif fn_name == "run_morning_digest_now":
                 self.private_data_tainted = True
                 if (
@@ -951,6 +981,13 @@ class RiskGateMiddleware(FunctionMiddleware):
         if outcome == "executed":
             if fn_name in _WEB_EGRESS_TOOLS:
                 self.untrusted_web_tainted = True
+            elif fn_name in _GOOGLE_PRIVATE_READ_TOOLS:
+                self.private_data_tainted = True
+                if fn_name == "list_unread_gmail_summaries" or "<untrusted_gmail_summary" in res_str:
+                    self.untrusted_web_tainted = True
+                    self.untrusted_external_tainted = True
+            elif fn_name in _GOOGLE_WRITE_TOOLS:
+                self.private_data_tainted = True
             elif fn_name in _COMPANION_PRIVATE_READ_TOOLS:
                 self.private_data_tainted = True
                 self.companion_private_tainted = True

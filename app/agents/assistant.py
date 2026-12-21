@@ -9,6 +9,8 @@ from typing import Any
 from app.api.schemas import CitationDTO
 from app.bridges.store import BridgeStore
 from app.bridges.tools import build_connected_device_tools
+from app.connectors.google_clients import GoogleConnectorsService
+from app.connectors.tools import build_google_connector_tools
 from app.core.config import Settings, resolve_runtime_dir
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.tools import build_companion_device_tools
@@ -91,6 +93,7 @@ async def assistant_session_tools(
     routine_store: RoutineStore | None = None,
     routine_scheduler: Any | None = None,
     morning_digest_composer: Any | None = None,
+    google_connectors: GoogleConnectorsService | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
@@ -148,6 +151,18 @@ async def assistant_session_tools(
                 routine_store=routine_store or RoutineStore(db_path),
                 routine_scheduler=routine_scheduler,
                 morning_digest_composer=morning_digest_composer,
+            )
+        )
+    if (
+        user.user_id != SHARED_ROOM_USER_ID
+        and google_connectors is not None
+        and (include_disabled_web_tools or await google_connectors.is_connected(user.user_id))
+    ):
+        core_tools.extend(
+            build_google_connector_tools(
+                user,
+                settings,
+                google_connectors,
             )
         )
     if user.impersonated_by is None and companion_hub is not None:

@@ -26,6 +26,11 @@ from app.api.routes_weather import (
     router as weather_router,
 )
 from app.bridges.store import BridgeStore
+from app.connectors.digest_providers import register_google_digest_providers
+from app.connectors.google_clients import GoogleConnectorsService
+from app.connectors.google_oauth import GoogleOAuthManager
+from app.connectors.store import ExternalConnectorStore
+from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, resolve_runtime_dir
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
@@ -81,6 +86,8 @@ def create_app(
     bridge_transport: Any | None = None,
     weather_transport: Any | None = None,
     weather_clock: Callable[[], float] | None = None,
+    google_transport: Any | None = None,
+    google_clock: Callable[[], float] | None = None,
     voice_station_clock: Callable[[], float] | None = None,
     proactive_clock: Callable[[], Any] | None = None,
     scheduler_clock: Callable[[], Any] | None = None,
@@ -136,6 +143,34 @@ def create_app(
             resolved_settings.data_dir / "audit_receipts.jsonl",
             resolved_settings.data_dir / "keys",
         )
+        connector_vault = getattr(app.state, "connector_vault", None)
+        if not isinstance(connector_vault, CredentialVault):
+            connector_vault = CredentialVault(resolved_settings.resolved_connector_vault_key_path)
+            app.state.connector_vault = connector_vault
+        connector_store = getattr(app.state, "connector_store", None)
+        if not isinstance(connector_store, ExternalConnectorStore):
+            connector_store = ExternalConnectorStore(
+                db_path,
+                connector_vault,
+                settings=resolved_settings,
+            )
+            app.state.connector_store = connector_store
+        google_oauth = getattr(app.state, "google_oauth", None)
+        if not isinstance(google_oauth, GoogleOAuthManager):
+            google_oauth = GoogleOAuthManager(
+                connector_store,
+                app.state.receipt_ledger,
+                transport=google_transport,
+                clock=google_clock,
+            )
+            app.state.google_oauth = google_oauth
+        else:
+            google_oauth.store = connector_store
+            google_oauth.receipt_ledger = app.state.receipt_ledger
+        google_connectors = getattr(app.state, "google_connectors", None)
+        if not isinstance(google_connectors, GoogleConnectorsService):
+            google_connectors = GoogleConnectorsService(google_oauth)
+            app.state.google_connectors = google_connectors
         proactive_engine = getattr(app.state, "proactive_engine", None)
         if not isinstance(proactive_engine, ProactiveAnnouncementEngine):
             proactive_engine = ProactiveAnnouncementEngine(
@@ -211,6 +246,7 @@ def create_app(
             morning_digest_composer.bridge_store = app.state.bridge_store
             morning_digest_composer.approval_store = app.state.approval_store
             morning_digest_composer.user_store = app.state.user_store
+        register_google_digest_providers(morning_digest_composer, app.state.google_connectors)
 
         routine_scheduler = getattr(app.state, "routine_scheduler", None)
         if not isinstance(routine_scheduler, RoutineScheduler):
@@ -281,6 +317,23 @@ def create_app(
         resolved_settings.data_dir / "audit_receipts.jsonl",
         resolved_settings.data_dir / "keys",
     )
+    initial_connector_vault = CredentialVault(resolved_settings.resolved_connector_vault_key_path)
+    initial_connector_store = ExternalConnectorStore(
+        db_file,
+        initial_connector_vault,
+        settings=resolved_settings,
+    )
+    initial_google_oauth = GoogleOAuthManager(
+        initial_connector_store,
+        application.state.receipt_ledger,
+        transport=google_transport,
+        clock=google_clock,
+    )
+    initial_google_connectors = GoogleConnectorsService(initial_google_oauth)
+    application.state.connector_vault = initial_connector_vault
+    application.state.connector_store = initial_connector_store
+    application.state.google_oauth = initial_google_oauth
+    application.state.google_connectors = initial_google_connectors
     initial_proactive_engine = ProactiveAnnouncementEngine(
         db_path=db_file,
         hub=application.state.voice_station_hub,
@@ -305,6 +358,7 @@ def create_app(
         weather_summary_provider=lambda: latest_weather_summary_from_state(application.state),
         weather_fetcher=lambda: refresh_latest_weather_summary(application.state),
     )
+    register_google_digest_providers(initial_digest_composer, initial_google_connectors)
     application.state.morning_digest_composer = initial_digest_composer
     initial_routine_scheduler = RoutineScheduler(
         settings=resolved_settings,

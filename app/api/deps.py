@@ -8,6 +8,11 @@ from fastapi import Depends, Header, HTTPException, Request, status
 from starlette.requests import HTTPConnection
 
 from app.bridges.store import BridgeStore
+from app.connectors.digest_providers import register_google_digest_providers
+from app.connectors.google_clients import GoogleConnectorsService
+from app.connectors.google_oauth import GoogleOAuthManager
+from app.connectors.store import ExternalConnectorStore
+from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.core.llm_client import build_local_chat_client
 from app.devices.hub import CompanionRealtimeHub
@@ -480,17 +485,70 @@ def get_routine_store(
     return store
 
 
+def get_connector_vault(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> CredentialVault:
+    vault = getattr(request.app.state, "connector_vault", None)
+    if isinstance(vault, CredentialVault):
+        return vault
+    vault = CredentialVault(settings.resolved_connector_vault_key_path)
+    request.app.state.connector_vault = vault
+    return vault
+
+
+def get_connector_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    vault: CredentialVault = Depends(get_connector_vault),
+) -> ExternalConnectorStore:
+    store = getattr(request.app.state, "connector_store", None)
+    if isinstance(store, ExternalConnectorStore):
+        return store
+    store = ExternalConnectorStore(settings.data_dir / "ai_agent.db", vault, settings=settings)
+    request.app.state.connector_store = store
+    return store
+
+
+def get_google_oauth_manager(
+    request: Request,
+    store: ExternalConnectorStore = Depends(get_connector_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> GoogleOAuthManager:
+    manager = getattr(request.app.state, "google_oauth", None)
+    if isinstance(manager, GoogleOAuthManager):
+        manager.receipt_ledger = ledger
+        return manager
+    manager = GoogleOAuthManager(store, ledger)
+    request.app.state.google_oauth = manager
+    return manager
+
+
+def get_google_connectors_service(
+    request: Request,
+    oauth_manager: GoogleOAuthManager = Depends(get_google_oauth_manager),
+) -> GoogleConnectorsService:
+    service = getattr(request.app.state, "google_connectors", None)
+    if isinstance(service, GoogleConnectorsService):
+        return service
+    service = GoogleConnectorsService(oauth_manager)
+    request.app.state.google_connectors = service
+    return service
+
+
 def get_morning_digest_composer(
     request: Request,
     settings: Settings = Depends(get_settings),
     bridge_store: BridgeStore = Depends(get_bridge_store),
     approval_store: ApprovalStore = Depends(get_approval_store),
     user_store: UserStore = Depends(get_user_store),
+    google_connectors: GoogleConnectorsService = Depends(get_google_connectors_service),
 ) -> MorningDigestComposer:
     from app.api.routes_weather import refresh_latest_weather_summary
 
     composer = getattr(request.app.state, "morning_digest_composer", None)
     if isinstance(composer, MorningDigestComposer):
+        register_google_digest_providers(composer, google_connectors)
         return composer
     composer = MorningDigestComposer(
         settings=settings,
@@ -501,6 +559,7 @@ def get_morning_digest_composer(
         weather_summary_provider=lambda: latest_weather_summary_from_state(request.app.state),
         weather_fetcher=lambda: refresh_latest_weather_summary(request.app.state),
     )
+    register_google_digest_providers(composer, google_connectors)
     request.app.state.morning_digest_composer = composer
     return composer
 

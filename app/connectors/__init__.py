@@ -1,5 +1,22 @@
 from __future__ import annotations
 
+from app.connectors.digest_providers import (
+    GmailDigestProvider,
+    GoogleCalendarDigestProvider,
+    GoogleTasksDigestProvider,
+    register_google_digest_providers,
+)
+from app.connectors.google_clients import (
+    DEFAULT_GMAIL_UNREAD_QUERY,
+    GOOGLE_CALENDAR_API_BASE,
+    GOOGLE_GMAIL_API_BASE,
+    GOOGLE_TASKS_API_BASE,
+    GmailReadOnlyClient,
+    GoogleCalendarClient,
+    GoogleConnectorsService,
+    GoogleTasksClient,
+    sanitize_gmail_text,
+)
 from app.connectors.google_oauth import (
     GOOGLE_ALLOWED_SCOPES,
     GOOGLE_AUTH_URL,
@@ -26,19 +43,32 @@ from app.connectors.store import (
     OAuthClientConfig,
     mask_client_id,
 )
+from app.connectors.tools import (
+    GOOGLE_CONNECTOR_TOOL_NAMES,
+    GOOGLE_PRIVATE_READ_TOOLS,
+    GOOGLE_WRITE_TOOLS,
+    build_google_connector_tools,
+)
 from app.connectors.vault import CredentialVault, VaultError
 
 __all__ = [
+    "DEFAULT_GMAIL_UNREAD_QUERY",
     "GOOGLE_ALLOWED_SCOPES",
     "GOOGLE_AUTH_URL",
+    "GOOGLE_CALENDAR_API_BASE",
     "GOOGLE_CALENDAR_SCOPE",
+    "GOOGLE_CONNECTOR_TOOL_NAMES",
     "GOOGLE_CORE_SCOPES",
+    "GOOGLE_GMAIL_API_BASE",
     "GOOGLE_GMAIL_READONLY_SCOPE",
+    "GOOGLE_PRIVATE_READ_TOOLS",
     "GOOGLE_PROVIDER",
     "GOOGLE_REVOKE_URL",
+    "GOOGLE_TASKS_API_BASE",
     "GOOGLE_TASKS_SCOPE",
     "GOOGLE_TOKEN_URL",
     "GOOGLE_USERINFO_EMAIL_SCOPE",
+    "GOOGLE_WRITE_TOOLS",
     "ConnectorAuthError",
     "ConnectorConfigError",
     "ConnectorError",
@@ -47,10 +77,20 @@ __all__ = [
     "ConnectorTokenBundle",
     "CredentialVault",
     "ExternalConnectorStore",
+    "GmailDigestProvider",
+    "GmailReadOnlyClient",
+    "GoogleCalendarClient",
+    "GoogleCalendarDigestProvider",
+    "GoogleConnectorsService",
     "GoogleOAuthManager",
+    "GoogleTasksClient",
+    "GoogleTasksDigestProvider",
     "OAuthClientConfig",
     "VaultError",
+    "build_google_connector_tools",
     "derive_pkce_challenge",
     "generate_pkce_verifier",
     "mask_client_id",
+    "register_google_digest_providers",
+    "sanitize_gmail_text",
 ]

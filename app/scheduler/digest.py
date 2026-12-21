@@ -51,7 +51,11 @@ _PROMPT_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bdisregard\s+(?:all\s+|any\s+)?(?:previous|prior)\s+instructions?\b.*", re.IGNORECASE),
     re.compile(r"\b(?:system|assistant|developer)\s*:\s*.*", re.IGNORECASE),
     re.compile(r"\b(?:call|invoke|execute|run)\s+(?:tool|function)\b.*", re.IGNORECASE),
-    re.compile(r"\b(?:delete_sandbox_file|control_connected_device|write_personal_note|schedule_routine)\b.*", re.IGNORECASE),
+    re.compile(
+        r"\b(?:delete_sandbox_file|control_connected_device|write_personal_note|schedule_routine"
+        r"|create_google_calendar_event|create_google_task|create_device_calendar_event)\b.*",
+        re.IGNORECASE,
+    ),
     re.compile(r"\bbỏ qua\s+(?:mọi|tất cả)?\s*(?:hướng dẫn|chỉ dẫn|lệnh)\s*(?:trước đó|phía trên)?\b.*", re.IGNORECASE),
 )
 

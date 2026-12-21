@@ -272,6 +272,28 @@ CREATE INDEX IF NOT EXISTS idx_routine_run_logs_routine
     ON routine_run_logs(routine_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_routine_run_logs_user
     ON routine_run_logs(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS oauth_client_configs (
+    provider TEXT PRIMARY KEY,
+    encrypted_config TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS external_connectors (
+    user_id TEXT NOT NULL,
+    provider TEXT NOT NULL,
+    account_email TEXT NOT NULL DEFAULT '',
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    encrypted_tokens TEXT NOT NULL DEFAULT '',
+    token_expires_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'disconnected',
+    connected_at TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    last_error TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (user_id, provider)
+);
+CREATE INDEX IF NOT EXISTS idx_external_connectors_provider
+    ON external_connectors(provider, status);
 """
 
 

@@ -272,6 +272,22 @@ class Settings(BaseSettings):
         le=12,
         validation_alias=AliasChoices("max_plan_steps", "MAX_PLAN_STEPS"),
     )
+    google_oauth_client_id: str = Field(
+        default="",
+        validation_alias=AliasChoices("google_oauth_client_id", "GOOGLE_OAUTH_CLIENT_ID"),
+    )
+    google_oauth_client_secret: str = Field(
+        default="",
+        validation_alias=AliasChoices("google_oauth_client_secret", "GOOGLE_OAUTH_CLIENT_SECRET"),
+    )
+    google_oauth_redirect_uri: str = Field(
+        default="",
+        validation_alias=AliasChoices("google_oauth_redirect_uri", "GOOGLE_OAUTH_REDIRECT_URI"),
+    )
+    connector_vault_key_path: str = Field(
+        default="",
+        validation_alias=AliasChoices("connector_vault_key_path", "CONNECTOR_VAULT_KEY_PATH"),
+    )
     _web_transport: Any = PrivateAttr(default=None)
     _dns_resolver: Any = PrivateAttr(default=None)
     _rerank_transport: Any = PrivateAttr(default=None)
@@ -284,6 +300,14 @@ class Settings(BaseSettings):
     @property
     def effective_embedding_api_key(self) -> str:
         return self.local_embedding_api_key.strip() or self.local_llm_api_key
+
+    @property
+    def resolved_connector_vault_key_path(self) -> Path:
+        raw = self.connector_vault_key_path.strip()
+        if raw:
+            candidate = Path(raw).expanduser()
+            return candidate if candidate.is_absolute() else (self.data_dir / candidate)
+        return self.data_dir / "keys" / "connector_vault.key"
 
     @property
     def allowed_web_domains(self) -> list[str]:
@@ -377,6 +401,10 @@ class Settings(BaseSettings):
             ("http://", "https://")
         ):
             raise ValueError("RAG_RERANKER_URL must start with http:// or https://")
+        if self.google_oauth_redirect_uri.strip() and not self.google_oauth_redirect_uri.strip().startswith(
+            ("http://", "https://")
+        ):
+            raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must start with http:// or https://")
         if self.rag_parent_max_chars < self.rag_child_max_chars:
             self.rag_parent_max_chars = self.rag_child_max_chars
         if self.target_post_compact_tokens > self.max_history_approx_tokens:

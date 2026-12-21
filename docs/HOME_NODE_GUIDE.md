@@ -191,6 +191,7 @@ Khi **Voice Station** đang phát câu trả lời dài:
 
 Khi chuyển từ PC Windows thử nghiệm sang máy tính mini-PC chạy Ubuntu/Debian đặt cố định 24/7 tại nhà, toàn bộ cấu hình sản xuất đã được đóng gói sẵn tại [deploy/home-node/](../deploy/home-node/README.md):
 
+- [deploy/home-node/deploy.sh](../deploy/home-node/deploy.sh): script triển khai sản xuất một lệnh trên Ubuntu/Debian (`sudo bash deploy.sh`), hỗ trợ `--dry-run`, `--upgrade`, `--host-ollama`, `--audio`/`--headless`, `--skip-voice-models` và tường lửa LAN `--configure-ufw`.
 - [deploy/home-node/docker-compose.yml](../deploy/home-node/docker-compose.yml): chạy trọn bộ dịch vụ **Home Node** (`homeassistant` với `network_mode: host` cho mDNS/Bluetooth LE, `searxng` nội bộ tại `http://searxng:8080` không mở ra LAN để phục vụ tìm kiếm **Web Source** JSON qua `deploy/home-node/searxng/settings.yml`, `ha-bridge` mở `127.0.0.1:9120` để Home Assistant gọi webhook `/ha/events`, `assistant-core`, `voice-station` khởi động an toàn kể cả trên máy headless không có `/dev/snd`) cùng profile tùy chọn `local-llm` cho Ollama.
 - [deploy/home-node/docker-compose.audio.yml](../deploy/home-node/docker-compose.audio.yml): overlay passthrough phần cứng âm thanh Linux (`/dev/snd` + socket PipeWire/PulseAudio đọc-ghi) — chạy với `docker compose -f docker-compose.yml -f docker-compose.audio.yml up -d`.
 - [deploy/home-node/.env.home-node.example](../deploy/home-node/.env.home-node.example): mẫu biến môi trường an toàn (không chứa bí mật thật).
@@ -207,7 +208,17 @@ Bạn có thể triển khai trọn bộ **Home Node** trên máy Linux hoặc W
 Mỗi khi gắn thẻ phát hành `v*` (hoặc chạy thủ công workflow `.github/workflows/release-home-node.yml`), GitHub Actions tự động:
 - Build & đẩy 2 container image lên GHCR (`ghcr.io/<owner>/aegis-home-node-runtime:<version>` và `ghcr.io/<owner>/aegis-home-node-voice:<version>`).
 - Đóng gói và đính kèm 2 gói phát hành không mã nguồn lên **GitHub Releases**:
-  - **Linux Appliance**: `aegis-home-node-linux-<version>.zip` — giải nén, sao chép `.env.home-node.example` thành `.env.home-node`, rồi chạy `docker compose --env-file .env.home-node pull && docker compose --env-file .env.home-node up -d`.
+  - **Linux Appliance**: `aegis-home-node-linux-<version>.zip` — giải nén rồi chạy một lệnh:
+    ```bash
+    # Kiểm thử kế hoạch triển khai không thay đổi máy chủ
+    bash deploy.sh --dry-run
+
+    # Cài đặt sản xuất trọn gói (Docker, bí mật .env.home-node, HA_ACCESS_TOKEN, Ollama, mô hình giọng nói, systemd)
+    sudo bash deploy.sh
+
+    # Nâng cấp giữ nguyên bí mật/volume, dùng Ollama trên host hoặc bật tường lửa UFW chỉ cho mạng LAN
+    sudo bash deploy.sh --upgrade --host-ollama --configure-ufw
+    ```
   - **Windows PC**: `aegis-home-node-windows-<version>.zip` (gồm bánh xe biên dịch `dist/ai_agent-*.whl`, giao diện **Owner Console** `ui/`, `prompts/`, `scripts/run_local.cmd`, `Modelfile.ai-agent`, `deploy/home-node/searxng/settings.yml`) — giải nén vào bất kỳ thư mục nào rồi chạy:
     ```cmd
     scripts\run_local.cmd setup

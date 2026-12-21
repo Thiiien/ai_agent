@@ -9,7 +9,35 @@ This directory packages the **Home Node** services for always-on Ubuntu/Debian h
 5. **Voice Station** (`voice-station`, headless-safe in base `docker-compose.yml`; add `-f docker-compose.audio.yml` for `/dev/snd` ALSA + read-write PipeWire/PulseAudio socket passthrough)
 6. Optional **Ollama** container (`--profile local-llm`) if you do not run Ollama directly on the host.
 
-## Prerequisites (Ubuntu 22.04 / 24.04 or Debian 12)
+## Quick Start — One-Command Production Deploy (`deploy.sh`)
+
+On a fresh Ubuntu 22.04/24.04 or Debian 12 host, unpack the Linux **Home Node** release archive and run:
+
+```bash
+sudo bash deploy.sh
+```
+
+`deploy.sh` installs Docker Engine + Compose v2 if missing, copies bundle assets to `/opt/aegis/deploy/home-node`, initializes `.env.home-node` (`chmod 600`) with random secrets (preserving existing secrets and volumes on re-runs), loads a sibling offline `*-images.tar` archive or pulls from GHCR, starts **Home Assistant** first to capture `HA_ACCESS_TOKEN` once, auto-detects `/dev/snd` audio hardware, provisions Ollama models (`qwen2.5:3b`, `bge-m3`, `ai-agent-llm`) and offline Vietnamese voice models, installs the matching `systemd` unit, and verifies stack health.
+
+Common options:
+
+```bash
+# Preview the exact planned steps and Compose command with zero host changes
+bash deploy.sh --dry-run
+
+# Upgrade an existing install (preserves .env.home-node secrets & volumes)
+sudo bash deploy.sh --upgrade
+
+# Use host Ollama (http://host.docker.internal:11434/v1) instead of Docker Ollama
+sudo bash deploy.sh --host-ollama
+
+# Opt-in LAN-only UFW firewall (preserves SSH before enabling; allows LAN on 8001 & 8123 only)
+sudo bash deploy.sh --configure-ufw
+```
+
+Other flags: `--audio`, `--headless`, `--skip-voice-models`, `--install-dir <path>`, `--non-interactive`.
+
+## Manual Deployment Steps (Ubuntu 22.04 / 24.04 or Debian 12)
 
 - Docker Engine + Docker Compose v2 plugin (`docker compose version`)
 - Audio subsystem (PipeWire or PulseAudio) with your service user in the `audio` group (`sudo usermod -aG audio $USER`)

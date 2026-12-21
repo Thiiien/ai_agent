@@ -27,6 +27,7 @@ ENV_EXAMPLE_PATH = DEPLOY_DIR / ".env.home-node.example"
 DOCKERFILE_PATH = DEPLOY_DIR / "Dockerfile"
 SYSTEMD_UNIT_PATH = DEPLOY_DIR / "systemd" / "aegis-home-node.service"
 DEPLOY_README_PATH = DEPLOY_DIR / "README.md"
+DEPLOY_SCRIPT_PATH = DEPLOY_DIR / "deploy.sh"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_local.ps1"
 LAUNCHER_CMD_PATH = REPO_ROOT / "scripts" / "run_local.cmd"
 HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
@@ -223,6 +224,8 @@ def test_linux_compose_structure_dependency_order_and_hardware_passthrough() -> 
     assert "127.0.0.1:9120/ha/events" in deploy_readme
     assert "http://searxng:8080" in deploy_readme
     assert "searxng/settings.yml" in deploy_readme
+    for deploy_snippet in ("sudo bash deploy.sh", "--dry-run", "--upgrade", "--host-ollama", "--configure-ufw"):
+        assert deploy_snippet in deploy_readme, f"deploy/home-node/README.md must document '{deploy_snippet}'"
 
     # Named volumes must be declared
     volumes = data.get("volumes")
@@ -792,6 +795,11 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "build_release.py",
         "aegis-home-node-windows-",
         "aegis-home-node-linux-",
+        "sudo bash deploy.sh",
+        "--dry-run",
+        "--upgrade",
+        "--host-ollama",
+        "--configure-ufw",
         "ghcr.io/",
         "GitHub Releases",
     ):
@@ -1139,9 +1147,12 @@ def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_p
         "Modelfile.ai-agent",
         "systemd/aegis-home-node.service",
         "README.md",
+        "deploy.sh",
     }
     with zipfile.ZipFile(zip_path, "r") as zf:
         entries = [name for name in zf.namelist() if not name.endswith("/")]
+        deploy_info = zf.getinfo(f"{bundle_name}/deploy.sh") if f"{bundle_name}/deploy.sh" in zf.namelist() else None
+        deploy_bytes = zf.read(deploy_info) if deploy_info is not None else b""
 
     assert entries, "Release zip archive must not be empty"
     prefix = f"{bundle_name}/"
@@ -1152,6 +1163,13 @@ def test_build_release_linux_bundle_is_sourceless_and_validates_standalone(tmp_p
     assert rel_entries == expected_rel_files, (
         f"Unexpected Linux bundle contents.\nMissing: {expected_rel_files - rel_entries}\nExtra: {rel_entries - expected_rel_files}"
     )
+    assert deploy_info is not None
+    assert deploy_info.create_system == 3, "deploy.sh zip entry must declare Unix create_system (3)"
+    assert ((deploy_info.external_attr >> 16) & 0o777) == 0o755, (
+        f"deploy.sh zip entry must have POSIX 0o755 mode, got {oct((deploy_info.external_attr >> 16) & 0o777)}"
+    )
+    assert b"\r" not in deploy_bytes, "deploy.sh in Linux release archive must use LF-only line endings"
+    assert deploy_bytes.startswith(b"#!/usr/bin/env bash\n"), "deploy.sh must start with LF bash shebang"
 
     # Explicitly assert zero source, build, git, runtime data, or secret entries leaked
     _assert_sourceless_entries(rel_entries, "linux")
@@ -1288,6 +1306,7 @@ def test_build_release_safety_guard_and_validators(tmp_path: Path) -> None:
         "Modelfile.ai-agent",
         "systemd/aegis-home-node.service",
         "README.md",
+        "deploy.sh",
         "dist/ai_agent-0.1.0-py3-none-any.whl",
         "ui/index.html",
         "prompts/SOUL.md",
@@ -1653,6 +1672,242 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
     # 5. Assistant Core launch explicitly passes AEGIS_RUNTIME_DIR = $RepoRoot
     ps_text = LAUNCHER_PATH.read_text(encoding="utf-8")
     assert '"AEGIS_RUNTIME_DIR"' in ps_text and "$RepoRoot" in ps_text
+
+
+def _find_working_bash() -> str | None:
+    candidates: list[str] = []
+    if sys.platform == "win32":
+        git_cli = shutil.which("git")
+        if git_cli:
+            git_root = Path(git_cli).resolve().parent.parent
+            candidates.extend(
+                [
+                    str(git_root / "bin" / "bash.exe"),
+                    str(git_root / "usr" / "bin" / "bash.exe"),
+                ]
+            )
+        candidates.extend(
+            [
+                r"C:\Program Files\Git\bin\bash.exe",
+                r"C:\Program Files\Git\usr\bin\bash.exe",
+                r"C:\Program Files (x86)\Git\bin\bash.exe",
+            ]
+        )
+    which_bash = shutil.which("bash")
+    if which_bash:
+        candidates.append(which_bash)
+
+    seen: set[str] = set()
+    for candidate in candidates:
+        norm = os.path.normcase(os.path.abspath(candidate))
+        if norm in seen or not os.path.isfile(candidate):
+            continue
+        seen.add(norm)
+        try:
+            probe = subprocess.run(
+                [candidate, "-c", "true"],
+                capture_output=True,
+                timeout=10,
+                check=False,
+            )
+        except OSError:
+            continue
+        if probe.returncode == 0:
+            return candidate
+    return None
+
+
+def test_linux_deployer_syntax_and_dry_run_in_unpacked_release_bundle(tmp_path: Path) -> None:
+    assert DEPLOY_SCRIPT_PATH.is_file(), f"Missing Linux deployer script: {DEPLOY_SCRIPT_PATH}"
+    raw_bytes = DEPLOY_SCRIPT_PATH.read_bytes()
+    assert b"\r" not in raw_bytes, "deploy/home-node/deploy.sh must use strictly LF line endings"
+    assert raw_bytes.startswith(b"#!/usr/bin/env bash\n")
+    assert b"set -euo pipefail\n" in raw_bytes
+
+    # Verify build_release.py rejects CRLF in executable scripts
+    mod = _load_build_release_module()
+    with pytest.raises(ValueError, match="LF-only"):
+        mod._write_validated_zip(
+            tmp_path / "bad.zip",
+            "bundle",
+            [("deploy.sh", b"#!/usr/bin/env bash\r\necho hi\r\n")],
+            executable_paths=frozenset({"deploy.sh"}),
+        )
+
+    bash_exe = _find_working_bash()
+    if not bash_exe:
+        pytest.skip("No working bash interpreter found on PATH")
+
+    # 1. Shell syntax check (bash -n)
+    proc_syntax = subprocess.run(
+        [bash_exe, "-n", str(DEPLOY_SCRIPT_PATH)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_syntax.returncode == 0, f"bash -n deploy.sh failed:\n{proc_syntax.stderr}\n{proc_syntax.stdout}"
+
+    # 2. Build & unpack Linux release archive into isolated tmp_path
+    out_dir = tmp_path / "releases"
+    proc_build = subprocess.run(
+        [sys.executable, str(BUILD_RELEASE_SCRIPT), "--target", "linux", "--output-dir", str(out_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_build.returncode == 0, proc_build.stderr
+    zips = list(out_dir.glob("aegis-home-node-linux-*.zip"))
+    assert len(zips) == 1
+
+    unpacked_root = tmp_path / "unpacked"
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        zf.extractall(unpacked_root)
+    bundle_dirs = [p for p in unpacked_root.iterdir() if p.is_dir()]
+    assert len(bundle_dirs) == 1
+    bundle_dir = bundle_dirs[0]
+    files_before = sorted(p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob("*"))
+
+    # 3. Default --dry-run (fresh install, Docker Ollama default)
+    proc_default = subprocess.run(
+        [bash_exe, "deploy.sh", "--dry-run"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_default.returncode == 0, (
+        f"deploy.sh --dry-run failed (rc={proc_default.returncode}):\nSTDOUT:\n{proc_default.stdout}\nSTDERR:\n{proc_default.stderr}"
+    )
+    out = proc_default.stdout
+    step_markers = [f"[{i}/11]" for i in range(1, 12)]
+    positions = [out.find(marker) for marker in step_markers]
+    assert all(pos != -1 for pos in positions), f"Missing step markers in dry-run output:\n{out}"
+    assert positions == sorted(positions), f"Steps out of order: {positions}\n{out}"
+    assert "mode=fresh-install" in out
+    assert "--profile local-llm" in out
+    assert "http://ollama:11434/v1" in out
+    assert "qwen2.5:3b" in out and "bge-m3" in out and "ai-agent-llm" in out
+    assert "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09.tar.bz2" in out
+    assert "silero_vad.onnx" in out and "vi_VN-vais1000-medium" in out
+    assert "/etc/systemd/system/aegis-home-node.service" in out
+    assert "Owner Console URL:" in out and ":8001/ui/" in out
+    assert not (bundle_dir / ".env.home-node").exists(), "--dry-run must not create .env.home-node"
+    assert sorted(p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob("*")) == files_before
+
+    # 4. Combined flags: --dry-run --upgrade --host-ollama --headless --configure-ufw --skip-voice-models --non-interactive
+    custom_install_dir = tmp_path / "never_created_install_dir"
+    proc_combo = subprocess.run(
+        [
+            bash_exe,
+            "deploy.sh",
+            "--dry-run",
+            "--upgrade",
+            "--host-ollama",
+            "--headless",
+            "--configure-ufw",
+            "--skip-voice-models",
+            "--non-interactive",
+            "--install-dir",
+            str(custom_install_dir),
+        ],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_combo.returncode == 0, (
+        f"deploy.sh combined --dry-run failed (rc={proc_combo.returncode}):\nSTDOUT:\n{proc_combo.stdout}\nSTDERR:\n{proc_combo.stderr}"
+    )
+    combo_out = proc_combo.stdout
+    assert "mode=upgrade" in combo_out
+    assert "ollama=host-ollama" in combo_out
+    assert "http://host.docker.internal:11434/v1" in combo_out
+    assert "--profile local-llm" not in combo_out
+    assert "docker-compose.audio.yml" not in combo_out
+    assert "Skipping voice model provisioning (--skip-voice-models)" in combo_out
+    assert "--non-interactive active" in combo_out
+    idx_ssh_allow = combo_out.find("ufw allow")
+    idx_ufw_enable = combo_out.find("ufw --force enable")
+    assert idx_ssh_allow != -1 and idx_ufw_enable != -1 and idx_ssh_allow < idx_ufw_enable, (
+        f"UFW must allow SSH before enabling:\n{combo_out}"
+    )
+    for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
+        assert cidr in combo_out
+    assert "8001/tcp" in combo_out and "8123/tcp" in combo_out
+    assert "9120, 11434, 11435, 8888" in combo_out
+    assert not custom_install_dir.exists(), "--dry-run must not create --install-dir"
+    assert not (bundle_dir / ".env.home-node").exists(), "--dry-run must not create .env.home-node"
+
+    # 5. Forced --audio includes docker-compose.audio.yml, and sibling offline .tar is detected
+    dummy_tar = unpacked_root / f"{bundle_dir.name}-images.tar"
+    dummy_tar.write_bytes(b"placeholder")
+    proc_audio = subprocess.run(
+        [bash_exe, "deploy.sh", "--dry-run", "--audio"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_audio.returncode == 0, proc_audio.stderr
+    assert "-f docker-compose.audio.yml" in proc_audio.stdout
+    assert "docker load -i" in proc_audio.stdout
+    assert not (bundle_dir / ".env.home-node").exists()
+
+    # 6. --help succeeds; conflicting/unknown flags fail cleanly
+    proc_help = subprocess.run(
+        [bash_exe, "deploy.sh", "--help"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert proc_help.returncode == 0
+    for flag in ("--upgrade", "--dry-run", "--audio", "--headless", "--host-ollama", "--skip-voice-models", "--configure-ufw", "--install-dir", "--non-interactive"):
+        assert flag in proc_help.stdout
+
+    proc_conflict = subprocess.run(
+        [bash_exe, "deploy.sh", "--dry-run", "--audio", "--headless"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert proc_conflict.returncode == 2
+
+    proc_unknown = subprocess.run(
+        [bash_exe, "deploy.sh", "--unknown-flag"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert proc_unknown.returncode == 2
 
 
 def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> None:

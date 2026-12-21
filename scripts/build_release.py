@@ -99,6 +99,8 @@ def _write_validated_zip(
     zip_path: Path,
     root_prefix: str,
     files: list[tuple[str, bytes]],
+    *,
+    executable_paths: frozenset[str] = frozenset(),
 ) -> Path:
     zip_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_zip = zip_path.with_suffix(".zip.tmp")
@@ -106,7 +108,17 @@ def _write_validated_zip(
         with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             for rel_path, content in files:
                 safe_rel = validate_archive_entry(rel_path)
-                zf.writestr(f"{root_prefix}/{safe_rel}", content)
+                arcname = f"{root_prefix}/{safe_rel}"
+                if safe_rel in executable_paths:
+                    if b"\r" in content:
+                        raise ValueError(f"Executable script must use LF-only line endings: {safe_rel}")
+                    info = zipfile.ZipInfo(arcname)
+                    info.create_system = 3  # Unix so Linux unzip honors POSIX mode bits
+                    info.external_attr = (0o100755 & 0xFFFF) << 16
+                    info.compress_type = zipfile.ZIP_DEFLATED
+                    zf.writestr(info, content)
+                else:
+                    zf.writestr(arcname, content)
         tmp_zip.replace(zip_path)
     except Exception:
         tmp_zip.unlink(missing_ok=True)
@@ -183,6 +195,7 @@ def build_linux_release(args: argparse.Namespace) -> list[Path]:
         ("Modelfile.ai-agent", REPO_ROOT / "Modelfile.ai-agent"),
         ("systemd/aegis-home-node.service", DEPLOY_HOME_NODE_DIR / "systemd" / "aegis-home-node.service"),
         ("README.md", DEPLOY_HOME_NODE_DIR / "README.md"),
+        ("deploy.sh", DEPLOY_HOME_NODE_DIR / "deploy.sh"),
     ]
 
     entries: list[tuple[str, bytes]] = []
@@ -199,7 +212,12 @@ def build_linux_release(args: argparse.Namespace) -> list[Path]:
         else:
             entries.append((rel_path, src_path.read_bytes()))
 
-    zip_path = _write_validated_zip(output_dir / f"{bundle_name}.zip", bundle_name, entries)
+    zip_path = _write_validated_zip(
+        output_dir / f"{bundle_name}.zip",
+        bundle_name,
+        entries,
+        executable_paths=frozenset({"deploy.sh"}),
+    )
     artifacts = [zip_path]
 
     if args.export_images:

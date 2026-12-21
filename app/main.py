@@ -37,6 +37,8 @@ from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import EmbedFn, KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever, clear_grounded_answer_cache
+from app.scheduler.runner import DEFAULT_POLL_INTERVAL_SECONDS, RoutineScheduler
+from app.scheduler.store import RoutineStore
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
 from app.security.user_store import UserStore
@@ -76,6 +78,9 @@ def create_app(
     weather_clock: Callable[[], float] | None = None,
     voice_station_clock: Callable[[], float] | None = None,
     proactive_clock: Callable[[], Any] | None = None,
+    scheduler_clock: Callable[[], Any] | None = None,
+    scheduler_poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
+    enable_scheduler: bool = True,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -183,9 +188,37 @@ def create_app(
             app.state.owns_chat_client = True
             warmup_task = asyncio.create_task(warmup_ollama_models(resolved_settings))
             app.state.warmup_task = warmup_task
+
+        app.state.routine_store = RoutineStore(db_path)
+        routine_scheduler = getattr(app.state, "routine_scheduler", None)
+        if not isinstance(routine_scheduler, RoutineScheduler):
+            routine_scheduler = RoutineScheduler(
+                settings=resolved_settings,
+                routine_store=app.state.routine_store,
+                receipt_ledger=app.state.receipt_ledger,
+                approval_store=app.state.approval_store,
+                memory_store=app.state.memory_store,
+                knowledge_retriever=getattr(app.state, "knowledge_retriever", None),
+                voice_station_hub=app.state.voice_station_hub,
+                chat_client=app.state.chat_client,
+                poll_interval_seconds=scheduler_poll_interval,
+                clock=scheduler_clock,
+            )
+            app.state.routine_scheduler = routine_scheduler
+        else:
+            routine_scheduler.routine_store = app.state.routine_store
+            routine_scheduler.receipt_ledger = app.state.receipt_ledger
+            routine_scheduler.approval_store = app.state.approval_store
+            routine_scheduler.memory_store = app.state.memory_store
+            routine_scheduler.knowledge_retriever = getattr(app.state, "knowledge_retriever", None)
+            routine_scheduler.voice_station_hub = app.state.voice_station_hub
+            routine_scheduler.chat_client = app.state.chat_client
+        if enable_scheduler:
+            routine_scheduler.start()
         try:
             yield
         finally:
+            await routine_scheduler.stop()
             if not vector_sync_task.done():
                 vector_sync_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -239,6 +272,18 @@ def create_app(
         initial_companion_hub.push_bridge_alert,
         initial_proactive_engine.handle_bridge_alert,
     ]
+    application.state.routine_store = RoutineStore(db_file)
+    application.state.routine_scheduler = RoutineScheduler(
+        settings=resolved_settings,
+        routine_store=application.state.routine_store,
+        receipt_ledger=application.state.receipt_ledger,
+        approval_store=application.state.approval_store,
+        memory_store=application.state.memory_store,
+        voice_station_hub=application.state.voice_station_hub,
+        chat_client=chat_client,
+        poll_interval_seconds=scheduler_poll_interval,
+        clock=scheduler_clock,
+    )
     if chroma_client is not None or embed_fn is not None:
         ingestor = KnowledgeIngestor(
             resolved_settings,

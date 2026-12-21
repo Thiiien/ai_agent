@@ -230,6 +230,48 @@ CREATE TABLE IF NOT EXISTS companion_devices (
 );
 CREATE INDEX IF NOT EXISTS idx_companion_devices_user
     ON companion_devices(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS scheduled_routines (
+    id TEXT PRIMARY KEY,
+    user_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    kind TEXT NOT NULL DEFAULT 'prompt',
+    prompt TEXT NOT NULL DEFAULT '',
+    schedule_type TEXT NOT NULL,
+    schedule_value TEXT NOT NULL,
+    timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+    status TEXT NOT NULL DEFAULT 'active',
+    next_run_at TEXT NOT NULL DEFAULT '',
+    last_run_at TEXT NOT NULL DEFAULT '',
+    station_id TEXT NOT NULL DEFAULT '',
+    allow_personal_spoken_digest INTEGER NOT NULL DEFAULT 0,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_scheduled_routines_due
+    ON scheduled_routines(status, next_run_at);
+CREATE INDEX IF NOT EXISTS idx_scheduled_routines_user
+    ON scheduled_routines(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS routine_run_logs (
+    id TEXT PRIMARY KEY,
+    routine_id TEXT NOT NULL REFERENCES scheduled_routines(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL,
+    trigger TEXT NOT NULL DEFAULT 'scheduled',
+    started_at TEXT NOT NULL,
+    finished_at TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL,
+    output_preview TEXT NOT NULL DEFAULT '',
+    full_output TEXT NOT NULL DEFAULT '',
+    spoken_text TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_routine_run_logs_routine
+    ON routine_run_logs(routine_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_routine_run_logs_user
+    ON routine_run_logs(user_id, created_at DESC);
 """
 
 

@@ -11,7 +11,7 @@ Chủ thể quản trị tối cao sở hữu hệ thống **Assistant**, có to
 _Avoid_: Admin, Superuser, Root
 
 **Owner Console**:
-Không gian điều hành dành riêng cho **Owner** để giám sát toàn bộ trạng thái **Assistant Core**, quản lý **User**, **Companion Device**, **Device Bridge**, **Connected Device**, **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, **Approval Request**, **Receipt** và kiểm thử **Assistant** dưới tư cách bất kỳ **User** nào.
+Không gian điều hành dành riêng cho **Owner** để giám sát toàn bộ trạng thái **Assistant Core**, quản lý **User**, **Companion Device**, **Device Bridge**, **Connected Device**, **Session**, **Memory**, **Task**, **Scheduled Routine**, **Sandbox**, **Knowledge Base**, **Approval Request**, **Receipt** và kiểm thử **Assistant** dưới tư cách bất kỳ **User** nào.
 _Avoid_: Admin UI, Admin panel, Backoffice, Dashboard
 
 **User**:
@@ -25,7 +25,7 @@ _Avoid_: Prompt restriction, Model permission, RBAC role tree
 ### Conversation, Memory & Work
 
 **Assistant Core**:
-Dịch vụ nhân trung tâm điều phối suy luận của **Assistant**, quản lý **Session**, **Memory**, **Task**, **Sandbox**, **Knowledge Base**, cưỡng chế **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, ghi sổ cái **Receipt** và kết nối với các **Companion Device** cùng các **Device Bridge** mở rộng.
+Dịch vụ nhân trung tâm điều phối suy luận của **Assistant**, quản lý **Session**, **Memory**, **Task**, **Scheduled Routine**, **Sandbox**, **Knowledge Base**, **External Connector**, cưỡng chế **Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, ghi sổ cái **Receipt** và kết nối với các **Companion Device** cùng các **Device Bridge** mở rộng.
 _Avoid_: Home Brain, Smart home server, Cloud relay
 
 **Assistant**:
@@ -41,12 +41,20 @@ Thông tin cá nhân hóa bền vững gắn với từng **User** xuyên qua c�
 _Avoid_: Knowledge, RAG data, Chat history
 
 **Task**:
-Đầu việc cần thực hiện của một **User** (có trạng thái hoàn thành và hạn dự kiến), được lưu trữ thụ động để tra cứu hoặc cập nhật khi tương tác mà không tự phát thông báo đẩy chạy nền.
+Đầu việc cần thực hiện của một **User** (có trạng thái hoàn thành và hạn dự kiến), được lưu trữ thụ động để tra cứu hoặc cập nhật khi tương tác mà bản thân nó không tự động kích hoạt chạy nền (việc chạy chủ động theo lịch được khai báo tường minh bằng **Scheduled Routine**).
 _Avoid_: Reminder, Todo, Alarm, Cron job
 
 **Home Briefing**:
-Bản tổng hợp nhắc nhở chủ động hiển thị trên trang chủ **Companion Device** cho một **User**, kết hợp các **Task** sắp đến hạn, **Approval Request** đang chờ, cảnh báo **Device Bridge**, thông số **Connected Device** và tùy chọn ngữ cảnh thời tiết ngoài trời chỉ-đọc mà không chạy bộ lập lịch thông báo đẩy nền cho **Task**.
+Bản tổng hợp nhắc nhở theo yêu cầu hiển thị trên trang chủ **Companion Device** cho một **User**, kết hợp các **Task** sắp đến hạn, **Approval Request** đang chờ, cảnh báo **Device Bridge**, thông số **Connected Device** và tùy chọn ngữ cảnh thời tiết ngoài trời chỉ-đọc, tách biệt với các bản tin chạy theo lịch như **Morning Digest**.
 _Avoid_: Push reminder, Cron digest, Static widget
+
+**Scheduled Routine**:
+Tác vụ tự động theo lịch biểu (`cron`, định kỳ hoặc một lần) gắn với một **User** và được **Assistant Core** chủ động thực thi trong ngữ cảnh cô lập theo **Access Policy**, **Risk Tier**, khung giờ yên tĩnh và ghi sổ cái **Receipt**, tách biệt với **Device Schedule** do **Device Bridge** vận hành cho thiết bị vật lý.
+_Avoid_: Background task, Cron job, Auto-reminder, Device schedule
+
+**Morning Digest**:
+Một dạng **Scheduled Routine** tổng hợp bản tin buổi sáng cho **User** (kết hợp thời tiết, trạng thái **Connected Device** dùng chung, tin tức công khai từ **Web Source** dưới **Taint Lock**, tùy chọn dữ liệu từ **External Connector**, và chỉ đưa các **Task** hoặc **Home Briefing** cá nhân vào lời đọc trên **Voice Station** khi có sự cho phép tường minh).
+_Avoid_: Morning alarm, Daily broadcast, Shared personal readout
 
 ### Files & Knowledge
 
@@ -111,6 +119,10 @@ _Avoid_: Smart speaker bot, Always-recording mic, Shared companion device
 **Proactive Announcement**:
 Phản hồi bằng giọng nói do **Assistant** chủ động phát ra **Voice Station** khi sự kiện hiện diện hoặc cảm biến từ **Connected Device** vượt qua bộ lọc quy tắc tất định (chuyển trạng thái hiện diện, thời gian giãn cách chống lặp và khung giờ yên tĩnh) trong đúng giới hạn **Access Policy** và quyền riêng tư của không gian chung.
 _Avoid_: Sensor spam TTS, Unfiltered LLM alert, Push notification
+
+**External Connector**:
+Kênh tích hợp ủy quyền gắn với từng **User** để kết nối **Assistant Core** với dịch vụ dữ liệu cá nhân bên ngoài (như lịch, đầu việc hoặc hộp thư) theo phạm vi quyền tối thiểu, luôn chịu sự kiểm soát của **Access Policy**, **Taint Lock**, **Risk Tier** và ghi sổ cái **Receipt**.
+_Avoid_: Third-party plugin, Raw API key, Shared cloud account
 
 ### Governance & Trust
 

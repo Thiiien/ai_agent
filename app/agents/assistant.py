@@ -138,7 +138,9 @@ async def assistant_session_tools(
     bridge_store = BridgeStore(db_path)
     if include_disabled_web_tools or await bridge_store.has_authorized_devices(user):
         core_tools.extend(build_connected_device_tools(user, settings, bridge_store))
-    if user.user_id != SHARED_ROOM_USER_ID:
+    if user.user_id != SHARED_ROOM_USER_ID and (
+        routine_store is not None or routine_scheduler is not None
+    ):
         core_tools.extend(
             build_scheduler_tools(
                 user,

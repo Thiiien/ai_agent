@@ -11,13 +11,11 @@ from app.api.deps import (
     get_receipt_ledger,
     get_routine_scheduler,
     get_routine_store,
-    get_voice_station_hub,
     require_owner,
 )
 from app.scheduler.cron import DEFAULT_TIMEZONE
 from app.scheduler.digest import (
     DEFAULT_NEWS_QUERY,
-    MAX_NEWS_ITEMS,
     MAX_NEWS_QUERY_CHARS,
     MorningDigestComposer,
 )
@@ -25,7 +23,6 @@ from app.scheduler.runner import RoutineScheduler
 from app.scheduler.store import RoutineRunLog, RoutineStore, ScheduledRoutine
 from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
-from app.voice_station.store import VoiceStationHub, validate_station_id
 
 router = APIRouter(prefix="/api/v1/owner", tags=["scheduler"])
 
@@ -71,10 +68,6 @@ def _validate_routine_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
         if len(q) > MAX_NEWS_QUERY_CHARS:
             raise ValueError(f"news_query must be at most {MAX_NEWS_QUERY_CHARS} characters")
         cleaned["news_query"] = q
-    if "max_news_items" in cleaned:
-        val = cleaned["max_news_items"]
-        if isinstance(val, bool) or not isinstance(val, int) or val < 1 or val > MAX_NEWS_ITEMS:
-            raise ValueError(f"max_news_items must be an integer between 1 and {MAX_NEWS_ITEMS}")
     return cleaned
 
 
@@ -161,7 +154,7 @@ class OwnerUpdateRoutineRequest(BaseModel):
 class OwnerRunRoutineRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    force_speak: bool = True
+    force_speak: bool = False
 
 
 class OwnerMorningDigestUpsertRequest(BaseModel):
@@ -176,17 +169,14 @@ class OwnerMorningDigestUpsertRequest(BaseModel):
     allow_personal_spoken_digest: bool | None = None
     include_news: bool | None = None
     news_query: str | None = Field(default=None, max_length=MAX_NEWS_QUERY_CHARS)
-    max_news_items: int | None = Field(default=None, ge=1, le=MAX_NEWS_ITEMS)
 
 
 class OwnerMorningDigestRunRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     speak: bool = True
+    force_speak: bool = False
     station_id: str | None = Field(default=None, max_length=64)
-    allow_personal_spoken_digest: bool | None = None
-    include_news: bool | None = None
-    news_query: str | None = Field(default=None, max_length=MAX_NEWS_QUERY_CHARS)
 
 
 @router.get("/routines")
@@ -447,8 +437,6 @@ async def upsert_owner_morning_digest(
             meta["include_news"] = bool(req.include_news)
         if "news_query" in fields and req.news_query is not None:
             meta["news_query"] = req.news_query
-        if "max_news_items" in fields and req.max_news_items is not None:
-            meta["max_news_items"] = req.max_news_items
         clean_meta = _validate_routine_metadata(meta)
 
         now_utc = scheduler.now_utc()
@@ -522,123 +510,25 @@ async def run_owner_morning_digest_now(
     routine_store: RoutineStore = Depends(get_routine_store),
     scheduler: RoutineScheduler = Depends(get_routine_scheduler),
     composer: MorningDigestComposer = Depends(get_morning_digest_composer),
-    hub: VoiceStationHub = Depends(get_voice_station_hub),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> dict[str, Any]:
     body = req or OwnerMorningDigestRunRequest()
+    saved = await _find_owner_morning_digest(routine_store)
     try:
-        station_override = (
-            validate_station_id(body.station_id)
-            if body.station_id is not None and body.station_id.strip()
-            else ""
+        result = await scheduler.run_ad_hoc_morning_digest(
+            owner,
+            composer=composer,
+            saved_routine=saved,
+            speak=body.speak,
+            force_speak=body.force_speak,
+            station_id=body.station_id,
+            trigger="test",
+            allow_default_station=True,
         )
     except ValueError as exc:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
-    saved = await _find_owner_morning_digest(routine_store)
-    has_content_override = (
-        body.allow_personal_spoken_digest is not None
-        or body.include_news is not None
-        or body.news_query is not None
-    )
-
-    run_log: RoutineRunLog | None = None
-    playback_item: dict[str, Any] | None = None
-    queued_station_id = ""
-    playback_queued = False
-
-    can_run_saved_directly = (
-        saved is not None
-        and body.speak
-        and not has_content_override
-        and bool(saved.station_id)
-        and (not station_override or station_override == saved.station_id)
-    )
-
-    if can_run_saved_directly:
-        assert saved is not None
-        run_log = await scheduler.run_routine_now(
-            saved.id,
-            trigger="test",
-            force_speak=True,
-        )
-        full_output = run_log.full_output
-        spoken_text = run_log.spoken_text
-        playback_queued = bool(run_log.spoken_text)
-        queued_station_id = saved.station_id if playback_queued else ""
-        privacy_scope = (
-            "user_opted_in" if saved.allow_personal_spoken_digest else "shared_room"
-        )
-        routine_id: str | None = saved.id
-    else:
-        now_utc = scheduler.now_utc()
-        base_meta = dict(saved.metadata) if saved is not None else {}
-        if body.include_news is not None:
-            base_meta["include_news"] = bool(body.include_news)
-        if body.news_query is not None:
-            base_meta["news_query"] = body.news_query
-        try:
-            clean_meta = _validate_routine_metadata(base_meta)
-        except ValueError as exc:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
-
-        effective_routine = ScheduledRoutine(
-            id=saved.id if saved is not None else "rt_morning_digest_preview",
-            user_id=OWNER_USER_ID,
-            name=saved.name if saved is not None else DEFAULT_MORNING_DIGEST_NAME,
-            kind="morning_digest",
-            prompt="",
-            schedule_type=saved.schedule_type if saved is not None else "cron",
-            schedule_value=saved.schedule_value if saved is not None else DEFAULT_MORNING_DIGEST_CRON,
-            timezone=saved.timezone if saved is not None else DEFAULT_TIMEZONE,
-            status=saved.status if saved is not None else "active",
-            next_run_at=saved.next_run_at if saved is not None else "",
-            last_run_at=saved.last_run_at if saved is not None else "",
-            station_id=station_override or (saved.station_id if saved is not None else ""),
-            allow_personal_spoken_digest=(
-                body.allow_personal_spoken_digest
-                if body.allow_personal_spoken_digest is not None
-                else (saved.allow_personal_spoken_digest if saved is not None else False)
-            ),
-            metadata=clean_meta,
-        )
-        composed = await composer.compose(effective_routine, owner, now=now_utc)
-        full_output = composed.full_output
-        spoken_text = composed.spoken_text
-        privacy_scope = composed.privacy_scope
-        routine_id = saved.id if saved is not None else None
-
-        if body.speak and composed.spoken_text:
-            target_station = station_override or (saved.station_id if saved is not None else "") or None
-            playback_item = hub.enqueue_playback(
-                target_station,
-                composed.spoken_text,
-                kind="proactive_announcement",
-                privacy_scope=composed.privacy_scope,
-                metadata={
-                    "routine_id": routine_id,
-                    "routine_kind": "morning_digest",
-                    "trigger": "test",
-                    "target_user_id": owner.user_id,
-                },
-            )
-            playback_queued = True
-            queued_station_id = str(playback_item["station_id"])
-
-        if saved is not None:
-            await routine_store.record_execution_result(saved.id, last_run_at=now_utc)
-            run_log = await routine_store.append_run_log(
-                routine_id=saved.id,
-                user_id=saved.user_id,
-                trigger="test",
-                started_at=now_utc,
-                finished_at=now_utc,
-                status="completed",
-                output_preview=composed.spoken_text or composed.full_output,
-                full_output=composed.full_output,
-                spoken_text=composed.spoken_text if playback_queued else "",
-            )
-
+    run_log_id = result.run_log.id if result.run_log is not None else None
     await ledger.append_receipt(
         receipt_type="owner.admin.v1",
         user_id=owner.user_id,
@@ -648,27 +538,28 @@ async def run_owner_morning_digest_now(
         outcome="executed",
         args_obj=body.model_dump(),
         result_obj={
-            "routine_id": routine_id,
-            "run_log_id": run_log.id if run_log is not None else None,
-            "privacy_scope": privacy_scope,
-            "playback_queued": playback_queued,
-            "station_id": queued_station_id,
+            "status": result.status,
+            "routine_id": result.routine_id,
+            "run_log_id": run_log_id,
+            "privacy_scope": result.privacy_scope,
+            "playback_queued": result.playback_queued,
+            "station_id": result.station_id,
         },
         metadata={
-            "routine_id": routine_id,
-            "run_log_id": run_log.id if run_log is not None else None,
-            "station_id": queued_station_id or None,
-            "privacy_scope": privacy_scope,
+            "routine_id": result.routine_id,
+            "run_log_id": run_log_id,
+            "station_id": result.station_id or None,
+            "privacy_scope": result.privacy_scope,
         },
     )
     return {
-        "status": "completed",
-        "routine_id": routine_id,
-        "run_log_id": run_log.id if run_log is not None else None,
-        "full_output": full_output,
-        "spoken_text": spoken_text,
-        "privacy_scope": privacy_scope,
-        "playback_queued": playback_queued,
-        "station_id": queued_station_id,
-        "playback_item": playback_item,
+        "status": result.status,
+        "routine_id": result.routine_id,
+        "run_log_id": run_log_id,
+        "full_output": result.full_output,
+        "spoken_text": result.spoken_text,
+        "privacy_scope": result.privacy_scope,
+        "playback_queued": result.playback_queued,
+        "station_id": result.station_id,
+        "playback_item": result.playback_item,
     }

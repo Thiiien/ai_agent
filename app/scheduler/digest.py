@@ -2,18 +2,16 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, Protocol
-from urllib.parse import urlencode, urlparse
 
 import httpx
 
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
-from app.core.llm_client import should_trust_proxy_env
 from app.scheduler.cron import validate_timezone
 from app.scheduler.store import ScheduledRoutine
 from app.security.access_policy import Principal
@@ -21,9 +19,8 @@ from app.security.risk_gate import ApprovalStore
 from app.security.secret_guard import redact_inline_secrets
 from app.tools.tasks_time import list_tasks_for_user
 from app.tools.web_learning import (
-    WEB_TIMEOUT_SECONDS,
     get_runtime_web_policy,
-    is_domain_allowed,
+    query_searxng_json,
 )
 from app.voice_station.proactive import _is_safe_briefing_task_title
 from app.voice_station.shared_room import SHARED_ROOM_PRINCIPAL
@@ -40,7 +37,6 @@ DEFAULT_NEWS_ITEMS = 3
 MAX_HEADLINE_CHARS = 140
 MAX_SPOKEN_DIGEST_CHARS = 1800
 
-_BLOCKED_NEWS_HOST_SUFFIXES = (".local", ".internal", ".lan", ".home", ".arpa", ".localhost")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f]+")
 _SCRIPT_STYLE_BLOCK_RE = re.compile(
     r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>",
@@ -91,35 +87,39 @@ class ComposedDigest:
     included_personal_spoken: bool
 
 
-def sanitize_untrusted_text(raw: str, *, max_chars: int = MAX_HEADLINE_CHARS) -> str:
-    """Strip control chars, XML/HTML tags, URLs, markdown, and prompt-injection payloads."""
+def _sanitize_text_core(
+    raw: str,
+    *,
+    max_chars: int,
+    strip_injection: bool,
+    strip_edge_punct: bool,
+) -> str:
     text = _CONTROL_CHARS_RE.sub(" ", str(raw or ""))
-    text = _SCRIPT_STYLE_BLOCK_RE.sub(" ", text)
+    if strip_injection:
+        text = _SCRIPT_STYLE_BLOCK_RE.sub(" ", text)
     text = _XML_OR_HTML_TAG_RE.sub(" ", text)
     text = text.replace("<", " ").replace(">", " ")
     text = _URL_RE.sub(" ", text)
     text = _MARKDOWN_NOISE_RE.sub(" ", text)
-    for pattern in _PROMPT_INJECTION_PATTERNS:
-        text = pattern.sub(" ", text)
-    text = _WHITESPACE_RE.sub(" ", text).strip(" -:;,.")
+    if strip_injection:
+        for pattern in _PROMPT_INJECTION_PATTERNS:
+            text = pattern.sub(" ", text)
+    text = _WHITESPACE_RE.sub(" ", text)
+    text = text.strip(" -:;,.") if strip_edge_punct else text.strip()
     text = redact_inline_secrets(text)
     if len(text) > max_chars:
         text = text[: max_chars - 1].rstrip(" ,;:-") + "…"
     return text
+
+
+def sanitize_untrusted_text(raw: str, *, max_chars: int = MAX_HEADLINE_CHARS) -> str:
+    """Strip control chars, XML/HTML tags, URLs, markdown, and prompt-injection payloads."""
+    return _sanitize_text_core(raw, max_chars=max_chars, strip_injection=True, strip_edge_punct=True)
 
 
 def sanitize_spoken_tts_text(raw: str, *, max_chars: int = MAX_SPOKEN_DIGEST_CHARS) -> str:
     """Ensure TTS output is concise, natural speech free of XML/HTML tags, URLs, or markdown."""
-    text = _CONTROL_CHARS_RE.sub(" ", str(raw or ""))
-    text = _XML_OR_HTML_TAG_RE.sub(" ", text)
-    text = text.replace("<", " ").replace(">", " ")
-    text = _URL_RE.sub(" ", text)
-    text = _MARKDOWN_NOISE_RE.sub(" ", text)
-    text = _WHITESPACE_RE.sub(" ", text).strip()
-    text = redact_inline_secrets(text)
-    if len(text) > max_chars:
-        text = text[: max_chars - 1].rstrip(" ,;:-") + "…"
-    return text
+    return _sanitize_text_core(raw, max_chars=max_chars, strip_injection=False, strip_edge_punct=False)
 
 
 def _ensure_sentence(text: str) -> str:
@@ -149,6 +149,7 @@ class MorningDigestComposer:
         approval_store: ApprovalStore | None = None,
         user_store: Any | None = None,
         weather_summary_provider: Callable[[], str] | None = None,
+        weather_fetcher: Callable[[], Awaitable[str]] | None = None,
         extra_providers: Sequence[DigestSectionProvider] = (),
         web_transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -158,6 +159,7 @@ class MorningDigestComposer:
         self.approval_store = approval_store or ApprovalStore(self.db_path)
         self.user_store = user_store
         self.weather_summary_provider = weather_summary_provider
+        self.weather_fetcher = weather_fetcher
         self._extra_providers: list[DigestSectionProvider] = list(extra_providers)
         self._web_transport = web_transport
 
@@ -165,13 +167,25 @@ class MorningDigestComposer:
         if provider not in self._extra_providers:
             self._extra_providers.append(provider)
 
-    def _collect_weather_section(self) -> DigestSection | None:
-        if not callable(self.weather_summary_provider):
-            return None
-        try:
-            summary = sanitize_spoken_tts_text(str(self.weather_summary_provider() or ""), max_chars=240)
-        except Exception:  # noqa: BLE001
-            return None
+    async def _collect_weather_section(self) -> DigestSection | None:
+        summary = ""
+        if callable(self.weather_fetcher):
+            try:
+                summary = sanitize_spoken_tts_text(
+                    str(await self.weather_fetcher() or ""),
+                    max_chars=240,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Morning Digest live weather refresh skipped: %s", exc)
+                summary = ""
+        if not summary and callable(self.weather_summary_provider):
+            try:
+                summary = sanitize_spoken_tts_text(
+                    str(self.weather_summary_provider() or ""),
+                    max_chars=240,
+                )
+            except Exception:  # noqa: BLE001
+                summary = ""
         if not summary:
             return None
         return DigestSection(
@@ -239,62 +253,28 @@ class MorningDigestComposer:
             raw_max = DEFAULT_NEWS_ITEMS
         cap = max(1, min(raw_max, MAX_NEWS_ITEMS))
 
-        effective_q = clean_query
-        if policy.allowed_web_domains and len(policy.allowed_web_domains) <= 4:
-            site_clause = " OR ".join(f"site:{d}" for d in policy.allowed_web_domains)
-            effective_q = f"{clean_query} ({site_clause})"
-
-        searx_base = policy.searxng_base_url.rstrip("/")
-        searx_url = f"{searx_base}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
         transport = self._web_transport if self._web_transport is not None else self.settings._web_transport
         try:
-            async with httpx.AsyncClient(
+            raw_results = await query_searxng_json(
+                searxng_base_url=policy.searxng_base_url,
+                query=clean_query,
+                allowed_domains=policy.allowed_web_domains,
+                max_results=max(cap * 3, 10),
                 transport=transport,
-                timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS, connect=4.0),
-                trust_env=should_trust_proxy_env(searx_url),
-                headers={
-                    "User-Agent": "ai_agent/0.2 (+local-personal-assistant)",
-                    "Accept": "application/json",
-                },
-            ) as client:
-                resp = await client.get(searx_url)
-            if resp.status_code >= 400:
-                logger.warning("Morning Digest SearXNG returned HTTP %s", resp.status_code)
-                return None
-            payload = resp.json()
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("Morning Digest SearXNG news fetch skipped: %s", exc)
             return None
 
-        raw_results = payload.get("results") if isinstance(payload, dict) else None
-        if not isinstance(raw_results, list):
-            return None
-
         headlines: list[str] = []
-        seen_urls: set[str] = set()
         seen_titles: set[str] = set()
         for item in raw_results:
-            if not isinstance(item, dict):
-                continue
-            url = str(item.get("url") or "").strip()
-            host = (urlparse(url).hostname or "").lower().rstrip(".")
-            if (
-                not url.startswith("https://")
-                or not host
-                or host == "localhost"
-                or host.endswith(_BLOCKED_NEWS_HOST_SUFFIXES)
-                or url in seen_urls
-            ):
-                continue
-            if policy.allowed_web_domains and not is_domain_allowed(host, policy.allowed_web_domains):
-                continue
             title = sanitize_untrusted_text(str(item.get("title") or ""), max_chars=MAX_HEADLINE_CHARS)
             if not title:
                 continue
             title_key = title.casefold()
             if title_key in seen_titles:
                 continue
-            seen_urls.add(url)
             seen_titles.add(title_key)
             headlines.append(title)
             if len(headlines) >= cap:
@@ -435,7 +415,7 @@ class MorningDigestComposer:
         )
 
         # Fetch public/shared inputs first (strictly independent of private user Tasks/Memory)
-        weather_section = self._collect_weather_section()
+        weather_section = await self._collect_weather_section()
         devices_section = await self._collect_shared_devices_section()
         news_section = await self._collect_public_news_section(routine)
         extra_sections = await self._collect_extra_sections(digest_ctx, extra_providers)
@@ -465,8 +445,8 @@ class MorningDigestComposer:
             full_lines.append("Hiện chưa có cập nhật mới.")
         full_output = redact_inline_secrets("\n".join(full_lines).strip())
 
-        # 2. Spoken Vietnamese TTS text (strictly privacy-gated by allow_personal_spoken_digest)
-        allow_personal_spoken = bool(routine.allow_personal_spoken_digest)
+        # 2. Spoken Vietnamese TTS text (strictly privacy-gated by allow_personal_spoken_digest + explicit station_id)
+        allow_personal_spoken = bool(routine.allow_personal_spoken_digest and routine.station_id)
         privacy_scope: Literal["shared_room", "user_opted_in"] = (
             "user_opted_in" if allow_personal_spoken else "shared_room"
         )

@@ -6,7 +6,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from agent_framework import MiddlewareTermination
@@ -14,7 +14,7 @@ from agent_framework import MiddlewareTermination
 from app.core.config import Settings
 from app.core.reasoning import sanitize_reply_text
 from app.memory.memory_store import MemoryStore
-from app.scheduler.cron import compute_next_run, validate_timezone
+from app.scheduler.cron import DEFAULT_TIMEZONE, compute_next_run, validate_timezone
 from app.scheduler.store import (
     RoutineRunLog,
     RoutineStatus,
@@ -31,6 +31,10 @@ from app.voice_station.proactive import (
     get_proactive_announcement_settings,
     is_within_quiet_hours,
 )
+from app.voice_station.store import validate_station_id
+
+if TYPE_CHECKING:
+    from app.scheduler.digest import MorningDigestComposer
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +64,29 @@ class RoutineExecutionResult:
     status: RunStatus = "completed"
     error: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class SpokenDeliveryResult:
+    spoken_text: str = ""
+    playback_queued: bool = False
+    suppressed_quiet_hours: bool = False
+    station_id: str = ""
+    playback_item: dict[str, Any] | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class AdHocMorningDigestResult:
+    status: RunStatus
+    routine_id: str | None
+    run_log: RoutineRunLog | None
+    full_output: str
+    spoken_text: str
+    privacy_scope: str
+    playback_queued: bool
+    station_id: str
+    playback_item: dict[str, Any] | None
+    included_news: bool
 
 
 RoutineKindHandler = Callable[[RoutineExecutionContext], Awaitable[RoutineExecutionResult]]
@@ -241,8 +268,6 @@ class RoutineScheduler:
                 knowledge_retriever=self.knowledge_retriever,
                 risk_gate=gate,
                 user_question_hint=ctx.routine.prompt,
-                routine_store=self.routine_store,
-                routine_scheduler=self,
             ) as tools:
                 agent = create_personal_assistant(
                     self.chat_client,
@@ -282,14 +307,15 @@ class RoutineScheduler:
         clean_reply = redact_inline_secrets(
             sanitize_reply_text(reply_text, user_message=ctx.routine.prompt)
         ).strip()
+        can_speak_personal = bool(
+            ctx.routine.station_id and ctx.routine.allow_personal_spoken_digest
+        )
         spoken_candidate = (
             clean_reply[:MAX_SPOKEN_CHARS]
-            if (ctx.routine.station_id and clean_reply)
+            if (can_speak_personal and clean_reply)
             else ""
         )
-        privacy_scope = (
-            "user_opted_in" if ctx.routine.allow_personal_spoken_digest else "shared_room"
-        )
+        privacy_scope = "user_opted_in" if can_speak_personal else "shared_room"
         return RoutineExecutionResult(
             full_output=clean_reply,
             output_preview=clean_reply,
@@ -297,6 +323,203 @@ class RoutineScheduler:
             privacy_scope=privacy_scope,
             status="completed",
         )
+
+    async def _deliver_spoken_output(
+        self,
+        *,
+        candidate_speech: str,
+        station_id: str,
+        timezone_name: str,
+        now: datetime,
+        force_speak: bool,
+        privacy_scope: str,
+        metadata: dict[str, Any],
+        allow_default_station: bool = False,
+    ) -> SpokenDeliveryResult:
+        clean_speech = redact_inline_secrets(candidate_speech).strip()
+        clean_station = str(station_id or "").strip()
+        if not clean_speech or (not clean_station and not allow_default_station):
+            return SpokenDeliveryResult()
+        tz = validate_timezone(timezone_name)
+        local_now = now.astimezone(tz)
+        proactive_cfg = await get_proactive_announcement_settings(self.db_path)
+        quiet_blocked = (
+            not force_speak
+            and is_within_quiet_hours(
+                local_now,
+                proactive_cfg.quiet_hours_start,
+                proactive_cfg.quiet_hours_end,
+            )
+        )
+        if quiet_blocked:
+            return SpokenDeliveryResult(suppressed_quiet_hours=True)
+        bounded_speech = clean_speech[:MAX_SPOKEN_CHARS]
+        playback_item: dict[str, Any] | None = None
+        resolved_station = clean_station
+        if self.voice_station_hub is not None:
+            playback_item = self.voice_station_hub.enqueue_playback(
+                clean_station or None,
+                bounded_speech,
+                kind="proactive_announcement",
+                privacy_scope=privacy_scope,
+                metadata=metadata,
+            )
+            resolved_station = str(playback_item["station_id"])
+        return SpokenDeliveryResult(
+            spoken_text=bounded_speech,
+            playback_queued=self.voice_station_hub is not None,
+            suppressed_quiet_hours=False,
+            station_id=resolved_station,
+            playback_item=playback_item,
+        )
+
+    async def run_ad_hoc_morning_digest(
+        self,
+        user: Principal,
+        *,
+        composer: MorningDigestComposer,
+        saved_routine: ScheduledRoutine | None = None,
+        speak: bool = True,
+        force_speak: bool = False,
+        station_id: str | None = None,
+        trigger: RunTrigger = "manual",
+        now: datetime | None = None,
+        allow_default_station: bool = False,
+    ) -> AdHocMorningDigestResult:
+        station_override = (
+            validate_station_id(station_id)
+            if station_id is not None and str(station_id).strip()
+            else ""
+        )
+        saved_station = saved_routine.station_id if saved_routine is not None else ""
+        target_station = station_override or saved_station
+        # Cross-station privacy isolation: personal spoken content is ONLY allowed when
+        # the target station explicitly matches the saved opted-in station.
+        effective_allow_personal = bool(
+            saved_routine is not None
+            and saved_routine.allow_personal_spoken_digest
+            and bool(saved_station)
+            and target_station == saved_station
+        )
+
+        async with self._exec_semaphore:
+            started_at = now if now is not None else self.now_utc()
+            routine_id = saved_routine.id if saved_routine is not None else None
+            effective_routine = ScheduledRoutine(
+                id=routine_id or "rt_adhoc_digest",
+                user_id=user.user_id,
+                name=saved_routine.name if saved_routine is not None else "Morning Digest (on-demand)",
+                kind="morning_digest",
+                prompt="",
+                schedule_type=saved_routine.schedule_type if saved_routine is not None else "once",
+                schedule_value=saved_routine.schedule_value if saved_routine is not None else "",
+                timezone=saved_routine.timezone if saved_routine is not None else DEFAULT_TIMEZONE,
+                status=saved_routine.status if saved_routine is not None else "active",
+                next_run_at=saved_routine.next_run_at if saved_routine is not None else "",
+                last_run_at=saved_routine.last_run_at if saved_routine is not None else "",
+                station_id=target_station,
+                allow_personal_spoken_digest=effective_allow_personal,
+                metadata=dict(saved_routine.metadata) if saved_routine is not None else {},
+            )
+            composed = await composer.compose(effective_routine, user, now=started_at)
+            finished_at = started_at if now is not None else self.now_utc()
+
+            delivery = SpokenDeliveryResult()
+            if speak and composed.spoken_text:
+                delivery = await self._deliver_spoken_output(
+                    candidate_speech=composed.spoken_text,
+                    station_id=target_station,
+                    timezone_name=effective_routine.timezone,
+                    now=finished_at,
+                    force_speak=force_speak,
+                    privacy_scope=composed.privacy_scope,
+                    metadata={
+                        "routine_id": routine_id or "adhoc",
+                        "routine_kind": "morning_digest",
+                        "trigger": trigger,
+                        "target_user_id": user.user_id,
+                    },
+                    allow_default_station=allow_default_station,
+                )
+
+            run_status: RunStatus = (
+                "suppressed_quiet_hours" if delivery.suppressed_quiet_hours else "completed"
+            )
+            receipt_outcome: ReceiptOutcome = (
+                "suppressed_quiet_hours"
+                if delivery.suppressed_quiet_hours
+                else ("spoken" if delivery.spoken_text else "executed")
+            )
+
+            run_log: RoutineRunLog | None = None
+            if saved_routine is not None:
+                await self.routine_store.record_execution_result(
+                    saved_routine.id,
+                    last_run_at=finished_at,
+                )
+                run_log = await self.routine_store.append_run_log(
+                    routine_id=saved_routine.id,
+                    user_id=saved_routine.user_id,
+                    trigger=trigger,
+                    started_at=started_at,
+                    finished_at=finished_at,
+                    status=run_status,
+                    output_preview=composed.spoken_text or composed.full_output,
+                    full_output=composed.full_output,
+                    spoken_text=delivery.spoken_text,
+                )
+
+            run_session_id = f"routine:{routine_id or 'adhoc'}:{uuid4().hex[:8]}"
+            await self.receipt_ledger.append_receipt(
+                receipt_type="agent.tool_call.v1",
+                user_id=user.user_id,
+                session_id=run_session_id,
+                tool_name="scheduled_routine:morning_digest",
+                risk_tier="low",
+                outcome=receipt_outcome,
+                args_obj={
+                    "routine_id": routine_id,
+                    "kind": "morning_digest",
+                    "trigger": trigger,
+                    "speak": speak,
+                    "force_speak": force_speak,
+                    "station_id": target_station,
+                },
+                result_obj={
+                    "run_log_id": run_log.id if run_log is not None else None,
+                    "status": run_status,
+                    "spoken": bool(delivery.spoken_text),
+                    "playback_queued": delivery.playback_queued,
+                    "privacy_scope": composed.privacy_scope,
+                },
+                metadata={
+                    "routine_id": routine_id,
+                    "run_log_id": run_log.id if run_log is not None else None,
+                    "trigger": trigger,
+                    "station_id": delivery.station_id or target_station or None,
+                    "privacy_scope": composed.privacy_scope,
+                    "included_news": composed.included_news,
+                    "included_personal_spoken": composed.included_personal_spoken,
+                },
+            )
+
+            returned_spoken = (
+                ""
+                if delivery.suppressed_quiet_hours
+                else (delivery.spoken_text or composed.spoken_text)
+            )
+            return AdHocMorningDigestResult(
+                status=run_status,
+                routine_id=routine_id,
+                run_log=run_log,
+                full_output=composed.full_output,
+                spoken_text=returned_spoken,
+                privacy_scope=composed.privacy_scope,
+                playback_queued=delivery.playback_queued,
+                station_id=delivery.station_id if delivery.playback_queued else "",
+                playback_item=delivery.playback_item,
+                included_news=composed.included_news,
+            )
 
     async def _run_single_routine(
         self,
@@ -350,39 +573,27 @@ class RoutineScheduler:
                 receipt_outcome = "error"
             else:
                 receipt_outcome = "executed"
-                candidate_speech = redact_inline_secrets(exec_result.spoken_candidate).strip()
-                if candidate_speech and routine.station_id:
-                    tz = validate_timezone(routine.timezone)
-                    local_now = finished_at.astimezone(tz)
-                    proactive_cfg = await get_proactive_announcement_settings(self.db_path)
-                    quiet_blocked = (
-                        not force_speak
-                        and is_within_quiet_hours(
-                            local_now,
-                            proactive_cfg.quiet_hours_start,
-                            proactive_cfg.quiet_hours_end,
-                        )
-                    )
-                    if quiet_blocked:
-                        run_status = "suppressed_quiet_hours"
-                        receipt_outcome = "suppressed_quiet_hours"
-                        spoken_text = ""
-                    else:
-                        spoken_text = candidate_speech[:MAX_SPOKEN_CHARS]
-                        if self.voice_station_hub is not None:
-                            self.voice_station_hub.enqueue_playback(
-                                routine.station_id,
-                                spoken_text,
-                                kind="proactive_announcement",
-                                privacy_scope=exec_result.privacy_scope,
-                                metadata={
-                                    "routine_id": routine.id,
-                                    "routine_kind": routine.kind,
-                                    "trigger": trigger,
-                                    "target_user_id": routine.user_id,
-                                },
-                            )
-                        receipt_outcome = "spoken"
+                delivery = await self._deliver_spoken_output(
+                    candidate_speech=exec_result.spoken_candidate,
+                    station_id=routine.station_id,
+                    timezone_name=routine.timezone,
+                    now=finished_at,
+                    force_speak=force_speak,
+                    privacy_scope=exec_result.privacy_scope,
+                    metadata={
+                        "routine_id": routine.id,
+                        "routine_kind": routine.kind,
+                        "trigger": trigger,
+                        "target_user_id": routine.user_id,
+                    },
+                )
+                if delivery.suppressed_quiet_hours:
+                    run_status = "suppressed_quiet_hours"
+                    receipt_outcome = "suppressed_quiet_hours"
+                    spoken_text = ""
+                elif delivery.spoken_text:
+                    spoken_text = delivery.spoken_text
+                    receipt_outcome = "spoken"
 
             # Advance schedule / transition one-time routines after scheduled triggers
             if trigger == "scheduled":

@@ -7,15 +7,11 @@ from agent_framework import tool
 from pydantic import Field
 
 from app.core.config import Settings
-from app.scheduler.cron import DEFAULT_TIMEZONE, validate_timezone
+from app.scheduler.cron import DEFAULT_TIMEZONE
 from app.scheduler.digest import MorningDigestComposer
 from app.scheduler.store import RoutineStore, ScheduledRoutine
 from app.security.access_policy import Principal
 from app.tools.notes_files import truncate_tool_output
-from app.voice_station.proactive import (
-    get_proactive_announcement_settings,
-    is_within_quiet_hours,
-)
 from app.voice_station.shared_room import SHARED_ROOM_USER_ID
 from app.voice_station.store import validate_station_id
 
@@ -32,18 +28,6 @@ SCHEDULER_TOOL_NAMES: frozenset[str] = frozenset(
         "run_morning_digest_now",
     }
 )
-
-
-def _stamp_risk_tier(fn_tool: Any, risk_tier: Literal["low", "medium", "high"]) -> Any:
-    extra = getattr(fn_tool, "additional_properties", None)
-    if isinstance(extra, dict):
-        extra["risk_tier"] = risk_tier
-    else:
-        try:
-            fn_tool.additional_properties = {"risk_tier": risk_tier}
-        except Exception:  # noqa: BLE001
-            pass
-    return fn_tool
 
 
 def build_scheduler_tools(
@@ -248,8 +232,8 @@ def build_scheduler_tools(
         ] = "",
         force_speak: Annotated[
             bool,
-            Field(description="Bỏ qua khung giờ yên tĩnh (Quiet Hours) cho lượt chạy thủ công này (mặc định True)"),
-        ] = True,
+            Field(description="Bỏ qua khung giờ yên tĩnh (Quiet Hours) cho lượt chạy thủ công này (mặc định False)"),
+        ] = False,
     ) -> str:
         clean_rid = str(routine_id or "").strip()
         target_routine: ScheduledRoutine | None = None
@@ -271,32 +255,31 @@ def build_scheduler_tools(
                 active_first = [r for r in existing_digests if r.status == "active"]
                 target_routine = active_first[0] if active_first else existing_digests[0]
 
-        if target_routine is not None and routine_scheduler is not None:
-            log = await routine_scheduler.run_routine_now(
-                target_routine.id,
-                user=user,
-                trigger="manual",
+        clean_station = validate_station_id(station_id) if str(station_id or "").strip() else ""
+        composer = morning_digest_composer or MorningDigestComposer(settings=settings, db_path=db_path)
+
+        if routine_scheduler is not None:
+            result = await routine_scheduler.run_ad_hoc_morning_digest(
+                user,
+                composer=composer,
+                saved_routine=target_routine,
+                speak=True,
                 force_speak=bool(force_speak),
+                station_id=clean_station or None,
+                trigger="manual",
             )
             note = ""
-            if log.status == "suppressed_quiet_hours":
+            if result.status == "suppressed_quiet_hours":
                 note = "\n\n(Âm thanh trên Voice Station bị tạm hoãn do đang trong khung giờ yên tĩnh.)"
-            elif log.spoken_text and target_routine.station_id:
-                note = f"\n\n(Đã gửi bản đọc tới Voice Station '{target_routine.station_id}'.)"
+            elif result.playback_queued and result.station_id:
+                note = f"\n\n(Đã gửi bản đọc tới Voice Station '{result.station_id}'.)"
             return truncate_tool_output(
-                f"{log.full_output}{note}".strip(),
+                f"{result.full_output}{note}".strip(),
                 limit=settings.max_tool_output_chars,
             )
 
-        # Ad-hoc on-demand Morning Digest when no saved morning_digest routine exists yet
-        clean_station = validate_station_id(station_id) if str(station_id or "").strip() else ""
-        composer = morning_digest_composer or MorningDigestComposer(settings=settings, db_path=db_path)
-        now_utc = (
-            routine_scheduler.now_utc()
-            if routine_scheduler is not None
-            else datetime.now(timezone.utc)
-        )
-        ephemeral = ScheduledRoutine(
+        # Fallback when invoked standalone without a RoutineScheduler instance (no VoiceStationHub playback)
+        ephemeral = target_routine or ScheduledRoutine(
             id="rt_adhoc_digest",
             user_id=bound_uid,
             name="Morning Digest (on-demand)",
@@ -312,42 +295,17 @@ def build_scheduler_tools(
             allow_personal_spoken_digest=False,
             metadata={},
         )
-        composed = await composer.compose(ephemeral, user, now=now_utc)
-        note = ""
-        if clean_station and routine_scheduler is not None and routine_scheduler.voice_station_hub is not None:
-            proactive_cfg = await get_proactive_announcement_settings(db_path)
-            local_now = now_utc.astimezone(validate_timezone(DEFAULT_TIMEZONE))
-            quiet_blocked = not force_speak and is_within_quiet_hours(
-                local_now,
-                proactive_cfg.quiet_hours_start,
-                proactive_cfg.quiet_hours_end,
-            )
-            if quiet_blocked:
-                note = "\n\n(Âm thanh trên Voice Station bị tạm hoãn do đang trong khung giờ yên tĩnh.)"
-            else:
-                routine_scheduler.voice_station_hub.enqueue_playback(
-                    clean_station,
-                    composed.spoken_text,
-                    kind="proactive_announcement",
-                    privacy_scope=composed.privacy_scope,
-                    metadata={
-                        "routine_id": "adhoc",
-                        "routine_kind": "morning_digest",
-                        "trigger": "manual",
-                        "target_user_id": bound_uid,
-                    },
-                )
-                note = f"\n\n(Đã gửi bản đọc tới Voice Station '{clean_station}'.)"
+        composed = await composer.compose(ephemeral, user, now=datetime.now(timezone.utc))
         return truncate_tool_output(
-            f"{composed.full_output}{note}".strip(),
+            composed.full_output.strip(),
             limit=settings.max_tool_output_chars,
         )
 
     return [
-        _stamp_risk_tier(schedule_routine, "medium"),
-        _stamp_risk_tier(list_scheduled_routines, "low"),
-        _stamp_risk_tier(pause_scheduled_routine, "medium"),
-        _stamp_risk_tier(resume_scheduled_routine, "medium"),
-        _stamp_risk_tier(cancel_scheduled_routine, "medium"),
-        _stamp_risk_tier(run_morning_digest_now, "medium"),
+        schedule_routine,
+        list_scheduled_routines,
+        pause_scheduled_routine,
+        resume_scheduled_routine,
+        cancel_scheduled_routine,
+        run_morning_digest_now,
     ]

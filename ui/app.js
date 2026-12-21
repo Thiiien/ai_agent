@@ -2843,7 +2843,48 @@ function bindVoiceEvents() {
 const schedulerUiState = {
   selectedLogsRoutineId: "",
   selectedLogsRoutineName: "",
+  editingRoutineId: "",
+  routinesById: new Map(),
 };
+
+function resetScheduledRoutineForm() {
+  schedulerUiState.editingRoutineId = "";
+  const titleEl = $("sched-form-title");
+  if (titleEl) titleEl.textContent = "Tạo Scheduled Routine mới";
+  const btnEl = $("sched-create-btn");
+  if (btnEl) btnEl.textContent = "+ Tạo Scheduled Routine";
+  $("sched-edit-cancel-btn")?.classList.add("hidden");
+  const userEl = $("sched-new-user");
+  if (userEl) userEl.disabled = false;
+  if ($("sched-new-name")) $("sched-new-name").value = "";
+  if ($("sched-new-type")) $("sched-new-type").value = "cron";
+  if ($("sched-new-value")) $("sched-new-value").value = "";
+  if ($("sched-new-tz")) $("sched-new-tz").value = "Asia/Ho_Chi_Minh";
+  if ($("sched-new-station")) $("sched-new-station").value = "";
+  if ($("sched-new-prompt")) $("sched-new-prompt").value = "";
+}
+
+function startEditScheduledRoutine(routine) {
+  if (!routine || !routine.id) return;
+  schedulerUiState.editingRoutineId = routine.id;
+  const titleEl = $("sched-form-title");
+  if (titleEl) titleEl.textContent = `Chỉnh sửa Scheduled Routine (${routine.id})`;
+  const btnEl = $("sched-create-btn");
+  if (btnEl) btnEl.textContent = "Lưu thay đổi";
+  $("sched-edit-cancel-btn")?.classList.remove("hidden");
+  const userEl = $("sched-new-user");
+  if (userEl) {
+    if (routine.user_id) userEl.value = routine.user_id;
+    userEl.disabled = true;
+  }
+  if ($("sched-new-name")) $("sched-new-name").value = routine.name || "";
+  if ($("sched-new-type")) $("sched-new-type").value = routine.schedule_type || "cron";
+  if ($("sched-new-value")) $("sched-new-value").value = routine.schedule_value || "";
+  if ($("sched-new-tz")) $("sched-new-tz").value = routine.timezone || "Asia/Ho_Chi_Minh";
+  if ($("sched-new-station")) $("sched-new-station").value = routine.station_id || "";
+  if ($("sched-new-prompt")) $("sched-new-prompt").value = routine.prompt || "";
+  $("sched-create-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
 
 function routineStatusBadge(status) {
   const s = String(status || "").toLowerCase();
@@ -2909,6 +2950,7 @@ function renderMorningDigestForm(md) {
 function renderScheduledRoutines(routines) {
   const tbody = $("sched-routines-tbody");
   if (!tbody) return;
+  schedulerUiState.routinesById = new Map((routines || []).map((r) => [r.id, r]));
   if (!routines || !routines.length) {
     tbody.innerHTML = `<tr><td colspan="6" class="muted">Chưa có Scheduled Routine nào.</td></tr>`;
     return;
@@ -2958,6 +3000,13 @@ function renderScheduledRoutines(routines) {
           }
         </td>
         <td class="row wrap gap-sm">
+          ${
+            r.kind === "prompt"
+              ? `<button type="button" class="btn btn-secondary btn-sm act-sched-edit" data-rid="${escapeHtml(
+                  r.id
+                )}">Sửa</button>`
+              : ""
+          }
           <button type="button" class="btn btn-secondary btn-sm act-sched-toggle" data-rid="${escapeHtml(
             r.id
           )}" data-next-status="${escapeHtml(nextStatus)}">${toggleLabel}</button>
@@ -3084,6 +3133,7 @@ function bindSchedulerEvents() {
     const btn = $("md-run-now-btn");
     const resBox = $("md-run-result");
     const speak = $("md-run-speak").checked;
+    const forceSpeak = Boolean($("md-run-force-speak")?.checked);
     const stationOverride = $("md-run-station").value.trim() || null;
 
     btn.disabled = true;
@@ -3092,25 +3142,29 @@ function bindSchedulerEvents() {
     try {
       const res = await apiFetch("/api/v1/owner/morning-digest/run", {
         method: "POST",
-        body: { speak, station_id: stationOverride },
+        body: { speak, force_speak: forceSpeak, station_id: stationOverride },
       });
       const scopeCls = res.privacy_scope === "user_opted_in" ? "badge-warn" : "badge-neutral";
+      const quietSuppressed = res.status === "suppressed_quiet_hours";
+      const playbackBadge = res.playback_queued
+        ? `<span class="badge badge-ok">Đã xếp hàng phát loa (${escapeHtml(res.station_id || "station")})</span>`
+        : quietSuppressed
+          ? `<span class="badge badge-warn">Tạm hoãn loa do khung giờ yên tĩnh</span>`
+          : `<span class="badge badge-neutral">Chỉ xem trước văn bản</span>`;
       resBox.className = "alert alert-ok";
       resBox.innerHTML = `
         <div class="row wrap gap-sm">
           <strong>Đã chạy thử Morning Digest</strong>
-          <span class="badge ${res.playback_queued ? "badge-ok" : "badge-neutral"}">${
-            res.playback_queued
-              ? `Đã xếp hàng phát loa (${escapeHtml(res.station_id || "station")})`
-              : "Chỉ xem trước văn bản"
-          }</span>
+          ${playbackBadge}
           <span class="badge ${scopeCls}">privacy_scope: ${escapeHtml(res.privacy_scope || "shared_room")}</span>
         </div>
       `;
       showToast(
         res.playback_queued
           ? `Đã phát thử Morning Digest tới '${res.station_id}'.`
-          : "Đã tạo bản xem trước Morning Digest."
+          : quietSuppressed
+            ? "Đã tạo Morning Digest (loa tạm hoãn do khung giờ yên tĩnh)."
+            : "Đã tạo bản xem trước Morning Digest."
       );
       await loadSchedulerTab();
       renderMorningDigestPreview({
@@ -3129,12 +3183,15 @@ function bindSchedulerEvents() {
     }
   });
 
+  $("sched-edit-cancel-btn")?.addEventListener("click", () => {
+    resetScheduledRoutineForm();
+  });
+
   $("sched-create-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();
-    const payload = {
-      user_id: $("sched-new-user").value || "owner",
+    const editId = schedulerUiState.editingRoutineId;
+    const baseFields = {
       name: $("sched-new-name").value.trim(),
-      kind: "prompt",
       schedule_type: $("sched-new-type").value,
       schedule_value: $("sched-new-value").value.trim(),
       timezone: $("sched-new-tz").value.trim() || "Asia/Ho_Chi_Minh",
@@ -3142,14 +3199,30 @@ function bindSchedulerEvents() {
       prompt: $("sched-new-prompt").value.trim(),
     };
     try {
-      await apiFetch("/api/v1/owner/routines", { method: "POST", body: payload });
-      $("sched-new-name").value = "";
-      $("sched-new-value").value = "";
-      $("sched-new-prompt").value = "";
-      showToast(`Đã tạo Scheduled Routine '${payload.name}'.`);
+      if (editId) {
+        await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(editId)}`, {
+          method: "PATCH",
+          body: baseFields,
+        });
+        resetScheduledRoutineForm();
+        showToast(`Đã cập nhật Scheduled Routine '${baseFields.name}'.`);
+      } else {
+        const payload = {
+          user_id: $("sched-new-user").value || "owner",
+          kind: "prompt",
+          ...baseFields,
+        };
+        await apiFetch("/api/v1/owner/routines", { method: "POST", body: payload });
+        resetScheduledRoutineForm();
+        showToast(`Đã tạo Scheduled Routine '${payload.name}'.`);
+      }
       await loadSchedulerTab();
     } catch (err) {
-      showToast(`Lỗi tạo Scheduled Routine: ${err.message}`);
+      showToast(
+        editId
+          ? `Lỗi cập nhật Scheduled Routine: ${err.message}`
+          : `Lỗi tạo Scheduled Routine: ${err.message}`
+      );
     }
   });
 
@@ -3159,7 +3232,10 @@ function bindSchedulerEvents() {
     const rid = btn.dataset.rid;
     if (!rid) return;
     try {
-      if (btn.classList.contains("act-sched-toggle")) {
+      if (btn.classList.contains("act-sched-edit")) {
+        const routine = schedulerUiState.routinesById.get(rid);
+        if (routine) startEditScheduledRoutine(routine);
+      } else if (btn.classList.contains("act-sched-toggle")) {
         const nextStatus = btn.dataset.nextStatus;
         await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(rid)}`, {
           method: "PATCH",
@@ -3184,6 +3260,9 @@ function bindSchedulerEvents() {
         await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(rid)}`, {
           method: "DELETE",
         });
+        if (schedulerUiState.editingRoutineId === rid) {
+          resetScheduledRoutineForm();
+        }
         showToast(`Đã xóa Scheduled Routine '${rname}'.`);
         await loadSchedulerTab();
       }

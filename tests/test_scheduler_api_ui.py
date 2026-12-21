@@ -300,6 +300,33 @@ def test_owner_routine_run_now_logs_and_cascade_delete(tmp_path: Path) -> None:
     with TestClient(app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
 
+        # Prompt routine with default allow_personal_spoken_digest=False does NOT speak out loud
+        created_silent = client.post(
+            "/api/v1/owner/routines",
+            headers=owner_headers,
+            json={
+                "name": "Kiểm tra hệ thống riêng tư",
+                "kind": "prompt",
+                "prompt": "Tóm tắt trạng thái nhanh.",
+                "schedule_type": "interval",
+                "schedule_value": "3600",
+                "timezone": "Asia/Ho_Chi_Minh",
+                "station_id": "living_room",
+            },
+        )
+        assert created_silent.status_code == 201
+        silent_rid = created_silent.json()["routine"]["id"]
+        silent_run = client.post(
+            f"/api/v1/owner/routines/{silent_rid}/run",
+            headers=owner_headers,
+            json={"force_speak": True},
+        )
+        assert silent_run.status_code == 200
+        assert silent_run.json()["playback_queued"] is False
+        assert silent_run.json()["run_log"]["spoken_text"] == ""
+        assert "mọi hệ thống đều ổn định" in silent_run.json()["run_log"]["full_output"]
+        assert client.delete(f"/api/v1/owner/routines/{silent_rid}", headers=owner_headers).status_code == 200
+
         created = client.post(
             "/api/v1/owner/routines",
             headers=owner_headers,
@@ -311,6 +338,7 @@ def test_owner_routine_run_now_logs_and_cascade_delete(tmp_path: Path) -> None:
                 "schedule_value": "3600",
                 "timezone": "Asia/Ho_Chi_Minh",
                 "station_id": "living_room",
+                "allow_personal_spoken_digest": True,
             },
         )
         assert created.status_code == 201
@@ -486,7 +514,8 @@ def test_owner_morning_digest_upsert_privacy_tts_and_latest_run(tmp_path: Path) 
         assert polled_shared[0]["privacy_scope"] == "shared_room"
         assert "Chuẩn bị tài liệu họp sáng" not in polled_shared[0]["text"]
 
-        # 3. Opt in allow_personal_spoken_digest=True and override station_id on test run
+        # 3. Opt in allow_personal_spoken_digest=True on saved station 'living_room':
+        #    (a) Overriding to a DIFFERENT station ('study_room') MUST force shared_room (no personal leak!)
         optin_res = client.put(
             "/api/v1/owner/morning-digest",
             headers=owner_headers,
@@ -495,22 +524,59 @@ def test_owner_morning_digest_upsert_privacy_tts_and_latest_run(tmp_path: Path) 
         assert optin_res.status_code == 200
         assert optin_res.json()["allow_personal_spoken_digest"] is True
 
-        run_optin = client.post(
+        run_cross_station = client.post(
             "/api/v1/owner/morning-digest/run",
             headers=owner_headers,
             json={"speak": True, "station_id": "study_room"},
         )
-        assert run_optin.status_code == 200
-        ro_body = run_optin.json()
-        assert ro_body["playback_queued"] is True
-        assert ro_body["station_id"] == "study_room"
-        assert ro_body["privacy_scope"] == "user_opted_in"
-        assert "Chuẩn bị tài liệu họp sáng" in ro_body["spoken_text"]
+        assert run_cross_station.status_code == 200
+        rcs_body = run_cross_station.json()
+        assert rcs_body["playback_queued"] is True
+        assert rcs_body["station_id"] == "study_room"
+        assert rcs_body["privacy_scope"] == "shared_room"
+        assert "Chuẩn bị tài liệu họp sáng" not in rcs_body["spoken_text"]
 
         polled_study, _ = app.state.voice_station_hub.poll_playback("study_room")
         assert len(polled_study) == 1
-        assert polled_study[0]["privacy_scope"] == "user_opted_in"
-        assert "Chuẩn bị tài liệu họp sáng" in polled_study[0]["text"]
+        assert polled_study[0]["privacy_scope"] == "shared_room"
+        assert "Chuẩn bị tài liệu họp sáng" not in polled_study[0]["text"]
+
+        #    (b) Running on the saved opted-in station ('living_room') DOES include personal items
+        run_optin = client.post(
+            "/api/v1/owner/morning-digest/run",
+            headers=owner_headers,
+            json={"speak": True, "station_id": "living_room"},
+        )
+        assert run_optin.status_code == 200
+        ro_body = run_optin.json()
+        assert ro_body["playback_queued"] is True
+        assert ro_body["station_id"] == "living_room"
+        assert ro_body["privacy_scope"] == "user_opted_in"
+        assert "Chuẩn bị tài liệu họp sáng" in ro_body["spoken_text"]
+
+        polled_living, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert any(
+            item["privacy_scope"] == "user_opted_in" and "Chuẩn bị tài liệu họp sáng" in item["text"]
+            for item in polled_living
+        )
+
+        #    (c) Removed unrequested API overrides are rejected with 422
+        assert (
+            client.put(
+                "/api/v1/owner/morning-digest",
+                headers=owner_headers,
+                json={"max_news_items": 3},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/owner/morning-digest/run",
+                headers=owner_headers,
+                json={"speak": False, "allow_personal_spoken_digest": True},
+            ).status_code
+            == 422
+        )
 
         # 4. GET /morning-digest reflects latest_run text & spoken preview
         latest_get = client.get("/api/v1/owner/morning-digest", headers=owner_headers).json()
@@ -560,11 +626,13 @@ def test_owner_console_serves_scheduler_and_morning_digest_ui_contract(tmp_path:
             "md-settings-feedback",
             "md-run-form",
             "md-run-speak",
+            "md-run-force-speak",
             "md-run-station",
             "md-run-now-btn",
             "md-run-result",
             "md-latest-full",
             "md-latest-spoken",
+            "sched-form-title",
             "sched-create-form",
             "sched-new-name",
             "sched-new-user",
@@ -573,6 +641,7 @@ def test_owner_console_serves_scheduler_and_morning_digest_ui_contract(tmp_path:
             "sched-new-tz",
             "sched-new-station",
             "sched-new-prompt",
+            "sched-edit-cancel-btn",
             "sched-routines-tbody",
             "sched-logs-panel",
             "sched-logs-tbody",
@@ -583,8 +652,9 @@ def test_owner_console_serves_scheduler_and_morning_digest_ui_contract(tmp_path:
         assert "Lưu cấu hình Morning Digest" in html
         assert "Chạy thử Morning Digest ngay" in html
         assert "SearXNG" in html
+        assert "Hủy sửa" in html
 
-        # 3. JS binds all exact scheduler & morning-digest endpoints
+        # 3. JS binds all exact scheduler & morning-digest endpoints + custom routine edit flow
         for endpoint in (
             "/api/v1/owner/routines",
             "/api/v1/owner/morning-digest",
@@ -593,6 +663,11 @@ def test_owner_console_serves_scheduler_and_morning_digest_ui_contract(tmp_path:
             assert endpoint in js, f"Missing API binding in ui/app.js: {endpoint}"
         assert "/logs" in js
         assert "/run" in js
+        assert "act-sched-edit" in js
+        assert "startEditScheduledRoutine" in js
+        assert "resetScheduledRoutineForm" in js
+        assert 'method: "PATCH"' in js
+        assert "force_speak: forceSpeak" in js
 
         # 4. XSS-safe rendering for dynamic routine/log fields
         assert re.search(r"escapeHtml\(\s*r\.name\s*\)", js)
@@ -633,5 +708,104 @@ def test_owner_console_serves_scheduler_and_morning_digest_ui_contract(tmp_path:
             check=False,
         )
         assert proc.returncode == 0, f"node --check ui/app.js failed: {proc.stderr}"
+
+
+def test_morning_digest_run_api_quiet_hours_empty_station_privacy_and_semaphore(tmp_path: Path) -> None:
+    import asyncio
+
+    # 23:30 Asia/Ho_Chi_Minh == 16:30 UTC (inside default Quiet Hours 22:00..07:00)
+    app = _create_test_app(
+        tmp_path,
+        now_utc=datetime(2026, 12, 21, 16, 30, 0, tzinfo=timezone.utc),
+    )
+
+    with TestClient(app) as client:
+        owner_headers, _ = _bootstrap_owner_and_alice(client)
+        assert (
+            client.post(
+                "/api/v1/tasks",
+                headers=owner_headers,
+                json={"title": "Báo cáo mật quý 4", "due_date": "2026-12-21"},
+            ).status_code
+            in (200, 201)
+        )
+
+        # Configure Morning Digest with empty station_id and allow_personal_spoken_digest=True
+        cfg = client.put(
+            "/api/v1/owner/morning-digest",
+            headers=owner_headers,
+            json={
+                "enabled": True,
+                "daily_time": "07:00",
+                "timezone": "Asia/Ho_Chi_Minh",
+                "station_id": "",
+                "allow_personal_spoken_digest": True,
+            },
+        )
+        assert cfg.status_code == 200
+
+        # 1. Default force_speak=False suppresses spoken playback during Quiet Hours AND empty station forces shared_room
+        quiet_res = client.post(
+            "/api/v1/owner/morning-digest/run",
+            headers=owner_headers,
+            json={"speak": True},
+        )
+        assert quiet_res.status_code == 200
+        qbody = quiet_res.json()
+        assert qbody["status"] == "suppressed_quiet_hours"
+        assert qbody["playback_queued"] is False
+        assert qbody["spoken_text"] == ""
+        assert qbody["privacy_scope"] == "shared_room"
+
+        # 2. Explicit force_speak=True bypasses Quiet Hours, still forces shared_room because saved station_id is empty!
+        forced_res = client.post(
+            "/api/v1/owner/morning-digest/run",
+            headers=owner_headers,
+            json={"speak": True, "force_speak": True, "station_id": "living_room"},
+        )
+        assert forced_res.status_code == 200
+        fbody = forced_res.json()
+        assert fbody["status"] == "completed"
+        assert fbody["playback_queued"] is True
+        assert fbody["privacy_scope"] == "shared_room"
+        assert "Báo cáo mật quý 4" not in fbody["spoken_text"]
+        polled, _ = app.state.voice_station_hub.poll_playback("living_room")
+        assert len(polled) == 1
+        assert polled[0]["privacy_scope"] == "shared_room"
+        assert "Báo cáo mật quý 4" not in polled[0]["text"]
+
+        # 3. Verify run_ad_hoc_morning_digest acquires RoutineScheduler._exec_semaphore (Semaphore(1))
+        scheduler = app.state.routine_scheduler
+        composer = app.state.morning_digest_composer
+        orig_compose = composer.compose
+        in_flight = 0
+        max_in_flight = 0
+
+        async def _slow_compose(*args: Any, **kwargs: Any) -> Any:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.05)
+            try:
+                return await orig_compose(*args, **kwargs)
+            finally:
+                in_flight -= 1
+
+        composer.compose = _slow_compose  # type: ignore[method-assign]
+        try:
+            async def _run_concurrent() -> None:
+                from app.security.access_policy import Principal
+
+                owner = Principal.from_user_id("owner")
+                await asyncio.gather(
+                    scheduler.run_ad_hoc_morning_digest(owner, composer=composer, speak=False),
+                    scheduler.run_ad_hoc_morning_digest(owner, composer=composer, speak=False),
+                )
+
+            asyncio.run(_run_concurrent())
+            assert max_in_flight == 1
+        finally:
+            composer.compose = orig_compose  # type: ignore[method-assign]
+
 
 

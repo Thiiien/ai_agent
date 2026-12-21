@@ -21,7 +21,10 @@ from app.api.routes_scheduler import router as scheduler_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.api.routes_voice_station import router as voice_station_router
-from app.api.routes_weather import router as weather_router
+from app.api.routes_weather import (
+    refresh_latest_weather_summary,
+    router as weather_router,
+)
 from app.bridges.store import BridgeStore
 from app.core.config import Settings, is_loopback_host, resolve_runtime_dir
 from app.devices.hub import CompanionRealtimeHub
@@ -201,6 +204,7 @@ def create_app(
                 approval_store=app.state.approval_store,
                 user_store=app.state.user_store,
                 weather_summary_provider=lambda: latest_weather_summary_from_state(app.state),
+                weather_fetcher=lambda: refresh_latest_weather_summary(app.state),
             )
             app.state.morning_digest_composer = morning_digest_composer
         else:
@@ -299,6 +303,7 @@ def create_app(
         approval_store=application.state.approval_store,
         user_store=application.state.user_store,
         weather_summary_provider=lambda: latest_weather_summary_from_state(application.state),
+        weather_fetcher=lambda: refresh_latest_weather_summary(application.state),
     )
     application.state.morning_digest_composer = initial_digest_composer
     initial_routine_scheduler = RoutineScheduler(

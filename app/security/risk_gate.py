@@ -106,6 +106,7 @@ _ALWAYS_PRIVATE_READ_TOOLS = frozenset(
         "read_sandbox_file",
         "list_sandbox_files",
         "recall_user_facts",
+        "run_morning_digest_now",
         *_COMPANION_PRIVATE_READ_TOOLS,
     }
 )
@@ -214,7 +215,11 @@ def session_has_untrusted_external_history(session: Any) -> bool:
             c_type = item.get("type") if isinstance(item, dict) else getattr(item, "type", "")
             if c_type == "function_result":
                 res = str((item.get("result") if isinstance(item, dict) else getattr(item, "result", "")) or "")
-                if "<untrusted_web_source" in res or "<untrusted_notification" in res:
+                if (
+                    "<untrusted_web_source" in res
+                    or "<untrusted_notification" in res
+                    or "[Nguồn ngoài không tin cậy / Taint Lock]" in res
+                ):
                     return True
     return False
 
@@ -550,6 +555,13 @@ class RiskGateMiddleware(FunctionMiddleware):
             res_str = _stringify_result(raw_res)
             if mark_web_tainted or fn_name in _WEB_EGRESS_TOOLS:
                 self.untrusted_web_tainted = True
+            elif fn_name == "run_morning_digest_now":
+                self.private_data_tainted = True
+                if (
+                    "<untrusted_web_source" in res_str
+                    or "[Nguồn ngoài không tin cậy / Taint Lock]" in res_str
+                ):
+                    self.untrusted_web_tainted = True
             elif fn_name == "search_personal_knowledge" and "<user_document" in res_str:
                 self.private_data_tainted = True
         except PermissionError as exc:
@@ -944,6 +956,13 @@ class RiskGateMiddleware(FunctionMiddleware):
                 self.companion_private_tainted = True
                 if fn_name == "read_device_notifications" or "<untrusted_notification" in res_str:
                     self.untrusted_external_tainted = True
+            elif fn_name == "run_morning_digest_now":
+                self.private_data_tainted = True
+                if (
+                    "<untrusted_web_source" in res_str
+                    or "[Nguồn ngoài không tin cậy / Taint Lock]" in res_str
+                ):
+                    self.untrusted_web_tainted = True
             elif fn_name == "read_sandbox_file":
                 self.private_data_tainted = True
             elif fn_name == "list_sandbox_files" and "Thư mục trống" not in res_str:

@@ -550,6 +550,93 @@ async def fetch_external_url_safe(
     raise RuntimeError(f"Too many redirects (> {MAX_REDIRECTS}) while fetching '{url}'.")
 
 
+async def query_searxng_json(
+    *,
+    searxng_base_url: str,
+    query: str,
+    allowed_domains: Sequence[str] = (),
+    max_results: int = 5,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> list[dict[str, str]]:
+    """Query a SearXNG instance with format=json, enforcing HTTPS, host-suffix, and domain allowlist."""
+    effective_q = query
+    if allowed_domains and len(allowed_domains) <= 4:
+        site_clause = " OR ".join(f"site:{d}" for d in allowed_domains)
+        effective_q = f"{query} ({site_clause})"
+
+    searx_base = searxng_base_url.rstrip("/")
+    searx_url = f"{searx_base}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS, connect=4.0),
+            trust_env=should_trust_proxy_env(searx_url),
+            headers={
+                "User-Agent": "ai_agent/0.2 (+local-personal-assistant)",
+                "Accept": "application/json",
+            },
+        ) as client:
+            resp = await client.get(searx_url)
+    except httpx.TimeoutException as exc:
+        raise RuntimeError(
+            f"SearXNG search timed out at '{searx_base}': {exc}"
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise RuntimeError(
+            f"SearXNG endpoint '{searx_base}' is unreachable: {exc}"
+        ) from exc
+
+    if resp.status_code == 403:
+        raise RuntimeError(
+            f"SearXNG at '{searx_base}' returned HTTP 403 "
+            "(verify 'json' is enabled under search.formats in SearXNG settings.yml)."
+        )
+    if resp.status_code >= 400:
+        raise RuntimeError(f"SearXNG at '{searx_base}' returned HTTP {resp.status_code}.")
+
+    try:
+        payload = resp.json()
+    except ValueError as exc:
+        raise RuntimeError(
+            f"SearXNG at '{searx_base}' returned malformed JSON: {exc}"
+        ) from exc
+    raw_results = payload.get("results") if isinstance(payload, dict) else None
+    if not isinstance(raw_results, list):
+        raise RuntimeError(
+            f"SearXNG at '{searx_base}' returned malformed JSON payload "
+            "(expected object with 'results' list)."
+        )
+
+    results: list[dict[str, str]] = []
+    seen_urls: set[str] = set()
+    for item in raw_results:
+        if not isinstance(item, dict):
+            continue
+        u = str(item.get("url") or "").strip()
+        host = (urlparse(u).hostname or "").lower().rstrip(".")
+        if (
+            not u.startswith("https://")
+            or not host
+            or host == "localhost"
+            or host.endswith(_BLOCKED_HOST_SUFFIXES)
+            or u in seen_urls
+        ):
+            continue
+        if allowed_domains and not is_domain_allowed(host, allowed_domains):
+            continue
+        seen_urls.add(u)
+        results.append(
+            {
+                "title": str(item.get("title") or "").strip() or host,
+                "url": u,
+                "snippet": str(item.get("content") or "").strip(),
+            }
+        )
+        if len(results) >= max_results:
+            break
+    return results
+
+
 def slugify_topic(topic: str) -> str:
     norm = unicodedata.normalize("NFKD", topic.strip().lower().replace("đ", "d").replace("Đ", "d"))
     ascii_only = norm.encode("ascii", "ignore").decode("ascii")
@@ -639,82 +726,20 @@ def build_web_and_learning_tools(
                     return cached_val
                 _WEB_SEARCH_CACHE.pop(cache_key, None)
 
-        effective_q = clean_q
-        if policy.allowed_web_domains and len(policy.allowed_web_domains) <= 4:
-            site_clause = " OR ".join(f"site:{d}" for d in policy.allowed_web_domains)
-            effective_q = f"{clean_q} ({site_clause})"
-
         results: list[dict[str, str]] = []
         if policy.searxng_base_url:
-            searx_base = policy.searxng_base_url.rstrip("/")
-            searx_url = f"{searx_base}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
-            try:
-                async with httpx.AsyncClient(
-                    transport=web_transport,
-                    timeout=httpx.Timeout(WEB_TIMEOUT_SECONDS, connect=4.0),
-                    trust_env=should_trust_proxy_env(searx_url),
-                    headers={
-                        "User-Agent": "ai_agent/0.2 (+local-personal-assistant)",
-                        "Accept": "application/json",
-                    },
-                ) as client:
-                    resp = await client.get(searx_url)
-            except httpx.TimeoutException as exc:
-                raise RuntimeError(
-                    f"SearXNG search timed out at '{searx_base}': {exc}"
-                ) from exc
-            except httpx.HTTPError as exc:
-                raise RuntimeError(
-                    f"SearXNG endpoint '{searx_base}' is unreachable: {exc}"
-                ) from exc
-
-            if resp.status_code == 403:
-                raise RuntimeError(
-                    f"SearXNG at '{searx_base}' returned HTTP 403 "
-                    "(verify 'json' is enabled under search.formats in SearXNG settings.yml)."
-                )
-            if resp.status_code >= 400:
-                raise RuntimeError(f"SearXNG at '{searx_base}' returned HTTP {resp.status_code}.")
-
-            try:
-                payload = resp.json()
-            except ValueError as exc:
-                raise RuntimeError(
-                    f"SearXNG at '{searx_base}' returned malformed JSON: {exc}"
-                ) from exc
-            raw_results = payload.get("results") if isinstance(payload, dict) else None
-            if not isinstance(raw_results, list):
-                raise RuntimeError(
-                    f"SearXNG at '{searx_base}' returned malformed JSON payload "
-                    "(expected object with 'results' list)."
-                )
-            seen_urls: set[str] = set()
-            for item in raw_results:
-                if not isinstance(item, dict):
-                    continue
-                u = str(item.get("url") or "").strip()
-                host = (urlparse(u).hostname or "").lower().rstrip(".")
-                if (
-                    not u.startswith("https://")
-                    or not host
-                    or host == "localhost"
-                    or host.endswith(_BLOCKED_HOST_SUFFIXES)
-                    or u in seen_urls
-                ):
-                    continue
-                if policy.allowed_web_domains and not is_domain_allowed(host, policy.allowed_web_domains):
-                    continue
-                seen_urls.add(u)
-                results.append(
-                    {
-                        "title": str(item.get("title") or "").strip() or host,
-                        "url": u,
-                        "snippet": str(item.get("content") or "").strip(),
-                    }
-                )
-                if len(results) >= cap:
-                    break
+            results = await query_searxng_json(
+                searxng_base_url=policy.searxng_base_url,
+                query=clean_q,
+                allowed_domains=policy.allowed_web_domains,
+                max_results=cap,
+                transport=web_transport,
+            )
         else:
+            effective_q = clean_q
+            if policy.allowed_web_domains and len(policy.allowed_web_domains) <= 4:
+                site_clause = " OR ".join(f"site:{d}" for d in policy.allowed_web_domains)
+                effective_q = f"{clean_q} ({site_clause})"
             html_provider = settings.web_search_html_url.strip()
             if not html_provider:
                 raise RuntimeError(

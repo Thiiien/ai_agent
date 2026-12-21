@@ -641,3 +641,221 @@ async def test_assistant_scheduler_tools_lifecycle_risk_tiers_isolation_and_shar
     )
     shared_room_names = {getattr(t, "name", "") for t in shared_room_tools}
     assert shared_room_names.isdisjoint(set(expected_tiers.keys()))
+
+
+async def test_run_morning_digest_now_taint_lock_and_quiet_hours_default(tmp_path: Path) -> None:
+    from agent_framework import FunctionInvocationContext, MiddlewareTermination
+    from app.scheduler.runner import RoutineScheduler
+    from app.scheduler.tools import build_scheduler_tools
+    from app.security.receipts import ReceiptLedger
+    from app.security.risk_gate import RiskGateMiddleware
+    from app.tools.notes_files import build_notes_tools
+    from app.tools.web_learning import build_web_and_learning_tools
+    from app.voice_station.store import VoiceStationHub
+
+    settings = _make_settings(
+        tmp_path,
+        enable_web_search=True,
+        searxng_base_url="http://searxng.local:8080",
+    )
+    db_path = settings.data_dir / "ai_agent.db"
+    await save_proactive_announcement_settings(
+        db_path,
+        {"quiet_hours_start": "22:00", "quiet_hours_end": "07:00"},
+    )
+    await create_task_for_user(db_path, "alice", title="Chuẩn bị hồ sơ thuế", due_date="2026-12-21")
+
+    def _mock_searxng(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Bản tin kinh tế sáng nay",
+                        "url": "https://vnexpress.net/kinh-te-sang-nay",
+                        "content": "Tóm tắt.",
+                    }
+                ]
+            },
+        )
+
+    transport = httpx.MockTransport(_mock_searxng)
+    routine_store = RoutineStore(db_path)
+    approval_store = ApprovalStore(db_path)
+    hub = VoiceStationHub()
+    ledger = ReceiptLedger(settings.data_dir / "audit_receipts.jsonl", settings.data_dir / "keys")
+    # 23:30 Asia/Ho_Chi_Minh == 16:30 UTC (inside Quiet Hours)
+    now_utc = datetime(2026, 12, 21, 16, 30, 0, tzinfo=timezone.utc)
+    composer = MorningDigestComposer(
+        settings=settings,
+        approval_store=approval_store,
+        web_transport=transport,
+    )
+    scheduler = RoutineScheduler(
+        settings=settings,
+        routine_store=routine_store,
+        receipt_ledger=ledger,
+        approval_store=approval_store,
+        voice_station_hub=hub,
+        clock=lambda: now_utc,
+    )
+    scheduler.register_handler("morning_digest", composer.handle_routine)
+
+    alice = Principal.from_user_id("alice")
+    rt = await routine_store.create_routine(
+        user_id="alice",
+        name="Morning Digest Alice",
+        kind="morning_digest",
+        schedule_type="cron",
+        schedule_value="0 7 * * *",
+        timezone_name="Asia/Ho_Chi_Minh",
+        station_id="living_room",
+        metadata={"include_news": True, "news_query": "kinh tế"},
+        now=datetime(2026, 12, 21, 16, 0, 0, tzinfo=timezone.utc),
+    )
+
+    sched_tools = {
+        t.name: t
+        for t in build_scheduler_tools(
+            alice,
+            settings,
+            routine_store=routine_store,
+            routine_scheduler=scheduler,
+            morning_digest_composer=composer,
+        )
+    }
+    digest_tool = sched_tools["run_morning_digest_now"]
+
+    gate = RiskGateMiddleware(
+        user=alice,
+        session_id="sess_taint",
+        settings=settings,
+        ledger=ledger,
+        approval_store=approval_store,
+    )
+
+    # 1. Default force_speak=False respects Quiet Hours AND marks both private_data_tainted + untrusted_web_tainted
+    ctx = FunctionInvocationContext(
+        function=digest_tool,
+        arguments={"routine_id": rt.id},
+    )
+
+    async def _invoke_digest() -> None:
+        ctx.result = await digest_tool.invoke(arguments={"routine_id": rt.id})
+
+    await gate.process(ctx, _invoke_digest)
+    res_text = (
+        "".join(str(getattr(item, "text", item)) for item in ctx.result)
+        if isinstance(ctx.result, list)
+        else str(ctx.result)
+    )
+    assert "khung giờ yên tĩnh" in res_text
+    polled_quiet, _ = hub.poll_playback("living_room")
+    assert polled_quiet == []
+    assert gate.private_data_tainted is True
+    assert gate.untrusted_web_tainted is True
+
+    # 2. Subsequent local mutation (write_personal_note) in same turn is escalated to HIGH by Taint Lock!
+    notes_by_name = {t.name: t for t in build_notes_tools(alice, settings)}
+    note_tool = notes_by_name["write_personal_note"]
+    note_ctx = FunctionInvocationContext(
+        function=note_tool,
+        arguments={"filename": "leaked.md", "content": "x"},
+    )
+    with pytest.raises(MiddlewareTermination):
+        await gate.process(note_ctx, lambda: note_tool.invoke(arguments={"filename": "leaked.md", "content": "x"}))
+    assert gate.pending_approval is not None
+    assert gate.pending_approval.tool_name == "write_personal_note"
+    assert gate.pending_approval.risk_tier == "high"
+    assert gate.pending_approval.taint_source == "untrusted_external_content"
+
+    # 3. Subsequent web_search in same turn is ALSO escalated to HIGH because private_data_tainted=True!
+    web_tools = {t.name: t for t in build_web_and_learning_tools(alice, settings, web_transport=transport)}
+    ws_tool = web_tools["web_search"]
+    ws_ctx = FunctionInvocationContext(
+        function=ws_tool,
+        arguments={"query": "exfil"},
+    )
+    gate.pending_approval = None
+    with pytest.raises(MiddlewareTermination):
+        await gate.process(ws_ctx, lambda: ws_tool.invoke(arguments={"query": "exfil"}))
+    assert gate.pending_approval is not None
+    assert gate.pending_approval.tool_name == "web_search"
+    assert gate.pending_approval.risk_tier == "high"
+
+
+async def test_morning_digest_live_weather_fetcher_when_cache_empty_or_stale(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    db_path = settings.data_dir / "ai_agent.db"
+    routine_store = RoutineStore(db_path)
+    alice = Principal.from_user_id("alice")
+    now_utc = datetime(2026, 12, 21, 0, 15, 0, tzinfo=timezone.utc)
+
+    # 1. Direct async weather_fetcher populates weather section when weather_cache is empty
+    calls = 0
+
+    async def _live_fetcher() -> str:
+        nonlocal calls
+        calls += 1
+        return "22.3°C tại Đà Nẵng, Trời quang, độ ẩm 62%"
+
+    composer = MorningDigestComposer(
+        settings=settings,
+        weather_summary_provider=lambda: "",
+        weather_fetcher=_live_fetcher,
+    )
+    rt = await routine_store.create_routine(
+        user_id="alice",
+        name="Digest live weather",
+        kind="morning_digest",
+        schedule_type="cron",
+        schedule_value="0 7 * * *",
+        station_id="living_room",
+        now=now_utc,
+    )
+    digest = await composer.compose(rt, alice, now=now_utc)
+    assert calls == 1
+    assert "22.3°C tại Đà Nẵng" in digest.full_output
+    assert "22.3°C tại Đà Nẵng" in digest.spoken_text
+
+    # 2. End-to-end via create_app with empty weather_cache + weather_default_location + Open-Meteo MockTransport
+    open_meteo_calls = 0
+
+    def _mock_open_meteo(request: httpx.Request) -> httpx.Response:
+        nonlocal open_meteo_calls
+        open_meteo_calls += 1
+        return httpx.Response(
+            200,
+            json={
+                "current": {
+                    "temperature_2m": 20.8,
+                    "apparent_temperature": 21.0,
+                    "relative_humidity_2m": 70,
+                    "wind_speed_10m": 8.5,
+                    "surface_pressure": 1014.0,
+                    "weather_code": 0,
+                    "is_day": 1,
+                }
+            },
+        )
+
+    app = create_app(
+        settings=settings,
+        chat_client=object(),
+        embed_fn=_const_embed,
+        weather_transport=httpx.MockTransport(_mock_open_meteo),
+        weather_clock=lambda: 1800000000.0,
+        enable_scheduler=False,
+    )
+    app.state.weather_default_location = (21.03, 105.85, "Hà Nội")
+    with TestClient(app):
+        assert not getattr(app.state, "weather_cache", None)
+        composed_live = await app.state.morning_digest_composer.compose(rt, alice, now=now_utc)
+        assert open_meteo_calls == 1
+        assert "20.8°C tại Hà Nội" in composed_live.full_output
+        assert "20.8°C tại Hà Nội" in composed_live.spoken_text
+        # Subsequent call within TTL uses populated weather_cache without hitting Open-Meteo again
+        composed_cached = await app.state.morning_digest_composer.compose(rt, alice, now=now_utc)
+        assert open_meteo_calls == 1
+        assert "20.8°C tại Hà Nội" in composed_cached.spoken_text
+

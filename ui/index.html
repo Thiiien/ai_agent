@@ -1142,6 +1142,10 @@
                       <input type="checkbox" id="md-run-speak" checked />
                       <span>Phát loa TTS qua Voice Station đích</span>
                     </label>
+                    <label class="checkbox-inline">
+                      <input type="checkbox" id="md-run-force-speak" />
+                      <span>Bỏ qua khung giờ yên tĩnh (<code>force_speak</code>)</span>
+                    </label>
                   </div>
                 </div>
                 <div class="row end">
@@ -1167,9 +1171,9 @@
             </div>
           </div>
 
-          <!-- Create Custom Scheduled Routine -->
+          <!-- Create / Edit Custom Scheduled Routine -->
           <div class="card stack">
-            <h3>Tạo Scheduled Routine mới</h3>
+            <h3 id="sched-form-title">Tạo Scheduled Routine mới</h3>
             <p class="muted small">
               Tạo tác vụ tự động theo lịch <code>cron</code> (5 trường), định kỳ (<code>interval</code> theo giây, tối thiểu 60), hoặc chạy một lần (<code>once</code> ISO-8601). Hành động mức <code>HIGH</code> luôn dừng chờ <strong>Approval Request</strong>.
             </p>
@@ -1247,7 +1251,8 @@
                 ></textarea>
               </div>
 
-              <div class="row end">
+              <div class="row end gap-sm">
+                <button type="button" id="sched-edit-cancel-btn" class="btn btn-secondary hidden">Hủy sửa</button>
                 <button type="submit" id="sched-create-btn" class="btn btn-primary">+ Tạo Scheduled Routine</button>
               </div>
             </form>

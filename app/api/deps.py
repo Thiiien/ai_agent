@@ -487,6 +487,8 @@ def get_morning_digest_composer(
     approval_store: ApprovalStore = Depends(get_approval_store),
     user_store: UserStore = Depends(get_user_store),
 ) -> MorningDigestComposer:
+    from app.api.routes_weather import refresh_latest_weather_summary
+
     composer = getattr(request.app.state, "morning_digest_composer", None)
     if isinstance(composer, MorningDigestComposer):
         return composer
@@ -497,6 +499,7 @@ def get_morning_digest_composer(
         approval_store=approval_store,
         user_store=user_store,
         weather_summary_provider=lambda: latest_weather_summary_from_state(request.app.state),
+        weather_fetcher=lambda: refresh_latest_weather_summary(request.app.state),
     )
     request.app.state.morning_digest_composer = composer
     return composer

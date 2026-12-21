@@ -186,6 +186,71 @@ async def _fetch_open_meteo_snapshot(
     )
 
 
+def format_weather_snapshot_summary(snap: WeatherSnapshotResponse) -> str:
+    loc = f" tại {snap.location_name}" if snap.location_name else ""
+    return (
+        f"{snap.temperature_c}°C{loc}, {snap.condition_label}, "
+        f"độ ẩm {snap.humidity_percent}%"
+    )
+
+
+async def refresh_latest_weather_summary(state: Any) -> str:
+    """Return fresh outdoor weather summary, refreshing Open-Meteo when cached data is stale or coords are configured."""
+    cache = getattr(state, "weather_cache", None)
+    clock = getattr(state, "weather_clock", None)
+    now_epoch = float(clock()) if callable(clock) else time.time()
+    transport = getattr(state, "weather_transport", None)
+
+    target_lat: float | None = None
+    target_lon: float | None = None
+    target_loc = ""
+    fallback_summary = ""
+
+    if isinstance(cache, OrderedDict) and cache:
+        last_key, entry = next(reversed(cache.items()))
+        snap = getattr(entry, "snapshot", None)
+        if snap is not None:
+            fallback_summary = format_weather_snapshot_summary(snap)
+            fetched_at = float(getattr(entry, "fetched_at", 0.0) or 0.0)
+            age_seconds = max(0.0, now_epoch - fetched_at)
+            if age_seconds < WEATHER_CACHE_TTL_SECONDS:
+                return fallback_summary
+            if not isinstance(entry, _WeatherCacheEntry) and transport is None:
+                return fallback_summary
+            target_lat, target_lon = float(last_key[0]), float(last_key[1])
+            target_loc = str(getattr(snap, "location_name", "") or "")
+    else:
+        coords = getattr(state, "weather_default_location", None)
+        if isinstance(coords, (tuple, list)) and len(coords) >= 2:
+            target_lat = round(float(coords[0]), 2) + 0.0
+            target_lon = round(float(coords[1]), 2) + 0.0
+            target_loc = _sanitize_location(str(coords[2])) if len(coords) >= 3 else ""
+
+    if target_lat is None or target_lon is None:
+        return fallback_summary
+
+    try:
+        fresh = await _fetch_open_meteo_snapshot(
+            rounded_lat=target_lat,
+            rounded_lon=target_lon,
+            location_name=target_loc,
+            now_epoch=now_epoch,
+            transport=transport,
+        )
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        return fallback_summary
+
+    if not isinstance(cache, OrderedDict):
+        cache = OrderedDict()
+        state.weather_cache = cache
+    cache_key = (target_lat, target_lon)
+    cache[cache_key] = _WeatherCacheEntry(snapshot=fresh, fetched_at=now_epoch)
+    cache.move_to_end(cache_key)
+    while len(cache) > WEATHER_CACHE_MAX_ENTRIES:
+        cache.popitem(last=False)
+    return format_weather_snapshot_summary(fresh)
+
+
 @router.get("/weather", response_model=WeatherSnapshotResponse)
 async def get_local_weather(
     request: Request,
@@ -233,4 +298,5 @@ async def get_local_weather(
     cache.move_to_end(cache_key)
     while len(cache) > WEATHER_CACHE_MAX_ENTRIES:
         cache.popitem(last=False)
+    request.app.state.weather_default_location = (rounded_lat, rounded_lon, fresh.location_name)
     return fresh

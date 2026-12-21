@@ -559,3 +559,111 @@ async def test_scheduler_single_concurrency_lock_and_fastapi_lifespan(tmp_path: 
     assert app.state.routine_scheduler.is_running is False
 
 
+async def test_prompt_routine_blocks_private_spoken_leak_and_omits_scheduler_tools(
+    tmp_path: Path,
+) -> None:
+    from app.scheduler.tools import SCHEDULER_TOOL_NAMES
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    settings.ensure_data_dirs()
+    db_path = data_dir / "ai_agent.db"
+    init_db(db_path)
+
+    observed_tool_names: list[set[str]] = []
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        tool_defs = payload.get("tools") or []
+        names = {
+            str(t.get("function", {}).get("name", ""))
+            for t in tool_defs
+            if isinstance(t, dict)
+        }
+        observed_tool_names.append(names)
+        return httpx.Response(
+            200,
+            json={
+                "id": "c-prompt-priv",
+                "object": "chat.completion",
+                "created": 1700000200,
+                "model": "ai-agent-llm",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {
+                            "role": "assistant",
+                            "content": "Tóm tắt riêng tư: bạn còn 2 việc quan trọng.",
+                        },
+                    }
+                ],
+            },
+        )
+
+    store = RoutineStore(db_path)
+    hub = VoiceStationHub()
+    ledger = ReceiptLedger(data_dir / "audit_receipts.jsonl", data_dir / "keys")
+    now_utc = datetime(2026, 12, 21, 2, 0, 0, tzinfo=timezone.utc)  # 09:00 Asia/Ho_Chi_Minh
+    scheduler = RoutineScheduler(
+        settings=settings,
+        routine_store=store,
+        memory_store=MemoryStore(db_path),
+        approval_store=ApprovalStore(db_path),
+        receipt_ledger=ledger,
+        voice_station_hub=hub,
+        chat_client=_make_mock_chat_client(_mock_llm),
+        clock=lambda: now_utc,
+    )
+
+    # 1. Prompt routine with allow_personal_spoken_digest=False MUST NOT speak on shared speaker
+    rt_private = await store.create_routine(
+        user_id="alice",
+        name="Private daily summary",
+        kind="prompt",
+        prompt="Tóm tắt công việc riêng của tôi.",
+        schedule_type="cron",
+        schedule_value="0 9 * * *",
+        timezone_name="Asia/Ho_Chi_Minh",
+        station_id="living_room",
+        allow_personal_spoken_digest=False,
+        now=datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    log_priv = await scheduler.run_routine_now(rt_private.id, trigger="manual", force_speak=True)
+    assert log_priv.status == "completed"
+    assert "Tóm tắt riêng tư" in log_priv.full_output
+    assert log_priv.spoken_text == ""
+    queued_priv, _ = hub.poll_playback("living_room")
+    assert queued_priv == []
+
+    # Verify scheduler tools were NOT exposed inside prompt routine execution (prevents Semaphore self-deadlock)
+    assert len(observed_tool_names) == 1
+    assert observed_tool_names[0].isdisjoint(SCHEDULER_TOOL_NAMES)
+
+    # 2. Prompt routine with allow_personal_spoken_digest=True + station_id DOES speak with user_opted_in scope
+    rt_opted = await store.create_routine(
+        user_id="alice",
+        name="Opted-in bedroom briefing",
+        kind="prompt",
+        prompt="Tóm tắt công việc riêng của tôi.",
+        schedule_type="cron",
+        schedule_value="0 9 * * *",
+        timezone_name="Asia/Ho_Chi_Minh",
+        station_id="bedroom",
+        allow_personal_spoken_digest=True,
+        now=datetime(2026, 12, 21, 1, 0, 0, tzinfo=timezone.utc),
+    )
+    log_opted = await scheduler.run_routine_now(rt_opted.id, trigger="manual", force_speak=True)
+    assert log_opted.status == "completed"
+    assert "Tóm tắt riêng tư" in log_opted.spoken_text
+    queued_opted, _ = hub.poll_playback("bedroom")
+    assert len(queued_opted) == 1
+    assert queued_opted[0]["privacy_scope"] == "user_opted_in"
+    assert "Tóm tắt riêng tư" in queued_opted[0]["text"]
+
+
+

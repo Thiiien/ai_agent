@@ -30,6 +30,8 @@ DEPLOY_README_PATH = DEPLOY_DIR / "README.md"
 DEPLOY_SCRIPT_PATH = DEPLOY_DIR / "deploy.sh"
 LAUNCHER_PATH = REPO_ROOT / "scripts" / "run_local.ps1"
 LAUNCHER_CMD_PATH = REPO_ROOT / "scripts" / "run_local.cmd"
+WIN_DEPLOY_CMD_PATH = REPO_ROOT / "deploy.cmd"
+WIN_DEPLOY_PS1_PATH = REPO_ROOT / "scripts" / "deploy_windows.ps1"
 HOME_NODE_GUIDE_PATH = REPO_ROOT / "docs" / "HOME_NODE_GUIDE.md"
 LOCAL_RUN_GUIDE_PATH = REPO_ROOT / "docs" / "LOCAL_RUN_GUIDE.md"
 MODELFILE_PATH = REPO_ROOT / "Modelfile.ai-agent"
@@ -758,7 +760,18 @@ def test_home_node_setup_guides_document_required_topics() -> None:
 
     # Cross-linked from LOCAL_RUN_GUIDE.md
     assert "HOME_NODE_GUIDE.md" in local_guide
-    for expected_local_snippet in ("SearXNG", "127.0.0.1:8888", "SkipSearxng", "aegis-home-node-windows-", "build_release.py"):
+    for expected_local_snippet in (
+        "SearXNG",
+        "127.0.0.1:8888",
+        "SkipSearxng",
+        "aegis-home-node-windows-",
+        "build_release.py",
+        "deploy.cmd",
+        "deploy.cmd dry-run",
+        "deploy.cmd upgrade",
+        "deploy.cmd stop",
+        "deploy.cmd stop-all",
+    ):
         assert expected_local_snippet in local_guide, (
             f"LOCAL_RUN_GUIDE.md must document '{expected_local_snippet}'"
         )
@@ -800,6 +813,11 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "--upgrade",
         "--host-ollama",
         "--configure-ufw",
+        "deploy.cmd",
+        "deploy.cmd dry-run",
+        "deploy.cmd upgrade",
+        "deploy.cmd stop",
+        "deploy.cmd stop-all",
         "ghcr.io/",
         "GitHub Releases",
     ):
@@ -1307,9 +1325,11 @@ def test_build_release_safety_guard_and_validators(tmp_path: Path) -> None:
         "systemd/aegis-home-node.service",
         "README.md",
         "deploy.sh",
+        "deploy.cmd",
         "dist/ai_agent-0.1.0-py3-none-any.whl",
         "ui/index.html",
         "prompts/SOUL.md",
+        "scripts/deploy_windows.ps1",
         "scripts/run_local.cmd",
         "scripts/run_local.ps1",
     ):
@@ -1470,7 +1490,9 @@ def test_build_release_windows_and_all_targets_are_sourceless(tmp_path: Path) ->
         if p.is_file()
     }
     required_fixed = {
+        "deploy.cmd",
         "ui/index.html",
+        "scripts/deploy_windows.ps1",
         "scripts/run_local.cmd",
         "scripts/run_local.ps1",
         ".env.example",
@@ -1672,6 +1694,314 @@ def test_windows_launcher_unpacked_sourceless_bundle_setup_and_dry_run(tmp_path:
     # 5. Assistant Core launch explicitly passes AEGIS_RUNTIME_DIR = $RepoRoot
     ps_text = LAUNCHER_PATH.read_text(encoding="utf-8")
     assert '"AEGIS_RUNTIME_DIR"' in ps_text and "$RepoRoot" in ps_text
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 deployer syntax & unpacked dry-run check")
+def test_windows_deployer_syntax_and_dry_run_in_unpacked_release_bundle(tmp_path: Path) -> None:
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+    assert WIN_DEPLOY_CMD_PATH.is_file(), f"Missing root Windows deployer wrapper: {WIN_DEPLOY_CMD_PATH}"
+    assert WIN_DEPLOY_PS1_PATH.is_file(), f"Missing Windows deployer script: {WIN_DEPLOY_PS1_PATH}"
+
+    # 1. PowerShell 5.1 syntax validity on scripts/deploy_windows.ps1
+    parse_cmd = (
+        "$tokens = $null; $errors = $null; "
+        f"[void][System.Management.Automation.Language.Parser]::ParseFile('{WIN_DEPLOY_PS1_PATH}', [ref]$tokens, [ref]$errors); "
+        "if ($errors.Count -gt 0) { $errors | ForEach-Object { Write-Error $_.Message }; exit 1 }; "
+        "Write-Output 'SYNTAX_OK'"
+    )
+    proc_syntax = subprocess.run(
+        [pwsh, "-NoProfile", "-Command", parse_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_syntax.returncode == 0, f"PowerShell 5.1 syntax errors:\n{proc_syntax.stderr}\n{proc_syntax.stdout}"
+    assert "SYNTAX_OK" in proc_syntax.stdout
+
+    # 2. Build & unpack Windows release archive into isolated tmp_path outside repo
+    out_dir = tmp_path / "releases"
+    proc_build = subprocess.run(
+        [sys.executable, str(BUILD_RELEASE_SCRIPT), "--target", "windows", "--output-dir", str(out_dir)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=120,
+        check=False,
+    )
+    assert proc_build.returncode == 0, f"build_release.py failed:\n{proc_build.stdout}\n{proc_build.stderr}"
+    zips = list(out_dir.glob("aegis-home-node-windows-*.zip"))
+    assert len(zips) == 1
+
+    unpacked_root = tmp_path / "unpacked"
+    with zipfile.ZipFile(zips[0], "r") as zf:
+        zf.extractall(unpacked_root)
+    bundle_dirs = [p for p in unpacked_root.iterdir() if p.is_dir()]
+    assert len(bundle_dirs) == 1
+    bundle_dir = bundle_dirs[0]
+
+    assert (bundle_dir / "deploy.cmd").is_file(), "deploy.cmd must be at exact root of unpacked Windows bundle"
+    assert (bundle_dir / "scripts" / "deploy_windows.ps1").is_file()
+    assert not (bundle_dir / "pyproject.toml").exists()
+    bundled_wheels = list((bundle_dir / "dist").glob("ai_agent-*.whl"))
+    assert len(bundled_wheels) == 1
+    wheel_name = bundled_wheels[0].name
+    files_before = sorted(p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob("*"))
+
+    # 3. cmd.exe /c deploy.cmd dry-run directly inside unpacked bundle WITHOUT -PythonExe
+    proc_dry = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "dry-run"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_dry.returncode == 0, (
+        f"deploy.cmd dry-run failed (rc={proc_dry.returncode}):\nSTDOUT:\n{proc_dry.stdout}\nSTDERR:\n{proc_dry.stderr}"
+    )
+    out = proc_dry.stdout
+    step_markers = [f"[{i}/6]" for i in range(1, 7)]
+    positions = [out.find(marker) for marker in step_markers]
+    assert all(pos != -1 for pos in positions), f"Missing step markers in deploy.cmd dry-run output:\n{out}"
+    assert positions == sorted(positions), f"Steps out of order: {positions}\n{out}"
+    assert "mode=fresh-install" in out
+    assert "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09.tar.bz2" in out
+    assert "silero_vad.onnx" in out and "vi_VN-vais1000-medium" in out
+    assert f"{wheel_name}[voice]" in out
+    assert "Owner Console URL" in out and ":8001/ui/" in out
+    assert not (bundle_dir / ".env").exists(), "deploy.cmd dry-run must not create .env"
+    assert not (bundle_dir / ".env.ha.local").exists(), "deploy.cmd dry-run must not create .env.ha.local"
+    assert not (bundle_dir / "data").exists(), "deploy.cmd dry-run must not create data/"
+    assert not (bundle_dir / ".venv").exists(), "deploy.cmd dry-run must not create .venv/"
+    assert sorted(p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob("*")) == files_before
+
+    # 4. cmd.exe /c deploy.cmd upgrade -DryRun -SkipDevice directly inside unpacked bundle WITHOUT -PythonExe
+    proc_upgrade = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "upgrade", "-DryRun", "-SkipDevice"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_upgrade.returncode == 0, (
+        f"deploy.cmd upgrade -DryRun -SkipDevice failed (rc={proc_upgrade.returncode}):\n"
+        f"STDOUT:\n{proc_upgrade.stdout}\nSTDERR:\n{proc_upgrade.stderr}"
+    )
+    up_out = proc_upgrade.stdout
+    assert "mode=upgrade" in up_out
+    assert "-Stop" in up_out
+    assert f"{wheel_name}[voice]" in up_out
+    assert not (bundle_dir / ".env").exists()
+    assert not (bundle_dir / ".env.ha.local").exists()
+    assert not (bundle_dir / "data").exists()
+    assert not (bundle_dir / ".venv").exists()
+
+    # 5. Extra flags forwarding (-SkipVoiceModels, -NonInteractive, -SkipBridge, -SkipSearxng)
+    proc_flags = subprocess.run(
+        [
+            "cmd.exe",
+            "/c",
+            "deploy.cmd",
+            "dry-run",
+            "-SkipVoiceModels",
+            "-NonInteractive",
+            "-SkipBridge",
+            "-SkipSearxng",
+        ],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_flags.returncode == 0, (
+        f"deploy.cmd dry-run with extra flags failed:\nSTDOUT:\n{proc_flags.stdout}\nSTDERR:\n{proc_flags.stderr}"
+    )
+    assert "SkipVoiceModels" in proc_flags.stdout
+    assert "SkipBridge" in proc_flags.stdout
+    assert "SkipSearxng" in proc_flags.stdout
+    assert sorted(p.relative_to(bundle_dir).as_posix() for p in bundle_dir.rglob("*")) == files_before
+
+    # 6. Sibling offline voice_models directory is detected in dry-run without copying
+    offline_voice = unpacked_root / "voice_models" / "sherpa"
+    offline_voice.mkdir(parents=True)
+    proc_offline = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "dry-run"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_offline.returncode == 0, proc_offline.stderr
+    assert "offline voice_models" in proc_offline.stdout.lower()
+    assert not (bundle_dir / "data").exists()
+
+    # 7. deploy.cmd help exits 0 and documents subcommands & flags
+    proc_help = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "help"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=15,
+        check=False,
+    )
+    assert proc_help.returncode == 0, proc_help.stderr
+    for token in ("upgrade", "dry-run", "stop", "stop-all", "-SkipVoiceModels", "-NonInteractive"):
+        assert token in proc_help.stdout
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows deployer secret generation & idempotency check")
+def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Path) -> None:
+    import re
+
+    bundle_dir = tmp_path / "win_bundle"
+    (bundle_dir / "scripts").mkdir(parents=True)
+    shutil.copy2(WIN_DEPLOY_CMD_PATH, bundle_dir / "deploy.cmd")
+    shutil.copy2(WIN_DEPLOY_PS1_PATH, bundle_dir / "scripts" / "deploy_windows.ps1")
+    shutil.copy2(LAUNCHER_PATH, bundle_dir / "scripts" / "run_local.ps1")
+    shutil.copy2(REPO_ROOT / ".env.example", bundle_dir / ".env.example")
+
+    # 1. Fresh config initialization creates .env and .env.ha.local with matching random secrets (UTF-8 no BOM)
+    proc_init = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_init.returncode == 0, (
+        f"deploy.cmd -InitConfigOnly failed:\nSTDOUT:\n{proc_init.stdout}\nSTDERR:\n{proc_init.stderr}"
+    )
+    assert "owner_token_generated=True" in proc_init.stdout
+
+    env_path = bundle_dir / ".env"
+    ha_env_path = bundle_dir / ".env.ha.local"
+    assert env_path.is_file() and ha_env_path.is_file()
+    assert not env_path.read_bytes().startswith(b"\xef\xbb\xbf"), ".env must be UTF-8 without BOM"
+    assert not ha_env_path.read_bytes().startswith(b"\xef\xbb\xbf"), ".env.ha.local must be UTF-8 without BOM"
+
+    env_first = _parse_env_template(env_path)
+    ha_first = _parse_env_template(ha_env_path)
+
+    assert env_first["API_TOKENS"].startswith("owner:")
+    owner_token = env_first["API_TOKENS"].split("owner:", 1)[1]
+    assert re.fullmatch(r"[0-9a-f]{48}", owner_token), f"Expected 48-char hex owner token, got {owner_token!r}"
+    assert ha_first["AEGIS_OWNER_TOKEN"] == owner_token
+    assert re.fullmatch(r"[0-9a-f]{48}", env_first["VOICE_STATION_TOKEN"])
+    assert re.fullmatch(r"[0-9a-f]{64}", env_first["SEARXNG_SECRET"])
+    assert re.fullmatch(r"[0-9a-f]{48}", ha_first["AEGIS_BRIDGE_TOKEN"])
+    assert re.fullmatch(r"[0-9a-f]{48}", ha_first["AEGIS_BRIDGE_WEBHOOK_SECRET"])
+    assert re.fullmatch(r"[0-9a-f]{48}", ha_first["HA_EVENT_SECRET"])
+    assert ha_first["HA_ACCESS_TOKEN"] == ""
+    assert ha_first["AEGIS_CORE_URL"] == "http://127.0.0.1:8001"
+    assert ha_first["HA_BASE_URL"] == "http://127.0.0.1:8123"
+
+    distinct_secrets = {
+        owner_token,
+        env_first["VOICE_STATION_TOKEN"],
+        env_first["SEARXNG_SECRET"],
+        ha_first["AEGIS_BRIDGE_TOKEN"],
+        ha_first["AEGIS_BRIDGE_WEBHOOK_SECRET"],
+        ha_first["HA_EVENT_SECRET"],
+    }
+    assert len(distinct_secrets) == 6, "All generated secrets must be distinct random values"
+
+    # 2. Populate HA_ACCESS_TOKEN, then re-run and run upgrade: all existing secrets & HA_ACCESS_TOKEN stay verbatim
+    real_ha_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.operator-ha-token-123"
+    ha_text = ha_env_path.read_text(encoding="utf-8").replace(
+        "HA_ACCESS_TOKEN=",
+        f"HA_ACCESS_TOKEN={real_ha_token}",
+        1,
+    )
+    ha_env_path.write_text(ha_text, encoding="utf-8")
+
+    for cmd_args in (
+        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
+        ["cmd.exe", "/c", "deploy.cmd", "upgrade", "-InitConfigOnly"],
+    ):
+        proc_rerun = subprocess.run(
+            cmd_args,
+            cwd=str(bundle_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        assert proc_rerun.returncode == 0, f"{cmd_args} failed:\n{proc_rerun.stdout}\n{proc_rerun.stderr}"
+        assert "owner_token_generated=False" in proc_rerun.stdout
+        env_after = _parse_env_template(env_path)
+        ha_after = _parse_env_template(ha_env_path)
+        assert env_after["API_TOKENS"] == env_first["API_TOKENS"]
+        assert env_after["VOICE_STATION_TOKEN"] == env_first["VOICE_STATION_TOKEN"]
+        assert env_after["SEARXNG_SECRET"] == env_first["SEARXNG_SECRET"]
+        assert ha_after["AEGIS_OWNER_TOKEN"] == owner_token
+        assert ha_after["AEGIS_BRIDGE_TOKEN"] == ha_first["AEGIS_BRIDGE_TOKEN"]
+        assert ha_after["AEGIS_BRIDGE_WEBHOOK_SECRET"] == ha_first["AEGIS_BRIDGE_WEBHOOK_SECRET"]
+        assert ha_after["HA_EVENT_SECRET"] == ha_first["HA_EVENT_SECRET"]
+        assert ha_after["HA_ACCESS_TOKEN"] == real_ha_token
+
+    # 3. Pre-existing multi-user API_TOKENS in .env propagates owner token into newly created .env.ha.local
+    ha_env_path.unlink()
+    env_path.write_text(
+        'BACKEND_PORT=8011\nAPI_TOKENS="owner:custom-owner-99,guest:guest-tok"\nVOICE_STATION_TOKEN="custom-vs"\nSEARXNG_SECRET="custom-sx"\n',
+        encoding="utf-8",
+    )
+    proc_existing = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_existing.returncode == 0, proc_existing.stderr
+    assert "owner_token_generated=False" in proc_existing.stdout
+    env_custom = _parse_env_template(env_path)
+    ha_custom = _parse_env_template(ha_env_path)
+    assert env_custom["API_TOKENS"] == "owner:custom-owner-99,guest:guest-tok"
+    assert env_custom["VOICE_STATION_TOKEN"] == "custom-vs"
+    assert env_custom["SEARXNG_SECRET"] == "custom-sx"
+    assert ha_custom["AEGIS_OWNER_TOKEN"] == "custom-owner-99"
+    assert ha_custom["AEGIS_CORE_URL"] == "http://127.0.0.1:8011"
+
+    # 4. deploy.cmd stop delegates cleanly to scripts\run_local.ps1 -Stop
+    proc_stop = subprocess.run(
+        ["cmd.exe", "/c", "deploy.cmd", "stop"],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_stop.returncode == 0, f"deploy.cmd stop failed:\n{proc_stop.stdout}\n{proc_stop.stderr}"
+    assert "[STOP]" in proc_stop.stdout
 
 
 def _find_working_bash() -> str | None:

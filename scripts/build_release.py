@@ -288,6 +288,8 @@ def build_windows_release(args: argparse.Namespace) -> list[Path]:
     entries.extend(_collect_directory_entries(REPO_ROOT / "prompts", "prompts"))
 
     fixed_sources: list[tuple[str, Path]] = [
+        ("deploy.cmd", REPO_ROOT / "deploy.cmd"),
+        ("scripts/deploy_windows.ps1", REPO_ROOT / "scripts" / "deploy_windows.ps1"),
         ("scripts/run_local.cmd", REPO_ROOT / "scripts" / "run_local.cmd"),
         ("scripts/run_local.ps1", REPO_ROOT / "scripts" / "run_local.ps1"),
         (".env.example", REPO_ROOT / ".env.example"),

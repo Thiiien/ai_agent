@@ -65,7 +65,29 @@ Kiểm tra nhanh cấu hình, thư viện và danh sách Mic/Loa đã nhận:
 
 ---
 
-## 3. Khởi chạy & kiểm thử Home Node trên Windows (`scripts/run_local.cmd` & `scripts/run_local.ps1`)
+## 3. Khởi chạy & triển khai một lệnh Home Node trên Windows (`deploy.cmd` & `scripts/run_local.cmd`)
+
+### Bước 3.0 — Triển khai một lệnh tự động trên PC Windows (`deploy.cmd`)
+
+Dùng trực tiếp `deploy.cmd` ở thư mục gốc (hoạt động đồng nhất cả trong repo mã nguồn lẫn ở thư mục gốc của gói phát hành Windows `.zip`) để kiểm tra điều kiện tiên quyết (`Python 3.13`, `Ollama`, `Docker Desktop`), tự sinh chuỗi bí mật ngẫu nhiên khớp nhau cho `.env` & `.env.ha.local` (không ghi đè cấu hình hay `HA_ACCESS_TOKEN` đã có), khởi chạy **Home Assistant** trước để nhập `HA_ACCESS_TOKEN` một lần, tải/chép mô hình giọng nói tiếng Việt offline (Sherpa-ONNX, Silero VAD, Piper), cài đặt và khởi chạy toàn bộ ngăn xếp qua `scripts/run_local.ps1`:
+
+```cmd
+:: Xem trước toàn bộ kế hoạch triển khai mà không tạo tệp hay thay đổi máy chủ
+deploy.cmd dry-run
+
+:: Cài đặt mới hoặc chạy lại idempotent (tự sinh bí mật còn thiếu, tải mô hình giọng nói, khởi chạy & kiểm tra sức khỏe)
+deploy.cmd
+
+:: Nâng cấp sạch (dừng daemon cũ, giữ nguyên .env, .env.ha.local, data/ và volume Docker rồi cài mới & khởi chạy)
+deploy.cmd upgrade
+
+:: Tùy chọn bỏ qua tải mô hình giọng nói hoặc chạy không tương tác
+deploy.cmd -SkipVoiceModels -NonInteractive
+
+:: Dừng các daemon cục bộ hoặc dừng cả container Docker
+deploy.cmd stop
+deploy.cmd stop-all
+```
 
 ### Bước 3.1 — Cấu hình `VOICE_STATION_TOKEN` trong `.env`
 
@@ -219,11 +241,20 @@ Mỗi khi gắn thẻ phát hành `v*` (hoặc chạy thủ công workflow `.git
     # Nâng cấp giữ nguyên bí mật/volume, dùng Ollama trên host hoặc bật tường lửa UFW chỉ cho mạng LAN
     sudo bash deploy.sh --upgrade --host-ollama --configure-ufw
     ```
-  - **Windows PC**: `aegis-home-node-windows-<version>.zip` (gồm bánh xe biên dịch `dist/ai_agent-*.whl`, giao diện **Owner Console** `ui/`, `prompts/`, `scripts/run_local.cmd`, `Modelfile.ai-agent`, `deploy/home-node/searxng/settings.yml`) — giải nén vào bất kỳ thư mục nào rồi chạy:
+  - **Windows PC**: `aegis-home-node-windows-<version>.zip` (gồm trình triển khai một lệnh `deploy.cmd`, `scripts/deploy_windows.ps1`, bánh xe biên dịch `dist/ai_agent-*.whl`, giao diện **Owner Console** `ui/`, `prompts/`, `scripts/run_local.cmd`, `Modelfile.ai-agent`, `deploy/home-node/searxng/settings.yml`) — giải nén vào bất kỳ thư mục nào rồi chạy:
     ```cmd
-    scripts\run_local.cmd setup
+    :: Kiểm thử kế hoạch triển khai không ghi tệp
+    deploy.cmd dry-run
+
+    :: Triển khai trọn bộ một lệnh (kiểm tra tiền đề, sinh bí mật .env/.env.ha.local, nhập HA_ACCESS_TOKEN, tải mô hình giọng nói, cài wheel [voice], khởi chạy)
+    deploy.cmd
+
+    :: Nâng cấp giữ nguyên bí mật & dữ liệu, hoặc dừng dịch vụ
+    deploy.cmd upgrade
+    deploy.cmd stop
+    deploy.cmd stop-all
     ```
-    Launcher tự phát hiện gói không mã nguồn (không có `pyproject.toml`, có `dist\ai_agent-*.whl`), tạo `.venv`, cài đặt `dist\ai_agent-*.whl[voice]`, thiết lập `AEGIS_RUNTIME_DIR` cho **Assistant Core** và khởi chạy toàn bộ ngăn xếp.
+    Trình triển khai tự phát hiện gói không mã nguồn (không có `pyproject.toml`, có `dist\ai_agent-*.whl`), tạo `.venv`, cài đặt `dist\ai_agent-*.whl[voice]`, thiết lập `AEGIS_RUNTIME_DIR` cho **Assistant Core** và khởi chạy toàn bộ ngăn xếp qua `scripts\run_local.ps1`.
 
 ### 8.2. Đóng gói & triển khai nội bộ / offline (`scripts/build_release.py`)
 Trên máy phát triển, tạo gói phát hành Linux, Windows hoặc cả hai tại `dist/releases/`:

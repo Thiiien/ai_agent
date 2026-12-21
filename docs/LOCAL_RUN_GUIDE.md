@@ -94,10 +94,25 @@ scripts\run_local.cmd stop-all
 
 Log chạy nền được ghi tại `data/logs/ollama_*.log`, `data/logs/ha_bridge.*.log`, `data/logs/assistant_core.*.log` và `data/logs/voice_station.*.log`.
 
-### Chạy trên PC Windows sạch không cần mã nguồn (Windows Release Bundle)
-Nếu muốn cài đặt trên PC Windows khác mà không cần `git clone` repo:
-1. Tải `aegis-home-node-windows-<version>.zip` từ **GitHub Releases** (hoặc tự đóng gói offline bằng `python scripts/build_release.py --target windows`).
-2. Giải nén vào thư mục tùy chọn rồi chạy `scripts\run_local.cmd setup` — script tự cài đặt từ gói `dist\ai_agent-*.whl[voice]` đi kèm thay vì cài editable từ mã nguồn, đồng thời gắn `AEGIS_RUNTIME_DIR` để **Assistant Core** tải đúng giao diện **Owner Console** (`ui/`) và `prompts/`.
+### Chạy trên PC Windows sạch không cần mã nguồn (Windows Release Bundle & `deploy.cmd`)
+Nếu muốn cài đặt trọn gói một lệnh trên PC Windows khác mà không cần `git clone` repo (hoặc chạy trực tiếp tại thư mục gốc repo):
+1. Tải `aegis-home-node-windows-<version>.zip` từ **GitHub Releases** (hoặc tự đóng gói offline bằng `python scripts/build_release.py --target windows`) và giải nén vào thư mục tùy chọn.
+2. Chạy trình triển khai một lệnh `deploy.cmd` ở thư mục gốc:
+   ```cmd
+   :: Xem trước kế hoạch triển khai không tạo tệp hay đụng Docker
+   deploy.cmd dry-run
+
+   :: Cài đặt mới hoặc chạy lại an toàn (kiểm tra Python/Ollama/Docker, tự sinh bí mật .env & .env.ha.local, nhập HA_ACCESS_TOKEN 1 lần, tải mô hình giọng nói tiếng Việt, cài dist\ai_agent-*.whl[voice], khởi chạy toàn bộ)
+   deploy.cmd
+
+   :: Nâng cấp (dừng daemon cũ, giữ nguyên .env/.env.ha.local/data/volume rồi cài lại & khởi chạy)
+   deploy.cmd upgrade
+
+   :: Dừng daemon cục bộ hoặc dừng cả container Docker
+   deploy.cmd stop
+   deploy.cmd stop-all
+   ```
+   Script tự cài đặt từ gói `dist\ai_agent-*.whl[voice]` đi kèm thay vì cài editable từ mã nguồn, đồng thời gắn `AEGIS_RUNTIME_DIR` qua `scripts\run_local.ps1` để **Assistant Core** tải đúng giao diện **Owner Console** (`ui/`) và `prompts/`.
 
 ---
 

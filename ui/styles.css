@@ -511,6 +511,11 @@ input:focus, select:focus, textarea:focus {
   margin: 0;
 }
 
+.code-block-sm {
+  max-height: 200px;
+  font-size: 12.5px;
+}
+
 /* Chat Playground */
 .chat-toolbar {
   display: flex;

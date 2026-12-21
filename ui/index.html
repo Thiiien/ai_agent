@@ -95,6 +95,7 @@
         <button type="button" class="nav-btn" data-tab="users">Users &amp; Access Keys</button>
         <button type="button" class="nav-btn" data-tab="bridges">Device Bridges &amp; Devices</button>
         <button type="button" class="nav-btn" data-tab="voice">Home Node &amp; Voice Station</button>
+        <button type="button" class="nav-btn" data-tab="scheduler">Lịch tự động &amp; Morning Digest</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -1024,6 +1025,274 @@
                 </div>
               </form>
               <div id="vs-test-announcement-result" class="alert alert-neutral hidden" role="status"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 10. SCHEDULED ROUTINES & MORNING DIGEST -->
+        <section id="tab-scheduler" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Lịch tự động (Scheduled Routine) &amp; Morning Digest</h2>
+              <p class="muted">
+                Cấu hình <strong>Morning Digest</strong> hàng ngày phát qua <strong>Voice Station</strong>, kiểm soát quyền riêng tư không gian chung, bật tin tức công khai qua <strong>SearXNG</strong> (chịu <strong>Taint Lock</strong>), quản lý các <strong>Scheduled Routine</strong> và theo dõi nhật ký thực thi kèm sổ cái <strong>Receipt</strong>.
+              </p>
+            </div>
+            <button type="button" id="sched-refresh-btn" class="btn btn-secondary btn-sm">Làm mới lịch</button>
+          </div>
+
+          <datalist id="sched-stations-datalist"></datalist>
+          <datalist id="sched-tz-datalist">
+            <option value="Asia/Ho_Chi_Minh"></option>
+            <option value="Asia/Bangkok"></option>
+            <option value="Asia/Singapore"></option>
+            <option value="UTC"></option>
+          </datalist>
+
+          <div class="grid-2">
+            <!-- Morning Digest Configuration -->
+            <div class="card stack">
+              <h3>Cấu hình Morning Digest hàng ngày</h3>
+              <p class="muted small">
+                Mặc định lời đọc trên <strong>Voice Station</strong> chỉ gồm thời tiết, <strong>Connected Device</strong> dùng chung và tin tức công khai; các <strong>Task</strong> và <strong>Home Briefing</strong> cá nhân luôn lưu trong bản văn riêng tư và chỉ đọc ra loa khi <strong>Owner</strong> bật tường minh.
+              </p>
+              <form id="md-settings-form" class="stack">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="md-enabled" checked />
+                  <strong>Bật lịch tự động Morning Digest hàng ngày</strong>
+                </label>
+
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="md-daily-time">Giờ phát hàng ngày (<code>HH:MM</code>)</label>
+                    <input id="md-daily-time" type="time" value="07:00" required />
+                  </div>
+                  <div class="field-group">
+                    <label for="md-timezone">Múi giờ IANA (<code>timezone</code>)</label>
+                    <input
+                      id="md-timezone"
+                      type="text"
+                      list="sched-tz-datalist"
+                      value="Asia/Ho_Chi_Minh"
+                      maxlength="64"
+                      required
+                    />
+                  </div>
+                </div>
+
+                <div class="field-group">
+                  <label for="md-station-id">Voice Station đích phát loa (để trống = chỉ lưu bản văn riêng tư)</label>
+                  <input
+                    id="md-station-id"
+                    type="text"
+                    list="sched-stations-datalist"
+                    maxlength="64"
+                    placeholder="vd: living_room (chọn Voice Station hoặc nhập mã trạm)"
+                  />
+                </div>
+
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="md-allow-personal" />
+                  <span>Cho phép đọc nội dung cá nhân ra loa (<code>allow_personal_spoken_digest</code>)</span>
+                </label>
+
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="md-include-news" />
+                  <span>Gộp tin tức công khai qua <strong>SearXNG</strong> (chịu <strong>Taint Lock</strong>, cần bật Web Search)</span>
+                </label>
+
+                <div class="field-group">
+                  <label for="md-news-query">Chủ đề / từ khóa tin tức <strong>SearXNG</strong> (<code>news_query</code>)</label>
+                  <input
+                    id="md-news-query"
+                    type="text"
+                    maxlength="120"
+                    placeholder="vd: tin tức nổi bật Việt Nam hôm nay"
+                  />
+                </div>
+
+                <div class="row between wrap gap-sm">
+                  <span id="md-settings-meta" class="small muted">Đang tải cấu hình Morning Digest...</span>
+                  <button type="submit" id="md-save-btn" class="btn btn-primary">Lưu cấu hình Morning Digest</button>
+                </div>
+                <div id="md-settings-feedback" class="alert hidden" role="status"></div>
+              </form>
+            </div>
+
+            <!-- 1-Click Live Run & Latest Digest Preview -->
+            <div class="card stack">
+              <h3>Chạy thử Morning Digest &amp; Bản tin mới nhất</h3>
+              <p class="muted small">
+                Tổng hợp ngay bản tin buổi sáng theo cấu hình hiện tại (có thể chọn chỉ xem trước văn bản hoặc phát loa TTS ngay tới <strong>Voice Station</strong>).
+              </p>
+              <form id="md-run-form" class="stack">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="md-run-station">Ghi đè Voice Station chạy thử (tùy chọn)</label>
+                    <input
+                      id="md-run-station"
+                      type="text"
+                      list="sched-stations-datalist"
+                      maxlength="64"
+                      placeholder="Mặc định theo cấu hình Morning Digest"
+                    />
+                  </div>
+                  <div class="field-group" style="justify-content: flex-end;">
+                    <label class="checkbox-inline">
+                      <input type="checkbox" id="md-run-speak" checked />
+                      <span>Phát loa TTS qua Voice Station đích</span>
+                    </label>
+                  </div>
+                </div>
+                <div class="row end">
+                  <button type="submit" id="md-run-now-btn" class="btn btn-primary">Chạy thử Morning Digest ngay</button>
+                </div>
+              </form>
+              <div id="md-run-result" class="alert alert-neutral hidden" role="status"></div>
+
+              <div class="stack">
+                <div class="row between wrap gap-sm">
+                  <strong class="small">Xem trước Morning Digest gần nhất</strong>
+                  <span id="md-latest-meta" class="small muted">Chưa có lượt chạy nào.</span>
+                </div>
+                <div class="field-group">
+                  <label for="md-latest-full">Bản văn đầy đủ riêng tư (<code>full_output</code>)</label>
+                  <pre id="md-latest-full" class="code-block code-block-sm">Chưa có dữ liệu.</pre>
+                </div>
+                <div class="field-group">
+                  <label for="md-latest-spoken">Lời đọc loa TTS (<code>spoken_text</code>)</label>
+                  <pre id="md-latest-spoken" class="code-block code-block-sm">Chưa có dữ liệu.</pre>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Create Custom Scheduled Routine -->
+          <div class="card stack">
+            <h3>Tạo Scheduled Routine mới</h3>
+            <p class="muted small">
+              Tạo tác vụ tự động theo lịch <code>cron</code> (5 trường), định kỳ (<code>interval</code> theo giây, tối thiểu 60), hoặc chạy một lần (<code>once</code> ISO-8601). Hành động mức <code>HIGH</code> luôn dừng chờ <strong>Approval Request</strong>.
+            </p>
+            <form id="sched-create-form" class="stack">
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="sched-new-name">Tên Scheduled Routine</label>
+                  <input
+                    id="sched-new-name"
+                    type="text"
+                    maxlength="120"
+                    placeholder="vd: Tóm tắt công việc cuối ngày"
+                    required
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="sched-new-user">User sở hữu</label>
+                  <select id="sched-new-user"></select>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="sched-new-type">Loại lịch (<code>schedule_type</code>)</label>
+                  <select id="sched-new-type">
+                    <option value="cron">cron (5 trường: phút giờ ngày tháng thứ)</option>
+                    <option value="interval">interval (định kỳ theo giây, &gt;= 60)</option>
+                    <option value="once">once (chạy 1 lần, ISO-8601)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="sched-new-value">Biểu thức lịch (<code>schedule_value</code>)</label>
+                  <input
+                    id="sched-new-value"
+                    type="text"
+                    maxlength="128"
+                    placeholder="vd: 0 20 * * 1-5 hoặc 3600"
+                    required
+                  />
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field-group">
+                  <label for="sched-new-tz">Múi giờ (<code>timezone</code>)</label>
+                  <input
+                    id="sched-new-tz"
+                    type="text"
+                    list="sched-tz-datalist"
+                    value="Asia/Ho_Chi_Minh"
+                    maxlength="64"
+                    required
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="sched-new-station">Voice Station phát loa (tùy chọn)</label>
+                  <input
+                    id="sched-new-station"
+                    type="text"
+                    list="sched-stations-datalist"
+                    maxlength="64"
+                    placeholder="Để trống = không phát loa"
+                  />
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="sched-new-prompt">Chỉ dẫn thực thi cho Assistant (<code>prompt</code>)</label>
+                <textarea
+                  id="sched-new-prompt"
+                  rows="2"
+                  maxlength="4000"
+                  placeholder="vd: Tổng hợp các Task đến hạn hôm nay và nhắc tôi chuẩn bị."
+                  required
+                ></textarea>
+              </div>
+
+              <div class="row end">
+                <button type="submit" id="sched-create-btn" class="btn btn-primary">+ Tạo Scheduled Routine</button>
+              </div>
+            </form>
+          </div>
+
+          <!-- Scheduled Routines Table -->
+          <div class="card stack">
+            <h3>Danh sách Scheduled Routines</h3>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Tên &amp; Loại</th>
+                    <th>User</th>
+                    <th>Lịch biểu &amp; Múi giờ</th>
+                    <th>Trạng thái &amp; Lịch chạy</th>
+                    <th>Voice Station</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="sched-routines-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- Routine Run Logs Viewer -->
+          <div id="sched-logs-panel" class="card stack hidden">
+            <div class="row between wrap gap-sm">
+              <h3 id="sched-logs-title">Nhật ký thực thi Scheduled Routine</h3>
+              <button type="button" id="sched-logs-close-btn" class="btn btn-ghost btn-sm">Đóng nhật ký</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Thời gian</th>
+                    <th>Nguồn</th>
+                    <th>Trạng thái</th>
+                    <th>Nội dung đầy đủ (<code>full_output</code>)</th>
+                    <th>Lời đọc loa (<code>spoken_text</code>)</th>
+                    <th>Lỗi</th>
+                  </tr>
+                </thead>
+                <tbody id="sched-logs-tbody"></tbody>
+              </table>
             </div>
           </div>
         </section>

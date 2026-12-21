@@ -321,6 +321,19 @@ function populateUserDropdowns(users) {
         .join("");
   }
 
+  const schedNewUser = $("sched-new-user");
+  if (schedNewUser) {
+    const prevSchedUser = schedNewUser.value || "owner";
+    schedNewUser.innerHTML = activeUsers
+      .map(
+        (u) =>
+          `<option value="${escapeHtml(u.user_id)}" ${
+            u.user_id === prevSchedUser ? "selected" : ""
+          }>${escapeHtml(u.user_id)} (${escapeHtml(u.display_name || u.user_id)})</option>`
+      )
+      .join("");
+  }
+
   updateImpersonationBanner();
 }
 
@@ -355,6 +368,7 @@ async function switchTab(tabName) {
   if (tabName === "users") await loadUsersTab();
   if (tabName === "bridges") await loadBridgesTab();
   if (tabName === "voice") await loadVoiceTab();
+  if (tabName === "scheduler") await loadSchedulerTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1629,6 +1643,7 @@ function bindEvents() {
 
   bindBridgeEvents();
   bindVoiceEvents();
+  bindSchedulerEvents();
 }
 
 function splitCsvInput(raw) {
@@ -2820,6 +2835,368 @@ function bindVoiceEvents() {
     } finally {
       btn.disabled = false;
     }
+  });
+}
+
+/* ---------------- 10. SCHEDULED ROUTINES & MORNING DIGEST ---------------- */
+
+const schedulerUiState = {
+  selectedLogsRoutineId: "",
+  selectedLogsRoutineName: "",
+};
+
+function routineStatusBadge(status) {
+  const s = String(status || "").toLowerCase();
+  if (s === "active" || s === "completed") return `<span class="badge badge-ok">${escapeHtml(s)}</span>`;
+  if (s === "paused" || s === "blocked_approval" || s === "suppressed_quiet_hours") {
+    return `<span class="badge badge-warn">${escapeHtml(s)}</span>`;
+  }
+  if (s === "error") return `<span class="badge badge-danger">${escapeHtml(s)}</span>`;
+  return `<span class="badge badge-neutral">${escapeHtml(s || "—")}</span>`;
+}
+
+function populateSchedulerStationsDatalist(stations) {
+  const dl = $("sched-stations-datalist");
+  if (!dl) return;
+  const seen = new Set();
+  const options = [];
+  for (const st of stations || []) {
+    const sid = String(st?.station_id || "").trim();
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    const label = st.room_area ? `${sid} (${st.room_area})` : sid;
+    options.push(`<option value="${escapeHtml(sid)}" label="${escapeHtml(label)}"></option>`);
+  }
+  dl.innerHTML = options.join("");
+}
+
+function renderMorningDigestPreview(run) {
+  const metaEl = $("md-latest-meta");
+  const fullEl = $("md-latest-full");
+  const spokenEl = $("md-latest-spoken");
+  if (!metaEl || !fullEl || !spokenEl) return;
+  if (!run) {
+    metaEl.textContent = "Chưa có lượt chạy Morning Digest nào.";
+    fullEl.textContent = "Chưa có dữ liệu.";
+    spokenEl.textContent = "Chưa có dữ liệu.";
+    return;
+  }
+  metaEl.textContent = `${formatTime(run.finished_at || run.started_at)} · ${run.status || "completed"} · trigger=${run.trigger || "—"}`;
+  fullEl.textContent = run.full_output || "(Trống)";
+  spokenEl.textContent = run.spoken_text || "(Không phát loa / chưa có lời đọc)";
+}
+
+function renderMorningDigestForm(md) {
+  if (!md) return;
+  if ($("md-enabled")) $("md-enabled").checked = Boolean(md.enabled);
+  if ($("md-daily-time")) $("md-daily-time").value = md.daily_time || "07:00";
+  if ($("md-timezone")) $("md-timezone").value = md.timezone || "Asia/Ho_Chi_Minh";
+  if ($("md-station-id")) $("md-station-id").value = md.station_id || "";
+  if ($("md-allow-personal")) {
+    $("md-allow-personal").checked = Boolean(md.allow_personal_spoken_digest);
+  }
+  if ($("md-include-news")) $("md-include-news").checked = Boolean(md.include_news);
+  if ($("md-news-query")) $("md-news-query").value = md.news_query || "";
+  const metaEl = $("md-settings-meta");
+  if (metaEl) {
+    metaEl.textContent = md.configured
+      ? `Cron: ${md.schedule_value} · Lần chạy tới: ${formatTime(md.next_run_at)} · Gần nhất: ${formatTime(md.last_run_at)}`
+      : "Chưa lưu lịch Morning Digest (đang dùng mặc định 07:00).";
+  }
+  renderMorningDigestPreview(md.latest_run || null);
+}
+
+function renderScheduledRoutines(routines) {
+  const tbody = $("sched-routines-tbody");
+  if (!tbody) return;
+  if (!routines || !routines.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted">Chưa có Scheduled Routine nào.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = routines
+    .map((r) => {
+      const isPaused = r.status === "paused";
+      const toggleLabel = isPaused ? "Tiếp tục" : "Tạm dừng";
+      const nextStatus = isPaused ? "active" : "paused";
+      const latestRun = r.latest_run;
+      const latestLine = latestRun
+        ? `Gần nhất: ${escapeHtml(formatTime(latestRun.finished_at || latestRun.started_at))} ${routineStatusBadge(
+            latestRun.status
+          )}`
+        : `<span class="muted">Chưa chạy</span>`;
+      const promptHint =
+        r.kind === "prompt" && r.prompt
+          ? `<div class="small muted">${escapeHtml(String(r.prompt).slice(0, 100))}</div>`
+          : "";
+      return `
+      <tr>
+        <td>
+          <strong>${escapeHtml(r.name)}</strong>
+          <div><span class="badge badge-neutral">${escapeHtml(r.kind)}</span> <code class="small">${escapeHtml(
+            r.id
+          )}</code></div>
+          ${promptHint}
+        </td>
+        <td><code>${escapeHtml(r.user_id)}</code></td>
+        <td class="small">
+          <div><span class="badge badge-neutral">${escapeHtml(r.schedule_type)}</span> <code>${escapeHtml(
+            r.schedule_value
+          )}</code></div>
+          <div class="muted">${escapeHtml(r.timezone)}</div>
+        </td>
+        <td class="small">
+          <div>${routineStatusBadge(r.status)}</div>
+          <div>Kế tiếp: ${escapeHtml(formatTime(r.next_run_at))}</div>
+          <div>${latestLine}</div>
+        </td>
+        <td class="small">
+          ${r.station_id ? `<code>${escapeHtml(r.station_id)}</code>` : `<span class="muted">—</span>`}
+          ${
+            r.allow_personal_spoken_digest
+              ? `<div><span class="badge badge-warn">Đọc cá nhân: BẬT</span></div>`
+              : ""
+          }
+        </td>
+        <td class="row wrap gap-sm">
+          <button type="button" class="btn btn-secondary btn-sm act-sched-toggle" data-rid="${escapeHtml(
+            r.id
+          )}" data-next-status="${escapeHtml(nextStatus)}">${toggleLabel}</button>
+          <button type="button" class="btn btn-primary btn-sm act-sched-run" data-rid="${escapeHtml(
+            r.id
+          )}">Chạy ngay</button>
+          <button type="button" class="btn btn-secondary btn-sm act-sched-logs" data-rid="${escapeHtml(
+            r.id
+          )}" data-rname="${escapeHtml(r.name)}">Nhật ký</button>
+          <button type="button" class="btn btn-danger btn-sm act-sched-delete" data-rid="${escapeHtml(
+            r.id
+          )}" data-rname="${escapeHtml(r.name)}">Xóa</button>
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+async function loadRoutineLogs(routineId, routineName = "") {
+  const panel = $("sched-logs-panel");
+  const titleEl = $("sched-logs-title");
+  const tbody = $("sched-logs-tbody");
+  if (!panel || !tbody) return;
+  schedulerUiState.selectedLogsRoutineId = routineId;
+  schedulerUiState.selectedLogsRoutineName = routineName;
+  const data = await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(routineId)}/logs`);
+  const logs = data.logs || [];
+  if (titleEl) {
+    titleEl.textContent = `Nhật ký thực thi: ${routineName || routineId} (${logs.length} lượt gần nhất)`;
+  }
+  tbody.innerHTML = logs.length
+    ? logs
+        .map(
+          (log) => `
+          <tr>
+            <td class="small">${escapeHtml(formatTime(log.finished_at || log.started_at))}</td>
+            <td><span class="badge badge-neutral">${escapeHtml(log.trigger)}</span></td>
+            <td>${routineStatusBadge(log.status)}</td>
+            <td class="small"><pre class="code-block code-block-sm">${escapeHtml(log.full_output || "")}</pre></td>
+            <td class="small"><pre class="code-block code-block-sm">${escapeHtml(log.spoken_text || "")}</pre></td>
+            <td class="small">${log.error ? `<span class="badge badge-danger">${escapeHtml(log.error)}</span>` : "—"}</td>
+          </tr>`
+        )
+        .join("")
+    : `<tr><td colspan="6" class="muted">Chưa có lịch sử chạy cho Scheduled Routine này.</td></tr>`;
+  panel.classList.remove("hidden");
+}
+
+async function loadSchedulerTab() {
+  const [md, routinesData, stationsData] = await Promise.all([
+    apiFetch("/api/v1/owner/morning-digest"),
+    apiFetch("/api/v1/owner/routines"),
+    apiFetch("/api/v1/voice-station/stations").catch(() => ({ stations: [] })),
+  ]);
+  populateSchedulerStationsDatalist(stationsData.stations || []);
+  renderMorningDigestForm(md);
+  renderScheduledRoutines(routinesData.routines || []);
+  if (schedulerUiState.selectedLogsRoutineId) {
+    const stillExists = (routinesData.routines || []).some(
+      (r) => r.id === schedulerUiState.selectedLogsRoutineId
+    );
+    if (stillExists) {
+      await loadRoutineLogs(
+        schedulerUiState.selectedLogsRoutineId,
+        schedulerUiState.selectedLogsRoutineName
+      );
+    } else {
+      schedulerUiState.selectedLogsRoutineId = "";
+      $("sched-logs-panel")?.classList.add("hidden");
+    }
+  }
+}
+
+function bindSchedulerEvents() {
+  const mdForm = $("md-settings-form");
+  if (!mdForm) return;
+
+  $("sched-refresh-btn")?.addEventListener("click", async () => {
+    try {
+      await loadSchedulerTab();
+      showToast("Đã làm mới cấu hình Morning Digest và danh sách Scheduled Routine.");
+    } catch (err) {
+      showToast(`Lỗi làm mới lịch tự động: ${err.message}`);
+    }
+  });
+
+  mdForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const dailyTime = $("md-daily-time").value.trim();
+    if (!/^\d{2}:\d{2}$/.test(dailyTime)) {
+      setInlineFeedback("md-settings-feedback", "Giờ phát không hợp lệ (cần định dạng HH:MM).", "danger");
+      return;
+    }
+    const payload = {
+      enabled: $("md-enabled").checked,
+      daily_time: dailyTime,
+      timezone: $("md-timezone").value.trim() || "Asia/Ho_Chi_Minh",
+      station_id: $("md-station-id").value.trim(),
+      allow_personal_spoken_digest: $("md-allow-personal").checked,
+      include_news: $("md-include-news").checked,
+      news_query: $("md-news-query").value.trim(),
+    };
+    try {
+      const saved = await apiFetch("/api/v1/owner/morning-digest", {
+        method: "PUT",
+        body: payload,
+      });
+      renderMorningDigestForm(saved);
+      setInlineFeedback(
+        "md-settings-feedback",
+        `Đã lưu Morning Digest (${saved.enabled ? "Bật" : "Tạm dừng"} · ${saved.daily_time || saved.schedule_value} · ${saved.timezone}).`,
+        "ok"
+      );
+      showToast("Đã lưu cấu hình Morning Digest.");
+      await loadSchedulerTab();
+    } catch (err) {
+      setInlineFeedback("md-settings-feedback", `Lỗi lưu Morning Digest: ${err.message}`, "danger");
+      showToast(`Lỗi lưu Morning Digest: ${err.message}`);
+    }
+  });
+
+  $("md-run-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("md-run-now-btn");
+    const resBox = $("md-run-result");
+    const speak = $("md-run-speak").checked;
+    const stationOverride = $("md-run-station").value.trim() || null;
+
+    btn.disabled = true;
+    resBox.className = "alert alert-neutral";
+    resBox.textContent = "Đang tổng hợp Morning Digest...";
+    try {
+      const res = await apiFetch("/api/v1/owner/morning-digest/run", {
+        method: "POST",
+        body: { speak, station_id: stationOverride },
+      });
+      const scopeCls = res.privacy_scope === "user_opted_in" ? "badge-warn" : "badge-neutral";
+      resBox.className = "alert alert-ok";
+      resBox.innerHTML = `
+        <div class="row wrap gap-sm">
+          <strong>Đã chạy thử Morning Digest</strong>
+          <span class="badge ${res.playback_queued ? "badge-ok" : "badge-neutral"}">${
+            res.playback_queued
+              ? `Đã xếp hàng phát loa (${escapeHtml(res.station_id || "station")})`
+              : "Chỉ xem trước văn bản"
+          }</span>
+          <span class="badge ${scopeCls}">privacy_scope: ${escapeHtml(res.privacy_scope || "shared_room")}</span>
+        </div>
+      `;
+      showToast(
+        res.playback_queued
+          ? `Đã phát thử Morning Digest tới '${res.station_id}'.`
+          : "Đã tạo bản xem trước Morning Digest."
+      );
+      await loadSchedulerTab();
+      renderMorningDigestPreview({
+        finished_at: new Date().toISOString(),
+        status: res.status || "completed",
+        trigger: "test",
+        full_output: res.full_output || "",
+        spoken_text: res.spoken_text || "",
+      });
+    } catch (err) {
+      resBox.className = "alert alert-danger";
+      resBox.textContent = `Không thể chạy thử Morning Digest: ${err.message}`;
+      showToast(`Lỗi chạy thử Morning Digest: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("sched-create-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const payload = {
+      user_id: $("sched-new-user").value || "owner",
+      name: $("sched-new-name").value.trim(),
+      kind: "prompt",
+      schedule_type: $("sched-new-type").value,
+      schedule_value: $("sched-new-value").value.trim(),
+      timezone: $("sched-new-tz").value.trim() || "Asia/Ho_Chi_Minh",
+      station_id: $("sched-new-station").value.trim(),
+      prompt: $("sched-new-prompt").value.trim(),
+    };
+    try {
+      await apiFetch("/api/v1/owner/routines", { method: "POST", body: payload });
+      $("sched-new-name").value = "";
+      $("sched-new-value").value = "";
+      $("sched-new-prompt").value = "";
+      showToast(`Đã tạo Scheduled Routine '${payload.name}'.`);
+      await loadSchedulerTab();
+    } catch (err) {
+      showToast(`Lỗi tạo Scheduled Routine: ${err.message}`);
+    }
+  });
+
+  $("sched-routines-tbody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    const rid = btn.dataset.rid;
+    if (!rid) return;
+    try {
+      if (btn.classList.contains("act-sched-toggle")) {
+        const nextStatus = btn.dataset.nextStatus;
+        await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(rid)}`, {
+          method: "PATCH",
+          body: { status: nextStatus },
+        });
+        showToast(nextStatus === "paused" ? "Đã tạm dừng Scheduled Routine." : "Đã kích hoạt lại Scheduled Routine.");
+        await loadSchedulerTab();
+      } else if (btn.classList.contains("act-sched-run")) {
+        btn.disabled = true;
+        const res = await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(rid)}/run`, {
+          method: "POST",
+          body: { force_speak: true },
+        });
+        showToast(`Đã chạy Scheduled Routine (${res.run_log?.status || "completed"}).`);
+        await loadSchedulerTab();
+        await loadRoutineLogs(rid, res.routine?.name || rid);
+      } else if (btn.classList.contains("act-sched-logs")) {
+        await loadRoutineLogs(rid, btn.dataset.rname || rid);
+      } else if (btn.classList.contains("act-sched-delete")) {
+        const rname = btn.dataset.rname || rid;
+        if (!confirm(`Xóa Scheduled Routine '${rname}' cùng toàn bộ lịch sử chạy?`)) return;
+        await apiFetch(`/api/v1/owner/routines/${encodeURIComponent(rid)}`, {
+          method: "DELETE",
+        });
+        showToast(`Đã xóa Scheduled Routine '${rname}'.`);
+        await loadSchedulerTab();
+      }
+    } catch (err) {
+      showToast(`Lỗi thao tác Scheduled Routine: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("sched-logs-close-btn")?.addEventListener("click", () => {
+    schedulerUiState.selectedLogsRoutineId = "";
+    $("sched-logs-panel")?.classList.add("hidden");
   });
 }
 

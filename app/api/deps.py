@@ -16,6 +16,9 @@ from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
 from app.rag.retriever import KnowledgeRetriever
+from app.scheduler.digest import MorningDigestComposer
+from app.scheduler.runner import RoutineScheduler
+from app.scheduler.store import RoutineStore
 from app.security.access_policy import OWNER_USER_ID, Principal
 from app.security.receipts import ReceiptLedger
 from app.security.risk_gate import ApprovalStore
@@ -463,3 +466,65 @@ def get_proactive_engine(
     )
     request.app.state.proactive_engine = engine
     return engine
+
+
+def get_routine_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> RoutineStore:
+    store = getattr(request.app.state, "routine_store", None)
+    if isinstance(store, RoutineStore):
+        return store
+    store = RoutineStore(settings.data_dir / "ai_agent.db")
+    request.app.state.routine_store = store
+    return store
+
+
+def get_morning_digest_composer(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    bridge_store: BridgeStore = Depends(get_bridge_store),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    user_store: UserStore = Depends(get_user_store),
+) -> MorningDigestComposer:
+    composer = getattr(request.app.state, "morning_digest_composer", None)
+    if isinstance(composer, MorningDigestComposer):
+        return composer
+    composer = MorningDigestComposer(
+        settings=settings,
+        db_path=settings.data_dir / "ai_agent.db",
+        bridge_store=bridge_store,
+        approval_store=approval_store,
+        user_store=user_store,
+        weather_summary_provider=lambda: latest_weather_summary_from_state(request.app.state),
+    )
+    request.app.state.morning_digest_composer = composer
+    return composer
+
+
+def get_routine_scheduler(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    routine_store: RoutineStore = Depends(get_routine_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    approval_store: ApprovalStore = Depends(get_approval_store),
+    memory_store: MemoryStore = Depends(get_memory_store),
+    hub: VoiceStationHub = Depends(get_voice_station_hub),
+    composer: MorningDigestComposer = Depends(get_morning_digest_composer),
+) -> RoutineScheduler:
+    scheduler = getattr(request.app.state, "routine_scheduler", None)
+    if isinstance(scheduler, RoutineScheduler):
+        return scheduler
+    scheduler = RoutineScheduler(
+        settings=settings,
+        routine_store=routine_store,
+        receipt_ledger=ledger,
+        approval_store=approval_store,
+        memory_store=memory_store,
+        knowledge_retriever=getattr(request.app.state, "knowledge_retriever", None),
+        voice_station_hub=hub,
+        chat_client=getattr(request.app.state, "chat_client", None),
+    )
+    scheduler.register_handler("morning_digest", composer.handle_routine)
+    request.app.state.routine_scheduler = scheduler
+    return scheduler

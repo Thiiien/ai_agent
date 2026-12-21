@@ -17,6 +17,7 @@ from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
 from app.api.routes_owner import router as owner_router
+from app.api.routes_scheduler import router as scheduler_router
 from app.api.routes_security import router as security_router
 from app.api.routes_sessions import router as sessions_router
 from app.api.routes_voice_station import router as voice_station_router
@@ -329,6 +330,7 @@ def create_app(
     application.include_router(knowledge_router)
     application.include_router(security_router)
     application.include_router(owner_router)
+    application.include_router(scheduler_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)

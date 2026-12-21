@@ -24,6 +24,9 @@ SKIP_VOICE_MODELS=0
 CONFIGURE_UFW=0
 INSTALL_DIR="${DEFAULT_INSTALL_DIR}"
 NON_INTERACTIVE=0
+TARGET_USER=""
+TARGET_UID="1000"
+TARGET_LLM_URL="http://ollama:11434/v1"
 
 usage() {
   cat <<'EOF'
@@ -158,31 +161,42 @@ upsert_env_value() {
   local value="$3"
   local tmp_file="${file}.tmp.$$"
 
-  AEGIS_K="$key" AEGIS_V="$value" awk '
-    BEGIN { k = ENVIRON["AEGIS_K"]; v = ENVIRON["AEGIS_V"]; found = 0 }
-    {
-      line = $0
-      sub(/\r$/, "", line)
-      pos = index(line, "=")
-      if (pos > 0 && line !~ /^[[:space:]]*#/) {
-        lhs = substr(line, 1, pos - 1)
-        gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
-        if (lhs == k) {
+  (
+    umask 077
+    AEGIS_K="$key" AEGIS_V="$value" awk '
+      BEGIN { k = ENVIRON["AEGIS_K"]; v = ENVIRON["AEGIS_V"]; found = 0 }
+      {
+        line = $0
+        sub(/\r$/, "", line)
+        pos = index(line, "=")
+        if (pos > 0 && line !~ /^[[:space:]]*#/) {
+          lhs = substr(line, 1, pos - 1)
+          gsub(/^[[:space:]]+|[[:space:]]+$/, "", lhs)
+          if (lhs == k) {
+            print k "=" v
+            found = 1
+            next
+          }
+        }
+        print line
+      }
+      END {
+        if (!found) {
           print k "=" v
-          found = 1
-          next
         }
       }
-      print line
-    }
-    END {
-      if (!found) {
-        print k "=" v
-      }
-    }
-  ' "$file" > "$tmp_file"
-  chmod 600 "$tmp_file"
+    ' "$file" > "$tmp_file"
+    chmod 600 "$tmp_file"
+  )
   mv "$tmp_file" "$file"
+}
+
+resolve_env_read_source() {
+  if [[ "$DRY_RUN" -eq 1 && ! -f "${ENV_FILE}" ]]; then
+    printf '%s' "${SCRIPT_DIR}/.env.home-node.example"
+  else
+    printf '%s' "${ENV_FILE}"
+  fi
 }
 
 is_placeholder() {
@@ -448,8 +462,11 @@ step_init_env() {
   fi
 
   if [[ ! -f "${ENV_FILE}" ]]; then
-    cp "${template_file}" "${ENV_FILE}"
-    chmod 600 "${ENV_FILE}"
+    (
+      umask 077
+      cp "${template_file}" "${ENV_FILE}"
+      chmod 600 "${ENV_FILE}"
+    )
     log "  Created ${ENV_FILE} (mode 0600)."
   else
     chmod 600 "${ENV_FILE}"
@@ -559,10 +576,8 @@ step_load_or_pull_images() {
 
 step_bootstrap_home_assistant() {
   log "[5/11] Bootstrapping Home Assistant & checking HA_ACCESS_TOKEN"
-  local env_read_source="${ENV_FILE}"
-  if [[ "$DRY_RUN" -eq 1 && ! -f "${env_read_source}" ]]; then
-    env_read_source="${SCRIPT_DIR}/.env.home-node.example"
-  fi
+  local env_read_source
+  env_read_source="$(resolve_env_read_source)"
   local cur_ha_token
   cur_ha_token="$(read_env_value "${env_read_source}" "HA_ACCESS_TOKEN")"
 
@@ -771,20 +786,68 @@ step_install_systemd() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "  [dry-run] Would write ${SYSTEMD_UNIT_PATH} with WorkingDirectory=${INSTALL_DIR} and Compose args: ${COMPOSE_ARGS_STR}"
     log "  [dry-run] Would run: systemctl daemon-reload && systemctl enable ${SERVICE_NAME}"
+    if [[ "$UPGRADE" -eq 1 ]]; then
+      log "  [dry-run] Upgrade mode: if ${SERVICE_NAME} is active, would run: systemctl restart ${SERVICE_NAME}"
+    fi
     return 0
   fi
 
   mkdir -p "$(dirname "${SYSTEMD_UNIT_PATH}")"
-  render_systemd_unit > "${SYSTEMD_UNIT_PATH}"
-  chmod 644 "${SYSTEMD_UNIT_PATH}"
+  local tmp_unit="${SYSTEMD_UNIT_PATH}.tmp.$$"
+  local unit_changed=0
+  render_systemd_unit > "${tmp_unit}"
+  chmod 644 "${tmp_unit}"
+  if [[ ! -f "${SYSTEMD_UNIT_PATH}" ]] || ! cmp -s "${tmp_unit}" "${SYSTEMD_UNIT_PATH}"; then
+    unit_changed=1
+  fi
+  mv "${tmp_unit}" "${SYSTEMD_UNIT_PATH}"
 
   if command -v systemctl >/dev/null 2>&1; then
     systemctl daemon-reload
     systemctl enable "${SERVICE_NAME}"
+    if (( UPGRADE == 1 || unit_changed == 1 )) && systemctl is-active --quiet "${SERVICE_NAME}"; then
+      log "  Restarting active ${SERVICE_NAME} to apply updated Compose configuration ..."
+      systemctl restart "${SERVICE_NAME}"
+    fi
     log "  Enabled ${SERVICE_NAME} for automatic boot & power-loss recovery."
   else
     warn "systemctl not found; wrote ${SYSTEMD_UNIT_PATH} without enabling."
   fi
+}
+
+install_ufw_docker_lan_rules() {
+  local backend_port="$1"
+  local rules_file="${2:-/etc/ufw/after.rules}"
+  local tmp_file="${rules_file}.tmp.$$"
+
+  mkdir -p "$(dirname "${rules_file}")"
+  if [[ -f "${rules_file}" ]]; then
+    awk '
+      /^# BEGIN AEGIS-DOCKER-LAN$/ { skip = 1; next }
+      /^# END AEGIS-DOCKER-LAN$/ { skip = 0; next }
+      !skip { print }
+    ' "${rules_file}" > "${tmp_file}"
+  else
+    : > "${tmp_file}"
+  fi
+
+  cat >> "${tmp_file}" <<EOF
+# BEGIN AEGIS-DOCKER-LAN
+*filter
+:DOCKER-USER - [0:0]
+-F DOCKER-USER
+-A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+-A DOCKER-USER -p tcp --dport ${backend_port} -s 127.0.0.0/8 -j RETURN
+-A DOCKER-USER -p tcp --dport ${backend_port} -s 10.0.0.0/8 -j RETURN
+-A DOCKER-USER -p tcp --dport ${backend_port} -s 172.16.0.0/12 -j RETURN
+-A DOCKER-USER -p tcp --dport ${backend_port} -s 192.168.0.0/16 -j RETURN
+-A DOCKER-USER -p tcp --dport ${backend_port} -j DROP
+-A DOCKER-USER -j RETURN
+COMMIT
+# END AEGIS-DOCKER-LAN
+EOF
+  chmod 640 "${tmp_file}" 2>/dev/null || chmod 644 "${tmp_file}"
+  mv "${tmp_file}" "${rules_file}"
 }
 
 step_configure_ufw() {
@@ -796,10 +859,8 @@ step_configure_ufw() {
 
   local ssh_port
   ssh_port="$(detect_ssh_port)"
-  local env_read_source="${ENV_FILE}"
-  if [[ "$DRY_RUN" -eq 1 && ! -f "${env_read_source}" ]]; then
-    env_read_source="${SCRIPT_DIR}/.env.home-node.example"
-  fi
+  local env_read_source
+  env_read_source="$(resolve_env_read_source)"
   local backend_port
   backend_port="$(read_env_value "${env_read_source}" "BACKEND_PORT")"
   backend_port="${backend_port:-8001}"
@@ -809,8 +870,9 @@ step_configure_ufw() {
     log "  [dry-run] Would run: ufw default deny incoming && ufw default allow outgoing"
     log "  [dry-run] Would allow SSH BEFORE enabling UFW: ufw allow ${ssh_port}/tcp comment 'Aegis SSH'"
     log "  [dry-run] Would allow LAN CIDRs (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16) on ${backend_port}/tcp and 8123/tcp"
+    log "  [dry-run] Would install idempotent DOCKER-USER LAN filter block (# BEGIN AEGIS-DOCKER-LAN) in /etc/ufw/after.rules for ${backend_port}/tcp (allow 127.0.0.0/8, LAN CIDRs, established/related; drop non-LAN)"
     log "  [dry-run] Internal ports remain closed to LAN: 9120, 11434, 11435, 8888"
-    log "  [dry-run] Would run: ufw --force enable"
+    log "  [dry-run] Would run: ufw --force enable && ufw reload"
     return 0
   fi
 
@@ -832,30 +894,73 @@ step_configure_ufw() {
     ufw allow from "${cidr}" to any port "${backend_port}" proto tcp comment "Aegis Assistant Core LAN"
     ufw allow from "${cidr}" to any port 8123 proto tcp comment "Aegis Home Assistant LAN"
   done
+  install_ufw_docker_lan_rules "${backend_port}" /etc/ufw/after.rules
   ufw --force enable
-  log "  UFW enabled (SSH ${ssh_port}/tcp allowed; LAN-only ${backend_port}/tcp & 8123/tcp; internal ports 9120/11434/11435/8888 blocked)."
+  ufw reload
+  log "  UFW enabled with DOCKER-USER LAN filter (SSH ${ssh_port}/tcp allowed; LAN-only ${backend_port}/tcp & 8123/tcp; internal ports 9120/11434/11435/8888 blocked)."
 }
 
 step_verify_health() {
   log "[11/11] Verifying stack health"
-  local env_read_source="${ENV_FILE}"
-  if [[ "$DRY_RUN" -eq 1 && ! -f "${env_read_source}" ]]; then
-    env_read_source="${SCRIPT_DIR}/.env.home-node.example"
-  fi
+  local env_read_source
+  env_read_source="$(resolve_env_read_source)"
   local backend_port lan_ip
   backend_port="$(read_env_value "${env_read_source}" "BACKEND_PORT")"
   backend_port="${backend_port:-8001}"
   lan_ip="$(detect_lan_ip)"
 
+  local required_containers=(
+    aegis-home-assistant
+    aegis-searxng
+    aegis-ha-bridge
+    aegis-assistant-core
+    aegis-voice-station
+  )
+  if [[ "$HOST_OLLAMA" -eq 0 ]]; then
+    required_containers+=(aegis-ollama)
+  fi
+
   if [[ "$DRY_RUN" -eq 1 ]]; then
     log "  [dry-run] Would run: docker compose --env-file ${ENV_FILE} ${COMPOSE_ARGS_STR} ps"
+    log "  [dry-run] Would inspect required containers for running+healthy state: ${required_containers[*]}"
     log "  [dry-run] Would run: docker compose --env-file ${ENV_FILE} ${COMPOSE_ARGS_STR} exec -T voice-station python -m voice_station --check-config"
     log "  [dry-run] Owner Console URL: http://${lan_ip}:${backend_port}/ui/"
     return 0
   fi
 
   compose_cmd ps
-  compose_cmd exec -T voice-station python -m voice_station --check-config || warn "voice-station --check-config returned non-zero"
+
+  local timeout_sec=120
+  local interval_sec=3
+  local elapsed=0
+  local pending_list=()
+  while true; do
+    pending_list=()
+    local c state
+    for c in "${required_containers[@]}"; do
+      state="$(docker inspect -f '{{.State.Status}}:{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$c" 2>/dev/null || printf 'missing:none')"
+      if [[ "$state" != "running:healthy" ]]; then
+        pending_list+=("${c}(${state})")
+      fi
+    done
+
+    if [[ "${#pending_list[@]}" -eq 0 ]]; then
+      log "  All required containers are running and healthy: ${required_containers[*]}"
+      break
+    fi
+
+    if (( elapsed >= timeout_sec )); then
+      die "Required containers failed health check after ${timeout_sec}s: ${pending_list[*]}"
+    fi
+
+    sleep "${interval_sec}"
+    elapsed=$((elapsed + interval_sec))
+  done
+
+  if ! compose_cmd exec -T voice-station python -m voice_station --check-config; then
+    die "voice-station --check-config failed"
+  fi
+
   printf '\n'
   log "Deployment complete."
   log "Owner Console:  http://${lan_ip}:${backend_port}/ui/"
@@ -929,4 +1034,6 @@ main() {
   step_verify_health
 }
 
-main "$@"
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

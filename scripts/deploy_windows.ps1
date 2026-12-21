@@ -23,7 +23,6 @@ param(
     [switch]$SkipOllama,
     [switch]$SkipSearxng,
     [switch]$BuildApk,
-    [switch]$InitConfigOnly,
     [switch]$Help,
     [string]$EnvFile = ".env",
     [string]$HaEnvFile = ".env.ha.local",
@@ -39,7 +38,6 @@ $RunLocalPs1 = Join-Path $PSScriptRoot "run_local.ps1"
 $EnvExamplePath = Join-Path $RootDir ".env.example"
 $EnvPath = if ([System.IO.Path]::IsPathRooted($EnvFile)) { $EnvFile } else { Join-Path $RootDir $EnvFile }
 $HaEnvPath = if ([System.IO.Path]::IsPathRooted($HaEnvFile)) { $HaEnvFile } else { Join-Path $RootDir $HaEnvFile }
-$VenvPython = if ($PythonExe) { $PythonExe } else { Join-Path $RootDir ".venv\Scripts\python.exe" }
 
 $SherpaDirName = "sherpa-onnx-zipformer-vi-30M-int8-2026-02-09"
 $SherpaTarball = "$SherpaDirName.tar.bz2"
@@ -74,11 +72,6 @@ function Show-Usage {
     Write-Host "  -SkipSearxng          Skip Docker SearXNG local search engine"
     Write-Host "  -BuildApk             Rebuild and install Android Companion Release APK"
     Write-Host "  -PythonExe <path>     Explicit Python 3.13 executable path"
-}
-
-if ($Help) {
-    Show-Usage
-    exit 0
 }
 
 function Write-DeployLog {
@@ -149,6 +142,27 @@ function Read-EnvMap {
     return $map
 }
 
+function Write-FileAtomically {
+    param(
+        [string]$Path,
+        [string]$Content
+    )
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $tmpPath = "$Path.tmp.$PID"
+    try {
+        [System.IO.File]::WriteAllText($tmpPath, $Content, $utf8NoBom)
+        if (Test-Path $Path) {
+            [System.IO.File]::Replace($tmpPath, $Path, [NullString]::Value)
+        } else {
+            [System.IO.File]::Move($tmpPath, $Path)
+        }
+    } finally {
+        if (Test-Path $tmpPath) {
+            Remove-Item -Path $tmpPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
 function Set-EnvKey {
     param(
         [string]$Path,
@@ -173,9 +187,8 @@ function Set-EnvKey {
     if (-not $updated) {
         [void]$lines.Add("$Key=$Value")
     }
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     $content = ($lines.ToArray() -join "`r`n") + "`r`n"
-    [System.IO.File]::WriteAllText($Path, $content, $utf8NoBom)
+    Write-FileAtomically -Path $Path -Content $content
 }
 
 function Test-EnvKeyExists {
@@ -212,10 +225,6 @@ function Resolve-PythonCandidate {
     if (Test-Path $localVenvPy) {
         return $localVenvPy
     }
-    $sysPy = Get-Command python -ErrorAction SilentlyContinue
-    if ($sysPy -and $sysPy.Source) {
-        return $sysPy.Source
-    }
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
     if ($pyLauncher -and $pyLauncher.Source) {
         $resolved = (Invoke-QuietNative -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)") | Select-Object -First 1)
@@ -223,17 +232,11 @@ function Resolve-PythonCandidate {
             return "$resolved".Trim()
         }
     }
-    return $null
-}
-
-function Test-HttpEndpoint {
-    param([string]$Url, [int]$TimeoutSeconds = 3)
-    try {
-        $resp = Invoke-WebRequest -Uri $Url -UseBasicParsing -TimeoutSec $TimeoutSeconds -ErrorAction Stop
-        return ($resp.StatusCode -ge 200 -and $resp.StatusCode -lt 400)
-    } catch {
-        return $false
+    $sysPy = Get-Command python -ErrorAction SilentlyContinue
+    if ($sysPy -and $sysPy.Source) {
+        return $sysPy.Source
     }
+    return $null
 }
 
 function Find-OfflineVoiceModelsDir {
@@ -255,11 +258,10 @@ function Initialize-EnvConfig {
 
     if (-not $envExisted) {
         if (Test-Path $EnvExamplePath) {
-            Copy-Item -Path $EnvExamplePath -Destination $EnvPath
+            Write-FileAtomically -Path $EnvPath -Content ([System.IO.File]::ReadAllText($EnvExamplePath, [System.Text.Encoding]::UTF8))
             Write-DeployLog "  Created $EnvPath from .env.example."
         } else {
-            $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-            [System.IO.File]::WriteAllText($EnvPath, "", $utf8NoBom)
+            Write-FileAtomically -Path $EnvPath -Content ""
             Write-DeployLog "  Created $EnvPath."
         }
     } else {
@@ -303,7 +305,6 @@ function Initialize-EnvConfig {
     }
 
     if (-not $haEnvExisted) {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
         $initialLines = @(
             "AEGIS_CORE_URL=http://127.0.0.1:$corePort",
             "AEGIS_OWNER_TOKEN=$ownerToken",
@@ -316,7 +317,7 @@ function Initialize-EnvConfig {
             "HA_EVENT_SECRET=$(New-RandomHexSecret -NumBytes 24)",
             "HA_ACCESS_TOKEN="
         )
-        [System.IO.File]::WriteAllText($HaEnvPath, ($initialLines -join "`r`n") + "`r`n", $utf8NoBom)
+        Write-FileAtomically -Path $HaEnvPath -Content (($initialLines -join "`r`n") + "`r`n")
         Write-DeployLog "  Created $HaEnvPath with generated bridge secrets."
     } else {
         Write-DeployLog "  Preserved existing $HaEnvPath."
@@ -382,11 +383,17 @@ function Expand-TarBz2 {
     if (-not $PythonFallback -or -not (Test-Path $PythonFallback)) {
         throw "Failed to extract $ArchivePath with tar and no Python interpreter is available for tarfile fallback."
     }
-    $pyCode = "import sys, tarfile; tf = tarfile.open(sys.argv[1], 'r:bz2'); tf.extractall(sys.argv[2]); tf.close()"
+    $pyCode = "import sys, tarfile; tf = tarfile.open(sys.argv[1], 'r:bz2'); tf.extractall(sys.argv[2], filter='data'); tf.close()"
     $out = Invoke-QuietNative -Exe $PythonFallback -Arguments @("-c", $pyCode, $ArchivePath, $DestDir)
     if ($LASTEXITCODE -ne 0) {
         throw "Python tarfile extraction failed for ${ArchivePath}: $($out -join ' ')"
     }
+}
+
+if ($MyInvocation.InvocationName -ne ".") {
+if ($Help) {
+    Show-Usage
+    exit 0
 }
 
 if (-not (Test-Path $RunLocalPs1)) {
@@ -397,13 +404,6 @@ $modeLabel = if ($Upgrade) { "upgrade" } else { "fresh-install" }
 Write-DeployLog "Aegis Home Node Windows Deployer (mode=$modeLabel, dry_run=$([bool]$DryRun), root=$RootDir)"
 if ($DryRun) {
     Write-DeployLog "DRY-RUN mode: no files, virtualenvs, downloads, or daemons will be modified."
-}
-
-if ($InitConfigOnly) {
-    Write-DeployLog "[3/6] Initializing environment & secrets (-InitConfigOnly)"
-    $cfgResult = Initialize-EnvConfig
-    Write-DeployLog "Configuration initialized (owner_token_generated=$($cfgResult.OwnerTokenGenerated))."
-    exit 0
 }
 
 # Step 1: Check prerequisites (Python 3.13 / existing .venv, Ollama, Docker Desktop)
@@ -522,43 +522,10 @@ if ($SkipBridge) {
             Write-DeployLog "  [dry-run] Would wait for http://127.0.0.1:8123 and pause once to prompt for HA_ACCESS_TOKEN if empty."
         }
     } else {
-        $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-        if ("$running".Trim() -ne $HaContainerName) {
-            $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-            if ("$exists".Trim() -eq $HaContainerName) {
-                Write-DeployLog "  Starting existing Home Assistant container '$HaContainerName'..."
-                Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
-            } else {
-                Write-DeployLog "  Creating Docker volume '$HaVolumeName' and container '$HaContainerName'..."
-                Invoke-QuietNative -Exe "docker" -Arguments @("volume", "create", $HaVolumeName) | Out-Null
-                Invoke-QuietNative -Exe "docker" -Arguments @(
-                    "run", "-d",
-                    "--name", $HaContainerName,
-                    "--restart", "unless-stopped",
-                    "-p", "127.0.0.1:8123:8123",
-                    "-v", "${HaVolumeName}:/config",
-                    "-e", "TZ=Asia/Ho_Chi_Minh",
-                    "ghcr.io/home-assistant/home-assistant:stable"
-                ) | Out-Null
-                if ($LASTEXITCODE -ne 0) {
-                    Write-DeployWarn "Failed to create Home Assistant container '$HaContainerName' (exit $LASTEXITCODE)."
-                }
-            }
-        }
-
-        Write-DeployLog "  Waiting for Home Assistant at http://127.0.0.1:8123 ..."
-        $haReady = $false
-        for ($attempt = 0; $attempt -lt 30; $attempt++) {
-            if ((Test-HttpEndpoint -Url "http://127.0.0.1:8123/manifest.json") -or (Test-HttpEndpoint -Url "http://127.0.0.1:8123")) {
-                $haReady = $true
-                break
-            }
-            Start-Sleep -Seconds 3
-        }
-        if ($haReady) {
-            Write-DeployLog "  Home Assistant is reachable at http://127.0.0.1:8123."
-        } else {
-            Write-DeployWarn "Home Assistant did not respond within 90s; continuing."
+        $global:LASTEXITCODE = 0
+        & $RunLocalPs1 -OnlyHomeAssistant -HaContainerName $HaContainerName -HaVolumeName $HaVolumeName
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) {
+            Write-DeployWarn "Home Assistant bootstrap returned exit $LASTEXITCODE; continuing."
         }
 
         if (-not (Test-IsPlaceholder -Value $curHaToken)) {
@@ -667,7 +634,11 @@ if ($SkipBridge)       { $launchParams["SkipBridge"]       = $true }
 if ($SkipOllama)       { $launchParams["SkipOllama"]       = $true }
 if ($SkipSearxng)      { $launchParams["SkipSearxng"]      = $true }
 if ($BuildApk)         { $launchParams["BuildApk"]         = $true }
-if ($PythonExe)        { $launchParams["PythonExe"]        = $PythonExe }
+if ($PythonExe) {
+    $launchParams["PythonExe"] = $PythonExe
+} elseif ($resolvedPython) {
+    $launchParams["BootstrapPython"] = $resolvedPython
+}
 
 $global:LASTEXITCODE = 0
 & $RunLocalPs1 @launchParams
@@ -686,4 +657,5 @@ if ($ownerTokenGenerated -and -not $DryRun) {
     Write-Host ""
     Write-DeployLog "  [ONE-TIME] Newly generated Owner access token (saved in .env & .env.ha.local):"
     Write-DeployLog "    $ownerToken"
+}
 }

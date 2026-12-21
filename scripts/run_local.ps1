@@ -21,6 +21,7 @@ param(
     [switch]$Stop,
     [switch]$StopDocker,
     [switch]$Setup,
+    [switch]$OnlyHomeAssistant,
     [switch]$BuildApk,
     [switch]$SkipOllama,
     [switch]$SkipBridge,
@@ -36,7 +37,8 @@ param(
     [string]$SearxngContainerName = "aegis-searxng",
     [int]$SearxngPort = 8888,
     [string]$OllamaKeepAlive = "",
-    [string]$PythonExe = ""
+    [string]$PythonExe = "",
+    [string]$BootstrapPython = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -369,8 +371,68 @@ function Resolve-BundledWheel {
     return $null
 }
 
+function Start-HomeAssistantService {
+    Write-Host "[1/6] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
+    if ($DryRun) {
+        $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
+        $haUp = Test-TcpPort -Port $HaPort
+        Write-Host "  DRY-RUN: Would verify Docker daemon, auto-create volume '$HaVolumeName' + container '$HaContainerName' if missing (or start it), and health-check 127.0.0.1:$HaPort (docker_cli=$hasDocker, port_open=$haUp)"
+        if ($haUp) { return "dry-run (already listening)" }
+        return "dry-run (planned)"
+    }
+    if (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
+        Write-Warning "  docker CLI not found; skipping Home Assistant container check."
+        return "skipped (docker missing)"
+    }
+    Invoke-QuietNative -Exe "docker" -Arguments @("info", "--format", "{{.ServerVersion}}") | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run Home Assistant."
+        return "unhealthy (docker daemon offline)"
+    }
+    $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+    if ("$running".Trim() -ne $HaContainerName) {
+        $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+        if ("$exists".Trim() -eq $HaContainerName) {
+            Write-Host "  Starting existing container $HaContainerName..."
+            Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
+        } else {
+            Write-Host "  Creating Docker volume '$HaVolumeName' and container '$HaContainerName'..."
+            Invoke-QuietNative -Exe "docker" -Arguments @("volume", "create", $HaVolumeName) | Out-Null
+            Invoke-QuietNative -Exe "docker" -Arguments @(
+                "run", "-d",
+                "--name", $HaContainerName,
+                "--restart", "unless-stopped",
+                "-p", "127.0.0.1:${HaPort}:8123",
+                "-v", "${HaVolumeName}:/config",
+                "-e", "TZ=Asia/Ho_Chi_Minh",
+                "ghcr.io/home-assistant/home-assistant:stable"
+            ) | Out-Null
+            if ($LASTEXITCODE -ne 0) {
+                Write-Warning "  Failed to create container '$HaContainerName' (exit $LASTEXITCODE)."
+            }
+        }
+    }
+    if (Wait-TcpPort -Port $HaPort -TimeoutSeconds 45 -Label "Home Assistant") {
+        $httpDeadline = (Get-Date).AddSeconds(45)
+        while ((Get-Date) -lt $httpDeadline) {
+            if ((Test-HttpEndpoint -Url "http://127.0.0.1:$HaPort/manifest.json" -TimeoutSeconds 3) -or (Test-HttpEndpoint -Url "http://127.0.0.1:$HaPort" -TimeoutSeconds 3)) {
+                break
+            }
+            Start-Sleep -Seconds 2
+        }
+        Write-Host "  OK: Home Assistant is reachable at http://127.0.0.1:$HaPort"
+        return "healthy (http://127.0.0.1:$HaPort)"
+    }
+    return "unhealthy (port $HaPort closed)"
+}
+
 if ($Stop) {
     Stop-TrackedProcesses
+    exit 0
+}
+
+if ($OnlyHomeAssistant) {
+    $null = Start-HomeAssistantService
     exit 0
 }
 
@@ -422,12 +484,28 @@ if ($Setup) {
             throw "Neither pyproject.toml nor a bundled dist\ai_agent-*.whl was found in $RepoRoot."
         }
         if (-not (Test-Path $VenvPython)) {
-            $sysPy = Get-Command python -ErrorAction SilentlyContinue
-            if (-not $sysPy) {
-                throw "Python 3.13 not found on PATH. Install Python 3.13 first."
+            $bootstrapExe = $null
+            if ($BootstrapPython -and (Test-Path $BootstrapPython)) {
+                $bootstrapExe = $BootstrapPython
+            } else {
+                $sysPy = Get-Command python -ErrorAction SilentlyContinue
+                if ($sysPy -and $sysPy.Source) {
+                    $bootstrapExe = $sysPy.Source
+                } else {
+                    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+                    if ($pyLauncher -and $pyLauncher.Source) {
+                        $py313 = (Invoke-QuietNative -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)") | Select-Object -First 1)
+                        if ($LASTEXITCODE -eq 0 -and $py313 -and (Test-Path "$py313".Trim())) {
+                            $bootstrapExe = "$py313".Trim()
+                        }
+                    }
+                }
             }
-            Write-Host "  Creating virtual environment at $VenvDir..."
-            & $sysPy.Source -m venv $VenvDir
+            if (-not $bootstrapExe) {
+                throw "Python 3.13 not found on PATH (or via py -3.13). Install Python 3.13 first."
+            }
+            Write-Host "  Creating virtual environment at $VenvDir using $bootstrapExe..."
+            & $bootstrapExe -m venv $VenvDir
             if ($LASTEXITCODE -ne 0) { throw "Failed to create venv at $VenvDir" }
         }
         $pipExe = Join-Path (Split-Path $VenvPython -Parent) "pip.exe"
@@ -653,52 +731,7 @@ if (-not $SkipOllama) {
 
 # 1. Home Assistant (Docker container auto-created if missing)
 if (-not $SkipBridge) {
-    Write-Host "[1/6] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
-    if ($DryRun) {
-        $hasDocker = [bool](Get-Command docker -ErrorAction SilentlyContinue)
-        $haUp = Test-TcpPort -Port $HaPort
-        Write-Host "  DRY-RUN: Would verify Docker daemon, auto-create volume '$HaVolumeName' + container '$HaContainerName' if missing (or start it), and health-check 127.0.0.1:$HaPort (docker_cli=$hasDocker, port_open=$haUp)"
-        $serviceStatus["Home Assistant"] = if ($haUp) { "dry-run (already listening)" } else { "dry-run (planned)" }
-    } elseif (-not (Get-Command docker -ErrorAction SilentlyContinue)) {
-        Write-Warning "  docker CLI not found; skipping Home Assistant container check."
-        $serviceStatus["Home Assistant"] = "skipped (docker missing)"
-    } else {
-        Invoke-QuietNative -Exe "docker" -Arguments @("info", "--format", "{{.ServerVersion}}") | Out-Null
-        if ($LASTEXITCODE -ne 0) {
-            Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run Home Assistant."
-            $serviceStatus["Home Assistant"] = "unhealthy (docker daemon offline)"
-        } else {
-            $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-            if ("$running".Trim() -ne $HaContainerName) {
-                $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-                if ("$exists".Trim() -eq $HaContainerName) {
-                    Write-Host "  Starting existing container $HaContainerName..."
-                    Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
-                } else {
-                    Write-Host "  Creating Docker volume '$HaVolumeName' and container '$HaContainerName'..."
-                    Invoke-QuietNative -Exe "docker" -Arguments @("volume", "create", $HaVolumeName) | Out-Null
-                    Invoke-QuietNative -Exe "docker" -Arguments @(
-                        "run", "-d",
-                        "--name", $HaContainerName,
-                        "--restart", "unless-stopped",
-                        "-p", "127.0.0.1:${HaPort}:8123",
-                        "-v", "${HaVolumeName}:/config",
-                        "-e", "TZ=Asia/Ho_Chi_Minh",
-                        "ghcr.io/home-assistant/home-assistant:stable"
-                    ) | Out-Null
-                    if ($LASTEXITCODE -ne 0) {
-                        Write-Warning "  Failed to create container '$HaContainerName' (exit $LASTEXITCODE)."
-                    }
-                }
-            }
-            if (Wait-TcpPort -Port $HaPort -TimeoutSeconds 45 -Label "Home Assistant") {
-                Write-Host "  OK: Home Assistant is reachable at http://127.0.0.1:$HaPort"
-                $serviceStatus["Home Assistant"] = "healthy (http://127.0.0.1:$HaPort)"
-            } else {
-                $serviceStatus["Home Assistant"] = "unhealthy (port $HaPort closed)"
-            }
-        }
-    }
+    $serviceStatus["Home Assistant"] = Start-HomeAssistantService
 } else {
     Write-Host "[1/6] Skipping Home Assistant (-SkipBridge)"
     $serviceStatus["Home Assistant"] = "skipped (-SkipBridge)"

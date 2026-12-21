@@ -1872,6 +1872,30 @@ def test_windows_deployer_syntax_and_dry_run_in_unpacked_release_bundle(tmp_path
 def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Path) -> None:
     import re
 
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+
+    ps_text = WIN_DEPLOY_PS1_PATH.read_text(encoding="utf-8")
+    assert "-InitConfigOnly" not in ps_text and "$InitConfigOnly" not in ps_text, (
+        "deploy_windows.ps1 must not expose undocumented -InitConfigOnly CLI switch"
+    )
+    assert "$VenvPython" not in ps_text, "Dead $VenvPython variable must be removed from deploy_windows.ps1"
+    assert "filter='data'" in ps_text or 'filter="data"' in ps_text, (
+        "deploy_windows.ps1 Python tarfile fallback must use filter='data' to prevent tar-slip"
+    )
+    assert "[System.IO.File]::Replace" in ps_text and "[System.IO.File]::Move" in ps_text, (
+        "deploy_windows.ps1 must write .env files atomically via temp file + File.Replace/File.Move"
+    )
+    assert "-OnlyHomeAssistant" in ps_text, (
+        "deploy_windows.ps1 must delegate Home Assistant startup to run_local.ps1 -OnlyHomeAssistant"
+    )
+    assert "BootstrapPython" in ps_text, (
+        "deploy_windows.ps1 must pass resolved Python 3.13 via -BootstrapPython to run_local.ps1 -Setup"
+    )
+    run_local_text = LAUNCHER_PATH.read_text(encoding="utf-8")
+    assert "[switch]$OnlyHomeAssistant" in run_local_text
+    assert "[string]$BootstrapPython" in run_local_text
+
     bundle_dir = tmp_path / "win_bundle"
     (bundle_dir / "scripts").mkdir(parents=True)
     shutil.copy2(WIN_DEPLOY_CMD_PATH, bundle_dir / "deploy.cmd")
@@ -1879,21 +1903,32 @@ def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Pa
     shutil.copy2(LAUNCHER_PATH, bundle_dir / "scripts" / "run_local.ps1")
     shutil.copy2(REPO_ROOT / ".env.example", bundle_dir / ".env.example")
 
-    # 1. Fresh config initialization creates .env and .env.ha.local with matching random secrets (UTF-8 no BOM)
-    proc_init = subprocess.run(
-        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
-        cwd=str(bundle_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
+    deploy_ps1_copy = bundle_dir / "scripts" / "deploy_windows.ps1"
+
+    def _run_init_config(extra_args: str = "") -> subprocess.CompletedProcess[str]:
+        ps_cmd = (
+            f". '{deploy_ps1_copy}' {extra_args}; "
+            "$res = Initialize-EnvConfig; "
+            "$res | ConvertTo-Json -Compress"
+        )
+        return subprocess.run(
+            [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_cmd],
+            cwd=str(bundle_dir),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+
+    # 1. Fresh config initialization via dot-sourced Initialize-EnvConfig creates .env & .env.ha.local (UTF-8 no BOM)
+    proc_init = _run_init_config()
     assert proc_init.returncode == 0, (
-        f"deploy.cmd -InitConfigOnly failed:\nSTDOUT:\n{proc_init.stdout}\nSTDERR:\n{proc_init.stderr}"
+        f"Dot-sourced Initialize-EnvConfig failed:\nSTDOUT:\n{proc_init.stdout}\nSTDERR:\n{proc_init.stderr}"
     )
-    assert "owner_token_generated=True" in proc_init.stdout
+    init_json = json.loads(proc_init.stdout.strip().splitlines()[-1])
+    assert init_json["OwnerTokenGenerated"] is True
 
     env_path = bundle_dir / ".env"
     ha_env_path = bundle_dir / ".env.ha.local"
@@ -1927,7 +1962,7 @@ def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Pa
     }
     assert len(distinct_secrets) == 6, "All generated secrets must be distinct random values"
 
-    # 2. Populate HA_ACCESS_TOKEN, then re-run and run upgrade: all existing secrets & HA_ACCESS_TOKEN stay verbatim
+    # 2. Populate HA_ACCESS_TOKEN, then re-run and run with -Upgrade: all existing secrets & HA_ACCESS_TOKEN stay verbatim
     real_ha_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.operator-ha-token-123"
     ha_text = ha_env_path.read_text(encoding="utf-8").replace(
         "HA_ACCESS_TOKEN=",
@@ -1936,22 +1971,11 @@ def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Pa
     )
     ha_env_path.write_text(ha_text, encoding="utf-8")
 
-    for cmd_args in (
-        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
-        ["cmd.exe", "/c", "deploy.cmd", "upgrade", "-InitConfigOnly"],
-    ):
-        proc_rerun = subprocess.run(
-            cmd_args,
-            cwd=str(bundle_dir),
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=30,
-            check=False,
-        )
-        assert proc_rerun.returncode == 0, f"{cmd_args} failed:\n{proc_rerun.stdout}\n{proc_rerun.stderr}"
-        assert "owner_token_generated=False" in proc_rerun.stdout
+    for extra_args in ("", "-Upgrade"):
+        proc_rerun = _run_init_config(extra_args)
+        assert proc_rerun.returncode == 0, f"Initialize-EnvConfig ({extra_args}) failed:\n{proc_rerun.stdout}\n{proc_rerun.stderr}"
+        rerun_json = json.loads(proc_rerun.stdout.strip().splitlines()[-1])
+        assert rerun_json["OwnerTokenGenerated"] is False
         env_after = _parse_env_template(env_path)
         ha_after = _parse_env_template(ha_env_path)
         assert env_after["API_TOKENS"] == env_first["API_TOKENS"]
@@ -1969,18 +1993,10 @@ def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Pa
         'BACKEND_PORT=8011\nAPI_TOKENS="owner:custom-owner-99,guest:guest-tok"\nVOICE_STATION_TOKEN="custom-vs"\nSEARXNG_SECRET="custom-sx"\n',
         encoding="utf-8",
     )
-    proc_existing = subprocess.run(
-        ["cmd.exe", "/c", "deploy.cmd", "-InitConfigOnly"],
-        cwd=str(bundle_dir),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=30,
-        check=False,
-    )
+    proc_existing = _run_init_config()
     assert proc_existing.returncode == 0, proc_existing.stderr
-    assert "owner_token_generated=False" in proc_existing.stdout
+    existing_json = json.loads(proc_existing.stdout.strip().splitlines()[-1])
+    assert existing_json["OwnerTokenGenerated"] is False
     env_custom = _parse_env_template(env_path)
     ha_custom = _parse_env_template(ha_env_path)
     assert env_custom["API_TOKENS"] == "owner:custom-owner-99,guest:guest-tok"
@@ -1989,7 +2005,31 @@ def test_windows_deployer_secret_generation_and_upgrade_idempotency(tmp_path: Pa
     assert ha_custom["AEGIS_OWNER_TOKEN"] == "custom-owner-99"
     assert ha_custom["AEGIS_CORE_URL"] == "http://127.0.0.1:8011"
 
-    # 4. deploy.cmd stop delegates cleanly to scripts\run_local.ps1 -Stop
+    # 4. run_local.ps1 -OnlyHomeAssistant -DryRun exits 0 even without .venv
+    proc_only_ha = subprocess.run(
+        [
+            pwsh,
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-File",
+            str(bundle_dir / "scripts" / "run_local.ps1"),
+            "-OnlyHomeAssistant",
+            "-DryRun",
+        ],
+        cwd=str(bundle_dir),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_only_ha.returncode == 0, f"run_local.ps1 -OnlyHomeAssistant -DryRun failed:\n{proc_only_ha.stdout}\n{proc_only_ha.stderr}"
+    assert "Home Assistant" in proc_only_ha.stdout
+    assert "Assistant Core" not in proc_only_ha.stdout
+
+    # 5. deploy.cmd stop delegates cleanly to scripts\run_local.ps1 -Stop
     proc_stop = subprocess.run(
         ["cmd.exe", "/c", "deploy.cmd", "stop"],
         cwd=str(bundle_dir),
@@ -2178,6 +2218,8 @@ def test_linux_deployer_syntax_and_dry_run_in_unpacked_release_bundle(tmp_path: 
     for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
         assert cidr in combo_out
     assert "8001/tcp" in combo_out and "8123/tcp" in combo_out
+    assert "DOCKER-USER" in combo_out and "/etc/ufw/after.rules" in combo_out
+    assert "ufw reload" in combo_out
     assert "9120, 11434, 11435, 8888" in combo_out
     assert not custom_install_dir.exists(), "--dry-run must not create --install-dir"
     assert not (bundle_dir / ".env.home-node").exists(), "--dry-run must not create .env.home-node"
@@ -2238,6 +2280,131 @@ def test_linux_deployer_syntax_and_dry_run_in_unpacked_release_bundle(tmp_path: 
         check=False,
     )
     assert proc_unknown.returncode == 2
+
+
+def test_linux_deployer_env_secret_parser_upgrade_idempotency_and_hardening(tmp_path: Path) -> None:
+    import re
+
+    deploy_text = DEPLOY_SCRIPT_PATH.read_text(encoding="utf-8")
+    assert "umask 077" in deploy_text, "deploy.sh must create secret temp files under umask 077"
+    assert "DOCKER-USER" in deploy_text
+    assert "# BEGIN AEGIS-DOCKER-LAN" in deploy_text and "# END AEGIS-DOCKER-LAN" in deploy_text
+    assert "resolve_env_read_source" in deploy_text
+    assert 'if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then' in deploy_text
+    assert "systemctl is-active --quiet" in deploy_text and "systemctl restart" in deploy_text
+    assert "docker inspect -f" in deploy_text and "running:healthy" in deploy_text
+    assert 'die "Required containers failed health check' in deploy_text
+    assert 'die "voice-station --check-config failed"' in deploy_text
+    assert "--check-config || warn" not in deploy_text, (
+        "voice-station --check-config failures must fail deployment non-zero, not be swallowed by warn"
+    )
+
+    bash_exe = _find_working_bash()
+    if not bash_exe:
+        pytest.skip("No working bash interpreter found on PATH")
+
+    install_dir = tmp_path / "install"
+    install_dir.mkdir(parents=True)
+    shutil.copy2(ENV_EXAMPLE_PATH, install_dir / ".env.home-node.example")
+    env_file = install_dir / ".env.home-node"
+    after_rules = tmp_path / "after.rules"
+    after_rules.write_text("# existing ufw after.rules\n*filter\nCOMMIT\n", encoding="utf-8")
+
+    deploy_sh_posix = DEPLOY_SCRIPT_PATH.as_posix()
+    install_dir_posix = install_dir.as_posix()
+    env_file_posix = env_file.as_posix()
+    after_rules_posix = after_rules.as_posix()
+
+    # 1. Source deploy.sh and execute step_init_env on fresh install directory
+    fresh_cmd = (
+        f'source "{deploy_sh_posix}"\n'
+        f'INSTALL_DIR="{install_dir_posix}"\n'
+        f'ENV_FILE="{env_file_posix}"\n'
+        'TARGET_LLM_URL="http://ollama:11434/v1"\n'
+        "step_init_env\n"
+    )
+    proc_fresh = subprocess.run(
+        [bash_exe, "-c", fresh_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_fresh.returncode == 0, f"step_init_env fresh failed:\n{proc_fresh.stdout}\n{proc_fresh.stderr}"
+    assert env_file.is_file()
+
+    env_first = _parse_env_template(env_file)
+    assert env_first["API_TOKENS"].startswith("owner:")
+    owner_token = env_first["API_TOKENS"].split("owner:", 1)[1]
+    assert re.fullmatch(r"[0-9a-f]{48}", owner_token), f"Expected 48-char hex owner token, got {owner_token!r}"
+    assert env_first["AEGIS_OWNER_TOKEN"] == owner_token
+    assert env_first["LOCAL_LLM_BASE_URL"] == "http://ollama:11434/v1"
+
+    secret_keys = (
+        "AEGIS_BRIDGE_TOKEN",
+        "AEGIS_BRIDGE_WEBHOOK_SECRET",
+        "HA_EVENT_SECRET",
+        "VOICE_STATION_TOKEN",
+        "SEARXNG_SECRET",
+    )
+    for sk in secret_keys:
+        assert re.fullmatch(r"[0-9a-f]{48}", env_first[sk]), f"Expected 48-char hex for {sk}, got {env_first[sk]!r}"
+
+    distinct = {owner_token, *(env_first[sk] for sk in secret_keys)}
+    assert len(distinct) == 6, "All 6 generated Linux secrets must be distinct random values"
+
+    # 2. Set custom HA_ACCESS_TOKEN via upsert_env_value, verify read_env_value, re-run step_init_env with UPGRADE=1
+    custom_ha_token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.aegis-linux-token+abc/123=="
+    upgrade_cmd = (
+        f'source "{deploy_sh_posix}"\n'
+        f'INSTALL_DIR="{install_dir_posix}"\n'
+        f'ENV_FILE="{env_file_posix}"\n'
+        'TARGET_LLM_URL="http://ollama:11434/v1"\n'
+        f'upsert_env_value "{env_file_posix}" "HA_ACCESS_TOKEN" "{custom_ha_token}"\n'
+        f'READBACK="$(read_env_value "{env_file_posix}" "HA_ACCESS_TOKEN")"\n'
+        'printf "READBACK=%s\\n" "$READBACK"\n'
+        "UPGRADE=1\n"
+        "step_init_env\n"
+        f'install_ufw_docker_lan_rules 8001 "{after_rules_posix}"\n'
+        f'install_ufw_docker_lan_rules 8001 "{after_rules_posix}"\n'
+    )
+    proc_upgrade = subprocess.run(
+        [bash_exe, "-c", upgrade_cmd],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+    assert proc_upgrade.returncode == 0, f"step_init_env upgrade failed:\n{proc_upgrade.stdout}\n{proc_upgrade.stderr}"
+    assert f"READBACK={custom_ha_token}" in proc_upgrade.stdout
+
+    env_after = _parse_env_template(env_file)
+    assert env_after["API_TOKENS"] == env_first["API_TOKENS"]
+    assert env_after["AEGIS_OWNER_TOKEN"] == owner_token
+    for sk in secret_keys:
+        assert env_after[sk] == env_first[sk], f"Upgrade must preserve {sk}"
+    assert env_after["HA_ACCESS_TOKEN"] == custom_ha_token
+    assert env_after["LOCAL_LLM_BASE_URL"] == "http://ollama:11434/v1"
+
+    # 3. Verify DOCKER-USER LAN filter block was written idempotently (exactly once)
+    rules_text = after_rules.read_text(encoding="utf-8")
+    assert rules_text.count("# BEGIN AEGIS-DOCKER-LAN") == 1
+    assert rules_text.count("# END AEGIS-DOCKER-LAN") == 1
+    for expected_rule in (
+        ":DOCKER-USER - [0:0]",
+        "-F DOCKER-USER",
+        "--ctstate ESTABLISHED,RELATED -j RETURN",
+        "--dport 8001 -s 127.0.0.0/8 -j RETURN",
+        "--dport 8001 -s 10.0.0.0/8 -j RETURN",
+        "--dport 8001 -s 172.16.0.0/12 -j RETURN",
+        "--dport 8001 -s 192.168.0.0/16 -j RETURN",
+        "--dport 8001 -j DROP",
+    ):
+        assert expected_rule in rules_text, f"Missing expected DOCKER-USER rule: {expected_rule}"
 
 
 def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> None:

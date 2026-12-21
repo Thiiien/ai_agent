@@ -371,6 +371,15 @@ function Resolve-BundledWheel {
     return $null
 }
 
+function Invoke-QuietNativeFirstLine {
+    param([string]$Exe, [string[]]$Arguments)
+    # Never pipe native commands into Select-Object -First 1 in PS 5.1: early pipeline stop poisons $LASTEXITCODE to -1.
+    $lines = @(Invoke-QuietNative -Exe $Exe -Arguments $Arguments)
+    $rc = $LASTEXITCODE
+    $first = if ($lines.Count -gt 0) { "$($lines[0])".Trim() } else { "" }
+    return @{ Line = $first; ExitCode = $rc }
+}
+
 function Start-HomeAssistantService {
     Write-Host "[1/6] Home Assistant (Docker container '$HaContainerName', 127.0.0.1:$HaPort)..."
     if ($DryRun) {
@@ -389,10 +398,10 @@ function Start-HomeAssistantService {
         Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run Home Assistant."
         return "unhealthy (docker daemon offline)"
     }
-    $running = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-    if ("$running".Trim() -ne $HaContainerName) {
-        $exists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-        if ("$exists".Trim() -eq $HaContainerName) {
+    $running = (Invoke-QuietNativeFirstLine -Exe "docker" -Arguments @("ps", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}")).Line
+    if ($running -ne $HaContainerName) {
+        $exists = (Invoke-QuietNativeFirstLine -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${HaContainerName}$", "--format", "{{.Names}}")).Line
+        if ($exists -eq $HaContainerName) {
             Write-Host "  Starting existing container $HaContainerName..."
             Invoke-QuietNative -Exe "docker" -Arguments @("start", $HaContainerName) | Out-Null
         } else {
@@ -488,16 +497,28 @@ if ($Setup) {
             if ($BootstrapPython -and (Test-Path $BootstrapPython)) {
                 $bootstrapExe = $BootstrapPython
             } else {
-                $sysPy = Get-Command python -ErrorAction SilentlyContinue
-                if ($sysPy -and $sysPy.Source) {
-                    $bootstrapExe = $sysPy.Source
-                } else {
-                    $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
-                    if ($pyLauncher -and $pyLauncher.Source) {
-                        $py313 = (Invoke-QuietNative -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)") | Select-Object -First 1)
-                        if ($LASTEXITCODE -eq 0 -and $py313 -and (Test-Path "$py313".Trim())) {
-                            $bootstrapExe = "$py313".Trim()
+                $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
+                if ($pyLauncher -and $pyLauncher.Source) {
+                    $pyProbe = Invoke-QuietNativeFirstLine -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)")
+                    if ($pyProbe.ExitCode -eq 0 -and $pyProbe.Line -and (Test-Path $pyProbe.Line)) {
+                        $bootstrapExe = $pyProbe.Line
+                    }
+                }
+                if (-not $bootstrapExe) {
+                    foreach ($known313 in @(
+                        "C:\Python313\python.exe",
+                        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe")
+                    )) {
+                        if ($known313 -and (Test-Path $known313)) {
+                            $bootstrapExe = $known313
+                            break
                         }
+                    }
+                }
+                if (-not $bootstrapExe) {
+                    $sysPy = Get-Command python -ErrorAction SilentlyContinue
+                    if ($sysPy -and $sysPy.Source) {
+                        $bootstrapExe = $sysPy.Source
                     }
                 }
             }
@@ -751,6 +772,9 @@ if (-not $SkipBridge) {
     } elseif (-not (Test-Path $haEnvPath)) {
         Write-Warning "  $haEnvPath not found — skipping Home Assistant Bridge. Create it per docs/LOCAL_RUN_GUIDE.md."
         $serviceStatus["Home Assistant Bridge"] = "skipped (missing $HaEnvFile)"
+    } elseif ((-not $haEnv.ContainsKey("HA_ACCESS_TOKEN")) -or [string]::IsNullOrWhiteSpace($haEnv["HA_ACCESS_TOKEN"]) -or ($haEnv["HA_ACCESS_TOKEN"] -match '<CHANGE_ME_|^<.*>$')) {
+        Write-Warning "  HA_ACCESS_TOKEN is not set in $haEnvPath yet — skipping Home Assistant Bridge until you paste it."
+        $serviceStatus["Home Assistant Bridge"] = "pending (set HA_ACCESS_TOKEN in $HaEnvFile)"
     } else {
         $bridgeOut = Join-Path $LogDir "ha_bridge.out.log"
         $bridgeErr = Join-Path $LogDir "ha_bridge.err.log"
@@ -804,11 +828,11 @@ if (-not $SkipSearxng -and -not $legacyHtmlOverride) {
             Write-Warning "  Docker Desktop daemon is not running. Start Docker Desktop first to run SearXNG."
             $serviceStatus["SearXNG Web Search"] = "unhealthy (docker daemon offline)"
         } else {
-            $searxRunning = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
+            $searxRunning = (Invoke-QuietNativeFirstLine -Exe "docker" -Arguments @("ps", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}")).Line
             $searxLaunchOk = $true
-            if ("$searxRunning".Trim() -ne $SearxngContainerName) {
-                $searxExists = (Invoke-QuietNative -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}") | Select-Object -First 1)
-                if ("$searxExists".Trim() -eq $SearxngContainerName) {
+            if ($searxRunning -ne $SearxngContainerName) {
+                $searxExists = (Invoke-QuietNativeFirstLine -Exe "docker" -Arguments @("ps", "-a", "--filter", "name=^/${SearxngContainerName}$", "--format", "{{.Names}}")).Line
+                if ($searxExists -eq $SearxngContainerName) {
                     Write-Host "  Starting existing container $SearxngContainerName..."
                     Invoke-QuietNative -Exe "docker" -Arguments @("start", $SearxngContainerName) | Out-Null
                     if ($LASTEXITCODE -ne 0) {
@@ -1091,3 +1115,4 @@ if (-not $SkipBridge) {
 Write-Host "  Logs                   : $LogDir"
 Write-Host "  Stop stack             : .\scripts\run_local.cmd stop"
 Write-Host "  Stop stack + Docker    : .\scripts\run_local.cmd stop-all"
+exit 0

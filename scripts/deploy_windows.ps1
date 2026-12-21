@@ -217,6 +217,15 @@ function Resolve-OllamaExe {
     return $null
 }
 
+function Invoke-QuietNativeFirstLine {
+    param([string]$Exe, [string[]]$Arguments)
+    # Never pipe native commands into Select-Object -First 1 in PS 5.1: early pipeline stop poisons $LASTEXITCODE to -1.
+    $lines = @(Invoke-QuietNative -Exe $Exe -Arguments $Arguments)
+    $rc = $LASTEXITCODE
+    $first = if ($lines.Count -gt 0) { "$($lines[0])".Trim() } else { "" }
+    return @{ Line = $first; ExitCode = $rc }
+}
+
 function Resolve-PythonCandidate {
     if ($PythonExe -and (Test-Path $PythonExe)) {
         return $PythonExe
@@ -227,9 +236,17 @@ function Resolve-PythonCandidate {
     }
     $pyLauncher = Get-Command py -ErrorAction SilentlyContinue
     if ($pyLauncher -and $pyLauncher.Source) {
-        $resolved = (Invoke-QuietNative -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)") | Select-Object -First 1)
-        if ($LASTEXITCODE -eq 0 -and $resolved -and (Test-Path "$resolved".Trim())) {
-            return "$resolved".Trim()
+        $probe = Invoke-QuietNativeFirstLine -Exe $pyLauncher.Source -Arguments @("-3.13", "-c", "import sys; print(sys.executable)")
+        if ($probe.ExitCode -eq 0 -and $probe.Line -and (Test-Path $probe.Line)) {
+            return $probe.Line
+        }
+    }
+    foreach ($known313 in @(
+        "C:\Python313\python.exe",
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe")
+    )) {
+        if ($known313 -and (Test-Path $known313)) {
+            return $known313
         }
     }
     $sysPy = Get-Command python -ErrorAction SilentlyContinue
@@ -411,11 +428,13 @@ Write-DeployLog "[1/6] Checking Windows prerequisites (Python 3.13, Ollama, Dock
 $missingPrereqs = New-Object System.Collections.Generic.List[string]
 $resolvedPython = Resolve-PythonCandidate
 if ($resolvedPython) {
-    $pyVerLine = (Invoke-QuietNative -Exe $resolvedPython -Arguments @("--version") | Select-Object -First 1)
-    $pyVerText = "$pyVerLine".Trim()
-    Write-DeployLog "  [OK] Python: $resolvedPython ($pyVerText)"
+    $pyProbe = Invoke-QuietNativeFirstLine -Exe $resolvedPython -Arguments @("--version")
+    $pyVerText = $pyProbe.Line
     if ($pyVerText -and ($pyVerText -notmatch '3\.13\.')) {
-        Write-DeployWarn "  Python 3.13 is recommended (detected: $pyVerText)."
+        Write-DeployWarn "  Python 3.13 is required by Aegis (detected: $pyVerText at $resolvedPython)."
+        [void]$missingPrereqs.Add("Python 3.13 (detected $pyVerText; install via: winget install Python.Python.3.13)")
+    } else {
+        Write-DeployLog "  [OK] Python: $resolvedPython ($pyVerText)"
     }
 } else {
     Write-DeployLog "  [MISSING] Python 3.13 (or .venv) not found. Install: winget install Python.Python.3.13"
@@ -441,9 +460,9 @@ if ($needDocker) {
         if ($DryRun) {
             Write-DeployLog "  [OK] Docker CLI: $($dockerCmd.Source) (dry-run: skipping daemon probe)"
         } else {
-            $serverVer = (Invoke-QuietNative -Exe $dockerCmd.Source -Arguments @("info", "--format", "{{.ServerVersion}}") | Select-Object -First 1)
-            if ($LASTEXITCODE -eq 0) {
-                Write-DeployLog "  [OK] Docker Desktop daemon running (Engine $("$serverVer".Trim()))"
+            $dockerProbe = Invoke-QuietNativeFirstLine -Exe $dockerCmd.Source -Arguments @("info", "--format", "{{.ServerVersion}}")
+            if ($dockerProbe.ExitCode -eq 0) {
+                Write-DeployLog "  [OK] Docker Desktop daemon running (Engine $($dockerProbe.Line))"
             } else {
                 Write-DeployLog "  [MISSING] Docker Desktop daemon is not running. Launch Docker Desktop and wait until Engine is ready."
                 [void]$missingPrereqs.Add("Docker Desktop daemon (start Docker Desktop before deploying)")

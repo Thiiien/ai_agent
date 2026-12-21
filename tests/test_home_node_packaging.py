@@ -2522,3 +2522,41 @@ def test_release_workflow_structure_permissions_ghcr_and_bundle_publishing() -> 
         and "dist/releases" in str((s.get("with") or {}).get("files", ""))
         for s in release_steps
     ), "GitHub Release upload step must run for v* tag pushes and workflow_dispatch with explicit tag_name and dist/releases/*.zip"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows PowerShell 5.1 native exit-code probe check")
+def test_windows_scripts_preserve_native_exit_codes_and_prefer_python313() -> None:
+    """Guard against PS 5.1 Select-Object -First 1 poisoning $LASTEXITCODE to -1 on py/docker probes."""
+    pwsh = shutil.which("powershell.exe") or shutil.which("powershell")
+    assert pwsh, "powershell.exe not found on Windows"
+
+    for ps_path in (LAUNCHER_PATH, WIN_DEPLOY_PS1_PATH):
+        ps_text = ps_path.read_text(encoding="utf-8")
+        assert "Invoke-QuietNativeFirstLine" in ps_text, f"{ps_path.name} must use Invoke-QuietNativeFirstLine"
+        for line in ps_text.splitlines():
+            if "Invoke-QuietNative " in line and "Select-Object -First" in line:
+                pytest.fail(
+                    f"{ps_path.name} pipes Invoke-QuietNative into Select-Object -First (poisons $LASTEXITCODE in PS 5.1): {line}"
+                )
+
+    probe_cmd = (
+        f". '{WIN_DEPLOY_PS1_PATH}'; "
+        f"$r = Invoke-QuietNativeFirstLine -Exe '{sys.executable}' -Arguments @('--version'); "
+        "if ($r.ExitCode -ne 0 -or -not $r.Line) { Write-Error ('Probe failed: rc=' + $r.ExitCode); exit 1 }; "
+        "Write-Output ('PROBE_OK=' + $r.Line)"
+    )
+    proc_probe = subprocess.run(
+        [pwsh, "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", probe_cmd],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=20,
+        check=False,
+    )
+    assert proc_probe.returncode == 0, (
+        f"Invoke-QuietNativeFirstLine probe failed:\nSTDOUT:\n{proc_probe.stdout}\nSTDERR:\n{proc_probe.stderr}"
+    )
+    assert "PROBE_OK=Python 3.13" in proc_probe.stdout
+

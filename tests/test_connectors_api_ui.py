@@ -363,11 +363,35 @@ def test_connectors_full_oauth_lifecycle_zero_leak_and_receipts(tmp_path: Path) 
         assert "gmail.send" not in q["scope"][0]
         assert "gmail.modify" not in q["scope"][0]
         assert GOOGLE_GMAIL_READONLY_SCOPE in q["scope"][0]
+        assert "openid" in q["scope"][0].split()
 
-        # 3. XSS-safe error callback handling
+        # 3. XSS-safe & anti-spoofing error callback handling:
+        #    (a) Unrecognized/missing state omits untrusted error_description completely
+        spoof_err = client.get(
+            "/api/v1/owner/connectors/google/oauth/callback",
+            params={
+                "error": "access_denied",
+                "error_description": "<script>alert('xss')</script> Visit evil.example",
+            },
+        )
+        assert spoof_err.status_code == 400
+        assert "<script>alert('xss')</script>" not in spoof_err.text
+        assert "evil.example" not in spoof_err.text
+        assert "default-src 'none'" in spoof_err.headers.get("Content-Security-Policy", "")
+        assert spoof_err.headers.get("Cache-Control") == "no-store"
+
+        #    (b) Valid pending state HTML-escapes error_description and consumes state
+        err_start_res = client.post(
+            "/api/v1/owner/connectors/google/oauth/start",
+            headers=owner_headers,
+            json={},
+        )
+        assert err_start_res.status_code == 200
+        err_state = parse_qs(urlparse(err_start_res.json()["auth_url"]).query)["state"][0]
         xss_err = client.get(
             "/api/v1/owner/connectors/google/oauth/callback",
             params={
+                "state": err_state,
                 "error": "access_denied",
                 "error_description": "<script>alert('xss')</script>",
             },
@@ -375,8 +399,17 @@ def test_connectors_full_oauth_lifecycle_zero_leak_and_receipts(tmp_path: Path) 
         assert xss_err.status_code == 400
         assert "<script>alert('xss')</script>" not in xss_err.text
         assert "&lt;script&gt;alert(&#x27;xss&#x27;)&lt;/script&gt;" in xss_err.text
-        assert "default-src 'none'" in xss_err.headers.get("Content-Security-Policy", "")
-        assert xss_err.headers.get("Cache-Control") == "no-store"
+        # Replaying the already-consumed err_state omits error_description
+        xss_replay = client.get(
+            "/api/v1/owner/connectors/google/oauth/callback",
+            params={
+                "state": err_state,
+                "error": "access_denied",
+                "error_description": "Should not appear after state consumed",
+            },
+        )
+        assert xss_replay.status_code == 400
+        assert "Should not appear after state consumed" not in xss_replay.text
 
         # Invalid/unknown state rejected cleanly
         bad_state = client.get(

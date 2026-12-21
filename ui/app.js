@@ -3376,7 +3376,6 @@ function renderGoogleConnectorStatus(data) {
   }
 
   if (secretInput) {
-    secretInput.value = "";
     secretInput.placeholder = data.client_configured
       ? "Đã lưu mã hóa (nhập lại Client Secret mới nếu muốn cập nhật)"
       : "Nhập Client Secret từ Google Cloud Console...";
@@ -3387,7 +3386,9 @@ function renderGoogleConnectorStatus(data) {
     data.redirect_uri ||
     `${window.location.origin}/api/v1/owner/connectors/google/oauth/callback`;
   if (redirectInput) {
-    redirectInput.value = data.redirect_uri || "";
+    if (redirectInput !== document.activeElement && redirectInput.dataset.dirty !== "1") {
+      redirectInput.value = data.redirect_uri || "";
+    }
     redirectInput.placeholder = effectiveRedirect;
   }
   if (callbackPreview) {
@@ -3457,6 +3458,10 @@ function bindConnectorEvents() {
   const configForm = $("conn-google-config-form");
   if (!configForm) return;
 
+  $("conn-google-redirect-uri")?.addEventListener("input", (e) => {
+    e.target.dataset.dirty = "1";
+  });
+
   $("conn-refresh-btn")?.addEventListener("click", async () => {
     try {
       await loadConnectorsTab();
@@ -3503,6 +3508,8 @@ function bindConnectorEvents() {
       });
       $("conn-google-client-id").value = "";
       $("conn-google-client-secret").value = "";
+      const redirectEl = $("conn-google-redirect-uri");
+      if (redirectEl) delete redirectEl.dataset.dirty;
       renderGoogleConnectorStatus(saved);
       setInlineFeedback(
         "conn-google-config-feedback",

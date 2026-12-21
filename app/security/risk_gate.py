@@ -133,7 +133,13 @@ _ALWAYS_PRIVATE_READ_TOOLS = frozenset(
     }
 )
 _SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
-    {"remember_user_fact", "learn_knowledge_note", "write_personal_note"}
+    {
+        "remember_user_fact",
+        "learn_knowledge_note",
+        "write_personal_note",
+        "create_google_calendar_event",
+        "create_google_task",
+    }
 )
 
 
@@ -512,6 +518,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         settings: Settings | None = None,
         session_has_private_data: bool = False,
         session_has_companion_private_data: bool = False,
+        session_has_untrusted_external_data: bool = False,
         companion_device_id: str | None = None,
         secret_input_detected: bool = False,
         ledger: ReceiptLedger | None = None,
@@ -527,6 +534,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.settings = settings
         self.session_has_private_data = session_has_private_data
         self.session_has_companion_private_data = session_has_companion_private_data
+        self.session_has_untrusted_external_data = bool(session_has_untrusted_external_data)
         self.companion_device_id = (companion_device_id or "").strip() or None
         self.secret_input_detected = secret_input_detected
         self.ledger = ledger
@@ -542,7 +550,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.private_data_tainted = False
         self.companion_private_tainted = False
         self.untrusted_web_tainted = False
-        self.untrusted_external_tainted = False
+        self.untrusted_external_tainted = bool(session_has_untrusted_external_data)
         self._tool_companion_device_id: str | None = None
 
     def can_auto_fallback_web(self) -> bool:
@@ -592,6 +600,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                     or "[Nguồn ngoài không tin cậy / Taint Lock]" in res_str
                 ):
                     self.untrusted_web_tainted = True
+                    self.untrusted_external_tainted = True
             elif fn_name == "search_personal_knowledge" and "<user_document" in res_str:
                 self.private_data_tainted = True
         except PermissionError as exc:
@@ -727,7 +736,11 @@ class RiskGateMiddleware(FunctionMiddleware):
         args_dict = _normalize_args(context.arguments)
         force_requires_owner = False
         taint_source: str | None = None
-        untrusted_tainted = bool(self.untrusted_web_tainted or self.untrusted_external_tainted)
+        untrusted_tainted = bool(
+            self.untrusted_web_tainted
+            or self.untrusted_external_tainted
+            or self.session_has_untrusted_external_data
+        )
         connected_device_denial: str | None = None
 
         # Pre-resolve Connected Device Access Policy and dynamic per-device Risk Tier
@@ -833,7 +846,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                 args_dict=args_dict,
                 denied_msg=(
                     "AccessDenied: Không được phép lưu chuỗi kết nối Database hoặc khóa bí mật "
-                    "vào Memory, Sandbox Note hay Knowledge Base (Secret Guard)."
+                    "vào Memory, Sandbox Note, Knowledge Base hay External Connector (Secret Guard)."
                 ),
                 record=record,
             )
@@ -1000,6 +1013,7 @@ class RiskGateMiddleware(FunctionMiddleware):
                     or "[Nguồn ngoài không tin cậy / Taint Lock]" in res_str
                 ):
                     self.untrusted_web_tainted = True
+                    self.untrusted_external_tainted = True
             elif fn_name == "read_sandbox_file":
                 self.private_data_tainted = True
             elif fn_name == "list_sandbox_files" and "Thư mục trống" not in res_str:

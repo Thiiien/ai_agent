@@ -42,6 +42,7 @@ from app.connectors.store import (
     ExternalConnectorStore,
     OAuthClientConfig,
     mask_client_id,
+    validate_google_redirect_uri,
 )
 from app.connectors.tools import (
     GOOGLE_CONNECTOR_TOOL_NAMES,
@@ -93,4 +94,5 @@ __all__ = [
     "mask_client_id",
     "register_google_digest_providers",
     "sanitize_gmail_text",
+    "validate_google_redirect_uri",
 ]

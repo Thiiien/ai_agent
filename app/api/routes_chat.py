@@ -80,6 +80,7 @@ from app.security.risk_gate import (
     RiskGateMiddleware,
     session_has_companion_private_history,
     session_has_private_history,
+    session_has_untrusted_external_history,
 )
 from app.security.secret_guard import (
     contains_secret_or_connection_string,
@@ -375,6 +376,9 @@ def _build_turn_runtime(
         settings=settings,
         session_has_private_data=session_has_private_history(prep.loaded.session),
         session_has_companion_private_data=session_has_companion_private_history(
+            prep.loaded.session
+        ),
+        session_has_untrusted_external_data=session_has_untrusted_external_history(
             prep.loaded.session
         ),
         companion_device_id=prep.caller_comp_did,

@@ -1404,7 +1404,7 @@
               <ol class="small muted connector-guide-list">
                 <li>Tạo dự án Google Cloud cá nhân miễn phí và bật 3 API: <strong>Google Calendar API</strong>, <strong>Google Tasks API</strong>, <strong>Gmail API</strong>.</li>
                 <li>Vào <strong>OAuth consent screen</strong> → chọn <strong>External</strong> (chế độ <strong>Testing</strong>, miễn phí), thêm email Google của <strong>Owner</strong> vào mục <strong>Test users</strong>.</li>
-                <li>Tạo <strong>OAuth Client ID</strong> (Web application hoặc Desktop loopback) và thêm Redirect URI ở trên.</li>
+                <li>Tạo <strong>OAuth Client ID</strong>: chọn <strong>Web application</strong> và dán Redirect URI ở trên vào <strong>Authorized redirect URIs</strong> (nếu chọn <strong>Desktop app</strong>, Google tự cho phép loopback <code>http://127.0.0.1:&lt;port&gt;/...</code> nên không cần ô nhập Redirect URI).</li>
                 <li>Dán Client ID &amp; Client Secret vào biểu mẫu bên cạnh → bấm <strong>Lưu cấu hình OAuth</strong> → <strong>Kết nối Google (OAuth)</strong> → <strong>Kiểm tra kết nối</strong>.</li>
               </ol>
               <div class="small muted">

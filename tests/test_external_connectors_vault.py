@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import os
@@ -21,8 +22,10 @@ from app.connectors import (
     GOOGLE_REVOKE_URL,
     GOOGLE_TASKS_SCOPE,
     GOOGLE_TOKEN_URL,
+    GOOGLE_USERINFO_EMAIL_SCOPE,
     ConnectorAuthError,
     ConnectorConfigError,
+    ConnectorError,
     ConnectorOAuthStateError,
     ConnectorReconnectRequiredError,
     CredentialVault,
@@ -251,7 +254,7 @@ async def test_pkce_s256_scope_guard_and_csrf_state_validation(tmp_path: Path) -
         with pytest.raises(ConnectorConfigError):
             await oauth.start_authorization("alice", scopes=[GOOGLE_CALENDAR_SCOPE, forbidden])
 
-    # 1. Start authorization and verify PKCE + exact scopes
+    # 1. Start authorization and verify PKCE + exact scopes (with and without include_email_scope)
     auth = await oauth.start_authorization("alice")
     assert auth["authorization_url"].startswith(GOOGLE_AUTH_URL + "?")
     qs = parse_qs(urlparse(auth["authorization_url"]).query)
@@ -267,6 +270,29 @@ async def test_pkce_s256_scope_guard_and_csrf_state_validation(tmp_path: Path) -
     ]
     assert "code_verifier" not in auth
     assert "client_secret" not in auth["authorization_url"]
+
+    email_auth = await oauth.start_authorization("alice", include_email_scope=True)
+    email_qs = parse_qs(urlparse(email_auth["authorization_url"]).query)
+    assert email_qs["scope"][0].split() == [
+        GOOGLE_CALENDAR_SCOPE,
+        GOOGLE_TASKS_SCOPE,
+        GOOGLE_GMAIL_READONLY_SCOPE,
+        "openid",
+        GOOGLE_USERINFO_EMAIL_SCOPE,
+    ]
+    assert oauth.discard_state(email_auth["state"]) is True
+    assert oauth.discard_state(email_auth["state"]) is False
+
+    # Unified redirect URI trust boundary enforced in store & OAuth manager
+    with pytest.raises(ValueError):
+        await store.save_oauth_client_config(
+            GOOGLE_PROVIDER,
+            client_id="client-id-1234567890.apps.googleusercontent.com",
+            client_secret="GOCSPX-secret-abc",
+            redirect_uri="https://evil.example/cb",
+        )
+    with pytest.raises(ConnectorConfigError):
+        await oauth.start_authorization("alice", redirect_uri="https://evil.example/cb")
 
     # Unknown state rejected
     with pytest.raises(ConnectorOAuthStateError):
@@ -622,3 +648,93 @@ async def test_cross_user_isolation_and_disconnect_cleanup(tmp_path: Path) -> No
     assert "ya29.user-a-secret" not in raw_log
     assert "1//0g-user-a-refresh" not in raw_log
     assert verify_receipt_chain(tmp_path / "audit_receipts.jsonl")["valid"] is True
+
+
+async def test_refresh_transient_errors_preserve_connected_status_and_concurrent_401_single_refresh(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "ai_agent.db"
+    vault = CredentialVault(tmp_path / "keys" / "connector_vault.key")
+    store = ExternalConnectorStore(db_path, vault)
+    ledger = ReceiptLedger(tmp_path / "audit_receipts.jsonl", tmp_path / "keys")
+    await store.save_oauth_client_config(
+        GOOGLE_PROVIDER,
+        client_id="client-id-1234567890.apps.googleusercontent.com",
+        client_secret="GOCSPX-secret-hardened-refresh",
+    )
+    await store.upsert_tokens(
+        "owner",
+        GOOGLE_PROVIDER,
+        access_token="ya29.stale-concurrent",
+        refresh_token="1//0g-refresh-hardened",
+        expires_at="2028-01-01T00:00:00Z",
+        scopes=GOOGLE_CORE_SCOPES,
+    )
+
+    # 1. Transient HTTP 503 during refresh raises ConnectorError (NOT ConnectorReconnectRequiredError)
+    #    and leaves status='connected'
+    def handler_503(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GOOGLE_TOKEN_URL:
+            return httpx.Response(503, json={"error": "temporarily_unavailable"})
+        return httpx.Response(401, json={"error": "expired"})
+
+    oauth_503 = GoogleOAuthManager(store, ledger, transport=httpx.MockTransport(handler_503))
+    with pytest.raises(ConnectorError) as exc_503:
+        await oauth_503.authorized_request("owner", "GET", "https://www.googleapis.com/calendar/v3/test")
+    assert not isinstance(exc_503.value, ConnectorReconnectRequiredError)
+    assert (await store.get_status("owner", GOOGLE_PROVIDER))["status"] == "connected"
+
+    # 2. Transient network error during refresh also preserves status='connected'
+    def handler_net_err(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GOOGLE_TOKEN_URL:
+            raise httpx.ConnectError("transient dns blip", request=request)
+        return httpx.Response(401, json={"error": "expired"})
+
+    oauth_net = GoogleOAuthManager(store, ledger, transport=httpx.MockTransport(handler_net_err))
+    with pytest.raises(ConnectorError) as exc_net:
+        await oauth_net.authorized_request("owner", "GET", "https://www.googleapis.com/calendar/v3/test")
+    assert not isinstance(exc_net.value, ConnectorReconnectRequiredError)
+    assert (await store.get_status("owner", GOOGLE_PROVIDER))["status"] == "connected"
+
+    # 3. Concurrent 401s perform ONLY ONE refresh call to Google /token, and both succeed!
+    refresh_count = 0
+
+    async def handler_concurrent(request: httpx.Request) -> httpx.Response:
+        nonlocal refresh_count
+        if str(request.url) == GOOGLE_TOKEN_URL:
+            refresh_count += 1
+            await asyncio.sleep(0.03)
+            return httpx.Response(
+                200,
+                json={"access_token": "ya29.rotated-once", "expires_in": 3600},
+            )
+        if request.headers.get("Authorization") == "Bearer ya29.stale-concurrent":
+            return httpx.Response(401, json={"error": "invalid_token"})
+        assert request.headers.get("Authorization") == "Bearer ya29.rotated-once"
+        return httpx.Response(200, json={"ok": True})
+
+    oauth_conc = GoogleOAuthManager(store, ledger, transport=httpx.MockTransport(handler_concurrent))
+    r1, r2 = await asyncio.gather(
+        oauth_conc.authorized_request("owner", "GET", "https://www.googleapis.com/calendar/v3/a"),
+        oauth_conc.authorized_request("owner", "GET", "https://www.googleapis.com/calendar/v3/b"),
+    )
+    assert r1.status_code == 200 and r2.status_code == 200
+    assert refresh_count == 1
+
+    # 4. Malformed JSON on 200 refresh marks needs_reconnect and records an error Receipt without secrets
+    def handler_bad_json(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == GOOGLE_TOKEN_URL:
+            return httpx.Response(200, content=b"{not-valid-json", headers={"content-type": "application/json"})
+        return httpx.Response(401, json={"error": "expired"})
+
+    oauth_bad_json = GoogleOAuthManager(store, ledger, transport=httpx.MockTransport(handler_bad_json))
+    with pytest.raises(ConnectorReconnectRequiredError, match="invalid JSON"):
+        await oauth_bad_json.authorized_request("owner", "GET", "https://www.googleapis.com/calendar/v3/c")
+    bad_status = await store.get_status("owner", GOOGLE_PROVIDER)
+    assert bad_status["status"] == "needs_reconnect"
+    assert verify_receipt_chain(tmp_path / "audit_receipts.jsonl")["valid"] is True
+    receipts = list_recent_receipts(tmp_path / "audit_receipts.jsonl", limit=20)
+    assert any(r["tool_name"] == "google_oauth_refresh" and r["outcome"] == "error" for r in receipts)
+    raw_receipts = (tmp_path / "audit_receipts.jsonl").read_text(encoding="utf-8")
+    for secret in ("ya29.stale-concurrent", "ya29.rotated-once", "1//0g-refresh-hardened", "GOCSPX-secret-hardened-refresh"):
+        assert secret not in raw_receipts

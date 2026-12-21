@@ -40,13 +40,14 @@ Tài liệu này hướng dẫn **Owner** tạo **Google Cloud OAuth Client ID**
 ## Bước 3 — Tạo OAuth Client ID với Loopback Redirect URI
 
 1. Vào **APIs & Services → Credentials → Create Credentials → OAuth client ID**.
-2. Chọn **Web application** (khuyến nghị khi dùng loopback cố định với **Assistant Core**) hoặc **Desktop app** hỗ trợ loopback.
-3. Trong mục **Authorized redirect URIs**, thêm chính xác địa chỉ loopback của **Assistant Core** (mặc định cổng `8001` theo `.env`):
-   ```text
-   http://127.0.0.1:8001/api/v1/owner/connectors/google/oauth/callback
-   ```
-   *(Nếu bạn chạy **Assistant Core** trên cổng khác, ví dụ `8000`, hãy thay `8001` bằng cổng tương ứng hoặc sao chép trực tiếp từ hộp Redirect URI trong **Owner Console**.)*
-4. Bấm **Create** và sao chép tạm **Client ID** cùng **Client Secret** (không cần lưu ra tệp `.json` trên ổ đĩa).
+2. Chọn loại ứng dụng phù hợp:
+   - **Web application** (khuyến nghị khi dùng loopback cố định với **Assistant Core**): cần dán chính xác địa chỉ loopback sau vào mục **Authorized redirect URIs** (mặc định cổng `8001` theo `.env`):
+     ```text
+     http://127.0.0.1:8001/api/v1/owner/connectors/google/oauth/callback
+     ```
+     *(Nếu bạn chạy **Assistant Core** trên cổng khác, ví dụ `8000`, hãy thay `8001` bằng cổng tương ứng hoặc sao chép trực tiếp từ hộp Redirect URI trong **Owner Console**.)*
+   - **Desktop app**: Google tự động cho phép mọi địa chỉ loopback `http://127.0.0.1:<port>/...` nên Google Cloud Console không cần ô nhập **Authorized redirect URIs** thủ công.
+3. Bấm **Create** và sao chép tạm **Client ID** cùng **Client Secret** (không cần lưu ra tệp `.json` trên ổ đĩa).
 
 ---
 

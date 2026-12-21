@@ -168,6 +168,13 @@ class MorningDigestComposer:
         self._web_transport = web_transport
 
     def register_provider(self, provider: DigestSectionProvider) -> None:
+        provider_name = getattr(provider, "name", None)
+        if isinstance(provider_name, str) and provider_name.strip():
+            clean_name = provider_name.strip()
+            for idx, existing in enumerate(self._extra_providers):
+                if getattr(existing, "name", None) == clean_name:
+                    self._extra_providers[idx] = provider
+                    return
         if provider not in self._extra_providers:
             self._extra_providers.append(provider)
 

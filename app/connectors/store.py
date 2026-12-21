@@ -7,9 +7,10 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from app.connectors.vault import CredentialVault
-from app.core.config import Settings, validate_user_id
+from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.memory.db import connect_db, init_db, run_db
 from app.security.secret_guard import redact_inline_secrets
 
@@ -66,6 +67,31 @@ def mask_client_id(client_id: str) -> str:
     return f"{clean[:6]}...{clean[-6:]}"
 
 
+def validate_google_redirect_uri(
+    redirect_uri: str,
+    *,
+    allowed_configured_uri: str | None = None,
+) -> str:
+    """Validate Google OAuth redirect_uri: http(s), no userinfo/fragment, loopback unless explicitly configured."""
+    uri = str(redirect_uri or "").strip()
+    if not uri:
+        return ""
+    parsed = urlparse(uri)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("redirect_uri must be a valid http:// or https:// URL")
+    if parsed.username is not None or parsed.password is not None or parsed.fragment:
+        raise ValueError("redirect_uri must not contain credentials or URL fragments")
+    configured = str(allowed_configured_uri or "").strip()
+    if configured and uri == configured:
+        return uri
+    if is_loopback_host(parsed.hostname) and parsed.hostname.lower() != "testclient":
+        return uri
+    raise ValueError(
+        "redirect_uri must target a loopback address (127.0.0.1, localhost, or [::1]) "
+        "unless explicitly configured via GOOGLE_OAUTH_REDIRECT_URI"
+    )
+
+
 @dataclass(frozen=True)
 class OAuthClientConfig:
     provider: str
@@ -117,9 +143,12 @@ class ExternalConnectorStore:
         self.db_path = Path(db_path)
         self.vault = vault
         self.settings = settings
+        self._db_initialized = False
 
     def _ensure_db(self) -> None:
-        init_db(self.db_path)
+        if not self._db_initialized:
+            init_db(self.db_path)
+            self._db_initialized = True
 
     def save_oauth_client_config_sync(
         self,
@@ -132,13 +161,15 @@ class ExternalConnectorStore:
         clean_provider = _validate_provider(provider)
         clean_id = str(client_id or "").strip()
         clean_secret = str(client_secret or "").strip()
-        clean_redirect = str(redirect_uri or "").strip()
         if not clean_id:
             raise ValueError("OAuth client_id must not be empty")
         if not clean_secret:
             raise ValueError("OAuth client_secret must not be empty")
-        if clean_redirect and not clean_redirect.startswith(("http://", "https://")):
-            raise ValueError("OAuth redirect_uri must start with http:// or https://")
+        allowed_uri = self.settings.google_oauth_redirect_uri if self.settings is not None else None
+        clean_redirect = validate_google_redirect_uri(
+            redirect_uri,
+            allowed_configured_uri=allowed_uri,
+        )
 
         encrypted = self.vault.encrypt_json(
             {
@@ -464,45 +495,43 @@ class ExternalConnectorStore:
                 (clean_user, clean_provider),
             ).fetchone()
         client_cfg = self.get_oauth_client_config_sync(clean_provider)
+        result: dict[str, Any] = {
+            "provider": clean_provider,
+            "user_id": clean_user,
+            "connected": False,
+            "status": "disconnected",
+            "account_email": "",
+            "scopes": [],
+            "token_expires_at": "",
+            "connected_at": "",
+            "updated_at": "",
+            "last_error": "",
+            "client_configured": client_cfg is not None,
+            "client_id_hint": mask_client_id(client_cfg.client_id) if client_cfg else "",
+            "client_source": client_cfg.source if client_cfg else "",
+            "redirect_uri": client_cfg.redirect_uri if client_cfg else "",
+        }
         if row is None:
-            return {
-                "provider": clean_provider,
-                "user_id": clean_user,
-                "connected": False,
-                "status": "disconnected",
-                "account_email": "",
-                "scopes": [],
-                "token_expires_at": "",
-                "connected_at": "",
-                "updated_at": "",
-                "last_error": "",
-                "client_configured": client_cfg is not None,
-                "client_id_hint": mask_client_id(client_cfg.client_id) if client_cfg else "",
-                "client_source": client_cfg.source if client_cfg else "",
-                "redirect_uri": client_cfg.redirect_uri if client_cfg else "",
-            }
+            return result
         try:
             raw_scopes = json.loads(str(row["scopes_json"] or "[]"))
         except json.JSONDecodeError:
             raw_scopes = []
         status = str(row["status"] or "disconnected")
         has_tokens = bool(str(row["encrypted_tokens"] or "").strip())
-        return {
-            "provider": clean_provider,
-            "user_id": clean_user,
-            "connected": status == "connected" and has_tokens,
-            "status": status,
-            "account_email": str(row["account_email"] or ""),
-            "scopes": _clean_scopes(raw_scopes if isinstance(raw_scopes, list) else []),
-            "token_expires_at": str(row["token_expires_at"] or ""),
-            "connected_at": str(row["connected_at"] or ""),
-            "updated_at": str(row["updated_at"] or ""),
-            "last_error": str(row["last_error"] or ""),
-            "client_configured": client_cfg is not None,
-            "client_id_hint": mask_client_id(client_cfg.client_id) if client_cfg else "",
-            "client_source": client_cfg.source if client_cfg else "",
-            "redirect_uri": client_cfg.redirect_uri if client_cfg else "",
-        }
+        result.update(
+            {
+                "connected": status == "connected" and has_tokens,
+                "status": status,
+                "account_email": str(row["account_email"] or ""),
+                "scopes": _clean_scopes(raw_scopes if isinstance(raw_scopes, list) else []),
+                "token_expires_at": str(row["token_expires_at"] or ""),
+                "connected_at": str(row["connected_at"] or ""),
+                "updated_at": str(row["updated_at"] or ""),
+                "last_error": str(row["last_error"] or ""),
+            }
+        )
+        return result
 
     async def get_status(self, user_id: str, provider: str) -> dict[str, Any]:
         return await run_db(self.get_status_sync, user_id, provider)

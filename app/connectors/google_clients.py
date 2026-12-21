@@ -3,7 +3,7 @@ from __future__ import annotations
 import html
 import re
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone as dt_timezone
 from email.utils import parseaddr
 from typing import Any
 from urllib.parse import quote
@@ -81,6 +81,31 @@ def _raise_for_google_response(response: httpx.Response, *, service_label: str) 
     return data
 
 
+async def _request_json(
+    oauth_manager: GoogleOAuthManager,
+    user_id: str,
+    method: str,
+    url: str,
+    *,
+    service_label: str,
+    params: Mapping[str, Any] | Sequence[tuple[str, str]] | None = None,
+    json_body: Any | None = None,
+    session_id: str = "connector",
+) -> dict[str, Any]:
+    try:
+        response = await oauth_manager.authorized_request(
+            user_id,
+            method,
+            url,
+            params=params,
+            json_body=json_body,
+            session_id=session_id,
+        )
+    except httpx.HTTPError as exc:
+        raise ConnectorError(f"{service_label} network error: {type(exc).__name__}") from exc
+    return _raise_for_google_response(response, service_label=service_label)
+
+
 def _parse_iso_datetime(
     raw: str | datetime,
     *,
@@ -95,7 +120,7 @@ def _parse_iso_datetime(
             raise ValueError(f"'{field_name}' must not be empty")
         if _DATE_ONLY_RE.fullmatch(text):
             parsed_date = date.fromisoformat(text)
-            tz = validate_timezone(default_tz_name) if default_tz_name else timezone.utc
+            tz = validate_timezone(default_tz_name) if default_tz_name else dt_timezone.utc
             return datetime(parsed_date.year, parsed_date.month, parsed_date.day, tzinfo=tz)
         if text.endswith("Z"):
             text = text[:-1] + "+00:00"
@@ -112,7 +137,7 @@ def _parse_iso_datetime(
 
 
 def _format_rfc3339_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return dt.astimezone(dt_timezone.utc).isoformat().replace("+00:00", "Z")
 
 
 def _parse_optional_rfc3339(raw: str | datetime | None, *, field_name: str) -> str | None:
@@ -186,18 +211,15 @@ class GoogleCalendarClient:
             params["timeMax"] = parsed_max
 
         url = f"{GOOGLE_CALENDAR_API_BASE}/calendars/{quote(clean_cal, safe='')}/events"
-        try:
-            response = await self.oauth_manager.authorized_request(
-                clean_user,
-                "GET",
-                url,
-                params=params,
-                session_id=session_id,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Google Calendar network error: {type(exc).__name__}") from exc
-
-        data = _raise_for_google_response(response, service_label="Google Calendar")
+        data = await _request_json(
+            self.oauth_manager,
+            clean_user,
+            "GET",
+            url,
+            service_label="Google Calendar",
+            params=params,
+            session_id=session_id,
+        )
         raw_items = data.get("items")
         if not isinstance(raw_items, list):
             return []
@@ -209,13 +231,18 @@ class GoogleCalendarClient:
             start_obj = item.get("start") if isinstance(item.get("start"), Mapping) else {}
             end_obj = item.get("end") if isinstance(item.get("end"), Mapping) else {}
             all_day = bool(start_obj.get("date") and not start_obj.get("dateTime"))
+            clean_summary = (
+                sanitize_gmail_text(str(item.get("summary") or ""), max_chars=160)
+                or "(Không tiêu đề)"
+            )
+            clean_location = sanitize_gmail_text(str(item.get("location") or ""), max_chars=160)
             events.append(
                 {
                     "id": str(item.get("id") or "").strip(),
-                    "summary": str(item.get("summary") or "(Không tiêu đề)").strip(),
+                    "summary": clean_summary,
                     "start": str(start_obj.get("dateTime") or start_obj.get("date") or "").strip(),
                     "end": str(end_obj.get("dateTime") or end_obj.get("date") or "").strip(),
-                    "location": str(item.get("location") or "").strip(),
+                    "location": clean_location,
                     "html_link": str(item.get("htmlLink") or "").strip(),
                     "all_day": all_day,
                 }
@@ -279,18 +306,15 @@ class GoogleCalendarClient:
             body["location"] = clean_loc
 
         url = f"{GOOGLE_CALENDAR_API_BASE}/calendars/{quote(clean_cal, safe='')}/events"
-        try:
-            response = await self.oauth_manager.authorized_request(
-                clean_user,
-                "POST",
-                url,
-                json_body=body,
-                session_id=session_id,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Google Calendar network error: {type(exc).__name__}") from exc
-
-        created = _raise_for_google_response(response, service_label="Google Calendar")
+        created = await _request_json(
+            self.oauth_manager,
+            clean_user,
+            "POST",
+            url,
+            service_label="Google Calendar",
+            json_body=body,
+            session_id=session_id,
+        )
         start_obj = created.get("start") if isinstance(created.get("start"), Mapping) else {}
         end_obj = created.get("end") if isinstance(created.get("end"), Mapping) else {}
         return {
@@ -330,18 +354,15 @@ class GoogleTasksClient:
             "showHidden": "false",
         }
         url = f"{GOOGLE_TASKS_API_BASE}/lists/{quote(clean_list, safe='@')}/tasks"
-        try:
-            response = await self.oauth_manager.authorized_request(
-                clean_user,
-                "GET",
-                url,
-                params=params,
-                session_id=session_id,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Google Tasks network error: {type(exc).__name__}") from exc
-
-        data = _raise_for_google_response(response, service_label="Google Tasks")
+        data = await _request_json(
+            self.oauth_manager,
+            clean_user,
+            "GET",
+            url,
+            service_label="Google Tasks",
+            params=params,
+            session_id=session_id,
+        )
         raw_items = data.get("items")
         if not isinstance(raw_items, list):
             return []
@@ -394,18 +415,15 @@ class GoogleTasksClient:
             body["notes"] = clean_notes
 
         url = f"{GOOGLE_TASKS_API_BASE}/lists/{quote(clean_list, safe='@')}/tasks"
-        try:
-            response = await self.oauth_manager.authorized_request(
-                clean_user,
-                "POST",
-                url,
-                json_body=body,
-                session_id=session_id,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Google Tasks network error: {type(exc).__name__}") from exc
-
-        created = _raise_for_google_response(response, service_label="Google Tasks")
+        created = await _request_json(
+            self.oauth_manager,
+            clean_user,
+            "POST",
+            url,
+            service_label="Google Tasks",
+            json_body=body,
+            session_id=session_id,
+        )
         return {
             "id": str(created.get("id") or "").strip(),
             "title": str(created.get("title") or clean_title).strip(),
@@ -433,18 +451,15 @@ class GmailReadOnlyClient:
         clean_query = " ".join(str(query or "").split()).strip() or DEFAULT_GMAIL_UNREAD_QUERY
 
         list_url = f"{GOOGLE_GMAIL_API_BASE}/users/me/messages"
-        try:
-            list_resp = await self.oauth_manager.authorized_request(
-                clean_user,
-                "GET",
-                list_url,
-                params={"q": clean_query, "maxResults": str(capped)},
-                session_id=session_id,
-            )
-        except httpx.HTTPError as exc:
-            raise ConnectorError(f"Gmail network error: {type(exc).__name__}") from exc
-
-        list_data = _raise_for_google_response(list_resp, service_label="Gmail")
+        list_data = await _request_json(
+            self.oauth_manager,
+            clean_user,
+            "GET",
+            list_url,
+            service_label="Gmail",
+            params={"q": clean_query, "maxResults": str(capped)},
+            session_id=session_id,
+        )
         raw_stubs = list_data.get("messages")
         if not isinstance(raw_stubs, list) or not raw_stubs:
             return []
@@ -463,18 +478,15 @@ class GmailReadOnlyClient:
             if not msg_id:
                 continue
             detail_url = f"{GOOGLE_GMAIL_API_BASE}/users/me/messages/{quote(msg_id, safe='')}"
-            try:
-                detail_resp = await self.oauth_manager.authorized_request(
-                    clean_user,
-                    "GET",
-                    detail_url,
-                    params=metadata_params,
-                    session_id=session_id,
-                )
-            except httpx.HTTPError as exc:
-                raise ConnectorError(f"Gmail network error: {type(exc).__name__}") from exc
-
-            detail_data = _raise_for_google_response(detail_resp, service_label="Gmail")
+            detail_data = await _request_json(
+                self.oauth_manager,
+                clean_user,
+                "GET",
+                detail_url,
+                service_label="Gmail",
+                params=metadata_params,
+                session_id=session_id,
+            )
             payload = detail_data.get("payload") if isinstance(detail_data.get("payload"), Mapping) else {}
             raw_headers = payload.get("headers") if isinstance(payload.get("headers"), list) else []
             header_map: dict[str, str] = {}
@@ -627,7 +639,7 @@ class GoogleConnectorsService:
     ) -> dict[str, Any]:
         """Run lightweight read-only connectivity checks for Calendar, Tasks, and Gmail."""
         clean_user = validate_user_id(user_id)
-        now_iso = _format_rfc3339_utc(datetime.now(timezone.utc))
+        now_iso = _format_rfc3339_utc(datetime.now(dt_timezone.utc))
         checks = {
             "calendar": lambda: self.calendar.list_events(
                 clean_user,

@@ -32,11 +32,21 @@ COMPANION_PRIVATE_READ_TOOLS: frozenset[str] = frozenset(
 
 REDACTED_OTP_TOKEN = "[REDACTED-OTP]"
 
+_OTP_CODE_PATTERN = r"\b(?:G-)?(?:\d{3}-\d{3}|\d{4,8})\b"
+_OTP_KEYWORDS = (
+    r"(?:otp|(?:verification|security|sign[- ]?in|login|2fa|one[- ]?time|auth)\s*code"
+    r"|passcode|pin|mã\s*(?:xác\s*(?:thực|nhận|minh)|otp|bảo\s*mật))"
+)
 _OTP_NEAR_KEYWORD_RE = re.compile(
-    r"(?i)(\b(?:otp|verification\s*code|security\s*code|passcode|pin|mã\s*(?:xác\s*(?:thực|nhận|minh)|otp|bảo\s*mật))[^\d\n]{0,24})\b\d{4,8}\b"
+    rf"(?i)(\b{_OTP_KEYWORDS}[^\d\n]{{0,24}}?){_OTP_CODE_PATTERN}"
 )
 _OTP_BEFORE_KEYWORD_RE = re.compile(
-    r"(?i)\b\d{4,8}\b([^\d\n]{0,20}\b(?:is\s+your\s+(?:otp|verification\s+code|code)|là\s+mã\s+(?:otp|xác\s+thực|xác\s+nhận)))"
+    rf"(?i){_OTP_CODE_PATTERN}("
+    r"[^\d\n]{0,20}?\b(?:"
+    r"is\s+your\s+(?:[a-z0-9_-]+\s+){0,3}"
+    r"(?:otp|(?:verification|security|sign[- ]?in|login|2fa|one[- ]?time|auth)\s+code|passcode|pin|code)"
+    r"|là\s+mã\s+(?:otp|xác\s+(?:thực|nhận|minh)|bảo\s+mật)"
+    r"))"
 )
 
 

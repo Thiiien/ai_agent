@@ -4,7 +4,6 @@ import base64
 import binascii
 import json
 import os
-import secrets
 import threading
 from collections.abc import Mapping
 from pathlib import Path
@@ -52,28 +51,32 @@ def _apply_owner_only_permissions(path: Path) -> None:
         pass
 
 
-def _write_key_file_atomic(key_path: Path, raw_key: bytes) -> None:
+def _create_or_load_key_file(key_path: Path) -> bytes:
     key_path.parent.mkdir(parents=True, exist_ok=True)
-    encoded = (_encode_key_text(raw_key) + "\n").encode("ascii")
-    tmp_path = key_path.parent / f".{key_path.name}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
         flags |= os.O_BINARY
-    fd = os.open(str(tmp_path), flags, 0o600)
+    raw_key = nacl_random(VAULT_KEY_SIZE)
+    encoded = (_encode_key_text(raw_key) + "\n").encode("ascii")
+    try:
+        fd = os.open(str(key_path), flags, 0o600)
+    except FileExistsError:
+        existing = _decode_key_bytes(key_path.read_bytes())
+        _apply_owner_only_permissions(key_path)
+        return existing
     try:
         with os.fdopen(fd, "wb") as fh:
             fh.write(encoded)
             fh.flush()
             os.fsync(fh.fileno())
-        _apply_owner_only_permissions(tmp_path)
-        os.replace(tmp_path, key_path)
         _apply_owner_only_permissions(key_path)
     except Exception:
         try:
-            tmp_path.unlink(missing_ok=True)
+            key_path.unlink(missing_ok=True)
         except OSError:
             pass
         raise
+    return raw_key
 
 
 class CredentialVault:
@@ -94,8 +97,7 @@ class CredentialVault:
                 raw_key = _decode_key_bytes(self.key_path.read_bytes())
                 _apply_owner_only_permissions(self.key_path)
             else:
-                raw_key = nacl_random(VAULT_KEY_SIZE)
-                _write_key_file_atomic(self.key_path, raw_key)
+                raw_key = _create_or_load_key_file(self.key_path)
             self._box = SecretBox(raw_key)
             return self._box
 

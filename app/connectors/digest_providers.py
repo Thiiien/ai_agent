@@ -65,6 +65,8 @@ def _format_gmail_item(msg: dict[str, Any]) -> str:
 class GoogleCalendarDigestProvider:
     """Morning Digest section provider for today's personal Google Calendar schedule."""
 
+    name = "google_calendar"
+
     def __init__(self, service: GoogleConnectorsService, *, max_events: int = 8) -> None:
         self.service = service
         self.max_events = max(1, min(int(max_events), 20))
@@ -102,6 +104,8 @@ class GoogleCalendarDigestProvider:
 class GoogleTasksDigestProvider:
     """Morning Digest section provider for personal pending Google Tasks."""
 
+    name = "google_tasks"
+
     def __init__(self, service: GoogleConnectorsService, *, max_tasks: int = 8) -> None:
         self.service = service
         self.max_tasks = max(1, min(int(max_tasks), 20))
@@ -137,6 +141,8 @@ class GoogleTasksDigestProvider:
 class GmailDigestProvider:
     """Morning Digest section provider for sanitized unread Gmail summaries under Taint Lock."""
 
+    name = "gmail_unread"
+
     def __init__(self, service: GoogleConnectorsService, *, max_messages: int = 5) -> None:
         self.service = service
         self.max_messages = max(1, min(int(max_messages), 10))
@@ -167,31 +173,16 @@ class GmailDigestProvider:
         )
 
 
-_GOOGLE_PROVIDER_TYPES = (
-    GoogleCalendarDigestProvider,
-    GoogleTasksDigestProvider,
-    GmailDigestProvider,
-)
-
-
 def register_google_digest_providers(
     composer: MorningDigestComposer,
     google_service: GoogleConnectorsService,
 ) -> tuple[GoogleCalendarDigestProvider, GoogleTasksDigestProvider, GmailDigestProvider]:
     """Idempotently register Google Calendar, Tasks, and Gmail providers onto MorningDigestComposer."""
-    existing_by_type = {
-        type(provider): provider
-        for provider in composer._extra_providers
-        if isinstance(provider, _GOOGLE_PROVIDER_TYPES)
-    }
-    providers: list[Any] = []
-    for cls in _GOOGLE_PROVIDER_TYPES:
-        existing = existing_by_type.get(cls)
-        if existing is not None:
-            existing.service = google_service
-            providers.append(existing)
-        else:
-            instance = cls(google_service)
-            composer.register_provider(instance)
-            providers.append(instance)
-    return (providers[0], providers[1], providers[2])
+    providers = (
+        GoogleCalendarDigestProvider(google_service),
+        GoogleTasksDigestProvider(google_service),
+        GmailDigestProvider(google_service),
+    )
+    for provider in providers:
+        composer.register_provider(provider)
+    return providers

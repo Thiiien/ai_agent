@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import html
 from typing import Any
-from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import HTMLResponse
@@ -27,7 +26,11 @@ from app.connectors.google_oauth import (
     ConnectorOAuthStateError,
     GoogleOAuthManager,
 )
-from app.connectors.store import GOOGLE_PROVIDER, ExternalConnectorStore
+from app.connectors.store import (
+    GOOGLE_PROVIDER,
+    ExternalConnectorStore,
+    validate_google_redirect_uri,
+)
 from app.core.config import Settings, is_loopback_host
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
@@ -64,29 +67,6 @@ def _default_callback_uri(request: Request, settings: Settings) -> str:
     if req_host and is_loopback_host(req_host) and req_host != "testclient":
         return f"{request.url.scheme}://{request.url.netloc}{CALLBACK_PATH}"
     return f"http://127.0.0.1:{settings.backend_port}{CALLBACK_PATH}"
-
-
-def _validate_redirect_uri(raw_uri: str, *, settings: Settings) -> str:
-    uri = str(raw_uri or "").strip()
-    if not uri:
-        return ""
-    parsed = urlparse(uri)
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
-        raise ValueError("redirect_uri must be a valid http:// or https:// URL")
-    if parsed.username is not None or parsed.password is not None or parsed.fragment:
-        raise ValueError("redirect_uri must not contain credentials or URL fragments")
-
-    configured = settings.google_oauth_redirect_uri.strip()
-    if configured and uri == configured:
-        return uri
-
-    if is_loopback_host(parsed.hostname) and parsed.hostname.lower() != "testclient":
-        return uri
-
-    raise ValueError(
-        "redirect_uri must target a loopback address (127.0.0.1, localhost, or [::1]) "
-        "unless explicitly configured via GOOGLE_OAUTH_REDIRECT_URI"
-    )
 
 
 def _build_scope_badges(scopes: list[str]) -> list[dict[str, Any]]:
@@ -246,7 +226,10 @@ async def save_google_connector_config(
             detail="OAuth client_id and client_secret must not be empty",
         )
     try:
-        validated_redirect = _validate_redirect_uri(req.redirect_uri, settings=settings)
+        validated_redirect = validate_google_redirect_uri(
+            req.redirect_uri,
+            allowed_configured_uri=settings.google_oauth_redirect_uri,
+        )
         saved = await connector_store.save_oauth_client_config(
             GOOGLE_PROVIDER,
             client_id=clean_id,
@@ -295,12 +278,18 @@ async def start_google_oauth(
     body = req or OwnerGoogleOAuthStartRequest()
     try:
         if body.redirect_uri is not None and body.redirect_uri.strip():
-            resolved_redirect = _validate_redirect_uri(body.redirect_uri, settings=settings)
+            resolved_redirect = validate_google_redirect_uri(
+                body.redirect_uri,
+                allowed_configured_uri=settings.google_oauth_redirect_uri,
+            )
         else:
             client_cfg = await connector_store.get_oauth_client_config(GOOGLE_PROVIDER)
             saved_redirect = (client_cfg.redirect_uri if client_cfg else "").strip()
             resolved_redirect = (
-                _validate_redirect_uri(saved_redirect, settings=settings)
+                validate_google_redirect_uri(
+                    saved_redirect,
+                    allowed_configured_uri=settings.google_oauth_redirect_uri,
+                )
                 if saved_redirect
                 else _default_callback_uri(request, settings)
             )
@@ -331,14 +320,17 @@ async def google_oauth_callback(
     oauth_manager: GoogleOAuthManager = Depends(get_google_oauth_manager),
 ) -> HTMLResponse:
     if error:
-        if state and state.strip():
-            oauth_manager._pending_states.pop(state.strip(), None)
-        desc = f"{error}: {error_description}" if error_description else error
+        if oauth_manager.discard_state(state or ""):
+            safe_err = str(error).strip()[:64]
+            safe_desc = str(error_description or "").strip()[:200]
+            detail = f"{safe_err}: {safe_desc}" if safe_desc else safe_err
+        else:
+            detail = "Phiên ủy quyền không hợp lệ hoặc đã hết hạn."
         return _render_callback_html(
             ok=False,
             title="Kết nối Google đã bị hủy hoặc từ chối",
             message="Google OAuth trả về lỗi trước khi hoàn tất ủy quyền.",
-            detail=desc,
+            detail=detail,
             status_code=status.HTTP_400_BAD_REQUEST,
         )
 

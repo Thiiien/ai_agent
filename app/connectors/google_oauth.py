@@ -11,7 +11,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import urlencode
 
 import httpx
@@ -20,6 +20,7 @@ from app.connectors.store import (
     GOOGLE_PROVIDER,
     ConnectorTokenBundle,
     ExternalConnectorStore,
+    validate_google_redirect_uri,
 )
 from app.core.config import validate_user_id
 from app.core.llm_client import should_trust_proxy_env
@@ -49,7 +50,7 @@ GOOGLE_ALLOWED_SCOPES: frozenset[str] = frozenset(
     }
 )
 
-DEFAULT_GOOGLE_REDIRECT_URI = "http://127.0.0.1:8000/api/connectors/google/callback"
+DEFAULT_GOOGLE_REDIRECT_URI = "http://127.0.0.1:8001/api/v1/owner/connectors/google/oauth/callback"
 DEFAULT_STATE_TTL_SECONDS = 600.0
 DEFAULT_TOKEN_REFRESH_SKEW_SECONDS = 60.0
 MAX_PENDING_STATES = 128
@@ -209,6 +210,13 @@ class GoogleOAuthManager:
         for key in expired:
             self._pending_states.pop(key, None)
 
+    def discard_state(self, state: str) -> bool:
+        """Consume and discard a pending OAuth state if present."""
+        clean_state = str(state or "").strip()
+        if not clean_state:
+            return False
+        return self._pending_states.pop(clean_state, None) is not None
+
     @asynccontextmanager
     async def _client_for(self, url: str, *, timeout: float = 15.0):
         if self._http_client is not None:
@@ -267,14 +275,26 @@ class GoogleOAuthManager:
             or client_cfg.redirect_uri
             or self.default_redirect_uri
         )
-        if not resolved_redirect.startswith(("http://", "https://")):
-            raise ConnectorConfigError("Google OAuth redirect_uri must start with http:// or https://")
+        allowed_uri = (
+            self.store.settings.google_oauth_redirect_uri
+            if self.store.settings is not None
+            else None
+        )
+        try:
+            resolved_redirect = validate_google_redirect_uri(
+                resolved_redirect,
+                allowed_configured_uri=allowed_uri,
+            )
+        except ValueError as exc:
+            raise ConnectorConfigError(str(exc)) from exc
+        if not resolved_redirect:
+            raise ConnectorConfigError("Google OAuth redirect_uri must not be empty")
 
         requested_scopes = (
             list(scopes)
             if scopes is not None
             else (
-                [*GOOGLE_CORE_SCOPES, GOOGLE_USERINFO_EMAIL_SCOPE]
+                [*GOOGLE_CORE_SCOPES, "openid", GOOGLE_USERINFO_EMAIL_SCOPE]
                 if include_email_scope
                 else list(GOOGLE_CORE_SCOPES)
             )
@@ -454,36 +474,65 @@ class GoogleOAuthManager:
         )
         return status_meta
 
+    async def _fail_refresh(
+        self,
+        user_id: str,
+        *,
+        session_id: str,
+        last_error: str,
+        receipt_result: Mapping[str, Any],
+        exc_message: str,
+        cause: BaseException | None = None,
+    ) -> NoReturn:
+        await self.store.mark_status(
+            user_id,
+            GOOGLE_PROVIDER,
+            status="needs_reconnect",
+            last_error=last_error,
+        )
+        await self._record_receipt(
+            user_id=user_id,
+            session_id=session_id,
+            tool_name="google_oauth_refresh",
+            outcome="error",
+            args_obj={"provider": GOOGLE_PROVIDER},
+            result_obj={**receipt_result, "status": "needs_reconnect"},
+        )
+        if cause is not None:
+            raise ConnectorReconnectRequiredError(exc_message) from cause
+        raise ConnectorReconnectRequiredError(exc_message)
+
     async def refresh_access_token(
         self,
         user_id: str,
         *,
+        failed_access_token: str | None = None,
         session_id: str = "oauth",
     ) -> ConnectorTokenBundle:
         clean_user = validate_user_id(user_id)
         async with self._get_refresh_lock(clean_user):
             bundle = await self.store.get_token_bundle(clean_user, GOOGLE_PROVIDER)
-            if bundle is None:
+            if bundle is None or bundle.status == "disconnected":
                 raise ConnectorReconnectRequiredError(
                     "Google connector is not connected for this user. Please reconnect Google OAuth."
                 )
-            if not bundle.refresh_token:
-                await self.store.mark_status(
-                    clean_user,
-                    GOOGLE_PROVIDER,
-                    status="needs_reconnect",
-                    last_error="Missing refresh token; reconnect Google OAuth required.",
-                )
-                await self._record_receipt(
-                    user_id=clean_user,
-                    session_id=session_id,
-                    tool_name="google_oauth_refresh",
-                    outcome="error",
-                    args_obj={"provider": GOOGLE_PROVIDER},
-                    result_obj={"error": "missing_refresh_token", "status": "needs_reconnect"},
-                )
+            if bundle.status == "needs_reconnect":
                 raise ConnectorReconnectRequiredError(
-                    "Stored Google credentials do not include a refresh token. Please reconnect Google OAuth."
+                    bundle.last_error
+                    or "Google connector requires re-authorization. Please reconnect Google OAuth."
+                )
+            if failed_access_token is not None:
+                if bundle.access_token != failed_access_token:
+                    return bundle
+            elif not self._is_token_expiring(bundle):
+                return bundle
+            if not bundle.refresh_token:
+                await self._fail_refresh(
+                    clean_user,
+                    session_id=session_id,
+                    last_error="Missing refresh token; reconnect Google OAuth required.",
+                    receipt_result={"error": "missing_refresh_token"},
+                    exc_message="Stored Google credentials do not include a refresh token. Please reconnect Google OAuth.",
                 )
 
             client_cfg = await self.store.get_oauth_client_config(GOOGLE_PROVIDER)
@@ -501,32 +550,23 @@ class GoogleOAuthManager:
                 async with self._client_for(GOOGLE_TOKEN_URL) as client:
                     response = await client.post(GOOGLE_TOKEN_URL, data=form_data)
             except httpx.HTTPError as exc:
-                await self.store.mark_status(
-                    clean_user,
-                    GOOGLE_PROVIDER,
-                    status="needs_reconnect",
-                    last_error=f"Token refresh network error: {type(exc).__name__}",
-                )
                 await self._record_receipt(
                     user_id=clean_user,
                     session_id=session_id,
                     tool_name="google_oauth_refresh",
                     outcome="error",
                     args_obj={"provider": GOOGLE_PROVIDER},
-                    result_obj={"error": f"network_error: {type(exc).__name__}", "status": "needs_reconnect"},
+                    result_obj={
+                        "error": f"network_error: {type(exc).__name__}",
+                        "transient": True,
+                    },
                 )
-                raise ConnectorReconnectRequiredError(
-                    "Failed to refresh Google OAuth token due to a network error. Please reconnect if the issue persists."
+                raise ConnectorError(
+                    f"Transient network error refreshing Google OAuth token: {type(exc).__name__}"
                 ) from exc
 
-            if response.status_code != 200:
+            if response.status_code >= 500:
                 err_msg = _parse_oauth_error(response)
-                await self.store.mark_status(
-                    clean_user,
-                    GOOGLE_PROVIDER,
-                    status="needs_reconnect",
-                    last_error=f"Google token refresh failed ({err_msg}). Please reconnect.",
-                )
                 await self._record_receipt(
                     user_id=clean_user,
                     session_id=session_id,
@@ -536,38 +576,43 @@ class GoogleOAuthManager:
                     result_obj={
                         "error": err_msg,
                         "status_code": response.status_code,
-                        "status": "needs_reconnect",
+                        "transient": True,
                     },
                 )
-                raise ConnectorReconnectRequiredError(
-                    f"Google OAuth refresh failed ({err_msg}). Please reconnect Google OAuth."
+                raise ConnectorError(
+                    f"Transient Google OAuth server error during token refresh ({err_msg})."
+                )
+
+            if response.status_code != 200:
+                err_msg = _parse_oauth_error(response)
+                await self._fail_refresh(
+                    clean_user,
+                    session_id=session_id,
+                    last_error=f"Google token refresh failed ({err_msg}). Please reconnect.",
+                    receipt_result={"error": err_msg, "status_code": response.status_code},
+                    exc_message=f"Google OAuth refresh failed ({err_msg}). Please reconnect Google OAuth.",
                 )
 
             try:
                 token_data = response.json()
             except ValueError as exc:
-                raise ConnectorReconnectRequiredError(
-                    "Google token refresh returned invalid JSON. Please reconnect Google OAuth."
-                ) from exc
+                await self._fail_refresh(
+                    clean_user,
+                    session_id=session_id,
+                    last_error="Google token refresh returned invalid JSON. Please reconnect.",
+                    receipt_result={"error": "invalid_json"},
+                    exc_message="Google token refresh returned invalid JSON. Please reconnect Google OAuth.",
+                    cause=exc,
+                )
 
             new_access = str(token_data.get("access_token") or "").strip() if isinstance(token_data, dict) else ""
             if not new_access:
-                await self.store.mark_status(
+                await self._fail_refresh(
                     clean_user,
-                    GOOGLE_PROVIDER,
-                    status="needs_reconnect",
-                    last_error="Google token refresh omitted access_token.",
-                )
-                await self._record_receipt(
-                    user_id=clean_user,
                     session_id=session_id,
-                    tool_name="google_oauth_refresh",
-                    outcome="error",
-                    args_obj={"provider": GOOGLE_PROVIDER},
-                    result_obj={"error": "missing_access_token", "status": "needs_reconnect"},
-                )
-                raise ConnectorReconnectRequiredError(
-                    "Google token refresh did not return an access token. Please reconnect Google OAuth."
+                    last_error="Google token refresh omitted access_token.",
+                    receipt_result={"error": "missing_access_token"},
+                    exc_message="Google token refresh did not return an access token. Please reconnect Google OAuth.",
                 )
 
             rotated_refresh = str(token_data.get("refresh_token") or "").strip() or bundle.refresh_token
@@ -620,7 +665,7 @@ class GoogleOAuthManager:
         method: str,
         url: str,
         *,
-        params: Mapping[str, Any] | None = None,
+        params: Mapping[str, Any] | Sequence[tuple[str, str]] | None = None,
         json_body: Any | None = None,
         headers: Mapping[str, str] | None = None,
         timeout: float = 15.0,
@@ -659,27 +704,21 @@ class GoogleOAuthManager:
             return response
 
         if not refreshed:
-            bundle = await self.refresh_access_token(clean_user, session_id=session_id)
+            bundle = await self.refresh_access_token(
+                clean_user,
+                failed_access_token=bundle.access_token,
+                session_id=session_id,
+            )
             response = await _send(bundle)
             if response.status_code != 401:
                 return response
 
-        await self.store.mark_status(
+        await self._fail_refresh(
             clean_user,
-            GOOGLE_PROVIDER,
-            status="needs_reconnect",
-            last_error="Google API rejected access token after refresh (HTTP 401). Please reconnect.",
-        )
-        await self._record_receipt(
-            user_id=clean_user,
             session_id=session_id,
-            tool_name="google_oauth_refresh",
-            outcome="error",
-            args_obj={"provider": GOOGLE_PROVIDER},
-            result_obj={"error": "unauthorized_after_refresh", "status": "needs_reconnect"},
-        )
-        raise ConnectorReconnectRequiredError(
-            "Google API rejected the refreshed access token (HTTP 401). Please reconnect Google OAuth."
+            last_error="Google API rejected access token after refresh (HTTP 401). Please reconnect.",
+            receipt_result={"error": "unauthorized_after_refresh"},
+            exc_message="Google API rejected the refreshed access token (HTTP 401). Please reconnect Google OAuth.",
         )
 
     async def disconnect(

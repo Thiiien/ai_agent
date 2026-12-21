@@ -154,6 +154,10 @@ function logoutOwner(reason = "") {
 async function enterConsole() {
   $("auth-gate").classList.add("hidden");
   $("console-shell").classList.remove("hidden");
+  const hashTab = String(window.location.hash || "").replace(/^#/, "").trim();
+  if (hashTab && document.getElementById(`tab-${hashTab}`)) {
+    state.activeTab = hashTab;
+  }
   await refreshGlobalHeaderAndUsers();
   await switchTab(state.activeTab);
 }
@@ -369,6 +373,7 @@ async function switchTab(tabName) {
   if (tabName === "bridges") await loadBridgesTab();
   if (tabName === "voice") await loadVoiceTab();
   if (tabName === "scheduler") await loadSchedulerTab();
+  if (tabName === "connectors") await loadConnectorsTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1644,6 +1649,7 @@ function bindEvents() {
   bindBridgeEvents();
   bindVoiceEvents();
   bindSchedulerEvents();
+  bindConnectorEvents();
 }
 
 function splitCsvInput(raw) {
@@ -3276,6 +3282,333 @@ function bindSchedulerEvents() {
   $("sched-logs-close-btn")?.addEventListener("click", () => {
     schedulerUiState.selectedLogsRoutineId = "";
     $("sched-logs-panel")?.classList.add("hidden");
+  });
+}
+
+/* ---------------- 11. EXTERNAL CONNECTORS (GOOGLE) ---------------- */
+
+const connectorUiState = {
+  lastStatus: null,
+};
+
+function renderGoogleConnectorStatus(data) {
+  if (!data) return;
+  connectorUiState.lastStatus = data;
+
+  const badge = $("conn-google-status-badge");
+  const emailEl = $("conn-google-account-email");
+  const metaEl = $("conn-google-meta");
+  const errEl = $("conn-google-last-error");
+  const scopesEl = $("conn-google-scope-badges");
+  const clientMetaEl = $("conn-google-client-meta");
+  const secretInput = $("conn-google-client-secret");
+  const redirectInput = $("conn-google-redirect-uri");
+  const callbackPreview = $("conn-google-callback-preview");
+  const connectBtn = $("conn-google-connect-btn");
+  const testBtn = $("conn-google-test-btn");
+  const disconnectBtn = $("conn-google-disconnect-btn");
+
+  const statusVal = String(data.status || "disconnected").toLowerCase();
+  if (badge) {
+    if (data.connected && statusVal === "connected") {
+      badge.className = "badge badge-ok";
+      badge.textContent = "Đã kết nối";
+    } else if (statusVal === "needs_reconnect") {
+      badge.className = "badge badge-warn";
+      badge.textContent = "Cần kết nối lại";
+    } else {
+      badge.className = "badge badge-neutral";
+      badge.textContent = "Chưa kết nối";
+    }
+  }
+
+  if (emailEl) {
+    emailEl.textContent = data.account_email
+      ? `Tài khoản Google: ${data.account_email}`
+      : data.connected
+        ? "Đã kết nối tài khoản Google"
+        : "Chưa liên kết tài khoản Google";
+  }
+
+  if (scopesEl) {
+    const badges = Array.isArray(data.scope_badges) && data.scope_badges.length
+      ? data.scope_badges
+      : [
+          { label: "Google Calendar (2 chiều)", granted: false },
+          { label: "Google Tasks (2 chiều)", granted: false },
+          { label: "Gmail (Chỉ đọc — Taint Lock)", granted: false },
+        ];
+    scopesEl.innerHTML = badges
+      .map((item) => {
+        const cls = item.granted ? "badge-ok" : "badge-neutral";
+        const prefix = item.granted ? "✓ " : "";
+        return `<span class="badge ${cls}">${escapeHtml(prefix + (item.label || item.key || ""))}</span>`;
+      })
+      .join("");
+  }
+
+  if (metaEl) {
+    const parts = [];
+    parts.push(
+      data.client_configured
+        ? `OAuth Client: ${data.client_id_hint || "Đã cấu hình"} (${data.client_source || "store"})`
+        : "OAuth Client: Chưa cấu hình"
+    );
+    if (data.token_expires_at) {
+      parts.push(`Token hết hạn: ${formatTime(data.token_expires_at)}`);
+    }
+    if (data.updated_at) {
+      parts.push(`Cập nhật: ${formatTime(data.updated_at)}`);
+    }
+    metaEl.textContent = parts.join(" · ");
+  }
+
+  if (errEl) {
+    const lastErr = String(data.last_error || "").trim();
+    errEl.textContent = lastErr ? `Lỗi gần nhất: ${lastErr}` : "";
+    errEl.classList.toggle("hidden", !lastErr);
+  }
+
+  if (clientMetaEl) {
+    clientMetaEl.textContent = data.client_configured
+      ? `Đã lưu mã hóa (${data.client_id_hint || "Client ID"} · nguồn: ${data.client_source || "store"}).`
+      : "Chưa lưu thông tin OAuth Client.";
+  }
+
+  if (secretInput) {
+    secretInput.value = "";
+    secretInput.placeholder = data.client_configured
+      ? "Đã lưu mã hóa (nhập lại Client Secret mới nếu muốn cập nhật)"
+      : "Nhập Client Secret từ Google Cloud Console...";
+  }
+
+  const effectiveRedirect =
+    data.effective_redirect_uri ||
+    data.redirect_uri ||
+    `${window.location.origin}/api/v1/owner/connectors/google/oauth/callback`;
+  if (redirectInput) {
+    redirectInput.value = data.redirect_uri || "";
+    redirectInput.placeholder = effectiveRedirect;
+  }
+  if (callbackPreview) {
+    callbackPreview.textContent = effectiveRedirect;
+  }
+
+  if (connectBtn) {
+    connectBtn.disabled = !data.client_configured;
+    connectBtn.title = data.client_configured
+      ? "Mở luồng ủy quyền Google OAuth 2.0 (PKCE)"
+      : "Cần lưu Google OAuth Client ID và Client Secret trước";
+  }
+  if (testBtn) {
+    testBtn.disabled = !data.connected;
+  }
+  if (disconnectBtn) {
+    disconnectBtn.disabled = !data.connected && statusVal !== "needs_reconnect";
+  }
+}
+
+function renderGoogleConnectorTestResult(res) {
+  const box = $("conn-google-test-result");
+  if (!box || !res) return;
+  const serviceMeta = [
+    { key: "calendar", label: "Google Calendar (2 chiều)" },
+    { key: "tasks", label: "Google Tasks (2 chiều)" },
+    { key: "gmail", label: "Gmail (Chỉ đọc — Taint Lock)" },
+  ];
+  const cards = serviceMeta
+    .map(({ key, label }) => {
+      const entry = res[key] || res.services?.[key] || { ok: false, error: "Chưa kiểm tra" };
+      const ok = Boolean(entry.ok);
+      const badgeCls = ok ? "badge-ok" : "badge-danger";
+      const badgeText = ok ? "Hoạt động" : "Lỗi";
+      const detail = ok
+        ? `Đã đọc mẫu thành công (${Number(entry.sample_count ?? 0)} mục)`
+        : String(entry.error || "Không kết nối được");
+      return `
+        <div class="connector-service-card">
+          <div class="row between gap-sm">
+            <strong>${escapeHtml(label)}</strong>
+            <span class="badge ${badgeCls}">${escapeHtml(badgeText)}</span>
+          </div>
+          <div class="small muted">${escapeHtml(detail)}</div>
+        </div>`;
+    })
+    .join("");
+  const summaryCls = res.ok ? "alert-ok" : "alert-warn";
+  const summaryText = res.ok
+    ? "Tất cả 3 dịch vụ Google External Connector đều kết nối thành công."
+    : res.needs_reconnect
+      ? "Phiên Google OAuth cần kết nối lại (needs_reconnect)."
+      : "Một số dịch vụ Google gặp lỗi khi kiểm tra kết nối.";
+  box.innerHTML = `
+    <div class="alert ${summaryCls}">${escapeHtml(summaryText)}</div>
+    <div class="connector-service-grid">${cards}</div>
+  `;
+  box.classList.remove("hidden");
+}
+
+async function loadConnectorsTab() {
+  const data = await apiFetch("/api/v1/owner/connectors/google/status");
+  renderGoogleConnectorStatus(data);
+}
+
+function bindConnectorEvents() {
+  const configForm = $("conn-google-config-form");
+  if (!configForm) return;
+
+  $("conn-refresh-btn")?.addEventListener("click", async () => {
+    try {
+      await loadConnectorsTab();
+      showToast("Đã làm mới trạng thái External Connector (Google).");
+    } catch (err) {
+      showToast(`Lỗi làm mới kết nối Google: ${err.message}`);
+    }
+  });
+
+  $("conn-google-copy-redirect-btn")?.addEventListener("click", async () => {
+    const uri = $("conn-google-callback-preview")?.textContent?.trim() || "";
+    if (!uri) return;
+    try {
+      await navigator.clipboard.writeText(uri);
+      showToast("Đã sao chép Redirect URI loopback.");
+    } catch {
+      showToast("Không thể truy cập clipboard tự động; hãy bôi đen và sao chép thủ công.");
+    }
+  });
+
+  configForm.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const clientId = $("conn-google-client-id").value.trim();
+    const clientSecret = $("conn-google-client-secret").value.trim();
+    const redirectUri = $("conn-google-redirect-uri").value.trim();
+    if (!clientId || !clientSecret) {
+      setInlineFeedback(
+        "conn-google-config-feedback",
+        "Client ID và Client Secret không được để trống.",
+        "danger"
+      );
+      return;
+    }
+    const saveBtn = $("conn-google-save-config-btn");
+    saveBtn.disabled = true;
+    try {
+      const saved = await apiFetch("/api/v1/owner/connectors/google/config", {
+        method: "PUT",
+        body: {
+          client_id: clientId,
+          client_secret: clientSecret,
+          redirect_uri: redirectUri,
+        },
+      });
+      $("conn-google-client-id").value = "";
+      $("conn-google-client-secret").value = "";
+      renderGoogleConnectorStatus(saved);
+      setInlineFeedback(
+        "conn-google-config-feedback",
+        `Đã lưu mã hóa OAuth Client (${saved.client_id_hint || "OK"}) và ghi sổ Receipt.`,
+        "ok"
+      );
+      showToast("Đã lưu cấu hình Google OAuth mã hóa an toàn.");
+    } catch (err) {
+      setInlineFeedback("conn-google-config-feedback", `Lỗi lưu cấu hình OAuth: ${err.message}`, "danger");
+      showToast(`Lỗi lưu cấu hình OAuth: ${err.message}`);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  $("conn-google-connect-btn")?.addEventListener("click", async () => {
+    const btn = $("conn-google-connect-btn");
+    const feedback = $("conn-google-oauth-feedback");
+    btn.disabled = true;
+    try {
+      const customRedirect = $("conn-google-redirect-uri")?.value.trim() || null;
+      const body = customRedirect ? { redirect_uri: customRedirect } : {};
+      const res = await apiFetch("/api/v1/owner/connectors/google/oauth/start", {
+        method: "POST",
+        body,
+      });
+      if (typeof res.auth_url !== "string" || !res.auth_url.startsWith("https://accounts.google.com/")) {
+        throw new Error("URL ủy quyền Google OAuth không hợp lệ.");
+      }
+      if (feedback) {
+        feedback.className = "alert alert-neutral";
+        feedback.textContent =
+          "Đang chuyển tới trang đăng nhập Google OAuth... Sau khi chấp thuận, trang sẽ tự quay lại Owner Console.";
+        feedback.classList.remove("hidden");
+      }
+      const popup = window.open(res.auth_url, "_blank", "noopener,noreferrer");
+      if (!popup) {
+        window.location.assign(res.auth_url);
+      } else {
+        showToast("Đã mở cửa sổ ủy quyền Google OAuth.");
+      }
+    } catch (err) {
+      setInlineFeedback("conn-google-oauth-feedback", `Không thể bắt đầu OAuth: ${err.message}`, "danger");
+      showToast(`Lỗi khởi tạo Google OAuth: ${err.message}`);
+    } finally {
+      btn.disabled = !connectorUiState.lastStatus?.client_configured;
+    }
+  });
+
+  $("conn-google-test-btn")?.addEventListener("click", async () => {
+    const btn = $("conn-google-test-btn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/owner/connectors/google/test", {
+        method: "POST",
+      });
+      renderGoogleConnectorTestResult(res);
+      await loadConnectorsTab();
+      showToast(
+        res.ok
+          ? "Kiểm tra kết nối Google thành công (Calendar, Tasks, Gmail)."
+          : "Kiểm tra kết nối Google phát hiện lỗi; xem chi tiết từng dịch vụ."
+      );
+    } catch (err) {
+      setInlineFeedback("conn-google-oauth-feedback", `Lỗi kiểm tra kết nối: ${err.message}`, "danger");
+      showToast(`Lỗi kiểm tra kết nối Google: ${err.message}`);
+    } finally {
+      btn.disabled = !connectorUiState.lastStatus?.connected;
+    }
+  });
+
+  $("conn-google-disconnect-btn")?.addEventListener("click", async () => {
+    if (
+      !confirm(
+        "Ngắt kết nối Google External Connector và xóa sạch toàn bộ OAuth token đã mã hóa của Owner?"
+      )
+    ) {
+      return;
+    }
+    const btn = $("conn-google-disconnect-btn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/owner/connectors/google", {
+        method: "DELETE",
+      });
+      $("conn-google-test-result")?.classList.add("hidden");
+      setInlineFeedback(
+        "conn-google-oauth-feedback",
+        "Đã ngắt kết nối và xóa sạch OAuth token Google mã hóa.",
+        "ok"
+      );
+      renderGoogleConnectorStatus(res);
+      showToast("Đã ngắt kết nối Google External Connector.");
+    } catch (err) {
+      setInlineFeedback("conn-google-oauth-feedback", `Lỗi ngắt kết nối: ${err.message}`, "danger");
+      showToast(`Lỗi ngắt kết nối Google: ${err.message}`);
+    } finally {
+      const st = connectorUiState.lastStatus;
+      btn.disabled = !(st?.connected || st?.status === "needs_reconnect");
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (state.token && state.activeTab === "connectors") {
+      loadConnectorsTab().catch(() => {});
+    }
   });
 }
 

@@ -21,7 +21,7 @@ _ODBC_CONN_RE = re.compile(
 
 # 4. Key-value password / secret assignments (e.g. Password=Secret123; or api_key=...)
 _KV_PASSWORD_RE = re.compile(
-    r"\b(password|pwd|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token)"
+    r"\b(password|pwd|passwd|api[_-]?key|secret[_-]?key|client[_-]?secret|access[_-]?token|refresh[_-]?token)"
     r"(\s*=\s*['\"]?)"
     r"(?!\*+\b|\[REDACTED|REDACTED)([^\s;'\",]{4,})",
     flags=re.IGNORECASE,
@@ -35,6 +35,9 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|github_pat_[A-Za-z0-9_]{20,}"
     r"|AKIA[0-9A-Z]{16}"
     r"|xox[baprs]-[A-Za-z0-9-]{16,}"
+    r"|ya29\.[A-Za-z0-9._-]{16,}"
+    r"|GOCSPX-[A-Za-z0-9_-]{12,}"
+    r"|1//[A-Za-z0-9_-]{16,}"
     r")\b"
 )
 _PEM_PRIVATE_KEY_RE = re.compile(

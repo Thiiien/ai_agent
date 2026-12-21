@@ -96,6 +96,7 @@
         <button type="button" class="nav-btn" data-tab="bridges">Device Bridges &amp; Devices</button>
         <button type="button" class="nav-btn" data-tab="voice">Home Node &amp; Voice Station</button>
         <button type="button" class="nav-btn" data-tab="scheduler">Lịch tự động &amp; Morning Digest</button>
+        <button type="button" class="nav-btn" data-tab="connectors">Kết nối ngoài (Google)</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -1298,6 +1299,117 @@
                 </thead>
                 <tbody id="sched-logs-tbody"></tbody>
               </table>
+            </div>
+          </div>
+        </section>
+
+        <!-- 11. EXTERNAL CONNECTORS (GOOGLE) -->
+        <section id="tab-connectors" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>External Connectors — Google (Calendar, Tasks &amp; Gmail)</h2>
+              <p class="muted">
+                Kết nối ủy quyền OAuth 2.0 cô lập theo <strong>User</strong> (mã hóa tại chỗ bằng PyNaCl <code>SecretBox</code>, ghi sổ cái <strong>Receipt</strong> Ed25519). <strong>Google Calendar</strong> và <strong>Google Tasks</strong> hoạt động 2 chiều; <strong>Gmail</strong> chỉ đọc dưới <strong>Taint Lock</strong>.
+              </p>
+            </div>
+            <button type="button" id="conn-refresh-btn" class="btn btn-secondary btn-sm">Làm mới trạng thái</button>
+          </div>
+
+          <!-- Connection Status & One-Click Actions -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <div class="row wrap gap-sm">
+                <h3>Trạng thái kết nối Google OAuth</h3>
+                <span id="conn-google-status-badge" class="badge badge-neutral">Chưa kết nối</span>
+              </div>
+              <span id="conn-google-account-email" class="small muted">Chưa liên kết tài khoản Google</span>
+            </div>
+
+            <div id="conn-google-scope-badges" class="scope-badge-row">
+              <span class="badge badge-neutral">Google Calendar (2 chiều)</span>
+              <span class="badge badge-neutral">Google Tasks (2 chiều)</span>
+              <span class="badge badge-neutral">Gmail (Chỉ đọc — Taint Lock)</span>
+            </div>
+
+            <div id="conn-google-meta" class="small muted">Đang tải trạng thái External Connector...</div>
+            <div id="conn-google-last-error" class="alert alert-danger hidden" role="alert"></div>
+
+            <div class="row wrap gap-sm">
+              <button type="button" id="conn-google-connect-btn" class="btn btn-primary">Kết nối Google (OAuth)</button>
+              <button type="button" id="conn-google-test-btn" class="btn btn-secondary">Kiểm tra kết nối</button>
+              <button type="button" id="conn-google-disconnect-btn" class="btn btn-danger">Ngắt kết nối</button>
+            </div>
+
+            <div id="conn-google-oauth-feedback" class="alert hidden" role="status"></div>
+            <div id="conn-google-test-result" class="stack hidden" role="status"></div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Encrypted OAuth Client Credentials Form -->
+            <div class="card stack">
+              <h3>Cấu hình OAuth Client (Mã hóa PyNaCl <code>SecretBox</code>)</h3>
+              <p class="muted small">
+                Client ID và Client Secret được mã hóa trước khi lưu vào SQLite cục bộ và <strong>không bao giờ</strong> hiển thị lại ở dạng văn bản rõ qua API.
+              </p>
+              <form id="conn-google-config-form" class="stack">
+                <div class="field-group">
+                  <label for="conn-google-client-id">Google OAuth Client ID</label>
+                  <input
+                    id="conn-google-client-id"
+                    type="text"
+                    maxlength="256"
+                    autocomplete="off"
+                    placeholder="vd: 1234567890-xxxx.apps.googleusercontent.com"
+                    required
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="conn-google-client-secret">Google OAuth Client Secret</label>
+                  <input
+                    id="conn-google-client-secret"
+                    type="password"
+                    maxlength="256"
+                    autocomplete="new-password"
+                    placeholder="Nhập Client Secret từ Google Cloud Console..."
+                    required
+                  />
+                </div>
+                <div class="field-group">
+                  <label for="conn-google-redirect-uri">Redirect URI loopback (tùy chọn — để trống để dùng mặc định)</label>
+                  <input
+                    id="conn-google-redirect-uri"
+                    type="url"
+                    maxlength="512"
+                    placeholder="http://127.0.0.1:8001/api/v1/owner/connectors/google/oauth/callback"
+                  />
+                </div>
+                <div class="row between wrap gap-sm">
+                  <span id="conn-google-client-meta" class="small muted">Chưa lưu thông tin OAuth Client.</span>
+                  <button type="submit" id="conn-google-save-config-btn" class="btn btn-primary">Lưu cấu hình OAuth</button>
+                </div>
+                <div id="conn-google-config-feedback" class="alert hidden" role="status"></div>
+              </form>
+            </div>
+
+            <!-- Concise Inline Setup Guide -->
+            <div class="card stack">
+              <h3>Hướng dẫn thiết lập nhanh Google Cloud (Miễn phí)</h3>
+              <p class="muted small">
+                Sao chép Redirect URI loopback dưới đây và dán vào mục <strong>Authorized redirect URIs</strong> khi tạo OAuth Client trên Google Cloud Console:
+              </p>
+              <div class="row wrap gap-sm">
+                <code id="conn-google-callback-preview" class="code-block small grow">http://127.0.0.1:8001/api/v1/owner/connectors/google/oauth/callback</code>
+                <button type="button" id="conn-google-copy-redirect-btn" class="btn btn-secondary btn-sm">Sao chép</button>
+              </div>
+              <ol class="small muted connector-guide-list">
+                <li>Tạo dự án Google Cloud cá nhân miễn phí và bật 3 API: <strong>Google Calendar API</strong>, <strong>Google Tasks API</strong>, <strong>Gmail API</strong>.</li>
+                <li>Vào <strong>OAuth consent screen</strong> → chọn <strong>External</strong> (chế độ <strong>Testing</strong>, miễn phí), thêm email Google của <strong>Owner</strong> vào mục <strong>Test users</strong>.</li>
+                <li>Tạo <strong>OAuth Client ID</strong> (Web application hoặc Desktop loopback) và thêm Redirect URI ở trên.</li>
+                <li>Dán Client ID &amp; Client Secret vào biểu mẫu bên cạnh → bấm <strong>Lưu cấu hình OAuth</strong> → <strong>Kết nối Google (OAuth)</strong> → <strong>Kiểm tra kết nối</strong>.</li>
+              </ol>
+              <div class="small muted">
+                Chi tiết từng bước và cách xử lý khi token hết hạn xem tại <code>docs/GOOGLE_CONNECTOR_GUIDE.md</code>.
+              </div>
             </div>
           </div>
         </section>

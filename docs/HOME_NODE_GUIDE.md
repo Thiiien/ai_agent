@@ -162,6 +162,8 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
    - Mặc định mọi tương tác và thông báo ở không gian chung chạy trong phạm vi **Shared Room** (chỉ đọc thông tin chung và điều khiển thiết bị `LOW`/`MEDIUM`; lệnh `HIGH` **Risk Tier** tạo **Approval Request** gửi về **Companion Device**). Chỉ khi **Owner** ánh xạ `person.*` → **User** và **User** đó bật tường minh `allow_spoken_briefing_on_arrival` thì lời chào mới bổ sung **Home Briefing** cá nhân.
 5. **Kiểm thử 1 chạm**:
    - Dùng nút **Thử đọc giọng nói (Test Voice)** và **Thử thông báo chủ động (Test Announcement)** ngay trên **Owner Console** để kiểm tra loa và quy tắc mà không cần mở cửa thật.
+6. **External Connectors (Google Calendar, Google Tasks & Gmail chỉ đọc)**:
+   - Chọn tab **Kết nối ngoài (Google)** trong **Owner Console** để lưu mã hóa OAuth Client ID/Secret, kết nối OAuth 2.0 (PKCE) và kiểm tra kết nối. Xem hướng dẫn từng bước tại [docs/GOOGLE_CONNECTOR_GUIDE.md](./GOOGLE_CONNECTOR_GUIDE.md).
 
 ---
 

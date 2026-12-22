@@ -164,6 +164,8 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
    - Dùng nút **Thử đọc giọng nói (Test Voice)** và **Thử thông báo chủ động (Test Announcement)** ngay trên **Owner Console** để kiểm tra loa và quy tắc mà không cần mở cửa thật.
 6. **External Connectors (Google Calendar, Google Tasks & Gmail chỉ đọc)**:
    - Chọn tab **Kết nối ngoài (Google)** trong **Owner Console** để lưu mã hóa OAuth Client ID/Secret, kết nối OAuth 2.0 (PKCE) và kiểm tra kết nối. Xem hướng dẫn từng bước tại [docs/GOOGLE_CONNECTOR_GUIDE.md](./GOOGLE_CONNECTOR_GUIDE.md).
+7. **Điều khiển máy tính cục bộ (`agent-desktop` — chỉ Owner)**:
+   - Chọn tab **Điều khiển máy tính (Desktop)** trong **Owner Console** để kiểm tra `agent-desktop` & driver trợ năng, khai báo `app allowlist`, bật/tắt tự động hóa (mặc định tắt, thao tác `HIGH` luôn qua **Approval Request**) hoặc kích hoạt **Ngắt khẩn cấp (Kill Switch)**. Xem hướng dẫn cài đặt Windows/macOS/Linux tại [docs/DESKTOP_AUTOMATION_GUIDE.md](./DESKTOP_AUTOMATION_GUIDE.md).
 
 ---
 

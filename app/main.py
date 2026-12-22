@@ -13,6 +13,7 @@ from fastapi.staticfiles import StaticFiles
 from app.api.routes_bridges import router as bridges_router
 from app.api.routes_chat import router as chat_router
 from app.api.routes_connectors import router as connectors_router
+from app.api.routes_desktop import router as desktop_router
 from app.api.routes_devices import router as devices_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
@@ -427,6 +428,7 @@ def create_app(
     application.include_router(owner_router)
     application.include_router(scheduler_router)
     application.include_router(connectors_router)
+    application.include_router(desktop_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)

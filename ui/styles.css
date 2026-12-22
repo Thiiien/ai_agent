@@ -738,6 +738,23 @@ input:focus, select:focus, textarea:focus {
   gap: 6px;
 }
 
+.btn-kill-switch {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fee2e2;
+  border-color: rgba(239, 68, 68, 0.75);
+  font-weight: 700;
+}
+
+.btn-kill-switch:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.52);
+}
+
+.desktop-tool-detail {
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  line-height: 1.5;
+}
+
 @media (max-width: 960px) {
   .console-shell {
     grid-template-columns: 1fr;

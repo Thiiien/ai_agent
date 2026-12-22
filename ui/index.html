@@ -97,6 +97,7 @@
         <button type="button" class="nav-btn" data-tab="voice">Home Node &amp; Voice Station</button>
         <button type="button" class="nav-btn" data-tab="scheduler">Lịch tự động &amp; Morning Digest</button>
         <button type="button" class="nav-btn" data-tab="connectors">Kết nối ngoài (Google)</button>
+        <button type="button" class="nav-btn" data-tab="desktop">Điều khiển máy tính (Desktop)</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -1409,6 +1410,121 @@
               </ol>
               <div class="small muted">
                 Chi tiết từng bước và cách xử lý khi token hết hạn xem tại <code>docs/GOOGLE_CONNECTOR_GUIDE.md</code>.
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 12. DESKTOP AUTOMATION (AGENT-DESKTOP) -->
+        <section id="tab-desktop" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Điều khiển máy tính (<code>agent-desktop</code>)</h2>
+              <p class="muted">
+                Tự động hóa máy tính cục bộ qua máy chủ MCP <code>agent-desktop</code> dành riêng cho <strong>Owner</strong> (tắt mặc định, chỉ mở 11 công cụ tuyển chọn). Công cụ quan sát chạy ở mức <code>LOW</code> kèm <strong>Taint Lock</strong>; mọi thao tác tương tác ở mức <code>HIGH</code> đều phải qua <strong>Approval Request</strong> và ghi sổ cái <strong>Receipt</strong> Ed25519.
+              </p>
+            </div>
+            <button type="button" id="desk-refresh-btn" class="btn btn-secondary btn-sm">Làm mới trạng thái</button>
+          </div>
+
+          <!-- Live Status & Kill Switch Card -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <div class="row wrap gap-sm">
+                <h3>Trạng thái vận hành <code>agent-desktop</code></h3>
+                <span id="desk-enabled-badge" class="badge badge-neutral">Tắt mặc định</span>
+                <span id="desk-binary-badge" class="badge badge-warn">Binary &amp; Driver OS: Chưa cài</span>
+                <span id="desk-process-badge" class="badge badge-neutral">Tiến trình MCP: Đang dừng</span>
+              </div>
+              <span id="desk-tool-counts" class="small muted">4 công cụ quan sát · 7 công cụ thao tác (không mở 60 lệnh thô)</span>
+            </div>
+
+            <div id="desk-policy-badges" class="scope-badge-row">
+              <span class="badge badge-ok">Chỉ Owner</span>
+              <span class="badge badge-neutral">Quan sát: LOW + Taint Lock</span>
+              <span class="badge badge-warn">Thao tác: HIGH Approval Request</span>
+            </div>
+
+            <div id="desk-meta" class="small muted">Đang tải trạng thái điều khiển máy tính...</div>
+            <div id="desk-binary-error" class="alert alert-warn hidden" role="alert"></div>
+
+            <div class="row wrap gap-sm">
+              <button type="button" id="desk-test-btn" class="btn btn-secondary">Kiểm tra agent-desktop</button>
+              <button type="button" id="desk-kill-switch-btn" class="btn btn-danger btn-kill-switch">
+                Ngắt khẩn cấp (Kill Switch)
+              </button>
+            </div>
+
+            <div id="desk-action-feedback" class="alert hidden" role="status"></div>
+            <div id="desk-test-result" class="stack hidden" role="status"></div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Configuration Form -->
+            <div class="card stack">
+              <h3>Cấu hình bật/tắt &amp; danh sách ứng dụng được phép</h3>
+              <p class="muted small">
+                Chỉ khai báo các ứng dụng ít rủi ro trong <code>app allowlist</code>. Mọi ứng dụng ngoài danh sách sẽ bị <strong>Assistant Core</strong> từ chối tức thì trước khi gửi tới <code>agent-desktop</code>.
+              </p>
+              <form id="desk-config-form" class="stack">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="desk-enabled-checkbox" />
+                  <strong>Bật điều khiển máy tính cục bộ (<code>agent-desktop</code> — chỉ Owner)</strong>
+                </label>
+
+                <div class="field-group">
+                  <label for="desk-allowed-apps">
+                    Danh sách ứng dụng được phép (<code>app allowlist</code> — mỗi dòng hoặc ngăn cách dấu phẩy)
+                  </label>
+                  <textarea
+                    id="desk-allowed-apps"
+                    rows="4"
+                    placeholder="Notepad&#10;Calculator&#10;Code"
+                  ></textarea>
+                </div>
+
+                <div class="field-group">
+                  <label for="desk-binary-path">
+                    Đường dẫn thực thi <code>agent-desktop</code> tùy chỉnh (tùy chọn — để trống để tự tìm trên PATH)
+                  </label>
+                  <input
+                    id="desk-binary-path"
+                    type="text"
+                    maxlength="512"
+                    autocomplete="off"
+                    placeholder="vd: C:\Users\Owner\AppData\Roaming\npm\agent-desktop.cmd"
+                  />
+                </div>
+
+                <div class="row between wrap gap-sm">
+                  <span id="desk-config-meta" class="small muted">Chưa có cập nhật cấu hình.</span>
+                  <button type="submit" id="desk-save-config-btn" class="btn btn-primary">Lưu cấu hình</button>
+                </div>
+                <div id="desk-config-feedback" class="alert hidden" role="status"></div>
+              </form>
+
+              <div id="desk-curated-tools-detail" class="small muted desktop-tool-detail"></div>
+            </div>
+
+            <!-- Inline Vietnamese Installation Quick-Guide -->
+            <div class="card stack">
+              <h3>Hướng dẫn cài đặt nhanh <code>agent-desktop</code></h3>
+              <p class="muted small">
+                Cài đặt toàn cục bằng Node.js (npm) trên máy chạy <strong>Assistant Core</strong>, sau đó bấm <strong>Kiểm tra agent-desktop</strong> trước khi bật:
+              </p>
+              <div class="row wrap gap-sm">
+                <code id="desk-install-cmd" class="code-block small grow">npm install -g agent-desktop</code>
+                <button type="button" id="desk-copy-install-btn" class="btn btn-secondary btn-sm">Sao chép</button>
+              </div>
+              <ol class="small muted connector-guide-list">
+                <li><strong>Windows (UI Automation)</strong>: Sử dụng Windows UI Automation tích hợp sẵn, không cần quyền quản trị cho ứng dụng người dùng thông thường (<code>Notepad</code>, <code>Calculator</code>, <code>Code</code>).</li>
+                <li><strong>macOS (Accessibility)</strong>: Vào <strong>System Settings → Privacy &amp; Security → Accessibility</strong> và cấp quyền cho Terminal hoặc tiến trình chạy <strong>Assistant Core</strong>.</li>
+                <li><strong>Linux (AT-SPI)</strong>: Cài đặt <code>at-spi2-core</code> và chạy trong phiên desktop X11/Wayland hợp lệ.</li>
+                <li>Bấm <strong>Kiểm tra agent-desktop</strong> để xác minh binary &amp; driver trợ năng (hoạt động ngay cả khi đang tắt), thêm <code>app allowlist</code> rồi mới bật và bấm <strong>Lưu cấu hình</strong>.</li>
+                <li>Bất cứ khi nào cần dừng khẩn cấp, bấm <strong>Ngắt khẩn cấp (Kill Switch)</strong> để chấm dứt ngay tiến trình MCP và ghi <strong>Receipt</strong> kiểm toán.</li>
+              </ol>
+              <div class="small muted">
+                Xem hướng dẫn chi tiết theo từng hệ điều hành và mô hình bảo mật tại <code>docs/DESKTOP_AUTOMATION_GUIDE.md</code>.
               </div>
             </div>
           </div>

@@ -374,6 +374,7 @@ async function switchTab(tabName) {
   if (tabName === "voice") await loadVoiceTab();
   if (tabName === "scheduler") await loadSchedulerTab();
   if (tabName === "connectors") await loadConnectorsTab();
+  if (tabName === "desktop") await loadDesktopTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -1650,6 +1651,7 @@ function bindEvents() {
   bindVoiceEvents();
   bindSchedulerEvents();
   bindConnectorEvents();
+  bindDesktopEvents();
 }
 
 function splitCsvInput(raw) {
@@ -3615,6 +3617,329 @@ function bindConnectorEvents() {
   window.addEventListener("focus", () => {
     if (state.token && state.activeTab === "connectors") {
       loadConnectorsTab().catch(() => {});
+    }
+  });
+}
+
+/* ---------------- 12. DESKTOP AUTOMATION (AGENT-DESKTOP) ---------------- */
+
+const desktopUiState = {
+  lastStatus: null,
+};
+
+function parseDesktopAllowedApps(raw) {
+  return String(raw || "")
+    .split(/[\n,;]+/)
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function renderDesktopStatus(data, { forceFormSync = false } = {}) {
+  if (!data) return;
+  desktopUiState.lastStatus = data;
+
+  const enabledBadge = $("desk-enabled-badge");
+  const binaryBadge = $("desk-binary-badge");
+  const processBadge = $("desk-process-badge");
+  const toolCountsEl = $("desk-tool-counts");
+  const metaEl = $("desk-meta");
+  const binaryErrEl = $("desk-binary-error");
+  const configMetaEl = $("desk-config-meta");
+  const toolDetailEl = $("desk-curated-tools-detail");
+  const enabledInput = $("desk-enabled-checkbox");
+  const appsInput = $("desk-allowed-apps");
+  const binaryInput = $("desk-binary-path");
+
+  const isEnabled = Boolean(data.enabled);
+  const binAvail = Boolean(data.binary_available);
+  const procRunning = Boolean(data.process_running);
+
+  if (enabledBadge) {
+    enabledBadge.className = `badge ${isEnabled ? "badge-ok" : "badge-neutral"}`;
+    enabledBadge.textContent = isEnabled ? "Đang bật" : "Tắt mặc định";
+  }
+
+  if (binaryBadge) {
+    binaryBadge.className = `badge ${binAvail ? "badge-ok" : "badge-warn"}`;
+    binaryBadge.textContent = binAvail
+      ? "Binary & Driver OS: Sẵn sàng"
+      : "Binary & Driver OS: Chưa cài";
+  }
+
+  if (processBadge) {
+    processBadge.className = `badge ${procRunning ? "badge-ok" : "badge-neutral"}`;
+    processBadge.textContent = procRunning
+      ? `Tiến trình MCP: Đang chạy${data.process_pid ? ` (PID ${data.process_pid})` : ""}`
+      : "Tiến trình MCP: Đang dừng";
+  }
+
+  const obsTools = Array.isArray(data.curated_observation_tools)
+    ? data.curated_observation_tools
+    : [];
+  const actTools = Array.isArray(data.curated_action_tools)
+    ? data.curated_action_tools
+    : [];
+  if (toolCountsEl) {
+    toolCountsEl.textContent = `${obsTools.length || 4} công cụ quan sát · ${
+      actTools.length || 7
+    } công cụ thao tác (không mở 60 lệnh thô)`;
+  }
+
+  if (toolDetailEl) {
+    const obsList = obsTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ");
+    const actList = actTools.map((t) => `<code>${escapeHtml(t)}</code>`).join(", ");
+    toolDetailEl.innerHTML =
+      `<div><strong>Quan sát (LOW + Taint Lock):</strong> ${obsList || "—"}</div>` +
+      `<div><strong>Thao tác (HIGH Approval Request):</strong> ${actList || "—"}</div>`;
+  }
+
+  if (metaEl) {
+    const parts = [];
+    parts.push(
+      `Binary: ${data.binary_resolved || data.binary_configured || "agent-desktop"}`
+    );
+    parts.push(
+      `Allowlist: ${
+        Array.isArray(data.allowed_apps) && data.allowed_apps.length
+          ? `${data.allowed_apps.length} ứng dụng`
+          : "Chưa cấu hình"
+      }`
+    );
+    if (data.last_kill_switch_at) {
+      parts.push(`Kill Switch gần nhất: ${formatTime(data.last_kill_switch_at)}`);
+    }
+    metaEl.textContent = parts.join(" · ");
+  }
+
+  if (configMetaEl) {
+    configMetaEl.textContent = data.updated_at
+      ? `Cập nhật gần nhất: ${formatTime(data.updated_at)}${
+          data.updated_by ? ` (${data.updated_by})` : ""
+        }`
+      : "Cấu hình đang ở trạng thái mặc định (tắt).";
+  }
+
+  if (binaryErrEl) {
+    const errMsg = !binAvail ? String(data.binary_error || "").trim() : "";
+    binaryErrEl.textContent = errMsg;
+    binaryErrEl.classList.toggle("hidden", !errMsg);
+  }
+
+  if (
+    enabledInput &&
+    (forceFormSync || (enabledInput !== document.activeElement && enabledInput.dataset.dirty !== "1"))
+  ) {
+    enabledInput.checked = isEnabled;
+    if (forceFormSync) delete enabledInput.dataset.dirty;
+  }
+
+  if (
+    appsInput &&
+    (forceFormSync || (appsInput !== document.activeElement && appsInput.dataset.dirty !== "1"))
+  ) {
+    appsInput.value = Array.isArray(data.allowed_apps) ? data.allowed_apps.join("\n") : "";
+    if (forceFormSync) delete appsInput.dataset.dirty;
+  }
+
+  if (
+    binaryInput &&
+    (forceFormSync || (binaryInput !== document.activeElement && binaryInput.dataset.dirty !== "1"))
+  ) {
+    binaryInput.value = String(data.binary_path || "");
+    if (forceFormSync) delete binaryInput.dataset.dirty;
+  }
+}
+
+function renderDesktopTestResult(res) {
+  const box = $("desk-test-result");
+  if (!box || !res) return;
+
+  const ok = Boolean(res.ok);
+  const binOk = Boolean(res.binary_available);
+  const driverOk = Boolean(res.driver_healthy);
+  const summaryCls = ok ? "alert-ok" : "alert-warn";
+  const summaryText = res.detail || (ok ? "agent-desktop sẵn sàng." : "agent-desktop chưa sẵn sàng.");
+
+  let driverDetail = "Chưa thể kiểm tra driver trợ năng OS.";
+  if (driverOk) {
+    if (res.driver_status && typeof res.driver_status === "object") {
+      const drv = res.driver_status.driver ? `Driver: ${res.driver_status.driver}` : "Driver trợ năng khỏe mạnh";
+      const sess = res.driver_status.session ? ` · Session: ${res.driver_status.session}` : "";
+      driverDetail = `${drv}${sess}`;
+    } else if (typeof res.driver_status === "string" && res.driver_status.trim()) {
+      driverDetail = res.driver_status.trim();
+    } else {
+      driverDetail = "OS accessibility driver phản hồi khỏe mạnh.";
+    }
+  } else if (res.error) {
+    driverDetail = String(res.error);
+  }
+
+  box.innerHTML = `
+    <div class="alert ${summaryCls}">${escapeHtml(summaryText)}</div>
+    <div class="connector-service-grid">
+      <div class="connector-service-card">
+        <div class="row between gap-sm">
+          <strong>Binary <code>agent-desktop</code></strong>
+          <span class="badge ${binOk ? "badge-ok" : "badge-danger"}">${escapeHtml(
+    binOk ? "Sẵn sàng" : "Chưa cài"
+  )}</span>
+        </div>
+        <div class="small muted">${escapeHtml(
+          res.binary_resolved || res.error || res.binary_configured || "agent-desktop"
+        )}</div>
+      </div>
+      <div class="connector-service-card">
+        <div class="row between gap-sm">
+          <strong>OS Accessibility Driver</strong>
+          <span class="badge ${driverOk ? "badge-ok" : "badge-danger"}">${escapeHtml(
+    driverOk ? "Hoạt động" : "Chưa sẵn sàng"
+  )}</span>
+        </div>
+        <div class="small muted">${escapeHtml(driverDetail)}</div>
+      </div>
+    </div>
+  `;
+  box.classList.remove("hidden");
+}
+
+async function loadDesktopTab({ forceFormSync = false } = {}) {
+  const data = await apiFetch("/api/v1/owner/desktop/status");
+  renderDesktopStatus(data, { forceFormSync });
+}
+
+function bindDesktopEvents() {
+  const form = $("desk-config-form");
+  if (!form) return;
+
+  $("desk-enabled-checkbox")?.addEventListener("change", (e) => {
+    e.target.dataset.dirty = "1";
+  });
+  $("desk-allowed-apps")?.addEventListener("input", (e) => {
+    e.target.dataset.dirty = "1";
+  });
+  $("desk-binary-path")?.addEventListener("input", (e) => {
+    e.target.dataset.dirty = "1";
+  });
+
+  $("desk-refresh-btn")?.addEventListener("click", async () => {
+    try {
+      await loadDesktopTab();
+      showToast("Đã làm mới trạng thái điều khiển máy tính (agent-desktop).");
+    } catch (err) {
+      showToast(`Lỗi làm mới trạng thái desktop: ${err.message}`);
+    }
+  });
+
+  $("desk-copy-install-btn")?.addEventListener("click", async () => {
+    const cmd = $("desk-install-cmd")?.textContent?.trim() || "npm install -g agent-desktop";
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast("Đã sao chép lệnh cài đặt agent-desktop.");
+    } catch {
+      showToast("Không thể truy cập clipboard tự động; hãy sao chép thủ công.");
+    }
+  });
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const saveBtn = $("desk-save-config-btn");
+    const enabled = Boolean($("desk-enabled-checkbox")?.checked);
+    const allowedApps = parseDesktopAllowedApps($("desk-allowed-apps")?.value || "");
+    const binaryPath = String($("desk-binary-path")?.value || "").trim();
+
+    saveBtn.disabled = true;
+    try {
+      const saved = await apiFetch("/api/v1/owner/desktop/config", {
+        method: "PUT",
+        body: {
+          enabled,
+          allowed_apps: allowedApps,
+          binary_path: binaryPath,
+        },
+      });
+      renderDesktopStatus(saved, { forceFormSync: true });
+      setInlineFeedback(
+        "desk-config-feedback",
+        `Đã lưu cấu hình (${saved.enabled ? "Đang bật" : "Đã tắt"} · ${
+          (saved.allowed_apps || []).length
+        } ứng dụng được phép) và ghi sổ Receipt.`,
+        "ok"
+      );
+      showToast("Đã lưu cấu hình điều khiển máy tính.");
+    } catch (err) {
+      setInlineFeedback("desk-config-feedback", `Lỗi lưu cấu hình: ${err.message}`, "danger");
+      showToast(`Lỗi lưu cấu hình desktop: ${err.message}`);
+    } finally {
+      saveBtn.disabled = false;
+    }
+  });
+
+  $("desk-test-btn")?.addEventListener("click", async () => {
+    const btn = $("desk-test-btn");
+    btn.disabled = true;
+    setInlineFeedback("desk-action-feedback", "Đang kiểm tra binary agent-desktop và OS accessibility driver...", "neutral");
+    try {
+      const res = await apiFetch("/api/v1/owner/desktop/test", {
+        method: "POST",
+      });
+      renderDesktopTestResult(res);
+      setInlineFeedback(
+        "desk-action-feedback",
+        res.ok
+          ? "Kiểm tra thành công: agent-desktop và driver trợ năng sẵn sàng."
+          : `Kiểm tra hoàn tất (chưa sẵn sàng): ${res.error || res.detail || "Vui lòng xem chi tiết bên dưới."}`,
+        res.ok ? "ok" : "warn"
+      );
+      await loadDesktopTab();
+      showToast(
+        res.ok
+          ? "Kiểm tra agent-desktop thành công."
+          : "agent-desktop chưa sẵn sàng; xem chi tiết hướng dẫn cài đặt."
+      );
+    } catch (err) {
+      setInlineFeedback("desk-action-feedback", `Lỗi kiểm tra agent-desktop: ${err.message}`, "danger");
+      showToast(`Lỗi kiểm tra agent-desktop: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("desk-kill-switch-btn")?.addEventListener("click", async () => {
+    const btn = $("desk-kill-switch-btn");
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/owner/desktop/kill-switch", {
+        method: "POST",
+        body: { reason: "owner_console_kill_switch" },
+      });
+      const enabledInput = $("desk-enabled-checkbox");
+      if (enabledInput) {
+        delete enabledInput.dataset.dirty;
+        enabledInput.checked = false;
+      }
+      if (res.status) {
+        renderDesktopStatus(res.status);
+      } else {
+        await loadDesktopTab();
+      }
+      setInlineFeedback(
+        "desk-action-feedback",
+        res.message || "Đã kích hoạt Kill Switch và tắt điều khiển máy tính.",
+        "ok"
+      );
+      showToast("Đã kích hoạt Ngắt khẩn cấp (Kill Switch) cho agent-desktop.");
+    } catch (err) {
+      setInlineFeedback("desk-action-feedback", `Lỗi kích hoạt Kill Switch: ${err.message}`, "danger");
+      showToast(`Lỗi kích hoạt Kill Switch: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  window.addEventListener("focus", () => {
+    if (state.token && state.activeTab === "desktop") {
+      loadDesktopTab().catch(() => {});
     }
   });
 }

@@ -299,7 +299,9 @@ async def _translate_with_chat_client(
     raw_openai = getattr(chat_client, "client", None)
     completions = getattr(getattr(raw_openai, "chat", None), "completions", None)
     create_fn = getattr(completions, "create", None)
-    model_id = str(getattr(chat_client, "model_id", "") or "").strip()
+    model_id = str(
+        getattr(chat_client, "model", None) or getattr(chat_client, "model_id", None) or ""
+    ).strip()
     if not callable(create_fn) or not model_id:
         return list(headlines)
 

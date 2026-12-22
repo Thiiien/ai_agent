@@ -17,12 +17,61 @@ from app.api.deps import (
 )
 from app.desktop.guards import sanitize_desktop_text
 from app.desktop.node_hub import DesktopNodeHub
-from app.desktop.node_store import DesktopNodeStore, PairingCodeError
+from app.desktop.node_store import _UNSET, DesktopNodeStore, PairingCodeError
 from app.desktop.store import _utc_now_iso
 from app.security.access_policy import OWNER_USER_ID
 from app.security.receipts import ReceiptLedger
 
 router = APIRouter(prefix="/api/v1/desktop-node", tags=["desktop-node-relay"])
+MAX_WS_FRAME_CHARS = 1_048_576
+
+
+async def _apply_node_health_frame(
+    node_id: str,
+    frame: dict[str, Any],
+    *,
+    now_iso: str,
+    node_store: DesktopNodeStore,
+    hub: DesktopNodeHub,
+    include_identity: bool = False,
+) -> None:
+    kwargs: dict[str, Any] = {"last_seen_at": now_iso}
+    if include_identity:
+        if isinstance(frame.get("name"), str) and frame["name"].strip():
+            kwargs["name"] = frame["name"].strip()
+        if isinstance(frame.get("hostname"), str) and frame["hostname"].strip():
+            kwargs["hostname"] = frame["hostname"].strip()
+        if isinstance(frame.get("platform"), str) and frame["platform"].strip():
+            kwargs["platform"] = frame["platform"].strip()
+    if "binary_available" in frame:
+        kwargs["binary_available"] = bool(frame["binary_available"])
+    if "driver_healthy" in frame:
+        kwargs["driver_healthy"] = (
+            None if frame["driver_healthy"] is None else bool(frame["driver_healthy"])
+        )
+    if "driver_error" in frame:
+        kwargs["driver_error"] = frame["driver_error"]
+
+    try:
+        updated = await node_store.update_node_health(node_id, **kwargs)
+    except ValueError:
+        updated = None
+
+    raw_pid = frame.get("process_pid")
+    clean_pid = raw_pid if (not isinstance(raw_pid, bool) and isinstance(raw_pid, int)) else _UNSET
+    hub.update_connection_metadata(
+        node_id,
+        name=updated.name if (include_identity and updated) else None,
+        hostname=updated.hostname if (include_identity and updated) else None,
+        platform=updated.platform if (include_identity and updated) else None,
+        binary_available=kwargs.get("binary_available", _UNSET),
+        driver_healthy=kwargs.get("driver_healthy", _UNSET),
+        driver_error=kwargs.get("driver_error", _UNSET),
+        process_running=(
+            bool(frame["process_running"]) if "process_running" in frame else _UNSET
+        ),
+        process_pid=clean_pid,
+    )
 
 
 class DesktopNodePairRequest(BaseModel):
@@ -141,11 +190,21 @@ async def desktop_node_websocket(websocket: WebSocket) -> None:
 
     await websocket.accept()
     conn = await hub.register_connection(node, websocket)
+    if conn is None:
+        return
     await node_store.update_node_health(node.node_id, last_seen_at=_utc_now_iso())
 
     try:
         while True:
-            raw_text = await websocket.receive_text()
+            message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
+            raw_text = message.get("text")
+            if not isinstance(raw_text, str):
+                # Ignore binary or non-text frames cleanly rather than crashing with KeyError.
+                continue
+            if len(raw_text) > MAX_WS_FRAME_CHARS:
+                continue
             try:
                 frame = json.loads(raw_text)
             except json.JSONDecodeError:
@@ -157,43 +216,13 @@ async def desktop_node_websocket(websocket: WebSocket) -> None:
             now_iso = _utc_now_iso()
 
             if msg_type == "hello":
-                kwargs: dict[str, Any] = {"last_seen_at": now_iso}
-                if isinstance(frame.get("name"), str) and frame["name"].strip():
-                    kwargs["name"] = frame["name"].strip()
-                if isinstance(frame.get("hostname"), str) and frame["hostname"].strip():
-                    kwargs["hostname"] = frame["hostname"].strip()
-                if isinstance(frame.get("platform"), str) and frame["platform"].strip():
-                    kwargs["platform"] = frame["platform"].strip()
-                if "binary_available" in frame:
-                    kwargs["binary_available"] = bool(frame["binary_available"])
-                has_dh = "driver_healthy" in frame
-                has_de = "driver_error" in frame
-                if has_dh:
-                    kwargs["driver_healthy"] = (
-                        None if frame["driver_healthy"] is None else bool(frame["driver_healthy"])
-                    )
-                if has_de:
-                    kwargs["driver_error"] = frame["driver_error"]
-                try:
-                    updated = await node_store.update_node_health(node.node_id, **kwargs)
-                except ValueError:
-                    updated = None
-                hub.update_connection_metadata(
+                await _apply_node_health_frame(
                     node.node_id,
-                    name=updated.name if updated else None,
-                    hostname=updated.hostname if updated else None,
-                    platform=updated.platform if updated else None,
-                    binary_available=kwargs.get("binary_available"),
-                    driver_healthy=kwargs.get("driver_healthy"),
-                    driver_error=kwargs.get("driver_error"),
-                    has_driver_healthy=has_dh,
-                    has_driver_error=has_de,
-                    process_running=(
-                        bool(frame["process_running"]) if "process_running" in frame else None
-                    ),
-                    process_pid=(
-                        frame["process_pid"] if isinstance(frame.get("process_pid"), int) else None
-                    ),
+                    frame,
+                    now_iso=now_iso,
+                    node_store=node_store,
+                    hub=hub,
+                    include_identity=True,
                 )
                 await hub.send_frame(
                     conn,
@@ -204,31 +233,13 @@ async def desktop_node_websocket(websocket: WebSocket) -> None:
                     },
                 )
             elif msg_type in ("heartbeat", "ping"):
-                hb_kwargs: dict[str, Any] = {"last_seen_at": now_iso}
-                if "binary_available" in frame:
-                    hb_kwargs["binary_available"] = bool(frame["binary_available"])
-                has_dh = "driver_healthy" in frame
-                has_de = "driver_error" in frame
-                if has_dh:
-                    hb_kwargs["driver_healthy"] = (
-                        None if frame["driver_healthy"] is None else bool(frame["driver_healthy"])
-                    )
-                if has_de:
-                    hb_kwargs["driver_error"] = frame["driver_error"]
-                await node_store.update_node_health(node.node_id, **hb_kwargs)
-                hub.update_connection_metadata(
+                await _apply_node_health_frame(
                     node.node_id,
-                    binary_available=hb_kwargs.get("binary_available"),
-                    driver_healthy=hb_kwargs.get("driver_healthy"),
-                    driver_error=hb_kwargs.get("driver_error"),
-                    has_driver_healthy=has_dh,
-                    has_driver_error=has_de,
-                    process_running=(
-                        bool(frame["process_running"]) if "process_running" in frame else None
-                    ),
-                    process_pid=(
-                        frame["process_pid"] if isinstance(frame.get("process_pid"), int) else None
-                    ),
+                    frame,
+                    now_iso=now_iso,
+                    node_store=node_store,
+                    hub=hub,
+                    include_identity=False,
                 )
                 ack_frame = (
                     {"type": "pong"}

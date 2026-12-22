@@ -40,9 +40,15 @@ def _apply_owner_only_dir(directory: Path) -> None:
         pass
 
 
+def _ensure_parent_dir(parent: Path) -> None:
+    created = not parent.exists()
+    parent.mkdir(parents=True, exist_ok=True)
+    if created or parent.resolve() == default_credentials_path().parent.resolve():
+        _apply_owner_only_dir(parent)
+
+
 def _write_owner_only_atomic(dest_path: Path, data: bytes) -> None:
-    dest_path.parent.mkdir(parents=True, exist_ok=True)
-    _apply_owner_only_dir(dest_path.parent)
+    _ensure_parent_dir(dest_path.parent)
     tmp_path = dest_path.parent / f".{dest_path.name}.{secrets.token_hex(8)}.tmp"
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if hasattr(os, "O_BINARY"):
@@ -75,8 +81,7 @@ def save_credentials(path: Path | str, creds: DesktopNodeCredentials) -> Path:
     if not node_id or not node_token:
         raise CredentialStoreError("node_id and node_token must be non-empty")
 
-    cred_path.parent.mkdir(parents=True, exist_ok=True)
-    _apply_owner_only_dir(cred_path.parent)
+    _ensure_parent_dir(cred_path.parent)
     vault = CredentialVault(_key_path_for(cred_path))
     ciphertext = vault.encrypt_json(
         {

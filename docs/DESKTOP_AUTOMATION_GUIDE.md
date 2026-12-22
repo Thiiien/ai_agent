@@ -19,10 +19,10 @@ Tài liệu này hướng dẫn **Owner** cài đặt binary gốc `agent-deskto
 Trên PC cá nhân muốn điều khiển, **không cần cài Node.js hay npm**. Trình cài đặt đi kèm tự động tải đúng gói nhị phân gốc `agent-desktop v1.4.1` theo hệ điều hành/kiến trúc CPU, đối chiếu hàm băm **SHA-256** với tệp `checksums.txt` của bản phát hành chính thức và giải nén an toàn vào `data/bin/`:
 
 ```bash
-python scripts/install_agent_desktop.py
+python -m desktop_node.installer
 ```
 
-*(Bạn cũng có thể bỏ qua bước chạy rời này và truyền trực tiếp cờ `--install-binary` ở Bước 2 để **Desktop Node** tự tải & xác thực SHA-256 khi chưa có binary.)*
+*(Trong kho mã nguồn, có thể dùng bí danh `python scripts/install_agent_desktop.py`, hoặc bỏ qua bước chạy rời này và truyền trực tiếp cờ `--install-binary` ở Bước 2 để **Desktop Node** tự tải & xác thực SHA-256 khi chưa có binary.)*
 
 ### Windows (UI Automation)
 - Sử dụng **Windows UI Automation** tích hợp sẵn trong hệ điều hành.

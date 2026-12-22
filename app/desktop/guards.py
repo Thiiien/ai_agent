@@ -298,6 +298,40 @@ def enforce_app_policy_pre(
     return target_app
 
 
+def enforce_snapshot_policy_post(
+    tool_name: str,
+    raw_payload: Any,
+    allowed_apps: Sequence[str],
+    *,
+    target_app: str,
+    snapshot_apps: dict[str, str],
+    last_active_app: str,
+) -> tuple[str, DesktopPolicyError | None]:
+    """Post-call snapshot app verification and @snap-to-app tracking shared by MCP client and hub."""
+    if tool_name == "desktop_snapshot":
+        reported_app = extract_snapshot_app(raw_payload)
+        effective_app = reported_app or target_app
+        if not effective_app:
+            raise DesktopPolicyError(
+                "Snapshot did not report an identifiable application; refusing to return unverified screen data."
+            )
+        for snap_id in extract_snapshot_ids_from_payload(raw_payload):
+            if len(snapshot_apps) >= 64:
+                snapshot_apps.pop(next(iter(snapshot_apps)))
+            snapshot_apps[snap_id] = effective_app
+        if not is_app_allowed(effective_app, allowed_apps):
+            return (
+                effective_app,
+                DesktopPolicyError(
+                    f"Snapshot captured application '{effective_app}', which is not in Owner's allowed_apps."
+                ),
+            )
+        return effective_app, None
+    if tool_name in APP_TARGETED_ACTION_TOOLS and target_app:
+        return target_app, None
+    return last_active_app, None
+
+
 def evaluate_driver_health(payload: Any) -> tuple[bool, str | None]:
     """Inspect a desktop_status payload and return (driver_healthy, sanitized_error)."""
     if isinstance(payload, str):

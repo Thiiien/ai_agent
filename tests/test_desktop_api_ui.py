@@ -264,7 +264,7 @@ def test_desktop_node_pairing_listing_per_node_probe_kill_switch_revoke_and_rece
         assert pair_code_1.startswith("agdn_pair_")
         assert m1["expires_at"]
         assert m1["node_name"] == "Studio PC"
-        assert m1["install_command"] == "python scripts/install_agent_desktop.py"
+        assert m1["install_command"] == "python -m desktop_node.installer"
         assert "python -m desktop_node" in m1["pair_command"]
         assert "--server http://192.168.1.50:8001" in m1["pair_command"]
         assert f"--pair-code {pair_code_1}" in m1["pair_command"]
@@ -832,6 +832,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert f'id="{required_id}"' in html_text, f"Missing UI element id={required_id}"
 
+        assert 'aria-label="Tên gợi nhớ PC (tùy chọn)"' in html_text
+
         for label in (
             "Điều khiển máy tính",
             "Tắt mặc định",
@@ -846,7 +848,7 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "Tạo mã ghép nối PC",
             "Danh sách PC đã ghép nối",
             "Lưu cấu hình",
-            "python scripts/install_agent_desktop.py",
+            "python -m desktop_node.installer",
             "python -m desktop_node",
             "không cần Node.js",
             "Windows (UI Automation)",
@@ -928,7 +930,7 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
     assert guide_path.is_file()
     guide_text = guide_path.read_text(encoding="utf-8")
     for required_doc_term in (
-        "python scripts/install_agent_desktop.py",
+        "python -m desktop_node.installer",
         "v1.4.1",
         "SHA-256",
         "checksums.txt",
@@ -964,3 +966,53 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         check=False,
     )
     assert proc.returncode == 0, f"node --check ui/app.js failed: {proc.stderr}"
+
+
+def test_pair_command_prevents_shell_injection_in_node_name_and_host_header(tmp_path: Path) -> None:
+    app = _create_desktop_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        owner_headers, _ = _bootstrap_owner_and_alice(client)
+
+        # 1. Shell-injection node_name: omit --name from pair_command, while keeping stored name on exchange.
+        evil_name = 'PC"; calc; #'
+        mint_evil = client.post(
+            "/api/v1/owner/desktop/nodes/pairing-code",
+            headers={**owner_headers, "Host": "192.168.1.50:8001"},
+            json={"node_name": evil_name, "ttl_seconds": 300},
+        )
+        assert mint_evil.status_code == 200
+        body_evil = mint_evil.json()
+        cmd = body_evil["pair_command"]
+        assert "--name" not in cmd
+        assert "calc" not in cmd
+        assert ";" not in cmd
+        assert '"' not in cmd
+        assert "--server http://192.168.1.50:8001" in cmd
+        assert f"--pair-code {body_evil['code']}" in cmd
+        assert "--install-binary" in cmd
+
+        ex = client.post(
+            "/api/v1/desktop-node/pair",
+            json={"code": body_evil["code"], "hostname": "safe-host", "platform": "windows"},
+        )
+        assert ex.status_code == 200
+        assert ex.json()["name"] == evil_name
+
+        # 2. Untrusted Host / X-Forwarded-Host header with shell metacharacters falls back to http://127.0.0.1:8001.
+        for bad_host in (
+            "evil.local; calc",
+            'evil.local" && whoami',
+            "evil.local$(id):8001",
+            "evil.local|nc:8001",
+        ):
+            mint_host = client.post(
+                "/api/v1/owner/desktop/nodes/pairing-code",
+                headers={**owner_headers, "X-Forwarded-Host": bad_host},
+                json={"node_name": "Clean PC"},
+            )
+            assert mint_host.status_code == 200
+            h_cmd = mint_host.json()["pair_command"]
+            assert "--server http://127.0.0.1:8001 " in h_cmd
+            assert "evil.local" not in h_cmd
+            assert '--name "Clean PC"' in h_cmd

@@ -25,10 +25,12 @@ from app.desktop import (
     DesktopNodeHub,
     DesktopNodeStore,
     DesktopPolicyError,
+    DesktopTimeoutError,
     DesktopUnavailableError,
     PairingCodeError,
     build_desktop_tools,
 )
+from app.desktop import node_hub as node_hub_mod
 from app.main import create_app
 from app.memory.db import connect_db, init_db
 from app.memory.memory_store import MemoryStore
@@ -302,6 +304,13 @@ async def test_pairing_code_lifecycle_salted_hashing_expiry_replay_and_revocatio
     now_box[0] = now_box[0] + timedelta(seconds=61)
     with pytest.raises(PairingCodeError, match="expired"):
         await store.exchange_pairing_code(code2, hostname="late-pc", platform="linux")
+
+    # 5b. Creating a new pairing code prunes expired/used rows older than 24h
+    now_box[0] = now_box[0] + timedelta(hours=25)
+    await store.create_pairing_code(OWNER_USER_ID, node_name="Fresh PC", ttl_seconds=120)
+    with connect_db(db_path) as conn:
+        remaining = conn.execute("SELECT COUNT(*) AS c FROM desktop_node_pairings").fetchone()
+        assert remaining is not None and int(remaining["c"]) == 1
 
     # 6. Constant-time token authentication & revocation
     authed = await store.authenticate_node_token(raw_token)
@@ -869,3 +878,241 @@ async def test_owner_only_shared_room_and_unattended_routine_invariants_preserve
     assert "AccessDenied" in str(ctx.result)
     assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
     assert list_recent_receipts(ledger.jsonl_path, limit=5)[0]["outcome"] == "denied"
+
+
+@pytest.mark.asyncio
+async def test_toctou_revocation_during_ws_registration_closes_1008_and_unregisters(
+    tmp_path: Path,
+) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    settings.ensure_data_dirs()
+    db_path = data_dir / "ai_agent.db"
+    init_db(db_path)
+
+    cfg_store = DesktopConfigStore(db_path, settings=settings)
+    node_store = DesktopNodeStore(db_path)
+    hub = DesktopNodeHub(cfg_store, node_store, settings=settings)
+
+    code, _, _ = await node_store.create_pairing_code(OWNER_USER_ID, node_name="Race PC")
+    stale_active_record, _ = await node_store.exchange_pairing_code(
+        code, hostname="race-host", platform="windows"
+    )
+    assert stale_active_record.status == "active"
+
+    # Simulate concurrent revocation happening between authenticate_node_token and register_connection.
+    await node_store.revoke_node(stale_active_record.node_id)
+
+    closed_calls: list[tuple[int, str]] = []
+
+    class _FakeWS:
+        async def send_json(self, data: Any) -> None:
+            _ = data
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            closed_calls.append((code, reason))
+
+    conn = await hub.register_connection(stale_active_record, _FakeWS())  # type: ignore[arg-type]
+    assert conn is None
+    assert stale_active_record.node_id not in hub.online_node_ids()
+    assert closed_calls == [(1008, "Desktop Node revoked")]
+
+
+@pytest.mark.asyncio
+async def test_stalled_ws_socket_does_not_block_kill_switch_or_revoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(node_hub_mod, "_KILL_SOCKET_TIMEOUT_SECONDS", 0.1)
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    settings.ensure_data_dirs()
+    db_path = data_dir / "ai_agent.db"
+    init_db(db_path)
+
+    cfg_store = DesktopConfigStore(db_path, settings=settings)
+    node_store = DesktopNodeStore(db_path)
+    ledger = ReceiptLedger(data_dir / "audit_receipts.jsonl", data_dir / "keys")
+    approval_store = ApprovalStore(db_path)
+    hub = DesktopNodeHub(
+        cfg_store,
+        node_store,
+        settings=settings,
+        receipt_ledger=ledger,
+        approval_store=approval_store,
+    )
+    await cfg_store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by=OWNER_USER_ID)
+
+    class _StalledWS:
+        async def send_json(self, data: Any) -> None:
+            _ = data
+            await asyncio.sleep(30.0)
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            _ = code, reason
+            await asyncio.sleep(30.0)
+
+    c1, _, _ = await node_store.create_pairing_code(OWNER_USER_ID, node_name="Stalled PC 1")
+    n1, _ = await node_store.exchange_pairing_code(c1, hostname="stall-1", platform="windows")
+    c2, _, _ = await node_store.create_pairing_code(OWNER_USER_ID, node_name="Stalled PC 2")
+    n2, _ = await node_store.exchange_pairing_code(c2, hostname="stall-2", platform="windows")
+
+    assert await hub.register_connection(n1, _StalledWS()) is not None  # type: ignore[arg-type]
+    assert await hub.register_connection(n2, _StalledWS()) is not None  # type: ignore[arg-type]
+
+    appr1 = await approval_store.create_pending(
+        session_id="s_stall_ks",
+        user_id=OWNER_USER_ID,
+        tool_name="desktop_launch",
+        arguments={"app": "Notepad"},
+        risk_tier="high",
+        requires_owner=True,
+    )
+
+    # Global kill switch across 2 stalled sockets completes concurrently well within timeout.
+    ks_res = await asyncio.wait_for(
+        hub.kill_switch(OWNER_USER_ID, reason="stalled socket global test"),
+        timeout=2.0,
+    )
+    assert set(ks_res["disconnected_nodes"]) == {n1.node_id, n2.node_id}
+    assert ks_res["cancelled_approvals"] == 1
+    assert ks_res["receipt_hash"]
+    assert hub.online_node_ids() == set()
+    stored1 = await approval_store.get_by_id(appr1.approval_id)
+    assert stored1 is not None and stored1["status"] == "cancelled"
+
+    # Re-register n2 with a stalled WS and verify revoke_and_disconnect also completes promptly.
+    assert await hub.register_connection(n2, _StalledWS()) is not None  # type: ignore[arg-type]
+    appr2 = await approval_store.create_pending(
+        session_id="s_stall_rev",
+        user_id=OWNER_USER_ID,
+        tool_name="desktop_click",
+        arguments={"ref": "@s1:e1", "app": "Notepad"},
+        risk_tier="high",
+        requires_owner=True,
+    )
+    rev_res = await asyncio.wait_for(
+        hub.revoke_and_disconnect(n2.node_id, OWNER_USER_ID, reason="stalled revoke test"),
+        timeout=2.0,
+    )
+    assert rev_res["revoked"] is True
+    assert rev_res["cancelled_approvals"] == 1
+    assert rev_res["receipt_hash"]
+    stored2 = await approval_store.get_by_id(appr2.approval_id)
+    assert stored2 is not None and stored2["status"] == "cancelled"
+    assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
+
+
+def test_ws_binary_and_oversized_frames_handled_cleanly(tmp_path: Path) -> None:
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="owner-tok-123:owner",
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_maf_client(lambda _req: _openai_text_response("OK")),
+        chroma_client=chromadb.EphemeralClient(),
+        embed_fn=_const_embed,
+        enable_scheduler=False,
+    )
+    with TestClient(app) as client:
+        code, _, _ = app.state.desktop_node_store.create_pairing_code_sync(
+            OWNER_USER_ID, node_name="Frame Test PC"
+        )
+        pair = client.post(
+            "/api/v1/desktop-node/pair",
+            json={"code": code, "hostname": "frame-pc", "platform": "windows"},
+        )
+        assert pair.status_code == 200
+        tok = pair.json()["node_token"]
+
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {tok}"},
+        ) as ws:
+            # Binary frame must be ignored without unhandled KeyError("text").
+            ws.send_bytes(b"\x00\x01\x02binary-payload")
+            # Oversized text frame (> 1 MiB) must be dropped before json.loads without crashing.
+            ws.send_text("{" + ("a" * 1_048_600) + "}")
+            # Connection remains healthy and responds to a valid ping frame.
+            ws.send_json({"type": "ping"})
+            assert ws.receive_json() == {"type": "pong"}
+
+
+@pytest.mark.asyncio
+async def test_hub_call_lock_serialization_and_ws_timeout_error(tmp_path: Path) -> None:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+    )
+    settings.ensure_data_dirs()
+    db_path = data_dir / "ai_agent.db"
+    init_db(db_path)
+
+    cfg_store = DesktopConfigStore(db_path, settings=settings)
+    node_store = DesktopNodeStore(db_path)
+    hub = DesktopNodeHub(cfg_store, node_store, settings=settings, call_timeout_seconds=2.0)
+    await cfg_store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by=OWNER_USER_ID)
+
+    code, _, _ = await node_store.create_pairing_code(OWNER_USER_ID, node_name="Serial PC")
+    node, _ = await node_store.exchange_pairing_code(code, hostname="serial-pc", platform="windows")
+
+    in_flight = 0
+    max_in_flight = 0
+    respond_mode = ["delayed"]
+
+    class _SerialWS:
+        async def send_json(self, frame: dict[str, Any]) -> None:
+            nonlocal in_flight, max_in_flight
+            if frame.get("type") != "desktop_tool_call":
+                return
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            req_id = str(frame["request_id"])
+            if respond_mode[0] == "delayed":
+                async def _reply() -> None:
+                    nonlocal in_flight
+                    await asyncio.sleep(0.05)
+                    in_flight -= 1
+                    hub.resolve_response(
+                        node.node_id,
+                        {
+                            "type": "tool_result",
+                            "request_id": req_id,
+                            "ok": True,
+                            "result": {"healthy": True},
+                        },
+                    )
+
+                asyncio.create_task(_reply())
+
+        async def close(self, code: int = 1000, reason: str = "") -> None:
+            _ = code, reason
+
+    assert await hub.register_connection(node, _SerialWS()) is not None  # type: ignore[arg-type]
+
+    r1, r2 = await asyncio.gather(
+        hub.call_tool("desktop_status", {}, node_id=node.node_id),
+        hub.call_tool("desktop_status", {}, node_id=node.node_id),
+    )
+    assert r1["ok"] is True and r2["ok"] is True
+    assert max_in_flight == 1, "Concurrent hub.call_tool calls must serialize via conn.call_lock"
+
+    # Unanswered WS request raises DesktopTimeoutError promptly.
+    respond_mode[0] = "drop"
+    hub.call_timeout_seconds = 0.12
+    with pytest.raises(DesktopTimeoutError, match="timed out"):
+        await hub.call_tool("desktop_status", {}, node_id=node.node_id)

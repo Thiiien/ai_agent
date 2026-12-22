@@ -1502,6 +1502,7 @@
                   type="text"
                   maxlength="120"
                   autocomplete="off"
+                  aria-label="Tên gợi nhớ PC (tùy chọn)"
                   placeholder="Tên gợi nhớ PC (tùy chọn, vd: PC Phòng làm việc)"
                 />
                 <button type="button" id="desk-pair-btn" class="btn btn-primary">Tạo mã ghép nối PC</button>
@@ -1567,7 +1568,7 @@
               Cài binary gốc <code>agent-desktop v1.4.1</code> đã kiểm chứng SHA-256 trên PC cá nhân rồi ghép nối về <strong>Home Node</strong> (hoạt động giống nhau cho cả máy cục bộ <code>127.0.0.1:8001</code> lẫn mạng LAN/VPN):
             </p>
             <div class="row wrap gap-sm">
-              <code id="desk-install-cmd" class="code-block small grow">python scripts/install_agent_desktop.py</code>
+              <code id="desk-install-cmd" class="code-block small grow">python -m desktop_node.installer</code>
               <button type="button" id="desk-copy-install-btn" class="btn btn-secondary btn-sm">Sao chép</button>
             </div>
             <ol class="small muted connector-guide-list">

@@ -114,6 +114,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not available:
             try:
                 installed = install_agent_desktop()
+                binary_path = str(installed.binary_path)
                 logging.getLogger("desktop_node").info(
                     "Installed verified agent-desktop %s to %s",
                     installed.version,
@@ -160,13 +161,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             return 2
 
-    worker = DesktopNodeWorker(
-        creds,
-        cred_path=cred_path,
-        binary_path=binary_path,
-        heartbeat_seconds=max(0.5, float(args.heartbeat_seconds)),
-    )
-    return asyncio.run(_run_worker(worker))
+    try:
+        worker = DesktopNodeWorker(
+            creds,
+            cred_path=cred_path,
+            binary_path=binary_path,
+            heartbeat_seconds=max(0.5, float(args.heartbeat_seconds)),
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return asyncio.run(_run_worker(worker))
+    except KeyboardInterrupt:
+        return 0
 
 
 if __name__ == "__main__":

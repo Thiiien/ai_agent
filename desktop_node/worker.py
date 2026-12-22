@@ -16,7 +16,6 @@ import httpx
 import websockets
 from websockets.exceptions import ConnectionClosed, InvalidStatus, WebSocketException
 
-from app.core.llm_client import should_trust_proxy_env
 from app.desktop.guards import (
     DesktopError,
     DesktopPolicyError,
@@ -38,6 +37,7 @@ from desktop_node.credentials import (
     default_credentials_path,
     save_credentials,
 )
+from desktop_node.installer import _should_trust_proxy_env
 
 logger = logging.getLogger("desktop_node.worker")
 
@@ -103,7 +103,7 @@ def pair_with_server(
     resolved_name = (str(name or "").strip() or resolved_host)[:120]
 
     pair_url = f"{base}/api/v1/desktop-node/pair"
-    trust_env = False if transport is not None else should_trust_proxy_env(pair_url)
+    trust_env = False if transport is not None else _should_trust_proxy_env(pair_url)
 
     try:
         with httpx.Client(
@@ -265,10 +265,18 @@ class DesktopNodeWorker:
             await asyncio.gather(*tasks, return_exceptions=True)
         self._active_tasks.clear()
 
+    def _on_task_done(self, task: asyncio.Task[Any]) -> None:
+        self._active_tasks.discard(task)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.exception("DesktopNodeWorker background task failed", exc_info=exc)
+
     def _spawn_task(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
         self._active_tasks.add(task)
-        task.add_done_callback(self._active_tasks.discard)
+        task.add_done_callback(self._on_task_done)
         return task
 
     async def _send_json(
@@ -441,7 +449,7 @@ class DesktopNodeWorker:
         logger.warning("Received remote kill_switch (revoked=%s, reason=%s)", revoked, reason)
 
         # Terminate local MCP subprocess tree immediately without waiting on any in-flight tool lock.
-        was_running, terminated_pid = await self.mcp_client._force_stop(clear_probe=True)
+        was_running, terminated_pid = await self.mcp_client.force_stop(clear_probe=True)
         await self._cancel_active_tasks()
 
         with suppress(Exception):
@@ -484,7 +492,8 @@ class DesktopNodeWorker:
 
     async def _send_initial_hello(self, ws: Any, send_lock: asyncio.Lock) -> None:
         async with self._exec_lock:
-            probe = await self.mcp_client.probe_status()
+            # Close the local MCP subprocess right after initial probe so an idle PC stays idle until enabled.
+            probe = await self.mcp_client.probe_status(keep_alive=False)
         if self._stop_event.is_set():
             return
         hello_frame = {
@@ -553,7 +562,7 @@ class DesktopNodeWorker:
     async def run(self) -> None:
         ws_url = build_ws_url(self.credentials.server_url)
         headers = {"Authorization": f"Bearer {self.credentials.node_token}"}
-        proxy_arg: Any = True if should_trust_proxy_env(self.credentials.server_url) else None
+        proxy_arg: Any = True if _should_trust_proxy_env(self.credentials.server_url) else None
         backoff = self.reconnect_initial_seconds
 
         try:

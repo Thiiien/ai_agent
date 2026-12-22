@@ -486,8 +486,10 @@ if ($Setup) {
         $installSpec = ""
         $installLabel = "missing package source (no pyproject.toml or dist\ai_agent-*.whl)"
     }
+    $agentDesktopBin = Join-Path $DataDir "bin\agent-desktop.exe"
     if ($DryRun) {
-        Write-Host "  DRY-RUN: Would ensure .venv exists, install $installLabel, create .env from .env.example if missing, and set Windows User env (OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel)."
+        $hasAgentDesktop = Test-Path $agentDesktopBin
+        Write-Host "  DRY-RUN: Would ensure .venv exists, install $installLabel, ensure data\bin\agent-desktop.exe via 'python -m desktop_node.installer' if missing (present=$hasAgentDesktop), create .env from .env.example if missing, and set Windows User env (OLLAMA_KEEP_ALIVE=$effectiveKeepAlive, OLLAMA_FLASH_ATTENTION=$effectiveFlashAttn, OLLAMA_NUM_PARALLEL=$effectiveNumParallel)."
     } else {
         if ($installMode -eq "missing") {
             throw "Neither pyproject.toml nor a bundled dist\ai_agent-*.whl was found in $RepoRoot."
@@ -550,6 +552,23 @@ if ($Setup) {
             Copy-Item $envExamplePath $envPath
             Write-Host "  Created .env from .env.example (review tokens/models as needed)."
             $envMain = Read-EnvMap -Path $envPath
+        }
+        if (-not (Test-Path $agentDesktopBin)) {
+            Write-Host "  Ensuring verified agent-desktop binary ($agentDesktopBin)..."
+            $prevRt = [Environment]::GetEnvironmentVariable("AEGIS_RUNTIME_DIR", "Process")
+            [Environment]::SetEnvironmentVariable("AEGIS_RUNTIME_DIR", $RepoRoot, "Process")
+            try {
+                Invoke-QuietNative -Exe $VenvPython -Arguments @("-m", "desktop_node.installer") | Out-Null
+                if ($LASTEXITCODE -eq 0) {
+                    Write-Host "  OK: Installed verified agent-desktop to $agentDesktopBin"
+                } else {
+                    Write-Warning "  Optional agent-desktop install skipped/offline (exit $LASTEXITCODE). Run 'python -m desktop_node.installer' later if using Desktop Node."
+                }
+            } finally {
+                [Environment]::SetEnvironmentVariable("AEGIS_RUNTIME_DIR", $prevRt, "Process")
+            }
+        } else {
+            Write-Host "  OK: agent-desktop binary already present at $agentDesktopBin"
         }
         [Environment]::SetEnvironmentVariable("OLLAMA_KEEP_ALIVE", $effectiveKeepAlive, "User")
         [Environment]::SetEnvironmentVariable("OLLAMA_FLASH_ATTENTION", $effectiveFlashAttn, "User")

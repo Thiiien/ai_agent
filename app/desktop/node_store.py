@@ -192,11 +192,19 @@ class DesktopNodeStore:
         now = _utc_now(self._clock)
         created_at = _to_iso(now)
         expires_at = _to_iso(now + timedelta(seconds=ttl))
+        prune_cutoff = _to_iso(now - timedelta(hours=24))
         raw_code = f"agdn_pair_{secrets.token_urlsafe(18)}"
         code_hash = hash_desktop_secret(raw_code)
 
         self._ensure_db()
         with connect_db(self.db_path) as conn:
+            conn.execute(
+                """
+                DELETE FROM desktop_node_pairings
+                WHERE (used_at != '' AND used_at < ?) OR expires_at < ?
+                """,
+                (prune_cutoff, prune_cutoff),
+            )
             conn.execute(
                 """
                 INSERT INTO desktop_node_pairings (
@@ -244,7 +252,7 @@ class DesktopNodeStore:
 
         self._ensure_db()
         with connect_db(self.db_path) as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            # Scan and HMAC-verify outside any write lock so pairing checks never stall other writers.
             rows = conn.execute(
                 """
                 SELECT code_hash, node_name, created_by, created_at, expires_at, used_at, node_id
@@ -258,13 +266,10 @@ class DesktopNodeStore:
                     matched = row
 
             if matched is None:
-                conn.rollback()
                 raise PairingCodeError("Invalid Desktop Node pairing code.")
             if str(matched["used_at"] or "").strip():
-                conn.rollback()
                 raise PairingCodeError("Desktop Node pairing code has already been used.")
             if _parse_iso(str(matched["expires_at"])) <= now:
-                conn.rollback()
                 raise PairingCodeError("Desktop Node pairing code has expired.")
 
             node_id = f"dnode_{secrets.token_hex(6)}"
@@ -277,6 +282,7 @@ class DesktopNodeStore:
                 or node_id
             )
 
+            conn.execute("BEGIN IMMEDIATE")
             cur = conn.execute(
                 """
                 UPDATE desktop_node_pairings

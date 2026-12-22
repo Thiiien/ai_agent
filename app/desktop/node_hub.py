@@ -11,7 +11,6 @@ from fastapi import WebSocket
 
 from app.core.config import Settings, validate_user_id
 from app.desktop.guards import (
-    APP_TARGETED_ACTION_TOOLS,
     CURATED_ACTION_TOOLS,
     CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
@@ -20,20 +19,29 @@ from app.desktop.guards import (
     DesktopTimeoutError,
     DesktopUnavailableError,
     enforce_app_policy_pre,
+    enforce_snapshot_policy_post,
     evaluate_driver_health,
-    extract_snapshot_app,
-    extract_snapshot_ids_from_payload,
-    is_app_allowed,
     sanitize_desktop_output,
     sanitize_desktop_text,
     validate_curated_tool,
 )
-from app.desktop.node_store import DesktopNodeRecord, DesktopNodeStore, validate_desktop_node_id
+from app.desktop.node_store import (
+    _UNSET,
+    DesktopNodeRecord,
+    DesktopNodeStore,
+    validate_desktop_node_id,
+)
 from app.desktop.store import DesktopConfigStore, _utc_now_iso
 from app.security.receipts import ReceiptLedger, receipt_hash
 
 if TYPE_CHECKING:
     from app.security.risk_gate import ApprovalStore
+
+_KILL_SOCKET_TIMEOUT_SECONDS = 2.0
+
+
+def _coerce_int_or_none(value: Any) -> int | None:
+    return value if (not isinstance(value, bool) and isinstance(value, int)) else None
 
 
 @dataclass(slots=True)
@@ -115,7 +123,7 @@ class DesktopNodeHub:
         self,
         node: DesktopNodeRecord,
         websocket: WebSocket,
-    ) -> DesktopNodeConnection:
+    ) -> DesktopNodeConnection | None:
         existing = self._connections.pop(node.node_id, None)
         if existing is not None and existing.websocket is not websocket:
             existing.generation += 1
@@ -126,7 +134,10 @@ class DesktopNodeHub:
                 ),
             )
             with suppress(Exception):
-                await existing.websocket.close(code=1000, reason="Replaced by newer session")
+                await asyncio.wait_for(
+                    existing.websocket.close(code=1000, reason="Replaced by newer session"),
+                    timeout=_KILL_SOCKET_TIMEOUT_SECONDS,
+                )
 
         conn = DesktopNodeConnection(
             node_id=node.node_id,
@@ -139,6 +150,17 @@ class DesktopNodeHub:
             driver_error=node.driver_error,
         )
         self._connections[node.node_id] = conn
+
+        # Close TOCTOU window: re-verify the node is still active after inserting into _connections.
+        current = await self.node_store.get_node(node.node_id)
+        if current is None or current.status != "active":
+            self.unregister_connection(node.node_id, websocket)
+            with suppress(Exception):
+                await asyncio.wait_for(
+                    websocket.close(code=1008, reason="Desktop Node revoked"),
+                    timeout=_KILL_SOCKET_TIMEOUT_SECONDS,
+                )
+            return None
         return conn
 
     def unregister_connection(
@@ -169,13 +191,11 @@ class DesktopNodeHub:
         name: str | None = None,
         hostname: str | None = None,
         platform: str | None = None,
-        binary_available: bool | None = None,
-        driver_healthy: bool | None = None,
-        driver_error: str | None = None,
-        has_driver_healthy: bool = False,
-        has_driver_error: bool = False,
-        process_running: bool | None = None,
-        process_pid: int | None = None,
+        binary_available: Any = _UNSET,
+        driver_healthy: Any = _UNSET,
+        driver_error: Any = _UNSET,
+        process_running: Any = _UNSET,
+        process_pid: Any = _UNSET,
     ) -> None:
         conn = self._connections.get(node_id)
         if conn is None:
@@ -186,20 +206,21 @@ class DesktopNodeHub:
             conn.hostname = hostname
         if platform:
             conn.platform = platform
-        if binary_available is not None:
+        if binary_available is not _UNSET and binary_available is not None:
             conn.binary_available = bool(binary_available)
-        if has_driver_healthy:
+        if driver_healthy is not _UNSET:
             conn.driver_healthy = None if driver_healthy is None else bool(driver_healthy)
-        if has_driver_error:
+        if driver_error is not _UNSET:
             conn.driver_error = (
-                sanitize_desktop_text(driver_error)[:500]
+                sanitize_desktop_text(str(driver_error))[:500]
                 if driver_error and str(driver_error).strip()
                 else None
             )
-        if process_running is not None:
+        if process_running is not _UNSET and process_running is not None:
             conn.process_running = bool(process_running)
-        if process_pid is not None or process_running is False:
-            conn.process_pid = process_pid if conn.process_running else None
+        if process_pid is not _UNSET or process_running is False:
+            clean_pid = _coerce_int_or_none(process_pid) if process_pid is not _UNSET else None
+            conn.process_pid = clean_pid if conn.process_running else None
 
     async def send_frame(self, conn: DesktopNodeConnection, frame: dict[str, Any]) -> None:
         async with conn.send_lock:
@@ -375,25 +396,17 @@ class DesktopNodeHub:
 
             raw_payload = response.get("result")
 
-            if clean_tool == "desktop_snapshot":
-                reported_app = extract_snapshot_app(raw_payload)
-                effective_app = reported_app or target_app
-                if not effective_app:
-                    raise DesktopPolicyError(
-                        "Snapshot did not report an identifiable application; refusing to return unverified screen data."
-                    )
-                for snap_id in extract_snapshot_ids_from_payload(raw_payload):
-                    if len(conn.snapshot_apps) >= 64:
-                        conn.snapshot_apps.pop(next(iter(conn.snapshot_apps)))
-                    conn.snapshot_apps[snap_id] = effective_app
-                if not is_app_allowed(effective_app, config.allowed_apps):
-                    conn.last_active_app = effective_app
-                    raise DesktopPolicyError(
-                        f"Snapshot captured application '{effective_app}', which is not in Owner's allowed_apps."
-                    )
-                conn.last_active_app = effective_app
-            elif clean_tool in APP_TARGETED_ACTION_TOOLS and target_app:
-                conn.last_active_app = target_app
+            new_active, post_err = enforce_snapshot_policy_post(
+                clean_tool,
+                raw_payload,
+                config.allowed_apps,
+                target_app=target_app,
+                snapshot_apps=conn.snapshot_apps,
+                last_active_app=conn.last_active_app,
+            )
+            conn.last_active_app = new_active
+            if post_err is not None:
+                raise post_err
 
         sanitized = sanitize_desktop_output(raw_payload, max_output_chars=self.max_output_chars)
         was_truncated = (
@@ -440,6 +453,27 @@ class DesktopNodeHub:
 
         async with conn.call_lock:
             config = await self.config_store.get_config()
+            if self._connections.get(conn.node_id) is not conn:
+                return {
+                    "ok": False,
+                    "enabled": config.enabled,
+                    "online": False,
+                    "node_id": conn.node_id,
+                    "node_name": conn.name,
+                    "hostname": conn.hostname,
+                    "platform": conn.platform,
+                    "binary_configured": "agent-desktop",
+                    "binary_resolved": None,
+                    "binary_available": False,
+                    "driver_healthy": False,
+                    "status": None,
+                    "error": f"Desktop Node '{conn.node_id}' is no longer online.",
+                    "last_probed_at": probed_at,
+                    "allowed_apps": list(config.allowed_apps),
+                    "process_running": False,
+                    "process_pid": None,
+                    "online_nodes": len(self._connections),
+                }
             try:
                 frame = await self._send_and_await(
                     conn,
@@ -450,33 +484,57 @@ class DesktopNodeHub:
                 )
             except DesktopError as exc:
                 safe_err = sanitize_desktop_text(str(exc))
-                conn.driver_healthy = False
-                conn.driver_error = safe_err
-                conn.last_probed_at = probed_at
-                await self.node_store.update_node_health(
-                    conn.node_id,
-                    driver_healthy=False,
-                    driver_error=safe_err,
-                    last_seen_at=probed_at,
-                )
+                still_online = self._connections.get(conn.node_id) is conn
+                if still_online:
+                    conn.driver_healthy = False
+                    conn.driver_error = safe_err
+                    conn.last_probed_at = probed_at
+                    await self.node_store.update_node_health(
+                        conn.node_id,
+                        driver_healthy=False,
+                        driver_error=safe_err,
+                        last_seen_at=probed_at,
+                    )
                 return {
                     "ok": False,
                     "enabled": config.enabled,
-                    "online": self._connections.get(conn.node_id) is conn,
+                    "online": still_online,
                     "node_id": conn.node_id,
                     "node_name": conn.name,
                     "hostname": conn.hostname,
                     "platform": conn.platform,
                     "binary_configured": "agent-desktop",
                     "binary_resolved": None,
-                    "binary_available": conn.binary_available,
+                    "binary_available": conn.binary_available if still_online else False,
                     "driver_healthy": False,
                     "status": None,
                     "error": safe_err,
                     "last_probed_at": probed_at,
                     "allowed_apps": list(config.allowed_apps),
-                    "process_running": conn.process_running,
-                    "process_pid": conn.process_pid,
+                    "process_running": conn.process_running if still_online else False,
+                    "process_pid": conn.process_pid if still_online else None,
+                    "online_nodes": len(self._connections),
+                }
+
+            if self._connections.get(conn.node_id) is not conn:
+                return {
+                    "ok": False,
+                    "enabled": config.enabled,
+                    "online": False,
+                    "node_id": conn.node_id,
+                    "node_name": conn.name,
+                    "hostname": conn.hostname,
+                    "platform": conn.platform,
+                    "binary_configured": "agent-desktop",
+                    "binary_resolved": None,
+                    "binary_available": False,
+                    "driver_healthy": False,
+                    "status": None,
+                    "error": f"Desktop Node '{conn.node_id}' went offline during probe.",
+                    "last_probed_at": probed_at,
+                    "allowed_apps": list(config.allowed_apps),
+                    "process_running": False,
+                    "process_pid": None,
                     "online_nodes": len(self._connections),
                 }
 
@@ -520,14 +578,22 @@ class DesktopNodeHub:
             frame_host = str(frame.get("hostname") or "").strip()
             frame_plat = str(frame.get("platform") or "").strip()
             proc_running = bool(frame.get("process_running", False))
-            proc_pid = frame.get("process_pid") if proc_running else None
+            proc_pid = _coerce_int_or_none(frame.get("process_pid")) if proc_running else None
+            raw_bin_cfg = str(frame.get("binary_configured") or "").strip()
+            safe_bin_cfg = sanitize_desktop_text(raw_bin_cfg)[:512] if raw_bin_cfg else "agent-desktop"
+            raw_bin_res = frame.get("binary_resolved")
+            safe_bin_res = (
+                sanitize_desktop_text(str(raw_bin_res).strip())[:512]
+                if raw_bin_res is not None and str(raw_bin_res).strip()
+                else None
+            )
 
             conn.binary_available = binary_available
             conn.driver_healthy = driver_ok
             conn.driver_error = driver_err
             conn.last_probed_at = probed_at
             conn.process_running = proc_running
-            conn.process_pid = proc_pid if isinstance(proc_pid, int) else None
+            conn.process_pid = proc_pid
             if frame_host:
                 conn.hostname = frame_host
             if frame_plat:
@@ -551,8 +617,8 @@ class DesktopNodeHub:
                 "node_name": conn.name,
                 "hostname": conn.hostname,
                 "platform": conn.platform,
-                "binary_configured": str(frame.get("binary_configured") or "agent-desktop"),
-                "binary_resolved": frame.get("binary_resolved"),
+                "binary_configured": safe_bin_cfg,
+                "binary_resolved": safe_bin_res,
                 "binary_available": binary_available,
                 "driver_healthy": driver_ok,
                 "status": sanitized_status,
@@ -563,9 +629,6 @@ class DesktopNodeHub:
                 "process_pid": conn.process_pid,
                 "online_nodes": len(self._connections),
             }
-
-    async def probe_status(self, node_id: str | None = None) -> dict[str, Any]:
-        return await self.probe_node(node_id=node_id)
 
     async def _send_kill_and_close(
         self,
@@ -596,9 +659,15 @@ class DesktopNodeHub:
         if revoked:
             frame["revoked"] = True
         with suppress(Exception):
-            await self.send_frame(conn, frame)
+            await asyncio.wait_for(
+                self.send_frame(conn, frame),
+                timeout=_KILL_SOCKET_TIMEOUT_SECONDS,
+            )
         with suppress(Exception):
-            await conn.websocket.close(code=1008, reason=close_reason)
+            await asyncio.wait_for(
+                conn.websocket.close(code=1008, reason=close_reason),
+                timeout=_KILL_SOCKET_TIMEOUT_SECONDS,
+            )
 
     async def kill_switch(
         self,
@@ -607,7 +676,7 @@ class DesktopNodeHub:
         node_id: str | None = None,
         reason: str = "owner_kill_switch",
     ) -> dict[str, Any]:
-        """Instant global or per-PC Kill Switch: send remote kill frame, close WS, cancel pending approvals, and sign Receipt."""
+        """Instant global or per-PC Kill Switch: cancel approvals, send remote kill frame, close WS, and sign Receipt."""
         clean_actor = validate_user_id(actor_user_id)
         clean_reason = (
             sanitize_desktop_text(str(reason or "owner_kill_switch"))[:200]
@@ -620,21 +689,28 @@ class DesktopNodeHub:
             updated_cfg = await self.config_store.record_kill_switch(updated_by=clean_actor)
             targets = list(self._connections.values())
             self._connections.clear()
-            disconnected_ids: list[str] = []
-            for conn in targets:
-                disconnected_ids.append(conn.node_id)
-                await self._send_kill_and_close(
-                    conn,
-                    reason=clean_reason,
-                    scope="global",
-                    close_reason="Desktop global kill switch",
-                )
+            disconnected_ids = [conn.node_id for conn in targets]
 
+            # Cancel pending desktop approvals BEFORE socket teardown so stalled sockets cannot delay cancellation.
             cancelled_approvals = 0
             if self.approval_store is not None:
                 cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
                     CURATED_DESKTOP_TOOLS,
                     reason=f"Desktop automation disabled by kill switch ({clean_reason})",
+                )
+
+            if targets:
+                await asyncio.gather(
+                    *(
+                        self._send_kill_and_close(
+                            conn,
+                            reason=clean_reason,
+                            scope="global",
+                            close_reason="Desktop global kill switch",
+                        )
+                        for conn in targets
+                    ),
+                    return_exceptions=True,
                 )
 
             recorded_hash: str | None = None
@@ -684,6 +760,13 @@ class DesktopNodeHub:
             if existing_rec is None:
                 raise LookupError(f"Desktop Node '{clean_node_id}' not found")
 
+        cancelled_approvals = 0
+        if self.approval_store is not None:
+            cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
+                CURATED_DESKTOP_TOOLS,
+                reason=f"Desktop Node '{clean_node_id}' halted by kill switch ({clean_reason})",
+            )
+
         disconnected_ids = []
         if conn is not None:
             disconnected_ids.append(conn.node_id)
@@ -692,13 +775,6 @@ class DesktopNodeHub:
                 reason=clean_reason,
                 scope="node",
                 close_reason="Desktop node kill switch",
-            )
-
-        cancelled_approvals = 0
-        if self.approval_store is not None:
-            cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
-                CURATED_DESKTOP_TOOLS,
-                reason=f"Desktop Node '{clean_node_id}' halted by kill switch ({clean_reason})",
             )
 
         cfg = await self.config_store.get_config()
@@ -751,7 +827,7 @@ class DesktopNodeHub:
         *,
         reason: str = "owner_revoked",
     ) -> dict[str, Any]:
-        """Permanently revoke a paired Desktop Node, send remote kill frame, disconnect, cancel approvals, and sign Receipt."""
+        """Permanently revoke a paired Desktop Node, cancel approvals, send remote kill frame, disconnect, and sign Receipt."""
         clean_actor = validate_user_id(actor_user_id)
         clean_reason = (
             sanitize_desktop_text(str(reason or "owner_revoked"))[:200]
@@ -761,6 +837,14 @@ class DesktopNodeHub:
 
         conn = self._connections.pop(revoked_record.node_id, None)
         was_connected = conn is not None
+
+        cancelled_approvals = 0
+        if self.approval_store is not None:
+            cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
+                CURATED_DESKTOP_TOOLS,
+                reason=f"Desktop Node '{revoked_record.node_id}' revoked ({clean_reason})",
+            )
+
         if conn is not None:
             await self._send_kill_and_close(
                 conn,
@@ -768,13 +852,6 @@ class DesktopNodeHub:
                 scope="node",
                 revoked=True,
                 close_reason="Desktop Node revoked",
-            )
-
-        cancelled_approvals = 0
-        if self.approval_store is not None:
-            cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
-                CURATED_DESKTOP_TOOLS,
-                reason=f"Desktop Node '{revoked_record.node_id}' revoked ({clean_reason})",
             )
 
         recorded_hash: str | None = None
@@ -812,9 +889,65 @@ class DesktopNodeHub:
             "node": revoked_record.to_dict(online=False),
         }
 
+    def serialize_node(self, record: DesktopNodeRecord) -> dict[str, Any]:
+        """Serialize a DesktopNodeRecord overlaid with live in-memory WebSocket connection state."""
+        conn = self._connections.get(record.node_id)
+        online = bool(conn is not None and record.status == "active")
+        binary_available = (
+            bool(conn.binary_available or record.binary_available)
+            if online and conn is not None
+            else bool(record.binary_available)
+        )
+        driver_healthy = (
+            conn.driver_healthy
+            if (online and conn is not None and conn.driver_healthy is not None)
+            else record.driver_healthy
+        )
+        raw_err = (
+            conn.driver_error
+            if (online and conn is not None and conn.driver_error)
+            else record.driver_error
+        )
+        safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
+        return {
+            "node_id": record.node_id,
+            "owner_user_id": record.owner_user_id,
+            "name": (conn.name if online and conn is not None and conn.name else record.name),
+            "hostname": (
+                conn.hostname
+                if online and conn is not None and conn.hostname
+                else record.hostname
+            ),
+            "platform": (
+                conn.platform
+                if online and conn is not None and conn.platform
+                else record.platform
+            ),
+            "status": record.status,
+            "online": online,
+            "binary_available": binary_available,
+            "driver_healthy": driver_healthy,
+            "driver_error": safe_err,
+            "last_seen_at": record.last_seen_at,
+            "created_at": record.created_at,
+            "revoked_at": record.revoked_at,
+        }
+
+    async def list_nodes_summary(self) -> dict[str, Any]:
+        records = await self.node_store.list_nodes()
+        serialized = [self.serialize_node(rec) for rec in records]
+        paired_count = sum(1 for rec in records if rec.status == "active")
+        online_count = sum(1 for item in serialized if item["online"])
+        return {
+            "nodes": serialized,
+            "online_count": online_count,
+            "paired_count": paired_count,
+        }
+
     async def get_runtime_status(self) -> dict[str, Any]:
         config = await self.config_store.get_config()
         nodes = await self.node_store.list_nodes()
+        serialized_nodes = [self.serialize_node(n) for n in nodes]
         online_ids = self.online_node_ids()
         active_nodes = [n for n in nodes if n.status == "active"]
         online_nodes = [n for n in active_nodes if n.node_id in online_ids]
@@ -879,7 +1012,7 @@ class DesktopNodeHub:
             "online_node_count": len(online_nodes),
             "paired_node_count": len(active_nodes),
             "online_node_ids": sorted(online_ids),
-            "nodes": [n.to_dict(online=n.node_id in online_ids) for n in nodes],
+            "nodes": serialized_nodes,
         }
 
     async def aclose(self) -> None:
@@ -892,5 +1025,14 @@ class DesktopNodeHub:
                 conn.node_id,
                 DesktopUnavailableError("Assistant Core shutting down."),
             )
-            with suppress(Exception):
-                await conn.websocket.close(code=1001, reason="Assistant Core shutting down")
+        if targets:
+            await asyncio.gather(
+                *(
+                    asyncio.wait_for(
+                        conn.websocket.close(code=1001, reason="Assistant Core shutting down"),
+                        timeout=_KILL_SOCKET_TIMEOUT_SECONDS,
+                    )
+                    for conn in targets
+                ),
+                return_exceptions=True,
+            )

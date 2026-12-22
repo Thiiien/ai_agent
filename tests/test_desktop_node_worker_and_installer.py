@@ -7,6 +7,7 @@ import json
 import os
 import socket
 import stat
+import subprocess
 import sys
 import tarfile
 import textwrap
@@ -17,6 +18,7 @@ import chromadb
 import httpx
 import pytest
 import uvicorn
+import websockets
 
 from app.core.config import Settings
 from app.desktop.store import discover_binary
@@ -37,6 +39,7 @@ from desktop_node import (
     resolve_release_asset,
     save_credentials,
 )
+from desktop_node import installer as installer_mod
 from scripts import install_agent_desktop as install_cli
 
 MOCK_MCP_SERVER_CODE = textwrap.dedent(
@@ -382,6 +385,80 @@ def test_install_cli_wrapper_outputs_json(
     assert output["binary_path"] == str(fake_bin)
 
 
+def test_installer_hardening_gzip_bomb_https_bom_and_standalone_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    asset_name, binary_name = resolve_release_asset()
+
+    # 1. Rejects non-loopback http:// base_url
+    with pytest.raises(InstallerError, match="insecure non-loopback HTTP"):
+        install_agent_desktop(
+            target_dir=tmp_path / "bad_http",
+            base_url="http://example.com/releases",
+        )
+
+    # 2. Strips UTF-8 BOM in checksums.txt and allows loopback http://127.0.0.1
+    good_payload = b"MZ-bom-verified-binary"
+    good_archive = _make_tar_gz([(binary_name, good_payload, None)])
+    good_digest = hashlib.sha256(good_archive).hexdigest()
+    bom_checksums = f"\ufeff{good_digest}  {asset_name}\n"
+    bom_transport = _make_mock_release_transport(asset_name, good_archive, bom_checksums)
+    bom_result = install_agent_desktop(
+        target_dir=tmp_path / "bom_ok",
+        base_url="http://127.0.0.1:9999/releases",
+        transport=bom_transport,
+    )
+    assert bom_result.binary_path.read_bytes() == good_payload
+
+    # 3. Rejects gzip bomb / oversized binary member beyond _MAX_BINARY_BYTES
+    monkeypatch.setattr(installer_mod, "_MAX_BINARY_BYTES", 1024)
+    bomb_archive = _make_tar_gz([(binary_name, b"A" * 4096, None)])
+    bomb_digest = hashlib.sha256(bomb_archive).hexdigest()
+    bomb_transport = _make_mock_release_transport(
+        asset_name, bomb_archive, f"{bomb_digest}  {asset_name}\n"
+    )
+    with pytest.raises(InstallerError, match="maximum allowed binary size"):
+        install_agent_desktop(target_dir=tmp_path / "bomb_out", transport=bomb_transport)
+    assert not (tmp_path / "bomb_out").exists()
+
+    # 4. Rejects oversized archive while streaming beyond _MAX_ARCHIVE_BYTES
+    monkeypatch.setattr(installer_mod, "_MAX_ARCHIVE_BYTES", 32)
+    with pytest.raises(InstallerError, match="maximum allowed size"):
+        install_agent_desktop(target_dir=tmp_path / "big_archive", transport=bom_transport)
+    assert not (tmp_path / "big_archive").exists()
+
+    # 5. python -m desktop_node.installer --help runs standalone without server LLM imports
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "desktop_node.installer", "--help"],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert help_proc.returncode == 0, help_proc.stderr
+    assert "desktop_node.installer" in help_proc.stdout
+
+    iso_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import sys, desktop_node.installer; "
+                "assert 'app.core.llm_client' not in sys.modules; "
+                "assert 'app.core.config' not in sys.modules; "
+                "assert 'openai' not in sys.modules; "
+                "assert 'agent_framework' not in sys.modules"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert iso_proc.returncode == 0, iso_proc.stderr
+
+
 # ---------------------------------------------------------------------------
 # 2. Encrypted Owner-Only Credential Persistence Tests
 # ---------------------------------------------------------------------------
@@ -633,10 +710,23 @@ async def test_e2e_desktop_node_pair_relay_probe_guards_kill_switch_and_revoke(
             lambda: (
                 (conn := hub.get_connection(creds.node_id)) is not None
                 and conn.driver_healthy is True
-                and worker2.mcp_client.is_running is True
+                and worker2.mcp_client._last_probed_at is not None
+                and not worker2._active_tasks
             ),
             timeout=10.0,
         )
+        # Initial hello probe must close the local MCP subprocess so an idle PC stays idle until enabled.
+        assert worker2.mcp_client.is_running is False
+
+        # Re-enable and run one tool call so MCP subprocess is running when revoke fires.
+        await desktop_store.update_config(
+            enabled=True,
+            allowed_apps=["Notepad"],
+            updated_by=OWNER_USER_ID,
+        )
+        status_call = await hub.call_tool("desktop_status", {}, node_id=creds.node_id)
+        assert status_call["ok"] is True
+        assert worker2.mcp_client.is_running is True
         mcp_proc2 = worker2.mcp_client._proc
         assert mcp_proc2 is not None
 
@@ -676,3 +766,102 @@ async def test_e2e_desktop_node_pair_relay_probe_guards_kill_switch_and_revoke(
                     await t
         server.should_exit = True
         await asyncio.wait_for(server_task, timeout=10.0)
+
+
+@pytest.mark.asyncio
+async def test_worker_reconnect_backoff_heartbeat_and_local_snap_mismatch(
+    tmp_path: Path,
+) -> None:
+    mock_mcp_script = tmp_path / "mock_agent_desktop.py"
+    mock_mcp_script.write_text(MOCK_MCP_SERVER_CODE, encoding="utf-8")
+
+    port = _pick_ephemeral_port()
+    connection_count = 0
+    heartbeats_received: list[dict[str, Any]] = []
+    mismatch_reply: dict[str, Any] = {}
+    test_done = asyncio.Event()
+
+    async def _ws_handler(ws: Any) -> None:
+        nonlocal connection_count, mismatch_reply
+        connection_count += 1
+        conn_num = connection_count
+        hello_raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+        hello = json.loads(hello_raw)
+        assert hello["type"] == "hello"
+        await ws.send(json.dumps({"type": "hello_ack", "node_id": "dnode_recon", "enabled": True}))
+
+        if conn_num == 1:
+            # Wait for at least one periodic heartbeat frame, then drop with non-fatal close code 1012.
+            hb_raw = await asyncio.wait_for(ws.recv(), timeout=5.0)
+            hb = json.loads(hb_raw)
+            assert hb["type"] == "heartbeat"
+            heartbeats_received.append(hb)
+            await ws.send(json.dumps({"type": "heartbeat_ack", "node_id": "dnode_recon"}))
+            await ws.close(code=1012, reason="transient restart")
+            return
+
+        # On reconnect (conn #2): take a Notepad snapshot, then send a mismatched Calculator click using its @snap ref.
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "desktop_tool_call",
+                    "request_id": "req_snap",
+                    "tool_name": "desktop_snapshot",
+                    "arguments": {"app": "Notepad"},
+                    "allowed_apps": ["Notepad", "Calculator"],
+                }
+            )
+        )
+        while True:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            if msg.get("type") == "tool_result" and msg.get("request_id") == "req_snap":
+                assert msg["ok"] is True
+                break
+
+        await ws.send(
+            json.dumps(
+                {
+                    "type": "desktop_tool_call",
+                    "request_id": "req_mismatch",
+                    "tool_name": "desktop_click",
+                    "arguments": {"ref": "@s8f3k2p9:e1", "app": "Calculator"},
+                    "allowed_apps": ["Notepad", "Calculator"],
+                }
+            )
+        )
+        while True:
+            msg = json.loads(await asyncio.wait_for(ws.recv(), timeout=5.0))
+            if msg.get("type") == "tool_result" and msg.get("request_id") == "req_mismatch":
+                mismatch_reply = msg
+                test_done.set()
+                break
+
+    creds = DesktopNodeCredentials(
+        server_url=f"http://127.0.0.1:{port}",
+        node_id="dnode_recon",
+        node_token="agdn_test_token_1234567890",
+        name="Reconnect PC",
+    )
+    worker = DesktopNodeWorker(
+        creds,
+        heartbeat_seconds=0.5,
+        call_timeout_seconds=5.0,
+        reconnect_initial_seconds=0.1,
+        reconnect_max_seconds=0.2,
+        desktop_command_override=(sys.executable, str(mock_mcp_script)),
+    )
+
+    async with websockets.serve(_ws_handler, "127.0.0.1", port):
+        worker_task = asyncio.create_task(worker.run())
+        try:
+            await asyncio.wait_for(test_done.wait(), timeout=10.0)
+        finally:
+            await worker.aclose()
+            await asyncio.wait_for(worker_task, timeout=5.0)
+
+    assert len(heartbeats_received) >= 1
+    assert worker.connect_attempts >= 2
+    assert connection_count >= 2
+    assert mismatch_reply.get("ok") is False
+    assert mismatch_reply.get("error_code") == "policy"
+    assert "mismatches target app" in str(mismatch_reply.get("error") or "")

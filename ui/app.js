@@ -3969,25 +3969,8 @@ function renderDesktopTestResult(res) {
 }
 
 async function loadDesktopTab({ forceFormSync = false } = {}) {
-  const [statusData, nodesData] = await Promise.all([
-    apiFetch("/api/v1/owner/desktop/status"),
-    apiFetch("/api/v1/owner/desktop/nodes"),
-  ]);
-  renderDesktopStatus(
-    {
-      ...statusData,
-      nodes: Array.isArray(nodesData?.nodes) ? nodesData.nodes : statusData.nodes || [],
-      online_node_count:
-        typeof nodesData?.online_count === "number"
-          ? nodesData.online_count
-          : statusData.online_node_count,
-      paired_node_count:
-        typeof nodesData?.paired_count === "number"
-          ? nodesData.paired_count
-          : statusData.paired_node_count,
-    },
-    { forceFormSync }
-  );
+  const statusData = await apiFetch("/api/v1/owner/desktop/status");
+  renderDesktopStatus(statusData, { forceFormSync });
 }
 
 function bindDesktopEvents() {
@@ -4011,7 +3994,7 @@ function bindDesktopEvents() {
   });
 
   $("desk-copy-install-btn")?.addEventListener("click", async () => {
-    const cmd = $("desk-install-cmd")?.textContent?.trim() || "python scripts/install_agent_desktop.py";
+    const cmd = $("desk-install-cmd")?.textContent?.trim() || "python -m desktop_node.installer";
     try {
       await navigator.clipboard.writeText(cmd);
       showToast("Đã sao chép lệnh cài đặt agent-desktop.");

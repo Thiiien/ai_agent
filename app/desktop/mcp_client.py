@@ -12,7 +12,6 @@ from typing import TYPE_CHECKING, Any
 
 from app.core.config import Settings, validate_user_id
 from app.desktop.guards import (
-    APP_TARGETED_ACTION_TOOLS,
     CURATED_ACTION_TOOLS,
     CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
@@ -21,10 +20,8 @@ from app.desktop.guards import (
     DesktopTimeoutError,
     DesktopUnavailableError,
     enforce_app_policy_pre,
+    enforce_snapshot_policy_post,
     evaluate_driver_health,
-    extract_snapshot_app,
-    extract_snapshot_ids_from_payload,
-    is_app_allowed,
     parse_json_container,
     sanitize_desktop_output,
     sanitize_desktop_text,
@@ -546,25 +543,17 @@ class AgentDesktopMCPClient:
                     "Desktop automation was disabled by kill-switch during execution."
                 )
 
-            if clean_tool == "desktop_snapshot":
-                reported_app = extract_snapshot_app(raw_payload)
-                effective_app = reported_app or target_app
-                if not effective_app:
-                    raise DesktopPolicyError(
-                        "Snapshot did not report an identifiable application; refusing to return unverified screen data."
-                    )
-                for snap_id in extract_snapshot_ids_from_payload(raw_payload):
-                    if len(self._snapshot_apps) >= 64:
-                        self._snapshot_apps.pop(next(iter(self._snapshot_apps)))
-                    self._snapshot_apps[snap_id] = effective_app
-                if not is_app_allowed(effective_app, config.allowed_apps):
-                    self._last_active_app = effective_app
-                    raise DesktopPolicyError(
-                        f"Snapshot captured application '{effective_app}', which is not in Owner's allowed_apps."
-                    )
-                self._last_active_app = effective_app
-            elif clean_tool in APP_TARGETED_ACTION_TOOLS and target_app:
-                self._last_active_app = target_app
+            new_active, post_err = enforce_snapshot_policy_post(
+                clean_tool,
+                raw_payload,
+                config.allowed_apps,
+                target_app=target_app,
+                snapshot_apps=self._snapshot_apps,
+                last_active_app=self._last_active_app,
+            )
+            self._last_active_app = new_active
+            if post_err is not None:
+                raise post_err
 
         sanitized = sanitize_desktop_output(raw_payload, max_output_chars=self.max_output_chars)
         was_truncated = (
@@ -579,7 +568,7 @@ class AgentDesktopMCPClient:
             "truncated": was_truncated,
         }
 
-    async def probe_status(self) -> dict[str, Any]:
+    async def probe_status(self, *, keep_alive: bool | None = None) -> dict[str, Any]:
         """Non-mutating binary and OS accessibility driver health probe (works even while disabled)."""
         config = await self.store.get_config()
         effective_session = self.store.effective_session(config)
@@ -613,7 +602,7 @@ class AgentDesktopMCPClient:
 
         async with self._lock:
             config = await self.store.get_config()
-            keep_alive = config.enabled
+            effective_keep_alive = config.enabled if keep_alive is None else bool(keep_alive)
             try:
                 raw_status = await self._invoke_tool_unlocked(config, "desktop_status", {})
                 sanitized_status = sanitize_desktop_output(
@@ -634,14 +623,14 @@ class AgentDesktopMCPClient:
                 self._driver_error = err_clean
                 self._last_probed_at = probed_at
             finally:
-                if not keep_alive:
+                if not effective_keep_alive:
                     await self._reset_process_unlocked()
 
         base["process_running"] = self.is_running
         base["process_pid"] = self.process_pid
         return base
 
-    async def _force_stop(self, *, clear_probe: bool = False) -> tuple[bool, int | None]:
+    async def force_stop(self, *, clear_probe: bool = False) -> tuple[bool, int | None]:
         self._generation += 1
         proc = self._proc
         stderr_task = self._stderr_task
@@ -673,7 +662,7 @@ class AgentDesktopMCPClient:
         updated_cfg = await self.store.record_kill_switch(updated_by=clean_actor)
 
         # Terminate immediately without waiting on self._lock so hung calls abort at once.
-        was_running, terminated_pid = await self._force_stop(clear_probe=True)
+        was_running, terminated_pid = await self.force_stop(clear_probe=True)
 
         cancelled_approvals = 0
         if self.approval_store is not None:
@@ -749,4 +738,4 @@ class AgentDesktopMCPClient:
         }
 
     async def aclose(self) -> None:
-        await self._force_stop()
+        await self.force_stop()

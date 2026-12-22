@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import re
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field
@@ -25,7 +27,6 @@ from app.desktop.guards import (
 from app.desktop.node_hub import DesktopNodeHub
 from app.desktop.node_store import (
     DEFAULT_PAIRING_TTL_SECONDS,
-    DesktopNodeRecord,
     DesktopNodeStore,
     validate_desktop_node_id,
 )
@@ -43,7 +44,9 @@ from app.security.secret_guard import redact_inline_secrets
 
 router = APIRouter(prefix="/api/v1/owner/desktop", tags=["desktop-automation"])
 
-INSTALL_AGENT_DESKTOP_COMMAND = "python scripts/install_agent_desktop.py"
+INSTALL_AGENT_DESKTOP_COMMAND = "python -m desktop_node.installer"
+_SHELL_METACHARS = frozenset("\"'\\$`%;&|<>!()")
+_SAFE_HOSTNAME_RE = re.compile(r"^[A-Za-z0-9._:-]{1,253}$")
 
 
 def _require_direct_desktop_owner(
@@ -85,75 +88,50 @@ class OwnerDesktopTestRequest(BaseModel):
     node_id: str | None = Field(default=None, max_length=64)
 
 
-def _build_pair_command(server_url: str, code: str, node_name: str) -> str:
-    base = f"python -m desktop_node --server {server_url} --pair-code {code}"
-    if node_name:
-        safe_name = (
-            node_name.replace("\\", "\\\\")
-            .replace('"', '\\"')
-            .replace("$", "")
-            .replace("`", "")
-        )
-        base = f'{base} --name "{safe_name}"'
+def _has_unsafe_shell_chars(value: str) -> bool:
+    return any(ch in _SHELL_METACHARS or ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
+def _sanitize_pair_server_url(raw_url: str, *, fallback_port: int = 8001) -> str:
+    fallback = f"http://127.0.0.1:{fallback_port}"
+    candidate = str(raw_url or "").strip().rstrip("/")
+    if not candidate or any(ch.isspace() for ch in candidate) or _has_unsafe_shell_chars(candidate):
+        return fallback
+    try:
+        parsed = urlparse(candidate)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").strip()
+    if (
+        scheme not in ("http", "https")
+        or not host
+        or not _SAFE_HOSTNAME_RE.fullmatch(host)
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return fallback
+    fmt_host = f"[{host}]" if ":" in host else host
+    netloc = f"{fmt_host}:{port}" if port is not None else fmt_host
+    path = parsed.path.rstrip("/")
+    return f"{scheme}://{netloc}{path}"
+
+
+def _build_pair_command(
+    server_url: str,
+    code: str,
+    node_name: str,
+    *,
+    fallback_port: int = 8001,
+) -> str:
+    safe_url = _sanitize_pair_server_url(server_url, fallback_port=fallback_port)
+    base = f"python -m desktop_node --server {safe_url} --pair-code {code}"
+    if node_name and not _has_unsafe_shell_chars(node_name):
+        base = f'{base} --name "{node_name}"'
     return f"{base} --install-binary"
-
-
-def _serialize_node_for_owner(
-    record: DesktopNodeRecord,
-    desktop_hub: DesktopNodeHub,
-) -> dict[str, Any]:
-    conn = desktop_hub.get_connection(record.node_id)
-    online = bool(conn is not None and record.status == "active")
-    binary_available = (
-        bool(conn.binary_available or record.binary_available)
-        if online and conn is not None
-        else bool(record.binary_available)
-    )
-    driver_healthy = (
-        conn.driver_healthy
-        if (online and conn is not None and conn.driver_healthy is not None)
-        else record.driver_healthy
-    )
-    raw_err = (
-        conn.driver_error
-        if (online and conn is not None and conn.driver_error)
-        else record.driver_error
-    )
-    safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
-    return {
-        "node_id": record.node_id,
-        "owner_user_id": record.owner_user_id,
-        "name": (conn.name if online and conn is not None and conn.name else record.name),
-        "hostname": (
-            conn.hostname if online and conn is not None and conn.hostname else record.hostname
-        ),
-        "platform": (
-            conn.platform if online and conn is not None and conn.platform else record.platform
-        ),
-        "status": record.status,
-        "online": online,
-        "binary_available": binary_available,
-        "driver_healthy": driver_healthy,
-        "driver_error": safe_err,
-        "last_seen_at": record.last_seen_at,
-        "created_at": record.created_at,
-        "revoked_at": record.revoked_at,
-    }
-
-
-async def _list_nodes_payload(
-    node_store: DesktopNodeStore,
-    desktop_hub: DesktopNodeHub,
-) -> dict[str, Any]:
-    records = await node_store.list_nodes()
-    nodes = [_serialize_node_for_owner(rec, desktop_hub) for rec in records]
-    paired_count = sum(1 for rec in records if rec.status == "active")
-    online_count = sum(1 for item in nodes if item["online"])
-    return {
-        "nodes": nodes,
-        "online_count": online_count,
-        "paired_count": paired_count,
-    }
 
 
 async def _probe_node_payload(
@@ -197,7 +175,6 @@ async def _build_status_payload(
     desktop_hub: DesktopNodeHub,
 ) -> dict[str, Any]:
     rt = await desktop_hub.get_runtime_status()
-    nodes_summary = await _list_nodes_payload(desktop_hub.node_store, desktop_hub)
     raw_err = rt.get("binary_error")
     safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
     raw_driver_err = rt.get("driver_error")
@@ -229,10 +206,10 @@ async def _build_status_payload(
         "last_kill_switch_at": str(rt.get("last_kill_switch_at") or ""),
         "updated_at": str(rt.get("updated_at") or ""),
         "updated_by": str(rt.get("updated_by") or ""),
-        "online_node_count": int(nodes_summary["online_count"]),
-        "paired_node_count": int(nodes_summary["paired_count"]),
+        "online_node_count": int(rt.get("online_node_count", 0)),
+        "paired_node_count": int(rt.get("paired_node_count", 0)),
         "online_node_ids": list(rt.get("online_node_ids") or []),
-        "nodes": nodes_summary["nodes"],
+        "nodes": list(rt.get("nodes") or []),
     }
 
 
@@ -247,10 +224,9 @@ async def get_desktop_automation_status(
 @router.get("/nodes")
 async def list_desktop_nodes(
     _owner: Principal = Depends(_require_direct_desktop_owner),
-    node_store: DesktopNodeStore = Depends(get_desktop_node_store),
     desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
 ) -> dict[str, Any]:
-    return await _list_nodes_payload(node_store, desktop_hub)
+    return await desktop_hub.list_nodes_summary()
 
 
 @router.post("/nodes/pairing-code")
@@ -276,7 +252,12 @@ async def create_desktop_node_pairing_code(
         ) from exc
 
     server_url = resolve_pairing_base_url(request, settings)
-    pair_command = _build_pair_command(server_url, raw_code, clean_name)
+    pair_command = _build_pair_command(
+        server_url,
+        raw_code,
+        clean_name,
+        fallback_port=settings.backend_port,
+    )
     safe_name = redact_inline_secrets(clean_name)
 
     await ledger.append_receipt(

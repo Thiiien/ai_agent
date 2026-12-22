@@ -322,6 +322,13 @@ async def _prepare_chat_turn(
     has_google_connectors = bool(
         google_connectors is not None and await google_connectors.is_connected(user.user_id)
     )
+    desktop_client = getattr(request.app.state, "desktop_client", None)
+    has_desktop_tools = bool(
+        user.is_owner
+        and user.impersonated_by is None
+        and desktop_client is not None
+        and await desktop_client.is_enabled()
+    )
     use_conversational_fast = bool(
         exec_mode == "fast"
         and not secret_in_msg
@@ -334,6 +341,7 @@ async def _prepare_chat_turn(
         and not has_connected_devices
         and not has_companion_tools
         and not has_google_connectors
+        and not has_desktop_tools
         and not (user.is_owner and (settings.mcp_http_servers or settings.mcp_stdio_servers))
         and is_single_pass_lookup_query(safe_message)
     )
@@ -638,6 +646,7 @@ async def chat_sync(
                     routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
                     morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                     google_connectors=getattr(request.app.state, "google_connectors", None),
+                    desktop_client=getattr(request.app.state, "desktop_client", None),
                 ) as tools:
                     if exec_mode == "workflow_plan":
                         wf_ctx = _build_workflow_context(loaded, profile_ctx)
@@ -1017,6 +1026,7 @@ async def chat_stream(
                         routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
                         morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                         google_connectors=getattr(request.app.state, "google_connectors", None),
+                        desktop_client=getattr(request.app.state, "desktop_client", None),
                     ) as tools:
                         if exec_mode == "workflow_plan":
                             wf_ctx = _build_workflow_context(loaded, profile_ctx)

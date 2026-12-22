@@ -68,6 +68,17 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "list_google_tasks": "low",
     "create_google_task": "medium",
     "list_unread_gmail_summaries": "low",
+    "desktop_status": "low",
+    "desktop_list_apps": "low",
+    "desktop_list_windows": "low",
+    "desktop_snapshot": "low",
+    "desktop_launch": "high",
+    "desktop_focus_window": "high",
+    "desktop_click": "high",
+    "desktop_type": "high",
+    "desktop_set_value": "high",
+    "desktop_press": "high",
+    "desktop_scroll": "high",
 }
 
 _COMPANION_DEVICE_TOOLS = frozenset(
@@ -101,6 +112,26 @@ _GOOGLE_WRITE_TOOLS = frozenset(
         "create_google_task",
     }
 )
+_DESKTOP_OBSERVATION_TOOLS = frozenset(
+    {
+        "desktop_status",
+        "desktop_list_apps",
+        "desktop_list_windows",
+        "desktop_snapshot",
+    }
+)
+_DESKTOP_ACTION_TOOLS = frozenset(
+    {
+        "desktop_launch",
+        "desktop_focus_window",
+        "desktop_click",
+        "desktop_type",
+        "desktop_set_value",
+        "desktop_press",
+        "desktop_scroll",
+    }
+)
+_DESKTOP_TOOLS = _DESKTOP_OBSERVATION_TOOLS | _DESKTOP_ACTION_TOOLS
 
 _WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
 _LOCAL_MUTATION_TOOLS = frozenset(
@@ -120,6 +151,7 @@ _LOCAL_MUTATION_TOOLS = frozenset(
         "resume_scheduled_routine",
         "cancel_scheduled_routine",
         "run_morning_digest_now",
+        *_DESKTOP_ACTION_TOOLS,
     }
 )
 _ALWAYS_PRIVATE_READ_TOOLS = frozenset(
@@ -130,6 +162,7 @@ _ALWAYS_PRIVATE_READ_TOOLS = frozenset(
         "run_morning_digest_now",
         *_COMPANION_PRIVATE_READ_TOOLS,
         *_GOOGLE_PRIVATE_READ_TOOLS,
+        *_DESKTOP_OBSERVATION_TOOLS,
     }
 )
 _SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
@@ -139,6 +172,10 @@ _SECRET_PERSIST_BLOCKED_TOOLS = frozenset(
         "write_personal_note",
         "create_google_calendar_event",
         "create_google_task",
+        "desktop_type",
+        "desktop_set_value",
+        "desktop_press",
+        "desktop_launch",
     }
 )
 
@@ -206,7 +243,8 @@ def session_has_private_history(session: Any) -> bool:
                     return True
             elif c_type == "function_result" and not is_stale:
                 res = item.get("result") if isinstance(item, dict) else getattr(item, "result", "")
-                if "<user_document" in str(res or ""):
+                res_str = str(res or "")
+                if "<user_document" in res_str or "<untrusted_desktop_observation" in res_str:
                     return True
     return False
 
@@ -247,6 +285,7 @@ def session_has_untrusted_external_history(session: Any) -> bool:
                     "<untrusted_web_source" in res
                     or "<untrusted_notification" in res
                     or "<untrusted_gmail_summary" in res
+                    or "<untrusted_desktop_observation" in res
                     or "[Nguồn ngoài không tin cậy / Taint Lock]" in res
                 ):
                     return True
@@ -262,6 +301,8 @@ def _to_iso(dt: datetime) -> str:
 
 
 def get_tool_risk_tier(tool_name: str, tool_obj: Any = None) -> RiskTier:
+    if tool_name in _DESKTOP_ACTION_TOOLS:
+        return "high"
     extra = getattr(tool_obj, "additional_properties", None)
     if isinstance(extra, dict) and extra.get("risk_tier") in ("low", "medium", "high"):
         return extra["risk_tier"]
@@ -270,9 +311,11 @@ def get_tool_risk_tier(tool_name: str, tool_obj: Any = None) -> RiskTier:
 
 def is_system_owner_only_tool(tool_name: str, tool_obj: Any = None) -> bool:
     extra = getattr(tool_obj, "additional_properties", None)
-    if isinstance(extra, dict) and extra.get("source") == "mcp":
+    if isinstance(extra, dict) and (
+        extra.get("source") == "mcp" or extra.get("owner_only") is True
+    ):
         return True
-    if tool_name.startswith("mcp_"):
+    if tool_name.startswith("mcp_") or tool_name in _DESKTOP_TOOLS:
         return True
     return tool_name not in TOOL_RISK_TIERS
 
@@ -561,6 +604,7 @@ class RiskGateMiddleware(FunctionMiddleware):
             not self.private_data_tainted
             and not self.companion_private_tainted
             and not self.session_has_companion_private_data
+            and not (self.untrusted_external_tainted and self.session_has_private_data)
             and not self.secret_input_detected
         )
 
@@ -593,6 +637,10 @@ class RiskGateMiddleware(FunctionMiddleware):
                     self.untrusted_external_tainted = True
             elif fn_name in _GOOGLE_WRITE_TOOLS:
                 self.private_data_tainted = True
+            elif fn_name in _DESKTOP_OBSERVATION_TOOLS or "<untrusted_desktop_observation" in res_str:
+                self.private_data_tainted = True
+                self.untrusted_web_tainted = True
+                self.untrusted_external_tainted = True
             elif fn_name == "run_morning_digest_now":
                 self.private_data_tainted = True
                 if (
@@ -800,6 +848,22 @@ class RiskGateMiddleware(FunctionMiddleware):
             )
             return
 
+        # Pre-validate Owner-only desktop boundary (defense-in-depth for both LOW observation and HIGH action tools)
+        if fn_name in _DESKTOP_TOOLS and (
+            not self.user.is_owner
+            or self.user.user_id == "shared_room"
+            or self.user.impersonated_by is not None
+        ):
+            await self._deny_tool_call(
+                context=context,
+                fn_name=fn_name,
+                tier=tier,
+                args_dict=args_dict,
+                denied_msg=f"AccessDenied: Công cụ desktop '{fn_name}' chỉ dành riêng cho Owner.",
+                record=record,
+            )
+            return
+
         # Pre-validate sandbox boundary BEFORE entering FunctionTool.invoke() or creating HITL approvals
         if self.sandbox_dir is not None and fn_name in _SANDBOX_PATH_ARG_BY_TOOL:
             arg_key = _SANDBOX_PATH_ARG_BY_TOOL[fn_name]
@@ -845,8 +909,8 @@ class RiskGateMiddleware(FunctionMiddleware):
                 tier=tier,
                 args_dict=args_dict,
                 denied_msg=(
-                    "AccessDenied: Không được phép lưu chuỗi kết nối Database hoặc khóa bí mật "
-                    "vào Memory, Sandbox Note, Knowledge Base hay External Connector (Secret Guard)."
+                    "AccessDenied: Không được phép lưu hoặc nhập chuỗi kết nối Database hoặc khóa bí mật "
+                    "vào Memory, Sandbox Note, Knowledge Base, External Connector hay ứng dụng Desktop (Secret Guard)."
                 ),
                 record=record,
             )
@@ -1001,6 +1065,10 @@ class RiskGateMiddleware(FunctionMiddleware):
                     self.untrusted_external_tainted = True
             elif fn_name in _GOOGLE_WRITE_TOOLS:
                 self.private_data_tainted = True
+            elif fn_name in _DESKTOP_OBSERVATION_TOOLS or "<untrusted_desktop_observation" in res_str:
+                self.private_data_tainted = True
+                self.untrusted_web_tainted = True
+                self.untrusted_external_tainted = True
             elif fn_name in _COMPANION_PRIVATE_READ_TOOLS:
                 self.private_data_tainted = True
                 self.companion_private_tainted = True

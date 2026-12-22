@@ -12,6 +12,8 @@ from app.bridges.tools import build_connected_device_tools
 from app.connectors.google_clients import GoogleConnectorsService
 from app.connectors.tools import build_google_connector_tools
 from app.core.config import Settings, resolve_runtime_dir
+from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.tools import build_desktop_tools, is_direct_desktop_owner
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.tools import build_companion_device_tools
 from app.memory.memory_store import MemoryStore, build_memory_tools
@@ -94,6 +96,7 @@ async def assistant_session_tools(
     routine_scheduler: Any | None = None,
     morning_digest_composer: Any | None = None,
     google_connectors: GoogleConnectorsService | None = None,
+    desktop_client: AgentDesktopMCPClient | None = None,
 ) -> AsyncIterator[list[Any]]:
     db_path = settings.data_dir / "ai_agent.db"
     resolved_mem = memory_store or MemoryStore(db_path)
@@ -172,6 +175,18 @@ async def assistant_session_tools(
                 settings,
                 companion_hub,
                 target_device_id=companion_device_id,
+            )
+        )
+    if (
+        desktop_client is not None
+        and is_direct_desktop_owner(user)
+        and await desktop_client.is_enabled()
+    ):
+        core_tools.extend(
+            build_desktop_tools(
+                user,
+                desktop_client,
+                settings=settings,
             )
         )
     async with owner_mcp_tools_context(user, settings) as mcp_tools:

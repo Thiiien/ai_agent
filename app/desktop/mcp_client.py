@@ -148,6 +148,9 @@ class AgentDesktopMCPClient:
     def process_pid(self) -> int | None:
         return self._proc.pid if self.is_running and self._proc is not None else None
 
+    async def is_enabled(self) -> bool:
+        return (await self.store.get_config()).enabled
+
     def _next_id(self) -> int:
         self._request_id += 1
         return self._request_id

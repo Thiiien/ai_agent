@@ -195,6 +195,7 @@ async def decide_approval(
             routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
             morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
             google_connectors=getattr(request.app.state, "google_connectors", None),
+            desktop_client=getattr(request.app.state, "desktop_client", None),
         ) as tools:
             by_name = {t.name: t for t in tools}
             target_tool = by_name.get(tool_name)

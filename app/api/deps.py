@@ -15,6 +15,8 @@ from app.connectors.store import ExternalConnectorStore
 from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.core.llm_client import build_local_chat_client
+from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.memory.memory_store import MemoryStore
@@ -590,3 +592,30 @@ def get_routine_scheduler(
     scheduler.register_handler("morning_digest", composer.handle_routine)
     request.app.state.routine_scheduler = scheduler
     return scheduler
+
+
+def get_desktop_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> DesktopConfigStore:
+    store = getattr(request.app.state, "desktop_store", None)
+    if isinstance(store, DesktopConfigStore):
+        return store
+    store = DesktopConfigStore(settings.data_dir / "ai_agent.db", settings=settings)
+    request.app.state.desktop_store = store
+    return store
+
+
+def get_desktop_client(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: DesktopConfigStore = Depends(get_desktop_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> AgentDesktopMCPClient:
+    client = getattr(request.app.state, "desktop_client", None)
+    if isinstance(client, AgentDesktopMCPClient):
+        client.receipt_ledger = ledger
+        return client
+    client = AgentDesktopMCPClient(store, settings=settings, receipt_ledger=ledger)
+    request.app.state.desktop_client = client
+    return client

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -33,6 +33,8 @@ from app.connectors.google_oauth import GoogleOAuthManager
 from app.connectors.store import ExternalConnectorStore
 from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, resolve_runtime_dir
+from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.core.llm_client import (
@@ -94,6 +96,7 @@ def create_app(
     scheduler_clock: Callable[[], Any] | None = None,
     scheduler_poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     enable_scheduler: bool = True,
+    desktop_command_override: Sequence[str] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -102,6 +105,12 @@ def create_app(
         resolved_settings._dns_resolver = dns_resolver
     if bridge_transport is not None:
         resolved_settings._bridge_transport = bridge_transport
+    desktop_mcp_args: tuple[str, ...] = ("mcp",)
+    if desktop_command_override:
+        cmd_parts = [str(p) for p in desktop_command_override if str(p).strip()]
+        if cmd_parts:
+            resolved_settings.agent_desktop_binary = cmd_parts[0]
+            desktop_mcp_args = tuple(cmd_parts[1:])
 
     db_file = resolved_settings.data_dir / "ai_agent.db"
     boot_config_loaded = db_file.is_file()
@@ -172,6 +181,22 @@ def create_app(
         if not isinstance(google_connectors, GoogleConnectorsService):
             google_connectors = GoogleConnectorsService(google_oauth)
             app.state.google_connectors = google_connectors
+        desktop_store = getattr(app.state, "desktop_store", None)
+        if not isinstance(desktop_store, DesktopConfigStore):
+            desktop_store = DesktopConfigStore(db_path, settings=resolved_settings)
+            app.state.desktop_store = desktop_store
+        desktop_client = getattr(app.state, "desktop_client", None)
+        if not isinstance(desktop_client, AgentDesktopMCPClient):
+            desktop_client = AgentDesktopMCPClient(
+                desktop_store,
+                settings=resolved_settings,
+                receipt_ledger=app.state.receipt_ledger,
+                mcp_args=desktop_mcp_args,
+            )
+            app.state.desktop_client = desktop_client
+        else:
+            desktop_client.store = desktop_store
+            desktop_client.receipt_ledger = app.state.receipt_ledger
         proactive_engine = getattr(app.state, "proactive_engine", None)
         if not isinstance(proactive_engine, ProactiveAnnouncementEngine):
             proactive_engine = ProactiveAnnouncementEngine(
@@ -279,6 +304,7 @@ def create_app(
             yield
         finally:
             await routine_scheduler.stop()
+            await desktop_client.aclose()
             if not vector_sync_task.done():
                 vector_sync_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -335,6 +361,15 @@ def create_app(
     application.state.connector_store = initial_connector_store
     application.state.google_oauth = initial_google_oauth
     application.state.google_connectors = initial_google_connectors
+    initial_desktop_store = DesktopConfigStore(db_file, settings=resolved_settings)
+    initial_desktop_client = AgentDesktopMCPClient(
+        initial_desktop_store,
+        settings=resolved_settings,
+        receipt_ledger=application.state.receipt_ledger,
+        mcp_args=desktop_mcp_args,
+    )
+    application.state.desktop_store = initial_desktop_store
+    application.state.desktop_client = initial_desktop_client
     initial_proactive_engine = ProactiveAnnouncementEngine(
         db_path=db_file,
         hub=application.state.voice_station_hub,

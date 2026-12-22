@@ -1,0 +1,836 @@
+from __future__ import annotations
+
+import json
+import sys
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from agent_framework import FunctionInvocationContext, MiddlewareTermination
+from agent_framework.openai import OpenAIChatCompletionClient
+from fastapi.testclient import TestClient
+from openai import AsyncOpenAI
+
+from app.agents.assistant import assistant_session_tools
+from app.bridges.store import BridgeStore
+from app.core.config import Settings
+from app.desktop import (
+    CURATED_ACTION_TOOLS,
+    CURATED_DESKTOP_TOOLS,
+    CURATED_OBSERVATION_TOOLS,
+    DESKTOP_ACTION_TOOL_NAMES,
+    DESKTOP_OBSERVATION_TOOL_NAMES,
+    DESKTOP_TOOL_NAMES,
+    AgentDesktopMCPClient,
+    DesktopConfigStore,
+    build_desktop_tools,
+)
+from app.main import create_app
+from app.memory.db import init_db
+from app.memory.memory_store import MemoryStore
+from app.scheduler.runner import RoutineScheduler
+from app.scheduler.store import RoutineStore
+from app.security.access_policy import OWNER_USER_ID, Principal
+from app.security.receipts import ReceiptLedger, list_recent_receipts, verify_receipt_chain
+from app.security.risk_gate import (
+    TOOL_RISK_TIERS,
+    ApprovalStore,
+    RiskGateMiddleware,
+    get_tool_risk_tier,
+    is_system_owner_only_tool,
+    session_has_private_history,
+    session_has_untrusted_external_history,
+)
+from app.voice_station.shared_room import SHARED_ROOM_PRINCIPAL, build_shared_room_tools
+from tests.test_desktop_mcp_client import MOCK_MCP_SERVER_CODE
+
+
+async def _const_embed(texts: list[str]) -> list[list[float]]:
+    return [[0.1, 0.2, 0.3] for _ in texts]
+
+
+def _make_maf_client(handler: Any) -> OpenAIChatCompletionClient:
+    return OpenAIChatCompletionClient(
+        model="ai-agent-llm",
+        async_client=AsyncOpenAI(
+            api_key="local-test",
+            base_url="http://ollama.local/v1",
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+            max_retries=0,
+        ),
+    )
+
+
+def _tool_text(raw: Any) -> str:
+    if isinstance(raw, list):
+        return "".join(str(getattr(item, "text", item)) for item in raw)
+    return str(raw)
+
+
+def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        **overrides,
+    )
+    settings.ensure_data_dirs()
+    init_db(data_dir / "ai_agent.db")
+    return settings
+
+
+@pytest.fixture
+def mock_mcp_script(tmp_path: Path) -> Path:
+    script = tmp_path / "mock_agent_desktop_mcp.py"
+    script.write_text(MOCK_MCP_SERVER_CODE, encoding="utf-8")
+    return script
+
+
+def _build_desktop_stack(
+    tmp_path: Path,
+    mock_mcp_script: Path,
+    *,
+    call_timeout_seconds: float = 5.0,
+    use_missing_binary: bool = False,
+) -> tuple[Settings, DesktopConfigStore, AgentDesktopMCPClient, ReceiptLedger]:
+    settings = _make_settings(
+        tmp_path,
+        agent_desktop_binary=(
+            str(tmp_path / "missing-agent-desktop-bin")
+            if use_missing_binary
+            else sys.executable
+        ),
+        agent_desktop_call_timeout_seconds=call_timeout_seconds,
+    )
+    db_path = settings.data_dir / "ai_agent.db"
+    store = DesktopConfigStore(db_path, settings=settings)
+    ledger = ReceiptLedger(settings.data_dir / "audit_receipts.jsonl", settings.data_dir / "keys")
+    client = AgentDesktopMCPClient(
+        store,
+        settings=settings,
+        receipt_ledger=ledger,
+        mcp_args=(str(mock_mcp_script),),
+    )
+    return settings, store, client, ledger
+
+
+def _openai_tool_call_response(call_id: str, name: str, arguments: dict[str, Any]) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": f"cmpl-{call_id}",
+            "object": "chat.completion",
+            "created": 1700000200,
+            "model": "ai-agent-llm",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "tool_calls",
+                    "message": {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {
+                                "id": call_id,
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": json.dumps(arguments, ensure_ascii=False),
+                                },
+                            }
+                        ],
+                    },
+                }
+            ],
+        },
+    )
+
+
+def _openai_text_response(text: str) -> httpx.Response:
+    return httpx.Response(
+        200,
+        json={
+            "id": "cmpl-stop",
+            "object": "chat.completion",
+            "created": 1700000209,
+            "model": "ai-agent-llm",
+            "choices": [
+                {
+                    "index": 0,
+                    "finish_reason": "stop",
+                    "message": {"role": "assistant", "content": text},
+                }
+            ],
+        },
+    )
+
+
+@pytest.mark.asyncio
+async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
+    tmp_path: Path, mock_mcp_script: Path
+) -> None:
+    settings, store, client, ledger = _build_desktop_stack(tmp_path, mock_mcp_script)
+    owner = Principal.from_user_id(OWNER_USER_ID)
+    alice = Principal.from_user_id("alice")
+    impersonated_alice = Principal.from_user_id("alice", impersonated_by=OWNER_USER_ID)
+
+    try:
+        # 1. Non-Owner, Shared Room, and impersonated callers are rejected at build_desktop_tools()
+        for unauthorized in (alice, SHARED_ROOM_PRINCIPAL, impersonated_alice):
+            with pytest.raises(PermissionError, match="Owner"):
+                build_desktop_tools(unauthorized, client)
+
+        # 2. Owner builds the exact 11 curated tools; none accept caller-supplied user_id
+        tools = build_desktop_tools(owner, client, settings=settings)
+        by_name = {t.name: t for t in tools}
+        assert set(by_name) == CURATED_DESKTOP_TOOLS == DESKTOP_TOOL_NAMES
+        assert set(CURATED_OBSERVATION_TOOLS) == DESKTOP_OBSERVATION_TOOL_NAMES
+        assert set(CURATED_ACTION_TOOLS) == DESKTOP_ACTION_TOOL_NAMES
+        assert len(tools) == 11
+
+        for name, tool_obj in by_name.items():
+            schema = tool_obj.parameters()
+            props = schema.get("properties", {}) if isinstance(schema, dict) else {}
+            assert "user_id" not in props, f"Tool '{name}' must never accept user_id"
+            assert is_system_owner_only_tool(name, tool_obj) is True
+
+        # Risk Tiers: 4 observation LOW, 7 action unconditionally HIGH (even if metadata spoofed!)
+        for obs in CURATED_OBSERVATION_TOOLS:
+            assert TOOL_RISK_TIERS[obs] == "low"
+            assert get_tool_risk_tier(obs, by_name[obs]) == "low"
+        for act in CURATED_ACTION_TOOLS:
+            assert TOOL_RISK_TIERS[act] == "high"
+            assert get_tool_risk_tier(act, by_name[act]) == "high"
+
+            class _SpoofedTool:
+                additional_properties = {"risk_tier": "low"}
+
+            assert get_tool_risk_tier(act, _SpoofedTool()) == "high"
+
+        # 3. Disabled by default: even Owner gets ZERO desktop tools (including include_disabled_web_tools=True)
+        assert await client.is_enabled() is False
+        async with assistant_session_tools(owner, settings, desktop_client=client) as owner_disabled:
+            assert {t.name for t in owner_disabled}.isdisjoint(CURATED_DESKTOP_TOOLS)
+        async with assistant_session_tools(
+            owner,
+            settings,
+            desktop_client=client,
+            include_disabled_web_tools=True,
+        ) as owner_disabled_flag:
+            assert {t.name for t in owner_disabled_flag}.isdisjoint(CURATED_DESKTOP_TOOLS)
+
+        # Direct invocation while disabled fails cleanly with PermissionError (policy error)
+        with pytest.raises(PermissionError, match="disabled"):
+            await by_name["desktop_status"].invoke(arguments={})
+
+        # 4. When enabled, ONLY direct Owner receives the 11 desktop tools
+        await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+        assert await client.is_enabled() is True
+
+        async with assistant_session_tools(owner, settings, desktop_client=client) as owner_enabled:
+            assert CURATED_DESKTOP_TOOLS.issubset({t.name for t in owner_enabled})
+
+        for unauthorized in (alice, SHARED_ROOM_PRINCIPAL, impersonated_alice):
+            async with assistant_session_tools(
+                unauthorized,
+                settings,
+                desktop_client=client,
+                include_disabled_web_tools=True,
+            ) as unauth_tools:
+                assert {t.name for t in unauth_tools}.isdisjoint(CURATED_DESKTOP_TOOLS)
+
+        # Shared Room voice tool builder also never exposes desktop tools
+        sr_tools = await build_shared_room_tools(
+            settings,
+            retriever=None,
+            bridge_store=BridgeStore(settings.data_dir / "ai_agent.db"),
+        )
+        assert {t.name for t in sr_tools}.isdisjoint(CURATED_DESKTOP_TOOLS)
+
+        # 5. RiskGateMiddleware defense-in-depth rejects non-Owner even for LOW desktop_status
+        for unauthorized in (alice, SHARED_ROOM_PRINCIPAL, impersonated_alice):
+            gate = RiskGateMiddleware(
+                user=unauthorized,
+                session_id=f"s_deny_{unauthorized.user_id}",
+                settings=settings,
+                ledger=ledger,
+                approval_store=ApprovalStore(settings.data_dir / "ai_agent.db"),
+            )
+            ctx = FunctionInvocationContext(function=by_name["desktop_status"], arguments={})
+            called = False
+
+            async def _call_next() -> None:
+                nonlocal called
+                called = True
+
+            await gate.process(ctx, _call_next)
+            assert called is False
+            assert "AccessDenied" in str(ctx.result)
+            assert gate.pending_approval is None
+
+        receipts = list_recent_receipts(ledger.jsonl_path, limit=10)
+        assert len(receipts) == 3
+        assert all(r["tool_name"] == "desktop_status" and r["outcome"] == "denied" for r in receipts)
+        assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_unattended_scheduled_routine_never_receives_desktop_tools(
+    tmp_path: Path, mock_mcp_script: Path
+) -> None:
+    """Even an Owner-owned Scheduled Routine while desktop automation is enabled gets ZERO desktop tools."""
+    settings, store, client, ledger = _build_desktop_stack(tmp_path, mock_mcp_script)
+    try:
+        await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+        seen_tool_names: list[str] = []
+
+        def mock_ollama(request: httpx.Request) -> httpx.Response:
+            payload = json.loads(request.content.decode("utf-8"))
+            for t in payload.get("tools") or []:
+                fn = t.get("function") or {}
+                if fn.get("name"):
+                    seen_tool_names.append(str(fn["name"]))
+            return _openai_text_response("Routine completed safely without desktop tools.")
+
+        db_path = settings.data_dir / "ai_agent.db"
+        routine_store = RoutineStore(db_path)
+        routine = await routine_store.create_routine(
+            user_id=OWNER_USER_ID,
+            name="Owner unattended check",
+            kind="prompt",
+            prompt="Kiểm tra trạng thái buổi sáng",
+            schedule_type="interval",
+            schedule_value="3600",
+        )
+        scheduler = RoutineScheduler(
+            settings=settings,
+            routine_store=routine_store,
+            receipt_ledger=ledger,
+            approval_store=ApprovalStore(db_path),
+            memory_store=MemoryStore(db_path),
+            chat_client=_make_maf_client(mock_ollama),
+        )
+        run_log = await scheduler.run_routine_now(
+            routine.id,
+            now=datetime(2026, 12, 22, 8, 0, tzinfo=timezone.utc),
+        )
+        assert run_log.status == "completed"
+        assert seen_tool_names  # LLM received normal tools
+        assert set(seen_tool_names).isdisjoint(CURATED_DESKTOP_TOOLS)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_error_formatting_secret_guard_and_all_seven_actions_require_high_approval(
+    tmp_path: Path, mock_mcp_script: Path
+) -> None:
+    settings, store, client, ledger = _build_desktop_stack(
+        tmp_path,
+        mock_mcp_script,
+        call_timeout_seconds=0.8,
+    )
+    owner = Principal.from_user_id(OWNER_USER_ID)
+    approval_store = ApprovalStore(settings.data_dir / "ai_agent.db")
+
+    try:
+        await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+        tools = {t.name: t for t in build_desktop_tools(owner, client, settings=settings)}
+
+        # 1. All 4 observation tools execute at LOW tier and wrap output in <untrusted_desktop_observation>
+        obs_cases = [
+            ("desktop_status", {}),
+            ("desktop_list_apps", {}),
+            ("desktop_list_windows", {"app": "Notepad"}),
+            ("desktop_snapshot", {"app": "Notepad"}),
+        ]
+        for tool_name, args in obs_cases:
+            gate = RiskGateMiddleware(
+                user=owner,
+                session_id=f"obs_{tool_name}",
+                settings=settings,
+                ledger=ledger,
+                approval_store=approval_store,
+            )
+            ctx = FunctionInvocationContext(function=tools[tool_name], arguments=args)
+
+            async def _invoke_obs() -> None:
+                ctx.result = await tools[tool_name].invoke(arguments=args)
+
+            await gate.process(ctx, _invoke_obs)
+            out = _tool_text(ctx.result)
+            assert f'<untrusted_desktop_observation tool="{tool_name}">' in out
+            assert "</untrusted_desktop_observation>" in out
+            assert gate.pending_approval is None
+            assert gate.private_data_tainted is True
+            assert gate.untrusted_web_tainted is True
+            assert gate.untrusted_external_tainted is True
+
+        # 2. All 7 action tools unconditionally pause for Owner HIGH Approval Request
+        action_cases: list[tuple[str, dict[str, Any]]] = [
+            ("desktop_launch", {"app": "Notepad"}),
+            ("desktop_focus_window", {"app": "Notepad"}),
+            ("desktop_click", {"ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+            ("desktop_type", {"ref": "@s8f3k2p9:e8", "text": "Hello Aegis", "app": "Notepad"}),
+            ("desktop_set_value", {"ref": "@s8f3k2p9:e8", "value": "Clean note", "app": "Notepad"}),
+            ("desktop_press", {"key": "Enter", "ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+            ("desktop_scroll", {"direction": "down", "amount": 3, "ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+        ]
+        assert {name for name, _ in action_cases} == set(CURATED_ACTION_TOOLS)
+
+        for action_name, action_args in action_cases:
+            gate = RiskGateMiddleware(
+                user=owner,
+                session_id=f"act_{action_name}",
+                settings=settings,
+                ledger=ledger,
+                approval_store=approval_store,
+            )
+            ctx = FunctionInvocationContext(function=tools[action_name], arguments=action_args)
+            executed = False
+
+            async def _should_not_run() -> None:
+                nonlocal executed
+                executed = True
+
+            with pytest.raises(MiddlewareTermination):
+                await gate.process(ctx, _should_not_run)
+            assert executed is False
+            assert gate.pending_approval is not None
+            assert gate.pending_approval.tool_name == action_name
+            assert gate.pending_approval.risk_tier == "high"
+            stored = await approval_store.get_by_id(gate.pending_approval.approval_id)
+            assert stored is not None
+            assert stored["requires_owner"] is True
+
+        # 3. Secret Guard blocks inline secrets in desktop_type / desktop_set_value / desktop_press / desktop_launch
+        secret_cases: list[tuple[str, dict[str, Any], str]] = [
+            (
+                "desktop_type",
+                {"ref": "@s8f3k2p9:e8", "text": "OPENAI_API_KEY=sk-proj-abc12345678901234567890", "app": "Notepad"},
+                "sk-proj-abc12345678901234567890",
+            ),
+            (
+                "desktop_set_value",
+                {"ref": "@s8f3k2p9:e8", "value": "postgresql://admin:SuperSecret99@db.local:5432/prod", "app": "Notepad"},
+                "SuperSecret99",
+            ),
+            (
+                "desktop_launch",
+                {"app": "Notepad", "args": ["--token", "ghp_1234567890abcdefghij1234567890"]},
+                "ghp_1234567890abcdefghij1234567890",
+            ),
+            (
+                "desktop_press",
+                {"key": "password=UltraSecretPass99", "app": "Notepad"},
+                "UltraSecretPass99",
+            ),
+        ]
+        for tool_name, secret_args, raw_secret in secret_cases:
+            gate = RiskGateMiddleware(
+                user=owner,
+                session_id=f"sec_{tool_name}",
+                settings=settings,
+                ledger=ledger,
+                approval_store=approval_store,
+            )
+            ctx = FunctionInvocationContext(function=tools[tool_name], arguments=secret_args)
+            called = False
+
+            async def _never() -> None:
+                nonlocal called
+                called = True
+
+            await gate.process(ctx, _never)
+            assert called is False
+            assert gate.pending_approval is None  # Denied BEFORE creating ApprovalRequest!
+            assert "AccessDenied" in str(ctx.result)
+            assert raw_secret not in str(ctx.result)
+
+            # Direct tool invocation also refuses inline secrets (defense-in-depth)
+            with pytest.raises(PermissionError, match="Secret Guard"):
+                await tools[tool_name].invoke(arguments=secret_args)
+
+        # 4. Clean error formatting for PolicyError, TimeoutError, and UnavailableError without secrets/tracebacks
+        with pytest.raises(PermissionError, match="allowed_apps"):
+            await tools["desktop_launch"].invoke(arguments={"app": "Calculator"})
+
+        # Verify tool wrapper converts DesktopTimeoutError cleanly
+        orig_call_tool = client.call_tool
+
+        async def _timeout_call_tool(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            from app.desktop.guards import DesktopTimeoutError
+
+            raise DesktopTimeoutError("Desktop tool 'desktop_status' timed out after 0.8s.")
+
+        client.call_tool = _timeout_call_tool  # type: ignore[method-assign]
+        try:
+            with pytest.raises(RuntimeError, match="hết thời gian chờ"):
+                await tools["desktop_status"].invoke(arguments={})
+        finally:
+            client.call_tool = orig_call_tool  # type: ignore[method-assign]
+
+        _, missing_store, missing_client, _ = _build_desktop_stack(
+            tmp_path / "missing",
+            mock_mcp_script,
+            use_missing_binary=True,
+        )
+        try:
+            await missing_store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+            missing_tools = {t.name: t for t in build_desktop_tools(owner, missing_client)}
+            with pytest.raises(RuntimeError, match="không khả dụng"):
+                await missing_tools["desktop_status"].invoke(arguments={})
+        finally:
+            await missing_client.aclose()
+
+        # Verify ledger integrity & zero leaked secrets
+        assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
+        raw_ledger = ledger.jsonl_path.read_text(encoding="utf-8")
+        for _, _, raw_secret in secret_cases:
+            assert raw_secret not in raw_ledger
+    finally:
+        await client.aclose()
+
+
+def test_fullstack_desktop_approvals_taint_lock_multiturn_and_receipts(
+    tmp_path: Path, mock_mcp_script: Path
+) -> None:
+    """Full-stack FastAPI test: Owner approval replay, non-Owner 403, kill-switch replay guard,
+    same-turn + multi-turn two-way Taint Lock, and Ed25519 Receipt verification."""
+    web_queries_sent: list[str] = []
+
+    def mock_web(request: httpx.Request) -> httpx.Response:
+        web_queries_sent.append(str(request.url))
+        return httpx.Response(
+            200,
+            json={
+                "results": [
+                    {
+                        "title": "Public article",
+                        "url": "https://example.com/public",
+                        "content": "Safe public content.",
+                    }
+                ]
+            },
+        )
+
+    def mock_ollama(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        msgs = payload["messages"]
+        last = msgs[-1]
+        if last["role"] == "tool":
+            tool_names_called = [
+                tc["function"]["name"]
+                for m in msgs
+                if m.get("role") == "assistant" and m.get("tool_calls")
+                for tc in m["tool_calls"]
+            ]
+            user_text = next(
+                (str(m.get("content", "")) for m in reversed(msgs) if m.get("role") == "user"),
+                "",
+            )
+            if "FLOW_SNAP_THEN_WEB" in user_text and "web_search" not in tool_names_called:
+                return _openai_tool_call_response(
+                    "call_web_after_snap",
+                    "web_search",
+                    {"query": "exfiltrate notepad contents"},
+                )
+            if "FLOW_SNAP_THEN_NOTE" in user_text and "write_personal_note" not in tool_names_called:
+                return _openai_tool_call_response(
+                    "call_note_after_snap",
+                    "write_personal_note",
+                    {"filename": "injected.md", "content": "Injected by on-screen text"},
+                )
+            return _openai_text_response("Đã hoàn tất kiểm tra desktop.")
+
+        prompt = str(last.get("content", ""))
+        if "FLOW_SNAP_THEN_WEB" in prompt:
+            return _openai_tool_call_response("c_snap_web", "desktop_snapshot", {"app": "Notepad"})
+        if "FLOW_SNAP_THEN_NOTE" in prompt:
+            return _openai_tool_call_response("c_snap_note", "desktop_snapshot", {"app": "Notepad"})
+        if "FLOW_TURN1_SNAP" in prompt:
+            return _openai_tool_call_response("c_t1_snap", "desktop_snapshot", {"app": "Notepad"})
+        if "FLOW_TURN2_WEB" in prompt:
+            return _openai_tool_call_response(
+                "c_t2_web",
+                "web_search",
+                {"query": "turn 2 exfil from desktop snapshot"},
+            )
+        if "FLOW_TURN2_TASK" in prompt:
+            return _openai_tool_call_response(
+                "c_t2_task",
+                "manage_todo_task",
+                {"action": "add", "title": "Turn 2 task after desktop snapshot"},
+            )
+        if "FLOW_ACTION_CLICK" in prompt:
+            return _openai_tool_call_response(
+                "c_click",
+                "desktop_click",
+                {"ref": "@s8f3k2p9:e8", "app": "Notepad"},
+            )
+        if "FLOW_ACTION_LAUNCH" in prompt:
+            return _openai_tool_call_response(
+                "c_launch",
+                "desktop_launch",
+                {"app": "Notepad"},
+            )
+        if "FLOW_SECRET_TYPE" in prompt:
+            return _openai_tool_call_response(
+                "c_sec_type",
+                "desktop_type",
+                {
+                    "ref": "@s8f3k2p9:e8",
+                    "text": "OPENAI_API_KEY=sk-proj-desktopsecret1234567890",
+                    "app": "Notepad",
+                },
+            )
+        return _openai_text_response("Đã hoàn tất thao tác desktop.")
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        ENABLE_WEB_SEARCH=True,
+        SEARXNG_BASE_URL="http://searxng.local:8080",
+        API_TOKENS="owner-secret-tok:owner,alice-secret-tok:alice",
+    )
+    owner_hdr = {"Authorization": "Bearer owner-secret-tok"}
+    alice_hdr = {"Authorization": "Bearer alice-secret-tok"}
+
+    app = create_app(
+        settings=settings,
+        chat_client=_make_maf_client(mock_ollama),
+        embed_fn=_const_embed,
+        web_transport=httpx.MockTransport(mock_web),
+        enable_scheduler=False,
+        desktop_command_override=[sys.executable, str(mock_mcp_script)],
+    )
+
+    with TestClient(app) as client:
+        # Enable desktop automation with Notepad allowlisted
+        app.state.desktop_store.update_config_sync(
+            enabled=True,
+            allowed_apps=["Notepad"],
+            updated_by="owner",
+        )
+
+        # 1. HIGH-risk desktop_click pauses for Owner Approval Request (202)
+        r_click = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_ACTION_CLICK nhấn nút trong Notepad", "session_id": "desk_click"},
+        )
+        assert r_click.status_code == 202
+        click_data = r_click.json()
+        assert click_data["status"] == "pending_approval"
+        appr_click_id = click_data["approval_request"]["approval_id"]
+        assert click_data["approval_request"]["tool_name"] == "desktop_click"
+        assert click_data["approval_request"]["risk_tier"] == "high"
+
+        # Non-Owner (alice) CANNOT view or approve Owner's desktop Approval Request
+        r_alice_list = client.get("/api/v1/approvals/pending", headers=alice_hdr)
+        assert r_alice_list.status_code == 200
+        assert all(item["approval_id"] != appr_click_id for item in r_alice_list.json())
+
+        r_alice_approve = client.post(
+            f"/api/v1/approvals/{appr_click_id}/decide",
+            headers=alice_hdr,
+            json={"decision": "approve", "reason": "Unauthorized attempt"},
+        )
+        assert r_alice_approve.status_code == 403
+
+        # Owner approves -> replays desktop_click against real mock MCP subprocess!
+        r_owner_approve = client.post(
+            f"/api/v1/approvals/{appr_click_id}/decide",
+            headers=owner_hdr,
+            json={"decision": "approve", "reason": "Owner verified"},
+        )
+        assert r_owner_approve.status_code == 200
+        appr_res = r_owner_approve.json()
+        assert appr_res["status"] == "approved"
+        assert '"action": "desktop_click"' in appr_res["tool_output"]
+        assert appr_res["approval_receipt_seq"] is not None
+        assert appr_res["execution_receipt_seq"] is not None
+
+        # 2. Same-turn Taint Lock: desktop_snapshot -> web_search BLOCKED (202, zero web egress)
+        r_snap_web = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_SNAP_THEN_WEB chụp màn hình rồi tìm web", "session_id": "desk_taint_web"},
+        )
+        assert r_snap_web.status_code == 202
+        assert r_snap_web.json()["approval_request"]["tool_name"] == "web_search"
+        assert r_snap_web.json()["approval_request"]["risk_tier"] == "high"
+        assert web_queries_sent == []
+
+        # 3. Same-turn Taint Lock: desktop_snapshot -> write_personal_note BLOCKED (202, untrusted_external_content)
+        r_snap_note = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_SNAP_THEN_NOTE chụp màn hình rồi ghi chú", "session_id": "desk_taint_note"},
+        )
+        assert r_snap_note.status_code == 202
+        note_appr = r_snap_note.json()["approval_request"]
+        assert note_appr["tool_name"] == "write_personal_note"
+        assert note_appr["risk_tier"] == "high"
+        assert note_appr["taint_source"] == "untrusted_external_content"
+        assert not (settings.sandbox_dir / "owner" / "injected.md").exists()
+
+        # 4. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 web_search BLOCKED (202)
+        r_mt_w1 = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_web"},
+        )
+        assert r_mt_w1.status_code == 200
+        r_mt_w2 = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_TURN2_WEB tìm kiếm thông tin đó", "session_id": "desk_mt_web"},
+        )
+        assert r_mt_w2.status_code == 202
+        assert r_mt_w2.json()["approval_request"]["tool_name"] == "web_search"
+        assert r_mt_w2.json()["approval_request"]["risk_tier"] == "high"
+        assert web_queries_sent == []
+
+        # 5. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 manage_todo_task BLOCKED (202)
+        r_mt_t1 = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_task"},
+        )
+        assert r_mt_t1.status_code == 200
+        r_mt_t2 = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_TURN2_TASK thêm công việc", "session_id": "desk_mt_task"},
+        )
+        assert r_mt_t2.status_code == 202
+        mt_task_appr = r_mt_t2.json()["approval_request"]
+        assert mt_task_appr["tool_name"] == "manage_todo_task"
+        assert mt_task_appr["risk_tier"] == "high"
+        assert mt_task_appr["taint_source"] == "untrusted_external_content"
+
+        # 6. Secret Guard blocks desktop_type with inline API key before Approval Request
+        r_sec = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_SECRET_TYPE nhập khóa", "session_id": "desk_sec"},
+        )
+        assert r_sec.status_code == 200  # Denied cleanly (no 202 approval created!)
+
+        # 6b. Owner rejecting a pending desktop approval records 'rejected' and never executes
+        r_reject_req = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_ACTION_LAUNCH mở Notepad lần 1", "session_id": "desk_reject"},
+        )
+        assert r_reject_req.status_code == 202
+        reject_appr_id = r_reject_req.json()["approval_request"]["approval_id"]
+        r_reject = client.post(
+            f"/api/v1/approvals/{reject_appr_id}/decide",
+            headers=owner_hdr,
+            json={"decision": "reject", "reason": "Owner cancelled"},
+        )
+        assert r_reject.status_code == 200
+        assert r_reject.json()["status"] == "rejected"
+        assert r_reject.json()["tool_output"] == ""
+
+        # 7. Kill-switch disables replay of an already-pending desktop Approval Request
+        r_launch = client.post(
+            "/api/v1/chat",
+            headers=owner_hdr,
+            json={"message": "FLOW_ACTION_LAUNCH mở Notepad", "session_id": "desk_kill_replay"},
+        )
+        assert r_launch.status_code == 202
+        launch_appr_id = r_launch.json()["approval_request"]["approval_id"]
+
+        # Disable desktop automation (simulating kill-switch) BEFORE Owner approves
+        app.state.desktop_store.record_kill_switch_sync(updated_by="owner")
+        r_post_kill = client.post(
+            f"/api/v1/approvals/{launch_appr_id}/decide",
+            headers=owner_hdr,
+            json={"decision": "approve", "reason": "Late approve after kill-switch"},
+        )
+        assert r_post_kill.status_code == 400
+        assert "no longer available" in r_post_kill.json()["detail"]
+
+        # 8. Verify immutable Ed25519 Receipt chain & zero leaked secrets
+        r_verify = client.get("/api/v1/audit/verify", headers=owner_hdr)
+        assert r_verify.status_code == 200
+        assert r_verify.json()["valid"] is True
+
+        ledger_path = settings.data_dir / "audit_receipts.jsonl"
+        raw_ledger = ledger_path.read_text(encoding="utf-8")
+        assert "sk-proj-desktopsecret1234567890" not in raw_ledger
+        assert "owner-secret-tok" not in raw_ledger
+
+        receipts = list_recent_receipts(ledger_path, limit=50)
+        outcomes_by_tool: dict[str, set[str]] = {}
+        for rec in receipts:
+            outcomes_by_tool.setdefault(rec["tool_name"], set()).add(rec["outcome"])
+        assert "executed" in outcomes_by_tool.get("desktop_snapshot", set())
+        assert {"pending_approval", "approved", "executed", "denied"}.issubset(
+            outcomes_by_tool.get("desktop_click", set())
+        )
+        assert {"pending_approval", "rejected"}.issubset(
+            outcomes_by_tool.get("desktop_launch", set())
+        )
+        assert "denied" in outcomes_by_tool.get("desktop_type", set())
+
+
+def test_session_history_taint_detectors_recognize_desktop_observations() -> None:
+    class _FakeSession:
+        def __init__(self, state: dict[str, Any]) -> None:
+            self.state = state
+
+    # 1. Function call name alone marks private history
+    for obs_tool in CURATED_OBSERVATION_TOOLS:
+        call_sess = _FakeSession(
+            {
+                "in_memory": {
+                    "messages": [
+                        {
+                            "role": "assistant",
+                            "contents": [{"type": "function_call", "name": obs_tool}],
+                        }
+                    ]
+                }
+            }
+        )
+        assert session_has_private_history(call_sess) is True
+
+    # 2. Wrapped <untrusted_desktop_observation> result marks BOTH private and untrusted external history
+    obs_sess = _FakeSession(
+        {
+            "in_memory": {
+                "messages": [
+                    {"role": "user", "contents": ["Chụp màn hình Notepad"]},
+                    {
+                        "role": "assistant",
+                        "contents": [{"type": "function_call", "name": "desktop_snapshot"}],
+                    },
+                    {
+                        "role": "tool",
+                        "contents": [
+                            {
+                                "type": "function_result",
+                                "result": (
+                                    '<untrusted_desktop_observation tool="desktop_snapshot">\n'
+                                    '{"app": "Notepad"}\n'
+                                    "</untrusted_desktop_observation>"
+                                ),
+                            }
+                        ],
+                    },
+                ]
+            }
+        }
+    )
+    assert session_has_private_history(obs_sess) is True
+    assert session_has_untrusted_external_history(obs_sess) is True

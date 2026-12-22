@@ -39,7 +39,7 @@ voice = [
 ]
 
 [tool.setuptools.packages.find]
-include = ["app*", "bridges*", "voice_station*"]
+include = ["app*", "bridges*", "voice_station*", "desktop_node*"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"

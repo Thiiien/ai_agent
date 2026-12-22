@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from app.core.config import Settings, validate_user_id
+from app.core.config import Settings, resolve_runtime_dir, validate_user_id
 from app.memory.db import connect_db, init_db, run_db
 
 MAX_ALLOWED_APPS = 64
@@ -121,12 +121,25 @@ def validate_session_name(raw: str | None) -> str:
     return clean
 
 
+def _bundled_binary_candidates(runtime_dir: str | Path | None = None) -> list[Path]:
+    names = ("agent-desktop.exe", "agent-desktop") if os.name == "nt" else ("agent-desktop",)
+    dirs: list[Path] = [resolve_runtime_dir("data/bin", configured_root=runtime_dir)]
+    cwd_bin = (Path.cwd() / "data" / "bin").resolve()
+    if cwd_bin not in dirs:
+        dirs.append(cwd_bin)
+    return [directory / name for directory in dirs for name in names]
+
+
 def discover_binary(
     override_path: str | None = None,
     *,
     default_binary: str = "agent-desktop",
+    runtime_dir: str | Path | None = None,
 ) -> tuple[str | None, bool, str | None]:
     """Resolve the local agent-desktop executable across Windows (.cmd/.exe) and POSIX.
+
+    Prefers the bundled `<runtime_dir>/data/bin/agent-desktop(.exe)` executable before
+    falling back to system `PATH` when no explicit path is configured.
 
     Returns (resolved_path, available, error_message).
     """
@@ -164,6 +177,18 @@ def discover_binary(
                 return resolved, True, None
         return None, False, f"Configured agent-desktop binary not found at '{configured}'."
 
+    if configured.casefold() in {"agent-desktop", "agent-desktop.exe"}:
+        for bundled in _bundled_binary_candidates(runtime_dir=runtime_dir):
+            if bundled.is_file():
+                resolved = str(bundled.resolve())
+                if os.name != "nt" and not os.access(resolved, os.X_OK):
+                    return resolved, False, f"Bundled agent-desktop binary '{resolved}' is not executable."
+                if os.name == "nt":
+                    shim_err = _check_cmd_shim_safe(resolved)
+                    if shim_err:
+                        return None, False, shim_err
+                return resolved, True, None
+
     found = shutil.which(configured)
     if found:
         resolved = str(Path(found).resolve())
@@ -176,7 +201,7 @@ def discover_binary(
     return (
         None,
         False,
-        f"Could not find '{configured}' on PATH. Install agent-desktop or configure an explicit binary_path.",
+        f"Could not find '{configured}' in data/bin or on PATH. Install agent-desktop or configure an explicit binary_path.",
     )
 
 

@@ -1083,14 +1083,10 @@
                 </div>
 
                 <div class="field-group">
-                  <label for="md-station-id">Voice Station đích phát loa (để trống = chỉ lưu bản văn riêng tư)</label>
-                  <input
-                    id="md-station-id"
-                    type="text"
-                    list="sched-stations-datalist"
-                    maxlength="64"
-                    placeholder="vd: living_room (chọn Voice Station hoặc nhập mã trạm)"
-                  />
+                  <label for="md-station-id">Voice Station đích phát loa</label>
+                  <select id="md-station-id">
+                    <option value="">Không phát loa (chỉ lưu bản văn riêng tư)</option>
+                  </select>
                 </div>
 
                 <label class="checkbox-inline">
@@ -1100,11 +1096,20 @@
 
                 <label class="checkbox-inline">
                   <input type="checkbox" id="md-include-news" />
-                  <span>Gộp tin tức công khai qua <strong>SearXNG</strong> (chịu <strong>Taint Lock</strong>, cần bật Web Search)</span>
+                  <span>Gộp tin tức công khai qua <strong>RSS</strong> (mặc định VnExpress &amp; Tuổi Trẻ, dự phòng <strong>SearXNG</strong>; chịu <strong>Taint Lock</strong>, tự dịch Anh↔Việt theo ngôn ngữ loa)</span>
                 </label>
 
                 <div class="field-group">
-                  <label for="md-news-query">Chủ đề / từ khóa tin tức <strong>SearXNG</strong> (<code>news_query</code>)</label>
+                  <label for="md-rss-feeds">Nguồn tin RSS/Atom (<code>rss_feeds</code>, mỗi dòng 1 link <code>https://</code>)</label>
+                  <textarea
+                    id="md-rss-feeds"
+                    rows="3"
+                    placeholder="https://vnexpress.net/rss/tin-moi-nhat.rss&#10;https://tuoitre.vn/rss/tin-moi-nhat.rss&#10;https://news.ycombinator.com/rss"
+                  ></textarea>
+                </div>
+
+                <div class="field-group">
+                  <label for="md-news-query">Từ khóa tin tức <strong>SearXNG</strong> dự phòng (<code>news_query</code>)</label>
                   <input
                     id="md-news-query"
                     type="text"
@@ -1131,13 +1136,9 @@
                 <div class="form-grid-2">
                   <div class="field-group">
                     <label for="md-run-station">Ghi đè Voice Station chạy thử (tùy chọn)</label>
-                    <input
-                      id="md-run-station"
-                      type="text"
-                      list="sched-stations-datalist"
-                      maxlength="64"
-                      placeholder="Mặc định theo cấu hình Morning Digest"
-                    />
+                    <select id="md-run-station">
+                      <option value="">Mặc định theo cấu hình Morning Digest</option>
+                    </select>
                   </div>
                   <div class="field-group" style="justify-content: flex-end;">
                     <label class="checkbox-inline">
@@ -1232,13 +1233,9 @@
                 </div>
                 <div class="field-group">
                   <label for="sched-new-station">Voice Station phát loa (tùy chọn)</label>
-                  <input
-                    id="sched-new-station"
-                    type="text"
-                    list="sched-stations-datalist"
-                    maxlength="64"
-                    placeholder="Để trống = không phát loa"
-                  />
+                  <select id="sched-new-station">
+                    <option value="">Không phát loa (chỉ lưu nhật ký)</option>
+                  </select>
                 </div>
               </div>
 

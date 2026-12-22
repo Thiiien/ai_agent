@@ -16,8 +16,10 @@ from app.api.deps import (
 from app.scheduler.cron import DEFAULT_TIMEZONE
 from app.scheduler.digest import (
     DEFAULT_NEWS_QUERY,
+    DEFAULT_RSS_FEEDS,
     MAX_NEWS_QUERY_CHARS,
     MorningDigestComposer,
+    validate_rss_feed_urls,
 )
 from app.scheduler.runner import RoutineScheduler
 from app.scheduler.store import RoutineRunLog, RoutineStore, ScheduledRoutine
@@ -68,6 +70,14 @@ def _validate_routine_metadata(raw: dict[str, Any] | None) -> dict[str, Any]:
         if len(q) > MAX_NEWS_QUERY_CHARS:
             raise ValueError(f"news_query must be at most {MAX_NEWS_QUERY_CHARS} characters")
         cleaned["news_query"] = q
+    if "rss_feeds" in cleaned:
+        raw_feeds = cleaned["rss_feeds"]
+        if raw_feeds is None:
+            cleaned.pop("rss_feeds", None)
+        elif not isinstance(raw_feeds, list):
+            raise ValueError("rss_feeds must be a list of https:// URLs")
+        else:
+            cleaned["rss_feeds"] = validate_rss_feed_urls(raw_feeds)
     return cleaned
 
 
@@ -90,6 +100,7 @@ def _serialize_morning_digest(
             "allow_personal_spoken_digest": False,
             "include_news": False,
             "news_query": DEFAULT_NEWS_QUERY,
+            "rss_feeds": list(DEFAULT_RSS_FEEDS),
             "next_run_at": "",
             "last_run_at": "",
             "latest_run": None,
@@ -109,6 +120,11 @@ def _serialize_morning_digest(
         "allow_personal_spoken_digest": routine.allow_personal_spoken_digest,
         "include_news": bool(meta.get("include_news", False)),
         "news_query": str(meta.get("news_query") or ""),
+        "rss_feeds": (
+            list(meta["rss_feeds"])
+            if isinstance(meta.get("rss_feeds"), list)
+            else list(DEFAULT_RSS_FEEDS)
+        ),
         "next_run_at": routine.next_run_at,
         "last_run_at": routine.last_run_at,
         "latest_run": latest_run.to_dict() if latest_run is not None else None,
@@ -169,6 +185,7 @@ class OwnerMorningDigestUpsertRequest(BaseModel):
     allow_personal_spoken_digest: bool | None = None
     include_news: bool | None = None
     news_query: str | None = Field(default=None, max_length=MAX_NEWS_QUERY_CHARS)
+    rss_feeds: list[str] | None = None
 
 
 class OwnerMorningDigestRunRequest(BaseModel):
@@ -437,6 +454,8 @@ async def upsert_owner_morning_digest(
             meta["include_news"] = bool(req.include_news)
         if "news_query" in fields and req.news_query is not None:
             meta["news_query"] = req.news_query
+        if "rss_feeds" in fields and req.rss_feeds is not None:
+            meta["rss_feeds"] = req.rss_feeds
         clean_meta = _validate_routine_metadata(meta)
 
         now_utc = scheduler.now_utc()

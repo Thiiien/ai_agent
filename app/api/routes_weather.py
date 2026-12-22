@@ -19,6 +19,9 @@ from app.security.access_policy import Principal
 router = APIRouter(prefix="/api/v1", tags=["weather"])
 
 OPEN_METEO_FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
+IP_GEOLOCATION_URL = "https://ipwho.is/"
+IP_GEO_CACHE_TTL_SECONDS = 6 * 60 * 60
+DEFAULT_FALLBACK_WEATHER_LOCATION: tuple[float, float, str] = (21.03, 105.85, "Hà Nội")
 WEATHER_CACHE_TTL_SECONDS = 15 * 60
 WEATHER_STALE_MAX_AGE_SECONDS = 60 * 60
 WEATHER_CACHE_MAX_ENTRIES = 256
@@ -194,8 +197,52 @@ def format_weather_snapshot_summary(snap: WeatherSnapshotResponse) -> str:
     )
 
 
+async def _resolve_ip_geolocation(
+    state: Any,
+    *,
+    now_epoch: float,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[float, float, str] | None:
+    """Best-effort public IP geolocation cached on app.state; returns None on failure."""
+    cached = getattr(state, "ip_geo_location", None)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 4
+        and (now_epoch - float(cached[0])) < IP_GEO_CACHE_TTL_SECONDS
+    ):
+        return (float(cached[1]), float(cached[2]), str(cached[3]))
+
+    try:
+        async with httpx.AsyncClient(
+            transport=transport,
+            timeout=httpx.Timeout(3.0, connect=2.0),
+            follow_redirects=False,
+            headers={"Accept": "application/json", "User-Agent": "ai_agent/0.2 (+local-home-node)"},
+        ) as client:
+            resp = await client.get(IP_GEOLOCATION_URL)
+        if resp.status_code >= 400:
+            return None
+        data = resp.json()
+    except (httpx.HTTPError, ValueError, TypeError):
+        return None
+
+    if not isinstance(data, dict) or data.get("success") is False:
+        return None
+    try:
+        lat = float(data.get("latitude"))
+        lon = float(data.get("longitude"))
+    except (TypeError, ValueError):
+        return None
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    city = _sanitize_location(str(data.get("city") or data.get("region") or ""))
+    resolved = (round(lat, 2) + 0.0, round(lon, 2) + 0.0, city)
+    state.ip_geo_location = (now_epoch, resolved[0], resolved[1], resolved[2])
+    return resolved
+
+
 async def refresh_latest_weather_summary(state: Any) -> str:
-    """Return fresh outdoor weather summary, refreshing Open-Meteo when cached data is stale or coords are configured."""
+    """Return fresh outdoor weather summary: device cache -> default coords -> IP geolocation -> Hà Nội."""
     cache = getattr(state, "weather_cache", None)
     clock = getattr(state, "weather_clock", None)
     now_epoch = float(clock()) if callable(clock) else time.time()
@@ -225,6 +272,10 @@ async def refresh_latest_weather_summary(state: Any) -> str:
             target_lat = round(float(coords[0]), 2) + 0.0
             target_lon = round(float(coords[1]), 2) + 0.0
             target_loc = _sanitize_location(str(coords[2])) if len(coords) >= 3 else ""
+        elif bool(getattr(state, "enable_live_weather_fallback", False)):
+            geo = await _resolve_ip_geolocation(state, now_epoch=now_epoch, transport=transport)
+            chosen = geo if geo is not None else DEFAULT_FALLBACK_WEATHER_LOCATION
+            target_lat, target_lon, target_loc = chosen[0], chosen[1], chosen[2]
 
     if target_lat is None or target_lon is None:
         return fallback_summary

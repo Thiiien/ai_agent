@@ -268,12 +268,14 @@ def create_app(
                 user_store=app.state.user_store,
                 weather_summary_provider=lambda: latest_weather_summary_from_state(app.state),
                 weather_fetcher=lambda: refresh_latest_weather_summary(app.state),
+                chat_client_provider=lambda: getattr(app.state, "chat_client", None),
             )
             app.state.morning_digest_composer = morning_digest_composer
         else:
             morning_digest_composer.bridge_store = app.state.bridge_store
             morning_digest_composer.approval_store = app.state.approval_store
             morning_digest_composer.user_store = app.state.user_store
+            morning_digest_composer._chat_client_provider = lambda: getattr(app.state, "chat_client", None)
         register_google_digest_providers(morning_digest_composer, app.state.google_connectors)
 
         routine_scheduler = getattr(app.state, "routine_scheduler", None)
@@ -329,6 +331,7 @@ def create_app(
     application.state.chat_client = chat_client
     application.state.weather_transport = weather_transport
     application.state.weather_clock = weather_clock
+    application.state.enable_live_weather_fallback = weather_transport is not None or chat_client is None
     application.state.voice_station_clock = voice_station_clock
     application.state.voice_station_hub = VoiceStationHub(clock=voice_station_clock)
     application.state.owns_chat_client = chat_client is None
@@ -396,6 +399,7 @@ def create_app(
         user_store=application.state.user_store,
         weather_summary_provider=lambda: latest_weather_summary_from_state(application.state),
         weather_fetcher=lambda: refresh_latest_weather_summary(application.state),
+        chat_client_provider=lambda: getattr(application.state, "chat_client", None),
     )
     register_google_digest_providers(initial_digest_composer, initial_google_connectors)
     application.state.morning_digest_composer = initial_digest_composer

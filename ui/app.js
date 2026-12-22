@@ -2853,7 +2853,29 @@ const schedulerUiState = {
   selectedLogsRoutineName: "",
   editingRoutineId: "",
   routinesById: new Map(),
+  stations: [],
 };
+
+function _populateStationSelect(selectId, stations, emptyLabel, preferredValue = null) {
+  const el = $(selectId);
+  if (!el || el.tagName !== "SELECT") return;
+  const currentVal = preferredValue !== null ? String(preferredValue || "") : String(el.value || "");
+  const seen = new Set();
+  const opts = [`<option value="">${escapeHtml(emptyLabel)}</option>`];
+  for (const st of stations || []) {
+    const sid = String(st?.station_id || "").trim();
+    if (!sid || seen.has(sid)) continue;
+    seen.add(sid);
+    const onlineTag = st.online ? "Online" : "Offline";
+    const roomPart = st.room_area ? ` — ${st.room_area}` : "";
+    opts.push(`<option value="${escapeHtml(sid)}">${escapeHtml(`${sid}${roomPart} (${onlineTag})`)}</option>`);
+  }
+  if (currentVal && !seen.has(currentVal)) {
+    opts.push(`<option value="${escapeHtml(currentVal)}">${escapeHtml(currentVal)}</option>`);
+  }
+  el.innerHTML = opts.join("");
+  el.value = currentVal;
+}
 
 function resetScheduledRoutineForm() {
   schedulerUiState.editingRoutineId = "";
@@ -2889,7 +2911,9 @@ function startEditScheduledRoutine(routine) {
   if ($("sched-new-type")) $("sched-new-type").value = routine.schedule_type || "cron";
   if ($("sched-new-value")) $("sched-new-value").value = routine.schedule_value || "";
   if ($("sched-new-tz")) $("sched-new-tz").value = routine.timezone || "Asia/Ho_Chi_Minh";
-  if ($("sched-new-station")) $("sched-new-station").value = routine.station_id || "";
+  if ($("sched-new-station")) {
+    _populateStationSelect("sched-new-station", schedulerUiState.stations, "Không phát loa (chỉ lưu nhật ký)", routine.station_id || "");
+  }
   if ($("sched-new-prompt")) $("sched-new-prompt").value = routine.prompt || "";
   $("sched-create-form")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
 }
@@ -2905,18 +2929,23 @@ function routineStatusBadge(status) {
 }
 
 function populateSchedulerStationsDatalist(stations) {
+  schedulerUiState.stations = Array.isArray(stations) ? stations : [];
   const dl = $("sched-stations-datalist");
-  if (!dl) return;
-  const seen = new Set();
-  const options = [];
-  for (const st of stations || []) {
-    const sid = String(st?.station_id || "").trim();
-    if (!sid || seen.has(sid)) continue;
-    seen.add(sid);
-    const label = st.room_area ? `${sid} (${st.room_area})` : sid;
-    options.push(`<option value="${escapeHtml(sid)}" label="${escapeHtml(label)}"></option>`);
+  if (dl) {
+    const seen = new Set();
+    const options = [];
+    for (const st of schedulerUiState.stations) {
+      const sid = String(st?.station_id || "").trim();
+      if (!sid || seen.has(sid)) continue;
+      seen.add(sid);
+      const label = st.room_area ? `${sid} (${st.room_area})` : sid;
+      options.push(`<option value="${escapeHtml(sid)}" label="${escapeHtml(label)}"></option>`);
+    }
+    dl.innerHTML = options.join("");
   }
-  dl.innerHTML = options.join("");
+  _populateStationSelect("md-station-id", schedulerUiState.stations, "Không phát loa (chỉ lưu bản văn riêng tư)");
+  _populateStationSelect("md-run-station", schedulerUiState.stations, "Mặc định theo cấu hình Morning Digest");
+  _populateStationSelect("sched-new-station", schedulerUiState.stations, "Không phát loa (chỉ lưu nhật ký)");
 }
 
 function renderMorningDigestPreview(run) {
@@ -2940,16 +2969,31 @@ function renderMorningDigestForm(md) {
   if ($("md-enabled")) $("md-enabled").checked = Boolean(md.enabled);
   if ($("md-daily-time")) $("md-daily-time").value = md.daily_time || "07:00";
   if ($("md-timezone")) $("md-timezone").value = md.timezone || "Asia/Ho_Chi_Minh";
-  if ($("md-station-id")) $("md-station-id").value = md.station_id || "";
+  let stationValue = md.station_id || "";
+  if (!md.configured && !stationValue && schedulerUiState.stations.length) {
+    const onlineStation = schedulerUiState.stations.find((s) => s && s.online && s.station_id);
+    stationValue = String((onlineStation || schedulerUiState.stations[0])?.station_id || "");
+  }
+  _populateStationSelect(
+    "md-station-id",
+    schedulerUiState.stations,
+    "Không phát loa (chỉ lưu bản văn riêng tư)",
+    stationValue
+  );
   if ($("md-allow-personal")) {
     $("md-allow-personal").checked = Boolean(md.allow_personal_spoken_digest);
   }
   if ($("md-include-news")) $("md-include-news").checked = Boolean(md.include_news);
+  if ($("md-rss-feeds")) {
+    const feeds = Array.isArray(md.rss_feeds) ? md.rss_feeds : [];
+    $("md-rss-feeds").value = feeds.join("\n");
+  }
   if ($("md-news-query")) $("md-news-query").value = md.news_query || "";
   const metaEl = $("md-settings-meta");
   if (metaEl) {
+    const stationNote = md.station_id ? ` · Loa: ${md.station_id}` : " · Chưa chọn loa phát";
     metaEl.textContent = md.configured
-      ? `Cron: ${md.schedule_value} · Lần chạy tới: ${formatTime(md.next_run_at)} · Gần nhất: ${formatTime(md.last_run_at)}`
+      ? `Cron: ${md.schedule_value} · Lần chạy tới: ${formatTime(md.next_run_at)} · Gần nhất: ${formatTime(md.last_run_at)}${stationNote}`
       : "Chưa lưu lịch Morning Digest (đang dùng mặc định 07:00).";
   }
   renderMorningDigestPreview(md.latest_run || null);
@@ -3108,6 +3152,11 @@ function bindSchedulerEvents() {
       setInlineFeedback("md-settings-feedback", "Giờ phát không hợp lệ (cần định dạng HH:MM).", "danger");
       return;
     }
+    const rawRss = $("md-rss-feeds") ? $("md-rss-feeds").value : "";
+    const rssFeeds = rawRss
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
     const payload = {
       enabled: $("md-enabled").checked,
       daily_time: dailyTime,
@@ -3115,6 +3164,7 @@ function bindSchedulerEvents() {
       station_id: $("md-station-id").value.trim(),
       allow_personal_spoken_digest: $("md-allow-personal").checked,
       include_news: $("md-include-news").checked,
+      rss_feeds: rssFeeds,
       news_query: $("md-news-query").value.trim(),
     };
     try {
@@ -3257,7 +3307,14 @@ function bindSchedulerEvents() {
           method: "POST",
           body: { force_speak: true },
         });
-        showToast(`Đã chạy Scheduled Routine (${res.run_log?.status || "completed"}).`);
+        const runStatus = res.run_log?.status || "completed";
+        const stationName = res.routine?.station_id || "";
+        const msg = res.playback_queued
+          ? `Đã chạy và phát loa tới '${stationName}' (${runStatus}).`
+          : !stationName
+            ? `Đã chạy (${runStatus}), nhưng chưa chọn Voice Station nên không phát loa.`
+            : `Đã chạy Scheduled Routine (${runStatus}).`;
+        showToast(msg);
         await loadSchedulerTab();
         await loadRoutineLogs(rid, res.routine?.name || rid);
       } else if (btn.classList.contains("act-sched-logs")) {

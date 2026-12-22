@@ -66,6 +66,8 @@ _ALLOWED_CONTENT_TYPES = (
     "application/xhtml+xml",
     "application/json",
     "application/xml",
+    "application/rss+xml",
+    "application/atom+xml",
 )
 _IGNORED_HTML_TAGS = frozenset(
     {
@@ -557,6 +559,9 @@ async def query_searxng_json(
     allowed_domains: Sequence[str] = (),
     max_results: int = 5,
     transport: httpx.AsyncBaseTransport | None = None,
+    categories: str | None = None,
+    time_range: str | None = None,
+    language: str | None = None,
 ) -> list[dict[str, str]]:
     """Query a SearXNG instance with format=json, enforcing HTTPS, host-suffix, and domain allowlist."""
     effective_q = query
@@ -564,8 +569,16 @@ async def query_searxng_json(
         site_clause = " OR ".join(f"site:{d}" for d in allowed_domains)
         effective_q = f"{query} ({site_clause})"
 
+    params: dict[str, str] = {"q": effective_q, "format": "json"}
+    if categories and categories.strip():
+        params["categories"] = categories.strip()
+    if time_range and time_range.strip():
+        params["time_range"] = time_range.strip()
+    if language and language.strip():
+        params["language"] = language.strip()
+
     searx_base = searxng_base_url.rstrip("/")
-    searx_url = f"{searx_base}/search?{urlencode({'q': effective_q, 'format': 'json'})}"
+    searx_url = f"{searx_base}/search?{urlencode(params)}"
     try:
         async with httpx.AsyncClient(
             transport=transport,

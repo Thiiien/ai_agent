@@ -149,7 +149,9 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Liệt kê các ứng dụng đang chạy trên Desktop Node (chỉ-đọc, chỉ dành cho Owner)."
+            "Liệt kê trực tiếp các ứng dụng đang chạy trên máy tính (PC) của Owner "
+            "(chỉ-đọc, chỉ dành cho Owner). Luôn dùng công cụ này thay vì web_search "
+            "khi Owner hỏi ứng dụng nào đang mở trên PC."
         )
     )
     async def desktop_list_apps(
@@ -215,7 +217,8 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Mở một ứng dụng máy tính nằm trong danh sách cho phép của Owner "
+            "Khởi chạy / mở mới một ứng dụng máy tính nằm trong danh sách cho phép của Owner "
+            "(ví dụ: mở Notepad, Calculator). Dùng công cụ này khi Owner yêu cầu mở một ứng dụng "
             "(mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
@@ -240,8 +243,9 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Chuyển tiêu điểm tới cửa sổ của một ứng dụng trong allowlist "
-            "(mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
+            "Đưa cửa sổ của một ứng dụng ĐÃ ĐANG MỞ trong allowlist lên trước; "
+            "KHÔNG dùng để mở ứng dụng chưa chạy (hãy dùng desktop_launch để mở mới; "
+            "mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
     async def desktop_focus_window(

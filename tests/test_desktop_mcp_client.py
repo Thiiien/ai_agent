@@ -770,3 +770,37 @@ async def test_windows_cmd_shim_execution_and_kill_switch(
         assert client.is_running is False
     finally:
         await client.aclose()
+
+
+def test_normalize_mcp_arguments_matches_agent_desktop_v1_4_schemas() -> None:
+    from app.desktop.mcp_client import normalize_mcp_arguments
+
+    assert normalize_mcp_arguments("desktop_status", {"ignored": 1}) == {}
+    assert normalize_mcp_arguments(
+        "desktop_click",
+        {"ref": "@s1:e2", "app": "Notepad", "button": "left", "double_click": False},
+    ) == {"ref_id": "@s1:e2"}
+    assert normalize_mcp_arguments(
+        "desktop_type",
+        {"ref": "@s1:e3", "text": "hello", "app": "Notepad", "clear_first": True, "submit": True},
+    ) == {"ref_id": "@s1:e3", "text": "hello"}
+    assert normalize_mcp_arguments(
+        "desktop_set_value",
+        {"ref": "@s1:e4", "value": "abc", "app": "Notepad"},
+    ) == {"ref_id": "@s1:e4", "value": "abc"}
+    assert normalize_mcp_arguments(
+        "desktop_scroll",
+        {"ref": "@s1:e5", "direction": "DOWN", "amount": 4, "app": "Notepad"},
+    ) == {"ref_id": "@s1:e5", "direction": "down", "amount": 4}
+    assert normalize_mcp_arguments(
+        "desktop_press",
+        {"key": "Enter", "modifiers": ["Control", "Shift"], "ref": "@s1:e5", "app": "Notepad"},
+    ) == {"combo": "ctrl+shift+return", "app": "Notepad"}
+    assert normalize_mcp_arguments("desktop_launch", {"app": "Notepad"}) == {
+        "app": "Notepad",
+        "activate": True,
+    }
+    assert normalize_mcp_arguments(
+        "desktop_focus_window",
+        {"app": "Notepad", "title": "", "window_id": "w1"},
+    ) == {"app": "Notepad", "window_id": "w1"}

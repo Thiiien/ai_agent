@@ -127,6 +127,117 @@ async def _terminate_subprocess(
     return True, pid
 
 
+_KEY_ALIASES: dict[str, str] = {
+    "enter": "return",
+    "esc": "escape",
+    "del": "delete",
+    "cmd": "cmd",
+    "control": "ctrl",
+}
+
+
+def normalize_mcp_arguments(tool_name: str, arguments: Mapping[str, Any]) -> dict[str, Any]:
+    """Translate Aegis desktop tool arguments to strict agent-desktop v1.4+ MCP schemas."""
+    args = dict(arguments)
+    ref_val = str(args.get("ref_id") or args.get("ref") or "").strip()
+
+    if tool_name == "desktop_status":
+        return {}
+    if tool_name in {"desktop_list_apps", "desktop_list_windows"}:
+        out: dict[str, Any] = {}
+        app_name = str(args.get("app") or "").strip()
+        if app_name:
+            out["app"] = app_name
+        if "timeout_ms" in args and args["timeout_ms"] is not None:
+            out["timeout_ms"] = int(args["timeout_ms"])
+        return out
+    if tool_name == "desktop_snapshot":
+        allowed = {
+            "app",
+            "window_id",
+            "max_depth",
+            "interactive_only",
+            "compact",
+            "skeleton",
+            "root",
+            "surface",
+            "include_bounds",
+            "force_electron_a11y",
+            "timeout_ms",
+        }
+        return {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
+    if tool_name == "desktop_launch":
+        allowed = {"app", "activate", "args", "cwd", "env", "no_attach", "timeout", "cdp"}
+        out = {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
+        out.setdefault("activate", True)
+        return out
+    if tool_name == "desktop_focus_window":
+        allowed = {"app", "title", "window_id"}
+        return {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
+    if tool_name == "desktop_click":
+        out = {"ref_id": ref_val} if ref_val else {}
+        if "timeout_ms" in args and args["timeout_ms"] is not None:
+            out["timeout_ms"] = int(args["timeout_ms"])
+        return out
+    if tool_name == "desktop_type":
+        out = {}
+        if ref_val:
+            out["ref_id"] = ref_val
+        if "text" in args and args["text"] is not None:
+            out["text"] = str(args["text"])
+        if "interval_ms" in args and args["interval_ms"] is not None:
+            out["interval_ms"] = int(args["interval_ms"])
+        if "timeout_ms" in args and args["timeout_ms"] is not None:
+            out["timeout_ms"] = int(args["timeout_ms"])
+        return out
+    if tool_name == "desktop_set_value":
+        out = {}
+        if ref_val:
+            out["ref_id"] = ref_val
+        if "value" in args and args["value"] is not None:
+            out["value"] = str(args["value"])
+        if "timeout_ms" in args and args["timeout_ms"] is not None:
+            out["timeout_ms"] = int(args["timeout_ms"])
+        return out
+    if tool_name == "desktop_scroll":
+        out = {}
+        if ref_val:
+            out["ref_id"] = ref_val
+        if args.get("direction"):
+            out["direction"] = str(args["direction"]).strip().lower()
+        if "amount" in args and args["amount"] is not None:
+            out["amount"] = int(args["amount"])
+        if "timeout_ms" in args and args["timeout_ms"] is not None:
+            out["timeout_ms"] = int(args["timeout_ms"])
+        return out
+    if tool_name == "desktop_press":
+        out = {}
+        combo = str(args.get("combo") or "").strip()
+        if not combo:
+            raw_key = str(args.get("key") or "").strip()
+            norm_key = _KEY_ALIASES.get(raw_key.lower(), raw_key.lower()) if raw_key else ""
+            raw_mods = args.get("modifiers")
+            mods: list[str] = []
+            if isinstance(raw_mods, Sequence) and not isinstance(raw_mods, (str, bytes)):
+                for m in raw_mods:
+                    cm = str(m or "").strip().lower()
+                    if cm:
+                        mods.append(_KEY_ALIASES.get(cm, cm))
+            combo = "+".join([*mods, norm_key]) if norm_key else "+".join(mods)
+        if combo:
+            out["combo"] = combo
+        app_name = str(args.get("app") or "").strip()
+        if app_name:
+            out["app"] = app_name
+        win_id = str(args.get("window_id") or "").strip()
+        if win_id:
+            out["window_id"] = win_id
+        if args.get("force") is True:
+            out["force"] = True
+        return out
+    return args
+
+
 class AgentDesktopMCPClient:
     """Stdlib JSON-RPC 2.0 stdio MCP client for optional, Owner-gated agent-desktop automation."""
 
@@ -139,7 +250,7 @@ class AgentDesktopMCPClient:
         approval_store: ApprovalStore | None = None,
         call_timeout_seconds: float | None = None,
         max_output_chars: int | None = None,
-        mcp_args: Sequence[str] = ("mcp",),
+        mcp_args: Sequence[str] = ("--headed", "mcp"),
         desktop_command_override: Sequence[str] | None = None,
     ) -> None:
         self.store = store
@@ -474,6 +585,13 @@ class AgentDesktopMCPClient:
         proc = await self._ensure_started_unlocked(config)
         req_id = self._next_id()
 
+        use_strict_schema = (
+            self._command_override is None
+            and bool(self._mcp_args)
+            and self._mcp_args[-1] == "mcp"
+        )
+        wire_args = normalize_mcp_arguments(tool_name, arguments) if use_strict_schema else dict(arguments)
+
         async def _send_and_read() -> dict[str, Any]:
             await self._send_json_line(
                 proc,
@@ -483,7 +601,7 @@ class AgentDesktopMCPClient:
                     "method": "tools/call",
                     "params": {
                         "name": tool_name,
-                        "arguments": dict(arguments),
+                        "arguments": wire_args,
                     },
                 },
             )

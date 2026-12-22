@@ -153,7 +153,11 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         endpoints = [
             ("GET", "/api/v1/owner/desktop/status", None),
             ("PUT", "/api/v1/owner/desktop/config", {"enabled": True, "allowed_apps": ["Notepad"]}),
+            ("POST", "/api/v1/owner/desktop/nodes/pairing-code", {"node_name": "Work PC"}),
+            ("GET", "/api/v1/owner/desktop/nodes", None),
             ("POST", "/api/v1/owner/desktop/test", None),
+            ("POST", "/api/v1/owner/desktop/nodes/dnode_missing/test", None),
+            ("DELETE", "/api/v1/owner/desktop/nodes/dnode_missing", None),
             ("POST", "/api/v1/owner/desktop/kill-switch", {"reason": "test"}),
         ]
 
@@ -178,12 +182,290 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         assert body["allowed_apps"] == []
         assert body["online_node_count"] == 0
         assert body["paired_node_count"] == 0
+        assert body["nodes"] == []
         assert len(body["curated_observation_tools"]) == 4
         assert len(body["curated_action_tools"]) == 7
         assert body["observation_risk_tier"] == "low"
         assert body["action_risk_tier"] == "high"
         assert body["owner_only"] is True
         assert body["taint_lock"] is True
+
+        nodes_res = client.get("/api/v1/owner/desktop/nodes", headers=owner_headers)
+        assert nodes_res.status_code == 200
+        assert nodes_res.json() == {"nodes": [], "online_count": 0, "paired_count": 0}
+
+
+def test_desktop_node_pairing_listing_per_node_probe_kill_switch_revoke_and_receipts(
+    tmp_path: Path,
+) -> None:
+    app = _create_desktop_test_app(tmp_path)
+
+    with TestClient(app) as client:
+        owner_headers, _ = _bootstrap_owner_and_alice(client)
+
+        # Validation on pairing code TTL bounds (60..1800) and clean node_name
+        assert (
+            client.post(
+                "/api/v1/owner/desktop/nodes/pairing-code",
+                headers=owner_headers,
+                json={"ttl_seconds": 30},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/owner/desktop/nodes/pairing-code",
+                headers=owner_headers,
+                json={"ttl_seconds": 3600},
+            ).status_code
+            == 422
+        )
+        assert (
+            client.post(
+                "/api/v1/owner/desktop/nodes/pairing-code",
+                headers=owner_headers,
+                json={"node_name": "Bad\x00PC"},
+            ).status_code
+            == 400
+        )
+
+        # Unknown / invalid node_id checks on per-node test & revoke
+        assert (
+            client.post(
+                "/api/v1/owner/desktop/nodes/dnode_unknown/test",
+                headers=owner_headers,
+            ).status_code
+            == 404
+        )
+        assert (
+            client.post(
+                "/api/v1/owner/desktop/nodes/bad!id/test",
+                headers=owner_headers,
+            ).status_code
+            == 400
+        )
+        assert (
+            client.delete(
+                "/api/v1/owner/desktop/nodes/dnode_unknown",
+                headers=owner_headers,
+            ).status_code
+            == 404
+        )
+
+        # 1. Mint one-time pairing code via Owner API
+        mint_1 = client.post(
+            "/api/v1/owner/desktop/nodes/pairing-code",
+            headers={**owner_headers, "Host": "192.168.1.50:8001"},
+            json={"node_name": "Studio PC", "ttl_seconds": 600},
+        )
+        assert mint_1.status_code == 200
+        m1 = mint_1.json()
+        pair_code_1 = m1["code"]
+        assert pair_code_1.startswith("agdn_pair_")
+        assert m1["expires_at"]
+        assert m1["node_name"] == "Studio PC"
+        assert m1["install_command"] == "python scripts/install_agent_desktop.py"
+        assert "python -m desktop_node" in m1["pair_command"]
+        assert "--server http://192.168.1.50:8001" in m1["pair_command"]
+        assert f"--pair-code {pair_code_1}" in m1["pair_command"]
+        assert '--name "Studio PC"' in m1["pair_command"]
+        assert "--install-binary" in m1["pair_command"]
+
+        # Mint a second PC with default body to test multi-node isolation during per-node kill switch
+        mint_2 = client.post(
+            "/api/v1/owner/desktop/nodes/pairing-code",
+            headers=owner_headers,
+            json={"node_name": "Laptop PC"},
+        )
+        assert mint_2.status_code == 200
+        pair_code_2 = mint_2.json()["code"]
+
+        # 2. Exchange pairing codes for per-PC tokens
+        ex1 = client.post(
+            "/api/v1/desktop-node/pair",
+            json={"code": pair_code_1, "hostname": "studio-win11", "platform": "windows"},
+        )
+        assert ex1.status_code == 200
+        node1_id = ex1.json()["node_id"]
+        node1_tok = ex1.json()["node_token"]
+
+        ex2 = client.post(
+            "/api/v1/desktop-node/pair",
+            json={"code": pair_code_2, "hostname": "macbook-pro", "platform": "darwin"},
+        )
+        assert ex2.status_code == 200
+        node2_id = ex2.json()["node_id"]
+        node2_tok = ex2.json()["node_token"]
+
+        # Enable automation so we can verify per-node Kill Switch does NOT disable global enabled
+        cfg_res = client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"enabled": True, "allowed_apps": ["Notepad"]},
+        )
+        assert cfg_res.status_code == 200
+
+        # 3. Connect both PCs over WebSocket
+        with (
+            client.websocket_connect(
+                "/api/v1/desktop-node/ws",
+                headers={"Authorization": f"Bearer {node1_tok}"},
+            ) as ws1,
+            client.websocket_connect(
+                "/api/v1/desktop-node/ws",
+                headers={"Authorization": f"Bearer {node2_tok}"},
+            ) as ws2,
+        ):
+            t1, kills1 = _start_probe_node_simulator(ws1)
+            t2, kills2 = _start_probe_node_simulator(
+                ws2,
+                probe_response={
+                    "ok": True,
+                    "binary_available": True,
+                    "binary_configured": "agent-desktop",
+                    "binary_resolved": "/opt/agent-desktop",
+                    "driver_healthy": True,
+                    "status": {"healthy": True, "driver": "ax"},
+                    "error": None,
+                    "hostname": "macbook-pro",
+                    "platform": "darwin",
+                    "process_running": True,
+                    "process_pid": 5151,
+                },
+            )
+
+            # GET /nodes merges live online status and NEVER leaks token_hash or raw tokens
+            list_res = client.get("/api/v1/owner/desktop/nodes", headers=owner_headers)
+            assert list_res.status_code == 200
+            for forbidden in ("token_hash", "code_hash", node1_tok, node2_tok, pair_code_1, pair_code_2):
+                assert forbidden not in list_res.text
+            listed = list_res.json()
+            assert listed["paired_count"] == 2
+            assert listed["online_count"] == 2
+            by_id = {n["node_id"]: n for n in listed["nodes"]}
+            assert by_id[node1_id]["online"] is True
+            assert by_id[node1_id]["name"] == "Studio PC"
+            assert by_id[node1_id]["hostname"] == "studio-win11"
+            assert by_id[node2_id]["online"] is True
+            assert by_id[node2_id]["platform"] == "darwin"
+
+            # GET /status also never leaks secrets
+            st_res = client.get("/api/v1/owner/desktop/status", headers=owner_headers)
+            assert st_res.status_code == 200
+            for forbidden in ("token_hash", node1_tok, node2_tok, pair_code_1, pair_code_2):
+                assert forbidden not in st_res.text
+            assert st_res.json()["online_node_count"] == 2
+            assert st_res.json()["paired_node_count"] == 2
+
+            # 4. Per-node remote probe via POST /nodes/{id}/test
+            probe1 = client.post(
+                f"/api/v1/owner/desktop/nodes/{node1_id}/test",
+                headers=owner_headers,
+            )
+            assert probe1.status_code == 200
+            p1 = probe1.json()
+            assert p1["ok"] is True
+            assert p1["node_id"] == node1_id
+            assert p1["online"] is True
+            assert p1["binary_available"] is True
+            assert p1["driver_healthy"] is True
+            assert p1["driver_error"] is None
+            assert p1["detail"]
+
+            # 5. Per-node Kill Switch disconnects ONLY node1 while node2 stays online & enabled stays True
+            ks_node1 = client.post(
+                "/api/v1/owner/desktop/kill-switch",
+                headers=owner_headers,
+                json={"node_id": node1_id, "reason": "halt studio pc"},
+            )
+            assert ks_node1.status_code == 200
+            ks_body = ks_node1.json()
+            assert ks_body["ok"] is True
+            assert ks_body["scope"] == "node"
+            assert ks_body["node_id"] == node1_id
+            assert ks_body["disconnected_nodes"] == [node1_id]
+            assert ks_body["status"]["enabled"] is True
+            assert ks_body["status"]["online_node_count"] == 1
+            t1.join(timeout=3.0)
+            assert len(kills1) == 1
+            assert kills1[0]["type"] == "kill_switch"
+            assert kills1[0]["scope"] == "node"
+            assert len(kills2) == 0
+
+            # Node2 still probes healthy!
+            probe2 = client.post(
+                f"/api/v1/owner/desktop/nodes/{node2_id}/test",
+                headers=owner_headers,
+            )
+            assert probe2.status_code == 200
+            assert probe2.json()["ok"] is True
+            assert probe2.json()["node_id"] == node2_id
+
+            # 6. DELETE /nodes/{node2_id} revokes node2, sends remote kill_switch with revoked=True, cancels approvals
+            pending_appr = asyncio.run(
+                app.state.approval_store.create_pending(
+                    session_id="s_rev_1",
+                    user_id="owner",
+                    tool_name="desktop_click",
+                    arguments={"ref": "@s1:e1", "app": "Notepad", "node_id": node2_id},
+                    risk_tier="high",
+                    requires_owner=True,
+                )
+            )
+            rev_res = client.delete(
+                f"/api/v1/owner/desktop/nodes/{node2_id}",
+                headers=owner_headers,
+            )
+            assert rev_res.status_code == 200
+            rev_body = rev_res.json()
+            assert rev_body["ok"] is True
+            assert rev_body["revoked"] is True
+            assert rev_body["node_id"] == node2_id
+            assert rev_body["was_connected"] is True
+            assert rev_body["cancelled_approvals"] == 1
+            assert rev_body["receipt_hash"]
+            assert rev_body["node"]["status"] == "revoked"
+            assert rev_body["node"]["online"] is False
+            t2.join(timeout=3.0)
+            assert len(kills2) == 1
+            assert kills2[0]["type"] == "kill_switch"
+            assert kills2[0].get("revoked") is True
+
+            stored_appr = asyncio.run(app.state.approval_store.get_by_id(pending_appr.approval_id))
+            assert stored_appr is not None and stored_appr["status"] == "cancelled"
+
+        # Revoked node2 cannot reconnect via WebSocket
+        rejected = False
+        try:
+            with client.websocket_connect(
+                "/api/v1/desktop-node/ws",
+                headers={"Authorization": f"Bearer {node2_tok}"},
+            ):
+                pass
+        except Exception:  # noqa: BLE001
+            rejected = True
+        assert rejected, "Revoked Desktop Node must be rejected on WebSocket reconnect"
+
+        # 7. Verify Ed25519 Receipt chain & zero secret leakage
+        rec_res = client.get("/api/v1/owner/receipts", headers=owner_headers)
+        assert rec_res.status_code == 200
+        for secret in (pair_code_1, pair_code_2, node1_tok, node2_tok):
+            assert secret not in rec_res.text
+        rec_body = rec_res.json()
+        assert rec_body["verification"]["valid"] is True
+        admin_tools = {
+            r["tool_name"]
+            for r in rec_body["receipts"]
+            if r.get("type") == "owner.admin.v1"
+        }
+        assert "create_desktop_node_pairing_code" in admin_tools
+        assert "pair_desktop_node" in admin_tools
+        assert "desktop_kill_switch" in admin_tools
+        assert "revoke_desktop_node" in admin_tools
+
+        raw_ledger = (tmp_path / "data" / "audit_receipts.jsonl").read_text(encoding="utf-8")
+        for secret in (pair_code_1, pair_code_2, node1_tok, node2_tok, "token_hash", "code_hash"):
+            assert secret not in raw_ledger
 
 
 def test_desktop_config_validation_persistence_and_receipt(
@@ -520,8 +802,9 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         for required_id in (
             "desk-refresh-btn",
             "desk-enabled-badge",
+            "desk-nodes-badge",
+            "desk-nodes-summary",
             "desk-binary-badge",
-            "desk-process-badge",
             "desk-tool-counts",
             "desk-policy-badges",
             "desk-meta",
@@ -530,10 +813,18 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "desk-kill-switch-btn",
             "desk-action-feedback",
             "desk-test-result",
+            "desk-nodes-tbody",
+            "desk-pair-name",
+            "desk-pair-btn",
+            "desk-pair-feedback",
+            "desk-pair-result",
+            "desk-pair-code",
+            "desk-pair-expires",
+            "desk-pair-cmd",
+            "desk-pair-copy-btn",
             "desk-config-form",
             "desk-enabled-checkbox",
             "desk-allowed-apps",
-            "desk-binary-path",
             "desk-save-config-btn",
             "desk-config-feedback",
             "desk-install-cmd",
@@ -551,25 +842,39 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "7 công cụ thao tác",
             "Kiểm tra agent-desktop",
             "Ngắt khẩn cấp (Kill Switch)",
+            "Ghép nối PC mới",
+            "Tạo mã ghép nối PC",
+            "Danh sách PC đã ghép nối",
             "Lưu cấu hình",
-            "npm install -g agent-desktop",
+            "python scripts/install_agent_desktop.py",
+            "python -m desktop_node",
+            "không cần Node.js",
             "Windows (UI Automation)",
             "macOS (Accessibility)",
             "Linux (AT-SPI)",
             "docs/DESKTOP_AUTOMATION_GUIDE.md",
         ):
             assert label in html_text, f"Missing label in UI: {label}"
+        assert "npm install -g agent-desktop" not in html_text
 
         for expected_js in (
             'if (tabName === "desktop") await loadDesktopTab();',
             "bindDesktopEvents();",
             "/api/v1/owner/desktop/status",
+            "/api/v1/owner/desktop/nodes",
+            "/api/v1/owner/desktop/nodes/pairing-code",
             "/api/v1/owner/desktop/config",
             "/api/v1/owner/desktop/test",
             "/api/v1/owner/desktop/kill-switch",
+            "renderDesktopNodes",
+            "renderDesktopPairingCode",
             "renderDesktopStatus",
             "renderDesktopTestResult",
             'dataset.dirty !== "1"',
+            'data-desk-action="test"',
+            'data-desk-action="kill"',
+            'data-desk-action="revoke"',
+            'method: "DELETE"',
         ):
             assert expected_js in js_text, f"Missing JS wiring: {expected_js}"
 
@@ -585,8 +890,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         assert "Binary & Driver OS: Sẵn sàng" in desk_js
         assert "Driver OS lỗi" in desk_js
         assert "Binary: Sẵn sàng (chưa kiểm tra driver)" in desk_js
-        assert desk_js.count("escapeHtml(") >= 6
-        for fn_name in ("renderDesktopStatus", "renderDesktopTestResult"):
+        assert desk_js.count("escapeHtml(") >= 10
+        for fn_name in ("renderDesktopNodes", "renderDesktopStatus", "renderDesktopTestResult"):
             fn_m = re.search(
                 rf"function {fn_name}\(.*?\r?\n\}}\r?\n",
                 desk_js,
@@ -597,6 +902,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             assert "escapeHtml(" in fn_body, f"{fn_name} must escape HTML output"
 
         assert ".btn-kill-switch" in css_text
+        assert ".desktop-pair-box" in css_text
+        assert ".desktop-node-actions" in css_text
 
         m = re.search(
             r'<section id="tab-desktop".*?</section>',
@@ -621,20 +928,31 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
     assert guide_path.is_file()
     guide_text = guide_path.read_text(encoding="utf-8")
     for required_doc_term in (
-        "npm install -g agent-desktop",
+        "python scripts/install_agent_desktop.py",
+        "v1.4.1",
+        "SHA-256",
+        "checksums.txt",
+        "python -m desktop_node",
+        "--pair-code",
+        "--install-binary",
+        "Desktop Node",
+        "Home Node",
         "UI Automation",
         "Accessibility",
         "AT-SPI",
-        "Kiểm tra agent-desktop",
+        "Kiểm tra",
         "app allowlist",
         "Owner Console",
         "Approval Request",
         "Taint Lock",
+        "Thu hồi",
+        "Revoke",
         "Kill Switch",
         "Shared Room",
         "Scheduled Routine",
     ):
         assert required_doc_term in guide_text, f"Missing setup guide detail: {required_doc_term}"
+    assert "npm install -g agent-desktop" not in guide_text
     assert "DESKTOP_AUTOMATION_GUIDE.md" in home_guide_path.read_text(encoding="utf-8")
 
     node_bin = shutil.which("node")

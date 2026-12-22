@@ -1412,26 +1412,26 @@
           </div>
         </section>
 
-        <!-- 12. DESKTOP AUTOMATION (AGENT-DESKTOP) -->
+        <!-- 12. DESKTOP AUTOMATION (AGENT-DESKTOP / DESKTOP NODES) -->
         <section id="tab-desktop" class="tab-panel hidden">
           <div class="panel-header">
             <div>
               <h2>Điều khiển máy tính (<code>agent-desktop</code>)</h2>
               <p class="muted">
-                Tự động hóa máy tính cục bộ qua máy chủ MCP <code>agent-desktop</code> dành riêng cho <strong>Owner</strong> (tắt mặc định, chỉ mở 11 công cụ tuyển chọn). Công cụ quan sát chạy ở mức <code>LOW</code> kèm <strong>Taint Lock</strong>; mọi thao tác tương tác ở mức <code>HIGH</code> đều phải qua <strong>Approval Request</strong> và ghi sổ cái <strong>Receipt</strong> Ed25519.
+                Điều khiển an toàn các máy tính cá nhân của <strong>Owner</strong> thông qua các <strong>Desktop Node</strong> đã ghép nối với <strong>Home Node</strong> (tắt mặc định, chỉ mở 11 công cụ tuyển chọn). Công cụ quan sát chạy ở mức <code>LOW</code> kèm <strong>Taint Lock</strong>; mọi thao tác tương tác ở mức <code>HIGH</code> đều phải qua <strong>Approval Request</strong> và ghi sổ cái <strong>Receipt</strong> Ed25519.
               </p>
             </div>
             <button type="button" id="desk-refresh-btn" class="btn btn-secondary btn-sm">Làm mới trạng thái</button>
           </div>
 
-          <!-- Live Status & Kill Switch Card -->
+          <!-- Live Status & Global Kill Switch Card -->
           <div class="card stack">
             <div class="row between wrap gap-sm">
               <div class="row wrap gap-sm">
-                <h3>Trạng thái vận hành <code>agent-desktop</code></h3>
+                <h3>Trạng thái vận hành <strong>Desktop Nodes</strong></h3>
                 <span id="desk-enabled-badge" class="badge badge-neutral">Tắt mặc định</span>
-                <span id="desk-binary-badge" class="badge badge-warn">Binary &amp; Driver OS: Chưa cài</span>
-                <span id="desk-process-badge" class="badge badge-neutral">Tiến trình MCP: Đang dừng</span>
+                <span id="desk-nodes-badge" class="badge badge-neutral">0/0 PC đang online</span>
+                <span id="desk-binary-badge" class="badge badge-warn">Chưa có PC online</span>
               </div>
               <span id="desk-tool-counts" class="small muted">4 công cụ quan sát · 7 công cụ thao tác (không mở 60 lệnh thô)</span>
             </div>
@@ -1456,17 +1456,86 @@
             <div id="desk-test-result" class="stack hidden" role="status"></div>
           </div>
 
+          <!-- Paired Desktop Nodes Table -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <div>
+                <h3>Danh sách PC đã ghép nối (<strong>Desktop Nodes</strong>)</h3>
+                <p class="muted small">
+                  Mỗi PC chạy <code>desktop_node</code> mở kết nối WebSocket đi ra tới <strong>Assistant Core</strong> bằng mã định danh riêng. Có thể kiểm tra sức khỏe driver, kích hoạt <strong>Kill Switch</strong> hoặc <strong>Thu hồi</strong> riêng từng PC.
+                </p>
+              </div>
+              <span id="desk-nodes-summary" class="small muted">0/0 PC đang online</span>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>PC / Node ID</th>
+                    <th>Hostname &amp; Hệ điều hành</th>
+                    <th>Kết nối</th>
+                    <th>Driver OS &amp; Binary</th>
+                    <th>Hoạt động gần nhất</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="desk-nodes-tbody">
+                  <tr>
+                    <td colspan="6" class="muted small">Đang tải danh sách Desktop Nodes...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
           <div class="grid-2">
-            <!-- Configuration Form -->
+            <!-- Pair New PC (Desktop Node) Card -->
+            <div class="card stack">
+              <h3>Ghép nối PC mới (<strong>Desktop Node</strong>)</h3>
+              <p class="muted small">
+                Tạo mã ghép nối dùng một lần có hạn dùng (mặc định 10 phút) để kết nối PC Windows, macOS hoặc Linux với <strong>Home Node</strong> mà không cần mở cổng mạng trên PC.
+              </p>
+              <div class="row wrap gap-sm">
+                <input
+                  id="desk-pair-name"
+                  class="grow"
+                  type="text"
+                  maxlength="120"
+                  autocomplete="off"
+                  placeholder="Tên gợi nhớ PC (tùy chọn, vd: PC Phòng làm việc)"
+                />
+                <button type="button" id="desk-pair-btn" class="btn btn-primary">Tạo mã ghép nối PC</button>
+              </div>
+              <div id="desk-pair-feedback" class="alert hidden" role="status"></div>
+
+              <div id="desk-pair-result" class="desktop-pair-box stack hidden">
+                <div class="row between wrap gap-sm">
+                  <div class="small">
+                    <strong>Mã ghép nối 1 lần:</strong>
+                    <code id="desk-pair-code"></code>
+                  </div>
+                  <span class="small muted">Hết hạn: <span id="desk-pair-expires">—</span></span>
+                </div>
+                <div class="small muted">
+                  Sao chép và chạy lệnh một dòng dưới đây trên PC cần ghép nối (tự tải &amp; kiểm tra SHA-256 cho <code>agent-desktop</code>, không cần Node.js):
+                </div>
+                <div class="row wrap gap-sm">
+                  <code id="desk-pair-cmd" class="code-block small grow"></code>
+                  <button type="button" id="desk-pair-copy-btn" class="btn btn-secondary btn-sm">Sao chép lệnh</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Global Configuration Form -->
             <div class="card stack">
               <h3>Cấu hình bật/tắt &amp; danh sách ứng dụng được phép</h3>
               <p class="muted small">
-                Chỉ khai báo các ứng dụng ít rủi ro trong <code>app allowlist</code>. Mọi ứng dụng ngoài danh sách sẽ bị <strong>Assistant Core</strong> từ chối tức thì trước khi gửi tới <code>agent-desktop</code>.
+                Chỉ khai báo các ứng dụng ít rủi ro trong <code>app allowlist</code>. Mọi ứng dụng ngoài danh sách sẽ bị <strong>Assistant Core</strong> từ chối tức thì trước khi chuyển tiếp tới <strong>Desktop Node</strong>.
               </p>
               <form id="desk-config-form" class="stack">
                 <label class="checkbox-inline">
                   <input type="checkbox" id="desk-enabled-checkbox" />
-                  <strong>Bật điều khiển máy tính cục bộ (<code>agent-desktop</code> — chỉ Owner)</strong>
+                  <strong>Bật điều khiển máy tính qua Desktop Node (<code>agent-desktop</code> — chỉ Owner)</strong>
                 </label>
 
                 <div class="field-group">
@@ -1480,19 +1549,6 @@
                   ></textarea>
                 </div>
 
-                <div class="field-group">
-                  <label for="desk-binary-path">
-                    Đường dẫn thực thi <code>agent-desktop</code> tùy chỉnh (tùy chọn — để trống để tự tìm trên PATH)
-                  </label>
-                  <input
-                    id="desk-binary-path"
-                    type="text"
-                    maxlength="512"
-                    autocomplete="off"
-                    placeholder="vd: C:\Users\Owner\AppData\Roaming\npm\agent-desktop.cmd"
-                  />
-                </div>
-
                 <div class="row between wrap gap-sm">
                   <span id="desk-config-meta" class="small muted">Chưa có cập nhật cấu hình.</span>
                   <button type="submit" id="desk-save-config-btn" class="btn btn-primary">Lưu cấu hình</button>
@@ -1502,27 +1558,34 @@
 
               <div id="desk-curated-tools-detail" class="small muted desktop-tool-detail"></div>
             </div>
+          </div>
 
-            <!-- Inline Vietnamese Installation Quick-Guide -->
-            <div class="card stack">
-              <h3>Hướng dẫn cài đặt nhanh <code>agent-desktop</code></h3>
-              <p class="muted small">
-                Cài đặt toàn cục bằng Node.js (npm) trên máy chạy <strong>Assistant Core</strong>, sau đó bấm <strong>Kiểm tra agent-desktop</strong> trước khi bật:
-              </p>
-              <div class="row wrap gap-sm">
-                <code id="desk-install-cmd" class="code-block small grow">npm install -g agent-desktop</code>
-                <button type="button" id="desk-copy-install-btn" class="btn btn-secondary btn-sm">Sao chép</button>
-              </div>
-              <ol class="small muted connector-guide-list">
-                <li><strong>Windows (UI Automation)</strong>: Sử dụng Windows UI Automation tích hợp sẵn, không cần quyền quản trị cho ứng dụng người dùng thông thường (<code>Notepad</code>, <code>Calculator</code>, <code>Code</code>).</li>
-                <li><strong>macOS (Accessibility)</strong>: Vào <strong>System Settings → Privacy &amp; Security → Accessibility</strong> và cấp quyền cho Terminal hoặc tiến trình chạy <strong>Assistant Core</strong>.</li>
-                <li><strong>Linux (AT-SPI)</strong>: Cài đặt <code>at-spi2-core</code> và chạy trong phiên desktop X11/Wayland hợp lệ.</li>
-                <li>Bấm <strong>Kiểm tra agent-desktop</strong> để xác minh binary &amp; driver trợ năng (hoạt động ngay cả khi đang tắt), thêm <code>app allowlist</code> rồi mới bật và bấm <strong>Lưu cấu hình</strong>.</li>
-                <li>Bất cứ khi nào cần dừng khẩn cấp, bấm <strong>Ngắt khẩn cấp (Kill Switch)</strong> để chấm dứt ngay tiến trình MCP và ghi <strong>Receipt</strong> kiểm toán.</li>
-              </ol>
-              <div class="small muted">
-                Xem hướng dẫn chi tiết theo từng hệ điều hành và mô hình bảo mật tại <code>docs/DESKTOP_AUTOMATION_GUIDE.md</code>.
-              </div>
+          <!-- Inline 2-Step Vietnamese Quick-Guide -->
+          <div class="card stack">
+            <h3>Hướng dẫn kết nối nhanh 2 bước (không cần Node.js)</h3>
+            <p class="muted small">
+              Cài binary gốc <code>agent-desktop v1.4.1</code> đã kiểm chứng SHA-256 trên PC cá nhân rồi ghép nối về <strong>Home Node</strong> (hoạt động giống nhau cho cả máy cục bộ <code>127.0.0.1:8001</code> lẫn mạng LAN/VPN):
+            </p>
+            <div class="row wrap gap-sm">
+              <code id="desk-install-cmd" class="code-block small grow">python scripts/install_agent_desktop.py</code>
+              <button type="button" id="desk-copy-install-btn" class="btn btn-secondary btn-sm">Sao chép</button>
+            </div>
+            <ol class="small muted connector-guide-list">
+              <li>
+                <strong>Bước 1 — Cài <code>agent-desktop</code> gốc &amp; cấp quyền trợ năng OS</strong> (tùy chọn chạy lệnh trên hoặc để cờ <code>--install-binary</code> tự cài, hoàn toàn không cần Node.js):
+                <strong>Windows (UI Automation)</strong> có sẵn không cần quyền quản trị cho ứng dụng thông thường;
+                <strong>macOS (Accessibility)</strong> cấp quyền trong <em>System Settings → Privacy &amp; Security → Accessibility</em>;
+                <strong>Linux (AT-SPI)</strong> cài <code>at-spi2-core</code> và chạy trong phiên desktop X11/Wayland.
+              </li>
+              <li>
+                <strong>Bước 2 — Ghép nối PC &amp; kiểm tra</strong>: Bấm <strong>Tạo mã ghép nối PC</strong> ở trên rồi chạy lệnh <code>python -m desktop_node --server ... --pair-code ... --install-binary</code> trên PC. Khi PC hiện <strong>Online</strong> trong bảng, bấm <strong>Kiểm tra</strong>, khai báo <code>app allowlist</code> rồi mới bật và bấm <strong>Lưu cấu hình</strong>.
+              </li>
+              <li>
+                <strong>Vận hành an toàn</strong>: Mọi thao tác <code>HIGH</code> luôn qua <strong>Approval Request</strong> và mọi nội dung màn hình chịu <strong>Taint Lock</strong>. Có thể bấm <strong>Kill Switch</strong> hoặc <strong>Thu hồi</strong> ngay trên từng PC hoặc toàn hệ thống để ngắt tức thì và ghi sổ cái <strong>Receipt</strong>.
+              </li>
+            </ol>
+            <div class="small muted">
+              Xem hướng dẫn chi tiết theo từng hệ điều hành và mô hình bảo mật tại <code>docs/DESKTOP_AUTOMATION_GUIDE.md</code>.
             </div>
           </div>
         </section>

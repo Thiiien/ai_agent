@@ -755,6 +755,19 @@ input:focus, select:focus, textarea:focus {
   line-height: 1.5;
 }
 
+.desktop-pair-box {
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+}
+
+.desktop-node-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
 @media (max-width: 960px) {
   .console-shell {
     grid-template-columns: 1fr;

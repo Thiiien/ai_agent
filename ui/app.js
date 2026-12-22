@@ -3678,7 +3678,7 @@ function bindConnectorEvents() {
   });
 }
 
-/* ---------------- 12. DESKTOP AUTOMATION (AGENT-DESKTOP) ---------------- */
+/* ---------------- 12. DESKTOP AUTOMATION (AGENT-DESKTOP / DESKTOP NODES) ---------------- */
 
 function parseDesktopAllowedApps(raw) {
   return String(raw || "")
@@ -3687,12 +3687,100 @@ function parseDesktopAllowedApps(raw) {
     .filter(Boolean);
 }
 
+function renderDesktopNodes(nodes) {
+  const tbody = $("desk-nodes-tbody");
+  if (!tbody) return;
+  const list = Array.isArray(nodes) ? nodes : [];
+  if (!list.length) {
+    tbody.innerHTML = `<tr><td colspan="6" class="muted small">Chưa có Desktop Node nào được ghép nối. Bấm <strong>Tạo mã ghép nối PC</strong> bên dưới để kết nối PC đầu tiên.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = list
+    .map((node) => {
+      const nodeId = String(node.node_id || "");
+      const name = String(node.name || nodeId || "PC");
+      const hostname = String(node.hostname || "").trim();
+      const platform = String(node.platform || "").trim();
+      const isRevoked = String(node.status || "") === "revoked";
+      const isOnline = Boolean(node.online) && !isRevoked;
+
+      const connBadge = isRevoked
+        ? `<span class="badge badge-danger">Đã thu hồi</span>`
+        : isOnline
+          ? `<span class="badge badge-ok">Online</span>`
+          : `<span class="badge badge-neutral">Offline</span>`;
+
+      let healthBadge = "";
+      if (isRevoked) {
+        healthBadge = `<span class="badge badge-neutral">Đã vô hiệu</span>`;
+      } else if (!node.binary_available) {
+        healthBadge = `<span class="badge badge-warn">Binary: Chưa cài</span>`;
+      } else if (node.driver_healthy === true) {
+        healthBadge = `<span class="badge badge-ok">Binary &amp; Driver OS: Sẵn sàng</span>`;
+      } else if (node.driver_healthy === false) {
+        healthBadge = `<span class="badge badge-danger">Driver OS lỗi</span>`;
+      } else {
+        healthBadge = `<span class="badge badge-neutral">Binary: Sẵn sàng (chưa kiểm tra driver)</span>`;
+      }
+
+      const errSnippet =
+        !isRevoked && node.driver_error
+          ? `<div class="small muted">${escapeHtml(String(node.driver_error))}</div>`
+          : "";
+      const hostInfo = [hostname, platform].filter(Boolean).join(" · ") || "—";
+      const seenText = node.last_seen_at ? formatTime(node.last_seen_at) : "—";
+      const safeIdAttr = escapeHtml(nodeId);
+
+      return `
+        <tr>
+          <td>
+            <div><strong>${escapeHtml(name)}</strong></div>
+            <div class="small muted"><code>${escapeHtml(nodeId)}</code></div>
+          </td>
+          <td class="small">${escapeHtml(hostInfo)}</td>
+          <td>${connBadge}</td>
+          <td>${healthBadge}${errSnippet}</td>
+          <td class="small muted">${escapeHtml(seenText)}</td>
+          <td>
+            <div class="desktop-node-actions">
+              <button type="button" class="btn btn-secondary btn-sm" data-desk-action="test" data-node-id="${safeIdAttr}" ${
+        !isOnline || isRevoked ? "disabled" : ""
+      }>Kiểm tra</button>
+              <button type="button" class="btn btn-danger btn-sm" data-desk-action="kill" data-node-id="${safeIdAttr}" ${
+        isRevoked ? "disabled" : ""
+      }>Kill Switch</button>
+              <button type="button" class="btn btn-danger btn-sm" data-desk-action="revoke" data-node-id="${safeIdAttr}" ${
+        isRevoked ? "disabled" : ""
+      }>Thu hồi</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+function renderDesktopPairingCode(res) {
+  const box = $("desk-pair-result");
+  const codeEl = $("desk-pair-code");
+  const expEl = $("desk-pair-expires");
+  const cmdEl = $("desk-pair-cmd");
+  if (!box || !res) return;
+
+  if (codeEl) codeEl.textContent = String(res.code || "");
+  if (expEl) expEl.textContent = res.expires_at ? formatTime(res.expires_at) : "—";
+  if (cmdEl) cmdEl.textContent = String(res.pair_command || "");
+  box.classList.remove("hidden");
+}
+
 function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (!data) return;
 
   const enabledBadge = $("desk-enabled-badge");
+  const nodesBadge = $("desk-nodes-badge");
+  const nodesSummaryEl = $("desk-nodes-summary");
   const binaryBadge = $("desk-binary-badge");
-  const processBadge = $("desk-process-badge");
   const toolCountsEl = $("desk-tool-counts");
   const metaEl = $("desk-meta");
   const binaryErrEl = $("desk-binary-error");
@@ -3700,19 +3788,32 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   const toolDetailEl = $("desk-curated-tools-detail");
   const enabledInput = $("desk-enabled-checkbox");
   const appsInput = $("desk-allowed-apps");
-  const binaryInput = $("desk-binary-path");
 
   const isEnabled = Boolean(data.enabled);
   const binAvail = Boolean(data.binary_available);
-  const procRunning = Boolean(data.process_running);
+  const onlineCount = Number(data.online_node_count || 0);
+  const pairedCount = Number(data.paired_node_count || 0);
+  const nodesLabel = `${onlineCount}/${pairedCount} PC đang online`;
 
   if (enabledBadge) {
     enabledBadge.className = `badge ${isEnabled ? "badge-ok" : "badge-neutral"}`;
     enabledBadge.textContent = isEnabled ? "Đang bật" : "Tắt mặc định";
   }
 
+  if (nodesBadge) {
+    nodesBadge.className = `badge ${onlineCount > 0 ? "badge-ok" : "badge-neutral"}`;
+    nodesBadge.textContent = nodesLabel;
+  }
+
+  if (nodesSummaryEl) {
+    nodesSummaryEl.textContent = nodesLabel;
+  }
+
   if (binaryBadge) {
-    if (!binAvail) {
+    if (onlineCount === 0) {
+      binaryBadge.className = "badge badge-neutral";
+      binaryBadge.textContent = "Chưa có PC online";
+    } else if (!binAvail) {
       binaryBadge.className = "badge badge-warn";
       binaryBadge.textContent = "Binary: Chưa cài";
     } else if (data.driver_healthy === true) {
@@ -3725,13 +3826,6 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
       binaryBadge.className = "badge badge-neutral";
       binaryBadge.textContent = "Binary: Sẵn sàng (chưa kiểm tra driver)";
     }
-  }
-
-  if (processBadge) {
-    processBadge.className = `badge ${procRunning ? "badge-ok" : "badge-neutral"}`;
-    processBadge.textContent = procRunning
-      ? `Tiến trình MCP: Đang chạy${data.process_pid ? ` (PID ${data.process_pid})` : ""}`
-      : "Tiến trình MCP: Đang dừng";
   }
 
   const obsTools = Array.isArray(data.curated_observation_tools)
@@ -3755,17 +3849,14 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   }
 
   if (metaEl) {
-    const parts = [];
-    parts.push(
-      `Binary: ${data.binary_resolved || data.binary_configured || "agent-desktop"}`
-    );
-    parts.push(
+    const parts = [
+      `Desktop Nodes: ${nodesLabel}`,
       `Allowlist: ${
         Array.isArray(data.allowed_apps) && data.allowed_apps.length
           ? `${data.allowed_apps.length} ứng dụng`
           : "Chưa cấu hình"
-      }`
-    );
+      }`,
+    ];
     if (data.last_kill_switch_at) {
       parts.push(`Kill Switch gần nhất: ${formatTime(data.last_kill_switch_at)}`);
     }
@@ -3806,12 +3897,8 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
     if (forceFormSync) delete appsInput.dataset.dirty;
   }
 
-  if (
-    binaryInput &&
-    (forceFormSync || (binaryInput !== document.activeElement && binaryInput.dataset.dirty !== "1"))
-  ) {
-    binaryInput.value = String(data.binary_path || "");
-    if (forceFormSync) delete binaryInput.dataset.dirty;
+  if (Array.isArray(data.nodes)) {
+    renderDesktopNodes(data.nodes);
   }
 }
 
@@ -3820,10 +3907,12 @@ function renderDesktopTestResult(res) {
   if (!box || !res) return;
 
   const ok = Boolean(res.ok);
+  const online = Boolean(res.online);
   const binOk = Boolean(res.binary_available);
   const driverOk = Boolean(res.driver_healthy);
   const summaryCls = ok ? "alert-ok" : "alert-warn";
-  const summaryText = res.detail || (ok ? "agent-desktop sẵn sàng." : "agent-desktop chưa sẵn sàng.");
+  const nodeTag = res.node_name || res.node_id ? ` [${res.node_name || res.node_id}]` : "";
+  const summaryText = `${res.detail || (ok ? "agent-desktop sẵn sàng." : "agent-desktop chưa sẵn sàng.")}${nodeTag}`;
 
   let driverDetail = "Chưa thể kiểm tra driver trợ năng OS.";
   if (driverOk) {
@@ -3836,13 +3925,24 @@ function renderDesktopTestResult(res) {
     } else {
       driverDetail = "OS accessibility driver phản hồi khỏe mạnh.";
     }
-  } else if (res.error) {
-    driverDetail = String(res.error);
+  } else if (res.driver_error || res.error) {
+    driverDetail = String(res.driver_error || res.error);
   }
+
+  const nodeDesc = [res.node_name, res.node_id, res.platform].filter(Boolean).join(" · ") || "Chưa chọn Desktop Node";
 
   box.innerHTML = `
     <div class="alert ${summaryCls}">${escapeHtml(summaryText)}</div>
     <div class="connector-service-grid">
+      <div class="connector-service-card">
+        <div class="row between gap-sm">
+          <strong>Desktop Node</strong>
+          <span class="badge ${online ? "badge-ok" : "badge-danger"}">${escapeHtml(
+    online ? "Online" : "Offline"
+  )}</span>
+        </div>
+        <div class="small muted">${escapeHtml(nodeDesc)}</div>
+      </div>
       <div class="connector-service-card">
         <div class="row between gap-sm">
           <strong>Binary <code>agent-desktop</code></strong>
@@ -3851,7 +3951,7 @@ function renderDesktopTestResult(res) {
   )}</span>
         </div>
         <div class="small muted">${escapeHtml(
-          res.binary_resolved || res.error || res.binary_configured || "agent-desktop"
+          res.binary_resolved || res.driver_error || res.error || res.binary_configured || "agent-desktop"
         )}</div>
       </div>
       <div class="connector-service-card">
@@ -3869,8 +3969,25 @@ function renderDesktopTestResult(res) {
 }
 
 async function loadDesktopTab({ forceFormSync = false } = {}) {
-  const data = await apiFetch("/api/v1/owner/desktop/status");
-  renderDesktopStatus(data, { forceFormSync });
+  const [statusData, nodesData] = await Promise.all([
+    apiFetch("/api/v1/owner/desktop/status"),
+    apiFetch("/api/v1/owner/desktop/nodes"),
+  ]);
+  renderDesktopStatus(
+    {
+      ...statusData,
+      nodes: Array.isArray(nodesData?.nodes) ? nodesData.nodes : statusData.nodes || [],
+      online_node_count:
+        typeof nodesData?.online_count === "number"
+          ? nodesData.online_count
+          : statusData.online_node_count,
+      paired_node_count:
+        typeof nodesData?.paired_count === "number"
+          ? nodesData.paired_count
+          : statusData.paired_node_count,
+    },
+    { forceFormSync }
+  );
 }
 
 function bindDesktopEvents() {
@@ -3883,24 +4000,56 @@ function bindDesktopEvents() {
   $("desk-allowed-apps")?.addEventListener("input", (e) => {
     e.target.dataset.dirty = "1";
   });
-  $("desk-binary-path")?.addEventListener("input", (e) => {
-    e.target.dataset.dirty = "1";
-  });
 
   $("desk-refresh-btn")?.addEventListener("click", async () => {
     try {
       await loadDesktopTab();
-      showToast("Đã làm mới trạng thái điều khiển máy tính (agent-desktop).");
+      showToast("Đã làm mới trạng thái Desktop Nodes (agent-desktop).");
     } catch (err) {
       showToast(`Lỗi làm mới trạng thái desktop: ${err.message}`);
     }
   });
 
   $("desk-copy-install-btn")?.addEventListener("click", async () => {
-    const cmd = $("desk-install-cmd")?.textContent?.trim() || "npm install -g agent-desktop";
+    const cmd = $("desk-install-cmd")?.textContent?.trim() || "python scripts/install_agent_desktop.py";
     try {
       await navigator.clipboard.writeText(cmd);
       showToast("Đã sao chép lệnh cài đặt agent-desktop.");
+    } catch {
+      showToast("Không thể truy cập clipboard tự động; hãy sao chép thủ công.");
+    }
+  });
+
+  $("desk-pair-btn")?.addEventListener("click", async () => {
+    const btn = $("desk-pair-btn");
+    const nodeName = String($("desk-pair-name")?.value || "").trim();
+    btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/v1/owner/desktop/nodes/pairing-code", {
+        method: "POST",
+        body: { node_name: nodeName },
+      });
+      renderDesktopPairingCode(res);
+      setInlineFeedback(
+        "desk-pair-feedback",
+        "Đã tạo mã ghép nối dùng 1 lần (không lưu bản rõ). Chạy lệnh bên dưới trên PC của Owner trước khi hết hạn.",
+        "ok"
+      );
+      showToast("Đã tạo mã ghép nối Desktop Node.");
+    } catch (err) {
+      setInlineFeedback("desk-pair-feedback", `Lỗi tạo mã ghép nối: ${err.message}`, "danger");
+      showToast(`Lỗi tạo mã ghép nối PC: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("desk-pair-copy-btn")?.addEventListener("click", async () => {
+    const cmd = $("desk-pair-cmd")?.textContent?.trim() || "";
+    if (!cmd) return;
+    try {
+      await navigator.clipboard.writeText(cmd);
+      showToast("Đã sao chép lệnh ghép nối Desktop Node.");
     } catch {
       showToast("Không thể truy cập clipboard tự động; hãy sao chép thủ công.");
     }
@@ -3911,7 +4060,6 @@ function bindDesktopEvents() {
     const saveBtn = $("desk-save-config-btn");
     const enabled = Boolean($("desk-enabled-checkbox")?.checked);
     const allowedApps = parseDesktopAllowedApps($("desk-allowed-apps")?.value || "");
-    const binaryPath = String($("desk-binary-path")?.value || "").trim();
 
     saveBtn.disabled = true;
     try {
@@ -3920,7 +4068,6 @@ function bindDesktopEvents() {
         body: {
           enabled,
           allowed_apps: allowedApps,
-          binary_path: binaryPath,
         },
       });
       renderDesktopStatus(saved, { forceFormSync: true });
@@ -3943,7 +4090,7 @@ function bindDesktopEvents() {
   $("desk-test-btn")?.addEventListener("click", async () => {
     const btn = $("desk-test-btn");
     btn.disabled = true;
-    setInlineFeedback("desk-action-feedback", "Đang kiểm tra binary agent-desktop và OS accessibility driver...", "neutral");
+    setInlineFeedback("desk-action-feedback", "Đang kiểm tra Desktop Node, agent-desktop và OS accessibility driver...", "neutral");
     try {
       const res = await apiFetch("/api/v1/owner/desktop/test", {
         method: "POST",
@@ -3952,15 +4099,15 @@ function bindDesktopEvents() {
       setInlineFeedback(
         "desk-action-feedback",
         res.ok
-          ? "Kiểm tra thành công: agent-desktop và driver trợ năng sẵn sàng."
-          : `Kiểm tra hoàn tất (chưa sẵn sàng): ${res.error || res.detail || "Vui lòng xem chi tiết bên dưới."}`,
+          ? "Kiểm tra thành công: Desktop Node, agent-desktop và driver trợ năng sẵn sàng."
+          : `Kiểm tra hoàn tất (chưa sẵn sàng): ${res.driver_error || res.error || res.detail || "Vui lòng xem chi tiết bên dưới."}`,
         res.ok ? "ok" : "warn"
       );
       await loadDesktopTab();
       showToast(
         res.ok
-          ? "Kiểm tra agent-desktop thành công."
-          : "agent-desktop chưa sẵn sàng; xem chi tiết hướng dẫn cài đặt."
+          ? "Kiểm tra Desktop Node thành công."
+          : "Desktop Node chưa sẵn sàng; xem chi tiết bên dưới."
       );
     } catch (err) {
       setInlineFeedback("desk-action-feedback", `Lỗi kiểm tra agent-desktop: ${err.message}`, "danger");
@@ -3993,10 +4140,82 @@ function bindDesktopEvents() {
         res.message || "Đã kích hoạt Kill Switch và tắt điều khiển máy tính.",
         "ok"
       );
-      showToast("Đã kích hoạt Ngắt khẩn cấp (Kill Switch) cho agent-desktop.");
+      showToast("Đã kích hoạt Ngắt khẩn cấp (Kill Switch) cho toàn bộ Desktop Nodes.");
     } catch (err) {
       setInlineFeedback("desk-action-feedback", `Lỗi kích hoạt Kill Switch: ${err.message}`, "danger");
       showToast(`Lỗi kích hoạt Kill Switch: ${err.message}`);
+    } finally {
+      btn.disabled = false;
+    }
+  });
+
+  $("desk-nodes-tbody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-desk-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.deskAction;
+    const nodeId = btn.dataset.nodeId;
+    if (!nodeId) return;
+
+    if (action === "revoke") {
+      if (
+        !confirm(
+          `Thu hồi vĩnh viễn Desktop Node '${nodeId}'? PC này sẽ bị ngắt kết nối ngay lập tức và không thể kết nối lại bằng mã thông báo cũ.`
+        )
+      ) {
+        return;
+      }
+    }
+
+    btn.disabled = true;
+    try {
+      if (action === "test") {
+        const res = await apiFetch(`/api/v1/owner/desktop/nodes/${encodeURIComponent(nodeId)}/test`, {
+          method: "POST",
+        });
+        renderDesktopTestResult(res);
+        setInlineFeedback(
+          "desk-action-feedback",
+          res.ok
+            ? `PC '${nodeId}' sẵn sàng (agent-desktop & driver OS khỏe mạnh).`
+            : `PC '${nodeId}' chưa sẵn sàng: ${res.driver_error || res.error || res.detail || ""}`,
+          res.ok ? "ok" : "warn"
+        );
+        await loadDesktopTab();
+      } else if (action === "kill") {
+        const res = await apiFetch("/api/v1/owner/desktop/kill-switch", {
+          method: "POST",
+          body: { node_id: nodeId, reason: "owner_console_node_kill_switch" },
+        });
+        if (res.status) {
+          renderDesktopStatus(res.status);
+        } else {
+          await loadDesktopTab();
+        }
+        setInlineFeedback(
+          "desk-action-feedback",
+          res.message || `Đã kích hoạt Kill Switch cho Desktop Node '${nodeId}'.`,
+          "ok"
+        );
+        showToast(`Đã kích hoạt Kill Switch cho PC '${nodeId}'.`);
+      } else if (action === "revoke") {
+        const res = await apiFetch(`/api/v1/owner/desktop/nodes/${encodeURIComponent(nodeId)}`, {
+          method: "DELETE",
+        });
+        if (res.status) {
+          renderDesktopStatus(res.status);
+        } else {
+          await loadDesktopTab();
+        }
+        setInlineFeedback(
+          "desk-action-feedback",
+          `Đã thu hồi vĩnh viễn Desktop Node '${nodeId}' và ghi sổ Receipt.`,
+          "ok"
+        );
+        showToast(`Đã thu hồi Desktop Node '${nodeId}'.`);
+      }
+    } catch (err) {
+      setInlineFeedback("desk-action-feedback", `Lỗi thao tác trên PC '${nodeId}': ${err.message}`, "danger");
+      showToast(`Lỗi thao tác trên PC '${nodeId}': ${err.message}`);
     } finally {
       btn.disabled = false;
     }

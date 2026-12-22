@@ -16,16 +16,14 @@ from app.desktop.guards import (
     CURATED_ACTION_TOOLS,
     CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
-    REF_ACTION_TOOLS,
     DesktopError,
     DesktopPolicyError,
     DesktopTimeoutError,
     DesktopUnavailableError,
-    _canonical_app_name,
+    enforce_app_policy_pre,
+    evaluate_driver_health,
     extract_snapshot_app,
-    extract_snapshot_id_from_ref,
     extract_snapshot_ids_from_payload,
-    extract_target_app,
     is_app_allowed,
     parse_json_container,
     sanitize_desktop_output,
@@ -74,48 +72,7 @@ def _build_exec_argv(resolved_binary: str, mcp_args: Sequence[str]) -> list[str]
     return [resolved_binary, *mcp_args]
 
 
-def _evaluate_driver_health(payload: Any) -> tuple[bool, str | None]:
-    if isinstance(payload, str):
-        parsed = parse_json_container(payload)
-        if parsed is not None:
-            return _evaluate_driver_health(parsed)
-        return True, None
-    if not isinstance(payload, Mapping):
-        return True, None
-
-    raw_err = payload.get("error")
-    err_str = ""
-    if isinstance(raw_err, str) and raw_err.strip():
-        err_str = sanitize_desktop_text(raw_err.strip())
-    elif isinstance(raw_err, Mapping) and raw_err:
-        err_str = sanitize_desktop_text(str(raw_err.get("message") or raw_err))
-
-    for flag_key in (
-        "healthy",
-        "ok",
-        "driver_healthy",
-        "accessibility_granted",
-        "permissions_ok",
-    ):
-        if payload.get(flag_key) is False:
-            fallback = (
-                err_str
-                or sanitize_desktop_text(str(payload.get("message") or payload.get("detail") or "").strip())
-                or f"OS accessibility driver reported {flag_key}=false."
-            )
-            return False, fallback
-
-    if err_str:
-        return False, err_str
-
-    for nested_key in ("driver", "accessibility", "permissions"):
-        nested = payload.get(nested_key)
-        if isinstance(nested, Mapping):
-            ok_nested, err_nested = _evaluate_driver_health(nested)
-            if not ok_nested:
-                return False, err_nested
-
-    return True, None
+_evaluate_driver_health = evaluate_driver_health
 
 
 async def _terminate_subprocess(
@@ -473,81 +430,13 @@ class AgentDesktopMCPClient:
         arguments: Mapping[str, Any],
         allowed_apps: Sequence[str],
     ) -> str:
-        target_app = extract_target_app(arguments)
-
-        if tool_name in APP_TARGETED_ACTION_TOOLS:
-            if not allowed_apps:
-                raise DesktopPolicyError(
-                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                    "before executing desktop actions."
-                )
-            if not target_app:
-                raise DesktopPolicyError(
-                    f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' target."
-                )
-            if not is_app_allowed(target_app, allowed_apps):
-                raise DesktopPolicyError(
-                    f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
-                )
-            return target_app
-
-        if tool_name in REF_ACTION_TOOLS:
-            if not allowed_apps:
-                raise DesktopPolicyError(
-                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                    "before executing desktop actions."
-                )
-            if target_app and not is_app_allowed(target_app, allowed_apps):
-                raise DesktopPolicyError(
-                    f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
-                )
-            ref_val = arguments.get("ref")
-            if isinstance(ref_val, str) and ref_val.strip():
-                snap_id = extract_snapshot_id_from_ref(ref_val)
-                if snap_id and snap_id in self._snapshot_apps:
-                    snap_app = self._snapshot_apps[snap_id]
-                    if not is_app_allowed(snap_app, allowed_apps):
-                        raise DesktopPolicyError(
-                            f"Snapshot ref '{ref_val}' targets '{snap_app}', which is not in Owner's allowed_apps."
-                        )
-                    if target_app and _canonical_app_name(target_app) != _canonical_app_name(snap_app):
-                        raise DesktopPolicyError(
-                            f"Snapshot ref '{ref_val}' belongs to '{snap_app}', which mismatches target app '{target_app}'."
-                        )
-                    return snap_app
-            if target_app:
-                return target_app
-            if self._last_active_app:
-                if not is_app_allowed(self._last_active_app, allowed_apps):
-                    raise DesktopPolicyError(
-                        f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
-                    )
-                return self._last_active_app
-            raise DesktopPolicyError(
-                f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' or a ref from an allowlisted snapshot."
-            )
-
-        if tool_name == "desktop_snapshot":
-            if not allowed_apps:
-                raise DesktopPolicyError(
-                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                    "before capturing a desktop snapshot."
-                )
-            if target_app:
-                if not is_app_allowed(target_app, allowed_apps):
-                    raise DesktopPolicyError(
-                        f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
-                    )
-                return target_app
-            if self._last_active_app and not is_app_allowed(
-                self._last_active_app, allowed_apps
-            ):
-                raise DesktopPolicyError(
-                    f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
-                )
-            return ""
-
-        return target_app
+        return enforce_app_policy_pre(
+            tool_name,
+            arguments,
+            allowed_apps,
+            snapshot_apps=self._snapshot_apps,
+            last_active_app=self._last_active_app,
+        )
 
     def _extract_mcp_result(self, raw_result: Any) -> Any:
         if not isinstance(raw_result, Mapping):

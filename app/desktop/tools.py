@@ -18,7 +18,7 @@ from app.desktop.guards import (
     is_direct_desktop_owner,
     sanitize_desktop_text,
 )
-from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.node_hub import DesktopNodeHub
 from app.security.access_policy import Principal
 from app.security.secret_guard import contains_secret_or_connection_string
 from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
@@ -60,23 +60,29 @@ def _stamp_desktop_tool(fn_tool: Any, *, risk_tier: Literal["low", "high"]) -> A
 
 def build_desktop_tools(
     user: Principal,
-    desktop_client: AgentDesktopMCPClient,
+    desktop_hub: DesktopNodeHub,
     *,
     settings: Settings | None = None,
 ) -> list[Any]:
-    """Build the 11 curated Owner-only desktop automation tools backed by AgentDesktopMCPClient."""
+    """Build the 11 curated Owner-only desktop automation tools routed through DesktopNodeHub."""
     _require_desktop_owner(user)
 
     max_chars = (
         int(settings.agent_desktop_max_output_chars)
         if settings is not None
-        else int(getattr(desktop_client, "max_output_chars", MAX_TOOL_OUTPUT_CHARS))
+        else int(getattr(desktop_hub, "max_output_chars", MAX_TOOL_OUTPUT_CHARS))
     )
 
-    async def _invoke_desktop(tool_name: str, arguments: dict[str, Any] | None = None) -> str:
+    async def _invoke_desktop(
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        node_id: str | None = None,
+    ) -> str:
         # Defense-in-depth identity check at execution time.
         _require_desktop_owner(user)
         args = {k: v for k, v in (arguments or {}).items() if v is not None}
+        clean_node_id = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
         if tool_name in _DESKTOP_SECRET_BLOCKED_TOOLS and contains_secret_or_connection_string(
             json.dumps(args, ensure_ascii=False)
         ):
@@ -85,7 +91,7 @@ def build_desktop_tools(
                 "qua ứng dụng Desktop (Secret Guard)."
             )
         try:
-            resp = await desktop_client.call_tool(tool_name, args)
+            resp = await desktop_hub.call_tool(tool_name, args, node_id=clean_node_id)
         except DesktopPolicyError as exc:
             detail = sanitize_desktop_text(str(exc))
             raise PermissionError(
@@ -129,24 +135,34 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Kiểm tra trạng thái dịch vụ tự động hóa máy tính cục bộ agent-desktop và driver trợ năng "
-            "(chỉ dành riêng cho Owner)."
+            "Kiểm tra trạng thái dịch vụ tự động hóa máy tính agent-desktop và driver trợ năng "
+            "trên Desktop Node (chỉ dành riêng cho Owner)."
         )
     )
-    async def desktop_status() -> str:
-        return await _invoke_desktop("desktop_status")
+    async def desktop_status(
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
+    ) -> str:
+        return await _invoke_desktop("desktop_status", node_id=node_id)
 
     @tool(
         description=(
-            "Liệt kê các ứng dụng đang chạy trên máy tính cục bộ (chỉ-đọc, chỉ dành cho Owner)."
+            "Liệt kê các ứng dụng đang chạy trên Desktop Node (chỉ-đọc, chỉ dành cho Owner)."
         )
     )
-    async def desktop_list_apps() -> str:
-        return await _invoke_desktop("desktop_list_apps")
+    async def desktop_list_apps(
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
+    ) -> str:
+        return await _invoke_desktop("desktop_list_apps", node_id=node_id)
 
     @tool(
         description=(
-            "Liệt kê các cửa sổ đang mở trên máy tính cục bộ (tùy chọn lọc theo tên ứng dụng; chỉ dành cho Owner)."
+            "Liệt kê các cửa sổ đang mở trên Desktop Node (tùy chọn lọc theo tên ứng dụng; chỉ dành cho Owner)."
         )
     )
     async def desktop_list_windows(
@@ -154,9 +170,13 @@ def build_desktop_tools(
             str,
             Field(description="Tên ứng dụng cần lọc cửa sổ (tùy chọn)"),
         ] = "",
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload = {"app": app.strip()} if app.strip() else {}
-        return await _invoke_desktop("desktop_list_windows", payload)
+        return await _invoke_desktop("desktop_list_windows", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -177,6 +197,10 @@ def build_desktop_tools(
             int | None,
             Field(description="Độ sâu tối đa của cây giao diện (1-20, tùy chọn)", ge=1, le=20),
         ] = None,
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {}
         if app.strip():
@@ -185,7 +209,7 @@ def build_desktop_tools(
             payload["window_id"] = window_id.strip()
         if max_depth is not None:
             payload["max_depth"] = int(max_depth)
-        return await _invoke_desktop("desktop_snapshot", payload)
+        return await _invoke_desktop("desktop_snapshot", payload, node_id=node_id)
 
     # --- Curated Interaction Tools (7, HIGH Risk Tier — always require Owner Approval Request) ---
 
@@ -204,11 +228,15 @@ def build_desktop_tools(
             list[str] | None,
             Field(description="Tham số dòng lệnh tùy chọn cho ứng dụng (không chứa khóa bí mật)"),
         ] = None,
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {"app": app.strip()}
         if args:
             payload["args"] = [str(a) for a in args]
-        return await _invoke_desktop("desktop_launch", payload)
+        return await _invoke_desktop("desktop_launch", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -229,13 +257,17 @@ def build_desktop_tools(
             str,
             Field(description="Tiêu đề cửa sổ cần chọn (tùy chọn)"),
         ] = "",
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {"app": app.strip()}
         if window_id.strip():
             payload["window_id"] = window_id.strip()
         if title.strip():
             payload["title"] = title.strip()
-        return await _invoke_desktop("desktop_focus_window", payload)
+        return await _invoke_desktop("desktop_focus_window", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -260,6 +292,10 @@ def build_desktop_tools(
             bool,
             Field(description="True để nhấp đúp chuột"),
         ] = False,
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {
             "ref": ref.strip(),
@@ -268,7 +304,7 @@ def build_desktop_tools(
         }
         if app.strip():
             payload["app"] = app.strip()
-        return await _invoke_desktop("desktop_click", payload)
+        return await _invoke_desktop("desktop_click", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -297,6 +333,10 @@ def build_desktop_tools(
             bool,
             Field(description="Nhấn Enter sau khi nhập xong"),
         ] = False,
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {
             "ref": ref.strip(),
@@ -306,7 +346,7 @@ def build_desktop_tools(
         }
         if app.strip():
             payload["app"] = app.strip()
-        return await _invoke_desktop("desktop_type", payload)
+        return await _invoke_desktop("desktop_type", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -327,6 +367,10 @@ def build_desktop_tools(
             str,
             Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
         ] = "",
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {
             "ref": ref.strip(),
@@ -334,7 +378,7 @@ def build_desktop_tools(
         }
         if app.strip():
             payload["app"] = app.strip()
-        return await _invoke_desktop("desktop_set_value", payload)
+        return await _invoke_desktop("desktop_set_value", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -359,6 +403,10 @@ def build_desktop_tools(
             list[str] | None,
             Field(description="Danh sách phím bổ trợ tùy chọn (ví dụ ['ctrl', 'shift'])"),
         ] = None,
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {"key": key.strip()}
         if ref.strip():
@@ -367,7 +415,7 @@ def build_desktop_tools(
             payload["app"] = app.strip()
         if modifiers:
             payload["modifiers"] = [str(m).strip() for m in modifiers if str(m).strip()]
-        return await _invoke_desktop("desktop_press", payload)
+        return await _invoke_desktop("desktop_press", payload, node_id=node_id)
 
     @tool(
         description=(
@@ -392,6 +440,10 @@ def build_desktop_tools(
             str,
             Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
         ] = "",
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
     ) -> str:
         payload: dict[str, Any] = {
             "direction": direction,
@@ -401,7 +453,7 @@ def build_desktop_tools(
             payload["ref"] = ref.strip()
         if app.strip():
             payload["app"] = app.strip()
-        return await _invoke_desktop("desktop_scroll", payload)
+        return await _invoke_desktop("desktop_scroll", payload, node_id=node_id)
 
     observation_tools = [
         _stamp_desktop_tool(fn, risk_tier="low")

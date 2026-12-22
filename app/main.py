@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Callable, Sequence
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager, suppress
 from typing import Any
 
@@ -34,7 +34,9 @@ from app.connectors.google_oauth import GoogleOAuthManager
 from app.connectors.store import ExternalConnectorStore
 from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, resolve_runtime_dir
-from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.node_hub import DesktopNodeHub
+from app.desktop.node_store import DesktopNodeStore
+from app.desktop.relay_routes import router as desktop_relay_router
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
@@ -97,7 +99,7 @@ def create_app(
     scheduler_clock: Callable[[], Any] | None = None,
     scheduler_poll_interval: float = DEFAULT_POLL_INTERVAL_SECONDS,
     enable_scheduler: bool = True,
-    desktop_command_override: Sequence[str] | None = None,
+    desktop_node_clock: Callable[[], Any] | None = None,
 ) -> FastAPI:
     resolved_settings = settings or Settings()
     if web_transport is not None:
@@ -106,11 +108,6 @@ def create_app(
         resolved_settings._dns_resolver = dns_resolver
     if bridge_transport is not None:
         resolved_settings._bridge_transport = bridge_transport
-    resolved_desktop_override: tuple[str, ...] | None = (
-        tuple(str(p) for p in desktop_command_override if str(p).strip()) or None
-        if desktop_command_override
-        else None
-    )
 
     db_file = resolved_settings.data_dir / "ai_agent.db"
     boot_config_loaded = db_file.is_file()
@@ -185,20 +182,25 @@ def create_app(
         if not isinstance(desktop_store, DesktopConfigStore):
             desktop_store = DesktopConfigStore(db_path, settings=resolved_settings)
             app.state.desktop_store = desktop_store
-        desktop_client = getattr(app.state, "desktop_client", None)
-        if not isinstance(desktop_client, AgentDesktopMCPClient):
-            desktop_client = AgentDesktopMCPClient(
+        desktop_node_store = getattr(app.state, "desktop_node_store", None)
+        if not isinstance(desktop_node_store, DesktopNodeStore):
+            desktop_node_store = DesktopNodeStore(db_path, clock=desktop_node_clock)
+            app.state.desktop_node_store = desktop_node_store
+        desktop_node_hub = getattr(app.state, "desktop_node_hub", None)
+        if not isinstance(desktop_node_hub, DesktopNodeHub):
+            desktop_node_hub = DesktopNodeHub(
                 desktop_store,
+                desktop_node_store,
                 settings=resolved_settings,
                 receipt_ledger=app.state.receipt_ledger,
                 approval_store=app.state.approval_store,
-                desktop_command_override=resolved_desktop_override,
             )
-            app.state.desktop_client = desktop_client
+            app.state.desktop_node_hub = desktop_node_hub
         else:
-            desktop_client.store = desktop_store
-            desktop_client.receipt_ledger = app.state.receipt_ledger
-            desktop_client.approval_store = app.state.approval_store
+            desktop_node_hub.config_store = desktop_store
+            desktop_node_hub.node_store = desktop_node_store
+            desktop_node_hub.receipt_ledger = app.state.receipt_ledger
+            desktop_node_hub.approval_store = app.state.approval_store
         proactive_engine = getattr(app.state, "proactive_engine", None)
         if not isinstance(proactive_engine, ProactiveAnnouncementEngine):
             proactive_engine = ProactiveAnnouncementEngine(
@@ -308,7 +310,7 @@ def create_app(
             yield
         finally:
             await routine_scheduler.stop()
-            await desktop_client.aclose()
+            await desktop_node_hub.aclose()
             if not vector_sync_task.done():
                 vector_sync_task.cancel()
             with suppress(asyncio.CancelledError):
@@ -367,15 +369,17 @@ def create_app(
     application.state.google_oauth = initial_google_oauth
     application.state.google_connectors = initial_google_connectors
     initial_desktop_store = DesktopConfigStore(db_file, settings=resolved_settings)
-    initial_desktop_client = AgentDesktopMCPClient(
+    initial_desktop_node_store = DesktopNodeStore(db_file, clock=desktop_node_clock)
+    initial_desktop_node_hub = DesktopNodeHub(
         initial_desktop_store,
+        initial_desktop_node_store,
         settings=resolved_settings,
         receipt_ledger=application.state.receipt_ledger,
         approval_store=application.state.approval_store,
-        desktop_command_override=resolved_desktop_override,
     )
     application.state.desktop_store = initial_desktop_store
-    application.state.desktop_client = initial_desktop_client
+    application.state.desktop_node_store = initial_desktop_node_store
+    application.state.desktop_node_hub = initial_desktop_node_hub
     initial_proactive_engine = ProactiveAnnouncementEngine(
         db_path=db_file,
         hub=application.state.voice_station_hub,
@@ -435,6 +439,7 @@ def create_app(
     application.include_router(scheduler_router)
     application.include_router(connectors_router)
     application.include_router(desktop_router)
+    application.include_router(desktop_relay_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)

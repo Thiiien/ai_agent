@@ -1,7 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import json
-import sys
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -13,8 +14,8 @@ from agent_framework.openai import OpenAIChatCompletionClient
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 
-from app.api.routes_chat import _persist_turn_taint_state
 from app.agents.assistant import assistant_session_tools
+from app.api.routes_chat import _persist_turn_taint_state
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
 from app.desktop import (
@@ -24,8 +25,9 @@ from app.desktop import (
     DESKTOP_ACTION_TOOL_NAMES,
     DESKTOP_OBSERVATION_TOOL_NAMES,
     DESKTOP_TOOL_NAMES,
-    AgentDesktopMCPClient,
     DesktopConfigStore,
+    DesktopNodeHub,
+    DesktopNodeStore,
     build_desktop_tools,
 )
 from app.main import create_app
@@ -46,7 +48,6 @@ from app.security.risk_gate import (
     session_has_untrusted_external_history,
 )
 from app.voice_station.shared_room import SHARED_ROOM_PRINCIPAL, build_shared_room_tools
-from tests.test_desktop_mcp_client import MOCK_MCP_SERVER_CODE
 
 
 async def _const_embed(texts: list[str]) -> list[list[float]]:
@@ -84,39 +85,121 @@ def _make_settings(tmp_path: Path, **overrides: Any) -> Settings:
     return settings
 
 
-@pytest.fixture
-def mock_mcp_script(tmp_path: Path) -> Path:
-    script = tmp_path / "mock_agent_desktop_mcp.py"
-    script.write_text(MOCK_MCP_SERVER_CODE, encoding="utf-8")
-    return script
+def _mock_desktop_tool_result(tool_name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    if tool_name == "desktop_status":
+        return {"healthy": True, "driver": "uia", "platform": "windows"}
+    if tool_name == "desktop_list_apps":
+        return {"apps": [{"name": "Notepad"}, {"name": "Calculator"}]}
+    if tool_name == "desktop_list_windows":
+        return {"windows": [{"id": "w1", "app": "Notepad", "title": "Untitled - Notepad"}]}
+    if tool_name == "desktop_snapshot":
+        app_name = str(arguments.get("app") or "Notepad")
+        return {
+            "snapshot_id": "s8f3k2p9",
+            "app": app_name,
+            "window": {"id": "w1", "title": f"Untitled - {app_name}"},
+            "elements": [{"ref": "@s8f3k2p9:e8", "role": "button", "name": "Save"}],
+        }
+    return {"action": tool_name, "arguments": arguments, "ok": True}
 
 
-def _build_desktop_stack(
+class _InMemoryNodeWebSocket:
+    """Minimal in-memory WebSocket double that immediately answers desktop_tool_call frames."""
+
+    def __init__(self, hub: DesktopNodeHub, node_id: str) -> None:
+        self._hub = hub
+        self._node_id = node_id
+        self.closed = False
+
+    async def send_json(self, frame: dict[str, Any]) -> None:
+        if frame.get("type") == "desktop_tool_call":
+            req_id = frame.get("request_id")
+            t_name = str(frame.get("tool_name") or "")
+            t_args = frame.get("arguments") or {}
+            self._hub.resolve_response(
+                self._node_id,
+                {
+                    "type": "tool_result",
+                    "request_id": req_id,
+                    "ok": True,
+                    "result": _mock_desktop_tool_result(t_name, t_args),
+                },
+            )
+
+    async def close(self, code: int = 1000, reason: str = "") -> None:
+        _ = (code, reason)
+        self.closed = True
+
+
+async def _build_desktop_stack(
     tmp_path: Path,
-    mock_mcp_script: Path,
     *,
     call_timeout_seconds: float = 5.0,
-    use_missing_binary: bool = False,
-) -> tuple[Settings, DesktopConfigStore, AgentDesktopMCPClient, ReceiptLedger]:
+    connect_node: bool = True,
+) -> tuple[Settings, DesktopConfigStore, DesktopNodeHub, ReceiptLedger]:
     settings = _make_settings(
         tmp_path,
-        agent_desktop_binary=(
-            str(tmp_path / "missing-agent-desktop-bin")
-            if use_missing_binary
-            else sys.executable
-        ),
         agent_desktop_call_timeout_seconds=call_timeout_seconds,
     )
     db_path = settings.data_dir / "ai_agent.db"
     store = DesktopConfigStore(db_path, settings=settings)
+    node_store = DesktopNodeStore(db_path)
     ledger = ReceiptLedger(settings.data_dir / "audit_receipts.jsonl", settings.data_dir / "keys")
-    client = AgentDesktopMCPClient(
+    hub = DesktopNodeHub(
         store,
+        node_store,
         settings=settings,
         receipt_ledger=ledger,
-        mcp_args=(str(mock_mcp_script),),
     )
-    return settings, store, client, ledger
+    if connect_node:
+        code, _, _ = await node_store.create_pairing_code(OWNER_USER_ID, node_name="Test PC")
+        record, _ = await node_store.exchange_pairing_code(
+            code, hostname="test-pc", platform="windows"
+        )
+        ws = _InMemoryNodeWebSocket(hub, record.node_id)
+        await hub.register_connection(record, ws)  # type: ignore[arg-type]
+    return settings, store, hub, ledger
+
+
+def _start_ws_node_simulator(ws: Any) -> threading.Thread:
+    def _loop() -> None:
+        while True:
+            try:
+                frame = ws.receive_json()
+            except Exception:  # noqa: BLE001
+                break
+            if not isinstance(frame, dict):
+                continue
+            if frame.get("type") == "desktop_tool_call":
+                ws.send_json(
+                    {
+                        "type": "tool_result",
+                        "request_id": frame.get("request_id"),
+                        "ok": True,
+                        "result": _mock_desktop_tool_result(
+                            str(frame.get("tool_name") or ""),
+                            frame.get("arguments") or {},
+                        ),
+                    }
+                )
+            elif frame.get("type") == "kill_switch":
+                break
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread
+
+
+def _pair_and_connect_node(client: TestClient, app: Any) -> str:
+    code, _, _ = app.state.desktop_node_store.create_pairing_code_sync(
+        OWNER_USER_ID, node_name="Owner Dev PC"
+    )
+    res = client.post(
+        "/api/v1/desktop-node/pair",
+        json={"code": code, "hostname": "dev-pc", "platform": "windows"},
+    )
+    assert res.status_code == 200
+    return str(res.json()["node_token"])
 
 
 def _openai_tool_call_response(call_id: str, name: str, arguments: dict[str, Any]) -> httpx.Response:
@@ -172,9 +255,9 @@ def _openai_text_response(text: str) -> httpx.Response:
 
 @pytest.mark.asyncio
 async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
-    tmp_path: Path, mock_mcp_script: Path
+    tmp_path: Path,
 ) -> None:
-    settings, store, client, ledger = _build_desktop_stack(tmp_path, mock_mcp_script)
+    settings, store, hub, ledger = await _build_desktop_stack(tmp_path)
     owner = Principal.from_user_id(OWNER_USER_ID)
     alice = Principal.from_user_id("alice")
     impersonated_alice = Principal.from_user_id("alice", impersonated_by=OWNER_USER_ID)
@@ -183,10 +266,10 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
         # 1. Non-Owner, Shared Room, and impersonated callers are rejected at build_desktop_tools()
         for unauthorized in (alice, SHARED_ROOM_PRINCIPAL, impersonated_alice):
             with pytest.raises(PermissionError, match="Owner"):
-                build_desktop_tools(unauthorized, client)
+                build_desktop_tools(unauthorized, hub)
 
         # 2. Owner builds the exact 11 curated tools; none accept caller-supplied user_id
-        tools = build_desktop_tools(owner, client, settings=settings)
+        tools = build_desktop_tools(owner, hub, settings=settings)
         by_name = {t.name: t for t in tools}
         assert set(by_name) == CURATED_DESKTOP_TOOLS == DESKTOP_TOOL_NAMES
         assert set(CURATED_OBSERVATION_TOOLS) == DESKTOP_OBSERVATION_TOOL_NAMES
@@ -197,6 +280,7 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
             schema = tool_obj.parameters()
             props = schema.get("properties", {}) if isinstance(schema, dict) else {}
             assert "user_id" not in props, f"Tool '{name}' must never accept user_id"
+            assert "node_id" in props, f"Tool '{name}' must accept optional node_id"
             assert is_system_owner_only_tool(name, tool_obj) is True
 
         # Risk Tiers: 4 observation LOW, 7 action unconditionally HIGH (even if metadata spoofed!)
@@ -213,13 +297,13 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
             assert get_tool_risk_tier(act, _SpoofedTool()) == "high"
 
         # 3. Disabled by default: even Owner gets ZERO desktop tools (including include_disabled_web_tools=True)
-        assert await client.is_enabled() is False
-        async with assistant_session_tools(owner, settings, desktop_client=client) as owner_disabled:
+        assert await hub.is_enabled() is False
+        async with assistant_session_tools(owner, settings, desktop_hub=hub) as owner_disabled:
             assert {t.name for t in owner_disabled}.isdisjoint(CURATED_DESKTOP_TOOLS)
         async with assistant_session_tools(
             owner,
             settings,
-            desktop_client=client,
+            desktop_hub=hub,
             include_disabled_web_tools=True,
         ) as owner_disabled_flag:
             assert {t.name for t in owner_disabled_flag}.isdisjoint(CURATED_DESKTOP_TOOLS)
@@ -230,16 +314,16 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
 
         # 4. When enabled, ONLY direct Owner receives the 11 desktop tools
         await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
-        assert await client.is_enabled() is True
+        assert await hub.is_enabled() is True
 
-        async with assistant_session_tools(owner, settings, desktop_client=client) as owner_enabled:
+        async with assistant_session_tools(owner, settings, desktop_hub=hub) as owner_enabled:
             assert CURATED_DESKTOP_TOOLS.issubset({t.name for t in owner_enabled})
 
         for unauthorized in (alice, SHARED_ROOM_PRINCIPAL, impersonated_alice):
             async with assistant_session_tools(
                 unauthorized,
                 settings,
-                desktop_client=client,
+                desktop_hub=hub,
                 include_disabled_web_tools=True,
             ) as unauth_tools:
                 assert {t.name for t in unauth_tools}.isdisjoint(CURATED_DESKTOP_TOOLS)
@@ -278,15 +362,15 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
         assert all(r["tool_name"] == "desktop_status" and r["outcome"] == "denied" for r in receipts)
         assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
     finally:
-        await client.aclose()
+        await hub.aclose()
 
 
 @pytest.mark.asyncio
 async def test_unattended_scheduled_routine_never_receives_desktop_tools(
-    tmp_path: Path, mock_mcp_script: Path
+    tmp_path: Path,
 ) -> None:
     """Even an Owner-owned Scheduled Routine while desktop automation is enabled gets ZERO desktop tools."""
-    settings, store, client, ledger = _build_desktop_stack(tmp_path, mock_mcp_script)
+    settings, store, hub, ledger = await _build_desktop_stack(tmp_path)
     try:
         await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
         seen_tool_names: list[str] = []
@@ -322,13 +406,11 @@ async def test_unattended_scheduled_routine_never_receives_desktop_tools(
             now=datetime(2026, 12, 22, 8, 0, tzinfo=timezone.utc),
         )
         assert run_log.status == "completed"
-        assert seen_tool_names  # LLM received normal tools
+        assert seen_tool_names
         assert set(seen_tool_names).isdisjoint(CURATED_DESKTOP_TOOLS)
 
-        # Defense-in-depth at RiskGateMiddleware execution boundary: even direct Owner in a
-        # routine:* session or with routine_id metadata is denied ALL desktop tools (LOW & HIGH).
         owner = Principal.from_user_id(OWNER_USER_ID)
-        desk_tools = {t.name: t for t in build_desktop_tools(owner, client, settings=settings)}
+        desk_tools = {t.name: t for t in build_desktop_tools(owner, hub, settings=settings)}
         approval_store = ApprovalStore(db_path)
         for sess_id, meta, tool_name, args in (
             ("routine:rt_abc", None, "desktop_status", {}),
@@ -356,16 +438,15 @@ async def test_unattended_scheduled_routine_never_receives_desktop_tools(
             assert gate.pending_approval is None
             assert "AccessDenied" in str(ctx.result)
     finally:
-        await client.aclose()
+        await hub.aclose()
 
 
 @pytest.mark.asyncio
 async def test_error_formatting_secret_guard_and_all_seven_actions_require_high_approval(
-    tmp_path: Path, mock_mcp_script: Path
+    tmp_path: Path,
 ) -> None:
-    settings, store, client, ledger = _build_desktop_stack(
+    settings, store, hub, ledger = await _build_desktop_stack(
         tmp_path,
-        mock_mcp_script,
         call_timeout_seconds=0.8,
     )
     owner = Principal.from_user_id(OWNER_USER_ID)
@@ -373,7 +454,7 @@ async def test_error_formatting_secret_guard_and_all_seven_actions_require_high_
 
     try:
         await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
-        tools = {t.name: t for t in build_desktop_tools(owner, client, settings=settings)}
+        tools = {t.name: t for t in build_desktop_tools(owner, hub, settings=settings)}
 
         # 1. All 4 observation tools execute at LOW tier and wrap output in <untrusted_desktop_observation>
         obs_cases = [
@@ -481,11 +562,10 @@ async def test_error_formatting_secret_guard_and_all_seven_actions_require_high_
 
             await gate.process(ctx, _never)
             assert called is False
-            assert gate.pending_approval is None  # Denied BEFORE creating ApprovalRequest!
+            assert gate.pending_approval is None
             assert "AccessDenied" in str(ctx.result)
             assert raw_secret not in str(ctx.result)
 
-            # Direct tool invocation also refuses inline secrets (defense-in-depth)
             with pytest.raises(PermissionError, match="Secret Guard"):
                 await tools[tool_name].invoke(arguments=secret_args)
 
@@ -493,47 +573,44 @@ async def test_error_formatting_secret_guard_and_all_seven_actions_require_high_
         with pytest.raises(PermissionError, match="allowed_apps"):
             await tools["desktop_launch"].invoke(arguments={"app": "Calculator"})
 
-        # Verify tool wrapper converts DesktopTimeoutError cleanly
-        orig_call_tool = client.call_tool
+        orig_call_tool = hub.call_tool
 
         async def _timeout_call_tool(*args: Any, **kwargs: Any) -> dict[str, Any]:
             from app.desktop.guards import DesktopTimeoutError
 
             raise DesktopTimeoutError("Desktop tool 'desktop_status' timed out after 0.8s.")
 
-        client.call_tool = _timeout_call_tool  # type: ignore[method-assign]
+        hub.call_tool = _timeout_call_tool  # type: ignore[method-assign]
         try:
             with pytest.raises(RuntimeError, match="hết thời gian chờ"):
                 await tools["desktop_status"].invoke(arguments={})
         finally:
-            client.call_tool = orig_call_tool  # type: ignore[method-assign]
+            hub.call_tool = orig_call_tool  # type: ignore[method-assign]
 
-        _, missing_store, missing_client, _ = _build_desktop_stack(
-            tmp_path / "missing",
-            mock_mcp_script,
-            use_missing_binary=True,
+        _, offline_store, offline_hub, _ = await _build_desktop_stack(
+            tmp_path / "offline",
+            connect_node=False,
         )
         try:
-            await missing_store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
-            missing_tools = {t.name: t for t in build_desktop_tools(owner, missing_client)}
+            await offline_store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+            offline_tools = {t.name: t for t in build_desktop_tools(owner, offline_hub)}
             with pytest.raises(RuntimeError, match="không khả dụng"):
-                await missing_tools["desktop_status"].invoke(arguments={})
+                await offline_tools["desktop_status"].invoke(arguments={})
         finally:
-            await missing_client.aclose()
+            await offline_hub.aclose()
 
-        # Verify ledger integrity & zero leaked secrets
         assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
         raw_ledger = ledger.jsonl_path.read_text(encoding="utf-8")
         for _, _, raw_secret in secret_cases:
             assert raw_secret not in raw_ledger
     finally:
-        await client.aclose()
+        await hub.aclose()
 
 
 def test_fullstack_desktop_approvals_taint_lock_multiturn_and_receipts(
-    tmp_path: Path, mock_mcp_script: Path
+    tmp_path: Path,
 ) -> None:
-    """Full-stack FastAPI test: Owner approval replay, non-Owner 403, kill-switch replay guard,
+    """Full-stack FastAPI test: Owner approval replay over WS, non-Owner 403, kill-switch replay guard,
     same-turn + multi-turn two-way Taint Lock, and Ed25519 Receipt verification."""
     web_queries_sent: list[str] = []
 
@@ -641,159 +718,163 @@ def test_fullstack_desktop_approvals_taint_lock_multiturn_and_receipts(
         embed_fn=_const_embed,
         web_transport=httpx.MockTransport(mock_web),
         enable_scheduler=False,
-        desktop_command_override=[sys.executable, str(mock_mcp_script)],
     )
 
     with TestClient(app) as client:
-        # Enable desktop automation with Notepad allowlisted
+        node_token = _pair_and_connect_node(client, app)
         app.state.desktop_store.update_config_sync(
             enabled=True,
             allowed_apps=["Notepad"],
             updated_by="owner",
         )
 
-        # 1. HIGH-risk desktop_click pauses for Owner Approval Request (202)
-        r_click = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_ACTION_CLICK nhấn nút trong Notepad", "session_id": "desk_click"},
-        )
-        assert r_click.status_code == 202
-        click_data = r_click.json()
-        assert click_data["status"] == "pending_approval"
-        appr_click_id = click_data["approval_request"]["approval_id"]
-        assert click_data["approval_request"]["tool_name"] == "desktop_click"
-        assert click_data["approval_request"]["risk_tier"] == "high"
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_token}"},
+        ) as ws:
+            _start_ws_node_simulator(ws)
 
-        # Non-Owner (alice) CANNOT view or approve Owner's desktop Approval Request
-        r_alice_list = client.get("/api/v1/approvals/pending", headers=alice_hdr)
-        assert r_alice_list.status_code == 200
-        assert all(item["approval_id"] != appr_click_id for item in r_alice_list.json())
+            # 1. HIGH-risk desktop_click pauses for Owner Approval Request (202)
+            r_click = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_ACTION_CLICK nhấn nút trong Notepad", "session_id": "desk_click"},
+            )
+            assert r_click.status_code == 202
+            click_data = r_click.json()
+            assert click_data["status"] == "pending_approval"
+            appr_click_id = click_data["approval_request"]["approval_id"]
+            assert click_data["approval_request"]["tool_name"] == "desktop_click"
+            assert click_data["approval_request"]["risk_tier"] == "high"
 
-        r_alice_approve = client.post(
-            f"/api/v1/approvals/{appr_click_id}/decide",
-            headers=alice_hdr,
-            json={"decision": "approve", "reason": "Unauthorized attempt"},
-        )
-        assert r_alice_approve.status_code == 403
+            # Non-Owner (alice) CANNOT view or approve Owner's desktop Approval Request
+            r_alice_list = client.get("/api/v1/approvals/pending", headers=alice_hdr)
+            assert r_alice_list.status_code == 200
+            assert all(item["approval_id"] != appr_click_id for item in r_alice_list.json())
 
-        # Owner approves -> replays desktop_click against real mock MCP subprocess!
-        r_owner_approve = client.post(
-            f"/api/v1/approvals/{appr_click_id}/decide",
-            headers=owner_hdr,
-            json={"decision": "approve", "reason": "Owner verified"},
-        )
-        assert r_owner_approve.status_code == 200
-        appr_res = r_owner_approve.json()
-        assert appr_res["status"] == "approved"
-        assert '"action": "desktop_click"' in appr_res["tool_output"]
-        assert appr_res["approval_receipt_seq"] is not None
-        assert appr_res["execution_receipt_seq"] is not None
+            r_alice_approve = client.post(
+                f"/api/v1/approvals/{appr_click_id}/decide",
+                headers=alice_hdr,
+                json={"decision": "approve", "reason": "Unauthorized attempt"},
+            )
+            assert r_alice_approve.status_code == 403
 
-        # 2. Same-turn Taint Lock: desktop_snapshot -> web_search BLOCKED (202, zero web egress)
-        r_snap_web = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_SNAP_THEN_WEB chụp màn hình rồi tìm web", "session_id": "desk_taint_web"},
-        )
-        assert r_snap_web.status_code == 202
-        snap_web_appr = r_snap_web.json()["approval_request"]
-        assert snap_web_appr["tool_name"] == "web_search"
-        assert snap_web_appr["risk_tier"] == "high"
-        assert snap_web_appr["taint_source"] == "private_data_taint"
-        assert web_queries_sent == []
+            # Owner approves -> replays desktop_click through DesktopNodeHub WS relay!
+            r_owner_approve = client.post(
+                f"/api/v1/approvals/{appr_click_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "approve", "reason": "Owner verified"},
+            )
+            assert r_owner_approve.status_code == 200
+            appr_res = r_owner_approve.json()
+            assert appr_res["status"] == "approved"
+            assert '"action": "desktop_click"' in appr_res["tool_output"]
+            assert appr_res["approval_receipt_seq"] is not None
+            assert appr_res["execution_receipt_seq"] is not None
 
-        # 3. Same-turn Taint Lock: desktop_snapshot -> write_personal_note BLOCKED (202, untrusted_external_content)
-        r_snap_note = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_SNAP_THEN_NOTE chụp màn hình rồi ghi chú", "session_id": "desk_taint_note"},
-        )
-        assert r_snap_note.status_code == 202
-        note_appr = r_snap_note.json()["approval_request"]
-        assert note_appr["tool_name"] == "write_personal_note"
-        assert note_appr["risk_tier"] == "high"
-        assert note_appr["taint_source"] == "untrusted_external_content"
-        assert not (settings.sandbox_dir / "owner" / "injected.md").exists()
+            # 2. Same-turn Taint Lock: desktop_snapshot -> web_search BLOCKED (202, zero web egress)
+            r_snap_web = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_SNAP_THEN_WEB chụp màn hình rồi tìm web", "session_id": "desk_taint_web"},
+            )
+            assert r_snap_web.status_code == 202
+            snap_web_appr = r_snap_web.json()["approval_request"]
+            assert snap_web_appr["tool_name"] == "web_search"
+            assert snap_web_appr["risk_tier"] == "high"
+            assert snap_web_appr["taint_source"] == "private_data_taint"
+            assert web_queries_sent == []
 
-        # 4. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 web_search BLOCKED (202)
-        r_mt_w1 = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_web"},
-        )
-        assert r_mt_w1.status_code == 200
-        r_mt_w2 = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_TURN2_WEB tìm kiếm thông tin đó", "session_id": "desk_mt_web"},
-        )
-        assert r_mt_w2.status_code == 202
-        assert r_mt_w2.json()["approval_request"]["tool_name"] == "web_search"
-        assert r_mt_w2.json()["approval_request"]["risk_tier"] == "high"
-        assert web_queries_sent == []
+            # 3. Same-turn Taint Lock: desktop_snapshot -> write_personal_note BLOCKED (202)
+            r_snap_note = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_SNAP_THEN_NOTE chụp màn hình rồi ghi chú", "session_id": "desk_taint_note"},
+            )
+            assert r_snap_note.status_code == 202
+            note_appr = r_snap_note.json()["approval_request"]
+            assert note_appr["tool_name"] == "write_personal_note"
+            assert note_appr["risk_tier"] == "high"
+            assert note_appr["taint_source"] == "untrusted_external_content"
+            assert not (settings.sandbox_dir / "owner" / "injected.md").exists()
 
-        # 5. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 manage_todo_task BLOCKED (202)
-        r_mt_t1 = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_task"},
-        )
-        assert r_mt_t1.status_code == 200
-        r_mt_t2 = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_TURN2_TASK thêm công việc", "session_id": "desk_mt_task"},
-        )
-        assert r_mt_t2.status_code == 202
-        mt_task_appr = r_mt_t2.json()["approval_request"]
-        assert mt_task_appr["tool_name"] == "manage_todo_task"
-        assert mt_task_appr["risk_tier"] == "high"
-        assert mt_task_appr["taint_source"] == "untrusted_external_content"
+            # 4. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 web_search BLOCKED (202)
+            r_mt_w1 = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_web"},
+            )
+            assert r_mt_w1.status_code == 200
+            r_mt_w2 = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_TURN2_WEB tìm kiếm thông tin đó", "session_id": "desk_mt_web"},
+            )
+            assert r_mt_w2.status_code == 202
+            assert r_mt_w2.json()["approval_request"]["tool_name"] == "web_search"
+            assert r_mt_w2.json()["approval_request"]["risk_tier"] == "high"
+            assert web_queries_sent == []
 
-        # 6. Secret Guard blocks desktop_type with inline API key before Approval Request
-        r_sec = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_SECRET_TYPE nhập khóa", "session_id": "desk_sec"},
-        )
-        assert r_sec.status_code == 200  # Denied cleanly (no 202 approval created!)
+            # 5. Multi-turn Taint Lock: Turn 1 desktop_snapshot -> Turn 2 manage_todo_task BLOCKED (202)
+            r_mt_t1 = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_TURN1_SNAP xem cửa sổ Notepad", "session_id": "desk_mt_task"},
+            )
+            assert r_mt_t1.status_code == 200
+            r_mt_t2 = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_TURN2_TASK thêm công việc", "session_id": "desk_mt_task"},
+            )
+            assert r_mt_t2.status_code == 202
+            mt_task_appr = r_mt_t2.json()["approval_request"]
+            assert mt_task_appr["tool_name"] == "manage_todo_task"
+            assert mt_task_appr["risk_tier"] == "high"
+            assert mt_task_appr["taint_source"] == "untrusted_external_content"
 
-        # 6b. Owner rejecting a pending desktop approval records 'rejected' and never executes
-        r_reject_req = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_ACTION_LAUNCH mở Notepad lần 1", "session_id": "desk_reject"},
-        )
-        assert r_reject_req.status_code == 202
-        reject_appr_id = r_reject_req.json()["approval_request"]["approval_id"]
-        r_reject = client.post(
-            f"/api/v1/approvals/{reject_appr_id}/decide",
-            headers=owner_hdr,
-            json={"decision": "reject", "reason": "Owner cancelled"},
-        )
-        assert r_reject.status_code == 200
-        assert r_reject.json()["status"] == "rejected"
-        assert r_reject.json()["tool_output"] == ""
+            # 6. Secret Guard blocks desktop_type with inline API key before Approval Request
+            r_sec = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_SECRET_TYPE nhập khóa", "session_id": "desk_sec"},
+            )
+            assert r_sec.status_code == 200
 
-        # 7. Kill-switch disables replay of an already-pending desktop Approval Request
-        r_launch = client.post(
-            "/api/v1/chat",
-            headers=owner_hdr,
-            json={"message": "FLOW_ACTION_LAUNCH mở Notepad", "session_id": "desk_kill_replay"},
-        )
-        assert r_launch.status_code == 202
-        launch_appr_id = r_launch.json()["approval_request"]["approval_id"]
+            # 6b. Owner rejecting a pending desktop approval records 'rejected' and never executes
+            r_reject_req = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_ACTION_LAUNCH mở Notepad lần 1", "session_id": "desk_reject"},
+            )
+            assert r_reject_req.status_code == 202
+            reject_appr_id = r_reject_req.json()["approval_request"]["approval_id"]
+            r_reject = client.post(
+                f"/api/v1/approvals/{reject_appr_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "reject", "reason": "Owner cancelled"},
+            )
+            assert r_reject.status_code == 200
+            assert r_reject.json()["status"] == "rejected"
+            assert r_reject.json()["tool_output"] == ""
 
-        # Disable desktop automation (simulating kill-switch) BEFORE Owner approves
-        app.state.desktop_store.record_kill_switch_sync(updated_by="owner")
-        r_post_kill = client.post(
-            f"/api/v1/approvals/{launch_appr_id}/decide",
-            headers=owner_hdr,
-            json={"decision": "approve", "reason": "Late approve after kill-switch"},
-        )
-        assert r_post_kill.status_code == 400
-        assert "no longer available" in r_post_kill.json()["detail"]
+            # 7. Kill-switch disables replay of an already-pending desktop Approval Request
+            r_launch = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": "FLOW_ACTION_LAUNCH mở Notepad", "session_id": "desk_kill_replay"},
+            )
+            assert r_launch.status_code == 202
+            launch_appr_id = r_launch.json()["approval_request"]["approval_id"]
+
+            app.state.desktop_store.record_kill_switch_sync(updated_by="owner")
+            r_post_kill = client.post(
+                f"/api/v1/approvals/{launch_appr_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "approve", "reason": "Late approve after kill-switch"},
+            )
+            assert r_post_kill.status_code == 400
+            assert "no longer available" in r_post_kill.json()["detail"]
 
         # 8. Verify immutable Ed25519 Receipt chain & zero leaked secrets
         r_verify = client.get("/api/v1/audit/verify", headers=owner_hdr)
@@ -804,6 +885,7 @@ def test_fullstack_desktop_approvals_taint_lock_multiturn_and_receipts(
         raw_ledger = ledger_path.read_text(encoding="utf-8")
         assert "sk-proj-desktopsecret1234567890" not in raw_ledger
         assert "owner-secret-tok" not in raw_ledger
+        assert node_token not in raw_ledger
 
         receipts = list_recent_receipts(ledger_path, limit=50)
         outcomes_by_tool: dict[str, set[str]] = {}
@@ -824,7 +906,6 @@ def test_session_history_taint_detectors_recognize_desktop_observations() -> Non
         def __init__(self, state: dict[str, Any]) -> None:
             self.state = state
 
-    # 1. Function call name alone marks private history
     for obs_tool in CURATED_OBSERVATION_TOOLS:
         call_sess = _FakeSession(
             {
@@ -840,7 +921,6 @@ def test_session_history_taint_detectors_recognize_desktop_observations() -> Non
         )
         assert session_has_private_history(call_sess) is True
 
-    # 2. Wrapped <untrusted_desktop_observation> result marks BOTH private and untrusted external history
     obs_sess = _FakeSession(
         {
             "in_memory": {
@@ -870,7 +950,6 @@ def test_session_history_taint_detectors_recognize_desktop_observations() -> Non
     assert session_has_private_history(obs_sess) is True
     assert session_has_untrusted_external_history(obs_sess) is True
 
-    # 3. Persisted private_data_tainted flag survives session history compaction!
     compact_msgs: list[Message] = [
         Message(role="user", contents=["Turn 1: check Notepad"]),
         Message(
@@ -894,9 +973,9 @@ def test_session_history_taint_detectors_recognize_desktop_observations() -> Non
 
 
 def test_fullstack_approved_replay_across_all_seven_desktop_action_tools(
-    tmp_path: Path, mock_mcp_script: Path
+    tmp_path: Path,
 ) -> None:
-    """Verify Owner approval replay executes cleanly across all 7 curated HIGH desktop action tools."""
+    """Verify Owner approval replay executes cleanly across all 7 curated HIGH desktop action tools via WS relay."""
     action_cases: list[tuple[str, dict[str, Any]]] = [
         ("desktop_launch", {"app": "Notepad"}),
         ("desktop_focus_window", {"app": "Notepad"}),
@@ -930,31 +1009,36 @@ def test_fullstack_approved_replay_across_all_seven_desktop_action_tools(
         chat_client=_make_maf_client(mock_ollama),
         embed_fn=_const_embed,
         enable_scheduler=False,
-        desktop_command_override=[sys.executable, str(mock_mcp_script)],
     )
 
     with TestClient(app) as client:
+        node_token = _pair_and_connect_node(client, app)
         app.state.desktop_store.update_config_sync(
             enabled=True,
             allowed_apps=["Notepad"],
             updated_by="owner",
         )
-        for tool_name, _ in action_cases:
-            r_chat = client.post(
-                "/api/v1/chat",
-                headers=owner_hdr,
-                json={"message": f"RUN:{tool_name}", "session_id": f"sess_{tool_name}"},
-            )
-            assert r_chat.status_code == 202, f"Expected 202 for {tool_name}"
-            appr_id = r_chat.json()["approval_request"]["approval_id"]
-            r_appr = client.post(
-                f"/api/v1/approvals/{appr_id}/decide",
-                headers=owner_hdr,
-                json={"decision": "approve", "reason": f"Approve {tool_name}"},
-            )
-            assert r_appr.status_code == 200, f"Replay failed for {tool_name}: {r_appr.text}"
-            body = r_appr.json()
-            assert body["status"] == "approved"
-            assert f'"action": "{tool_name}"' in body["tool_output"]
-            assert body["approval_receipt_seq"] is not None
-            assert body["execution_receipt_seq"] is not None
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_token}"},
+        ) as ws:
+            _start_ws_node_simulator(ws)
+            for tool_name, _ in action_cases:
+                r_chat = client.post(
+                    "/api/v1/chat",
+                    headers=owner_hdr,
+                    json={"message": f"RUN:{tool_name}", "session_id": f"sess_{tool_name}"},
+                )
+                assert r_chat.status_code == 202, f"Expected 202 for {tool_name}"
+                appr_id = r_chat.json()["approval_request"]["approval_id"]
+                r_appr = client.post(
+                    f"/api/v1/approvals/{appr_id}/decide",
+                    headers=owner_hdr,
+                    json={"decision": "approve", "reason": f"Approve {tool_name}"},
+                )
+                assert r_appr.status_code == 200, f"Replay failed for {tool_name}: {r_appr.text}"
+                body = r_appr.json()
+                assert body["status"] == "approved"
+                assert f'"action": "{tool_name}"' in body["tool_output"]
+                assert body["approval_receipt_seq"] is not None
+                assert body["execution_receipt_seq"] is not None

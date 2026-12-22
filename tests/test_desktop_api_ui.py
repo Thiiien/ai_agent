@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import re
 import shutil
 import subprocess
-import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -15,7 +16,7 @@ from openai import AsyncOpenAI
 
 from app.core.config import Settings
 from app.main import create_app
-from tests.test_desktop_mcp_client import MOCK_MCP_SERVER_CODE
+from app.security.access_policy import OWNER_USER_ID
 
 
 async def _const_embed(texts: list[str]) -> list[list[float]]:
@@ -50,17 +51,7 @@ def _build_stub_chat_client() -> OpenAIChatCompletionClient:
     return OpenAIChatCompletionClient(model="ai-agent-llm", async_client=oa)
 
 
-def _write_mock_mcp_script(tmp_path: Path) -> Path:
-    script = tmp_path / "mock_agent_desktop_mcp.py"
-    script.write_text(MOCK_MCP_SERVER_CODE, encoding="utf-8")
-    return script
-
-
-def _create_desktop_test_app(
-    tmp_path: Path,
-    *,
-    desktop_command_override: list[str] | None = None,
-) -> Any:
+def _create_desktop_test_app(tmp_path: Path) -> Any:
     data_dir = tmp_path / "data"
     sandbox_dir = data_dir / "workspace_sandbox"
     uploads_dir = data_dir / "knowledge_uploads"
@@ -78,7 +69,6 @@ def _create_desktop_test_app(
         chroma_client=chromadb.EphemeralClient(),
         embed_fn=_const_embed,
         enable_scheduler=False,
-        desktop_command_override=desktop_command_override,
     )
 
 
@@ -95,9 +85,66 @@ def _bootstrap_owner_and_alice(client: TestClient) -> tuple[dict[str, str], dict
     return owner_headers, alice_headers
 
 
+def _pair_node(client: TestClient, app: Any, name: str = "Owner PC") -> tuple[str, str]:
+    code, _, _ = app.state.desktop_node_store.create_pairing_code_sync(
+        OWNER_USER_ID, node_name=name
+    )
+    res = client.post(
+        "/api/v1/desktop-node/pair",
+        json={"code": code, "hostname": "owner-pc", "platform": "windows"},
+    )
+    assert res.status_code == 200
+    body = res.json()
+    return str(body["node_id"]), str(body["node_token"])
+
+
+def _start_probe_node_simulator(
+    ws: Any,
+    *,
+    probe_response: dict[str, Any] | None = None,
+) -> tuple[threading.Thread, list[dict[str, Any]]]:
+    kills: list[dict[str, Any]] = []
+    default_probe = {
+        "ok": True,
+        "binary_available": True,
+        "binary_configured": "agent-desktop",
+        "binary_resolved": "C:\\tools\\agent-desktop.exe",
+        "driver_healthy": True,
+        "status": {"healthy": True, "driver": "uia"},
+        "error": None,
+        "hostname": "owner-pc",
+        "platform": "windows",
+        "process_running": True,
+        "process_pid": 4242,
+    }
+
+    def _loop() -> None:
+        while True:
+            try:
+                frame = ws.receive_json()
+            except Exception:  # noqa: BLE001
+                break
+            if not isinstance(frame, dict):
+                continue
+            if frame.get("type") == "probe_status":
+                ws.send_json(
+                    {
+                        "type": "probe_result",
+                        "request_id": frame.get("request_id"),
+                        **(probe_response or default_probe),
+                    }
+                )
+            elif frame.get("type") == "kill_switch":
+                kills.append(frame)
+                break
+
+    thread = threading.Thread(target=_loop, daemon=True)
+    thread.start()
+    return thread, kills
+
+
 def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp_path: Path) -> None:
-    missing_bin = str(tmp_path / "missing-agent-desktop")
-    app = _create_desktop_test_app(tmp_path, desktop_command_override=[missing_bin])
+    app = _create_desktop_test_app(tmp_path)
 
     with TestClient(app) as client:
         owner_headers, alice_headers = _bootstrap_owner_and_alice(client)
@@ -125,11 +172,12 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         body = status_res.json()
         assert body["enabled"] is False
         assert body["binary_available"] is False
-        assert body["binary_resolved"] is None
         assert body["binary_error"]
         assert body["process_running"] is False
         assert body["process_pid"] is None
         assert body["allowed_apps"] == []
+        assert body["online_node_count"] == 0
+        assert body["paired_node_count"] == 0
         assert len(body["curated_observation_tools"]) == 4
         assert len(body["curated_action_tools"]) == 7
         assert body["observation_risk_tier"] == "low"
@@ -138,19 +186,15 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         assert body["taint_lock"] is True
 
 
-def test_desktop_config_validation_persistence_disable_closes_process_and_receipt(
+def test_desktop_config_validation_persistence_and_receipt(
     tmp_path: Path,
 ) -> None:
-    mock_script = _write_mock_mcp_script(tmp_path)
-    app = _create_desktop_test_app(
-        tmp_path,
-        desktop_command_override=[sys.executable, str(mock_script)],
-    )
+    app = _create_desktop_test_app(tmp_path)
 
     with TestClient(app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
+        node_id, node_tok = _pair_node(client, app)
 
-        # Invalid control characters in allowed_apps rejected
         bad_apps = client.put(
             "/api/v1/owner/desktop/config",
             headers=owner_headers,
@@ -158,7 +202,6 @@ def test_desktop_config_validation_persistence_disable_closes_process_and_receip
         )
         assert bad_apps.status_code == 400
 
-        # Control characters, shell metacharacters, and non-agent-desktop binaries rejected
         for bad_path in (
             "agent-desktop\nrm -rf /",
             "agent-desktop;whoami",
@@ -177,7 +220,6 @@ def test_desktop_config_validation_persistence_disable_closes_process_and_receip
             )
             assert bad_bin.status_code == 400, f"Expected 400 for unsafe binary_path={bad_path!r}"
 
-        # Enable and configure allowlist (deduplicated & trimmed)
         ok_cfg = client.put(
             "/api/v1/owner/desktop/config",
             headers=owner_headers,
@@ -193,31 +235,30 @@ def test_desktop_config_validation_persistence_disable_closes_process_and_receip
         assert cfg_body["updated_by"] == "owner"
         assert cfg_body["updated_at"]
 
-        # Start a live MCP subprocess via POST /test while enabled=True, then disable via PUT /config -> closes process
-        probe_res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
-        assert probe_res.status_code == 200
-        assert probe_res.json()["ok"] is True
-        assert probe_res.json()["process_running"] is True
-        assert app.state.desktop_client.is_running is True
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_tok}"},
+        ) as ws:
+            _start_probe_node_simulator(ws)
+            probe_res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
+            assert probe_res.status_code == 200
+            assert probe_res.json()["ok"] is True
+            assert probe_res.json()["node_id"] == node_id
 
-        running_st = client.get("/api/v1/owner/desktop/status", headers=owner_headers).json()
-        assert running_st["process_running"] is True
-        assert running_st["process_pid"] is not None
+            running_st = client.get("/api/v1/owner/desktop/status", headers=owner_headers).json()
+            assert running_st["online_node_count"] == 1
+            assert running_st["process_running"] is True
 
-        disable_res = client.put(
-            "/api/v1/owner/desktop/config",
-            headers=owner_headers,
-            json={"enabled": False},
-        )
-        assert disable_res.status_code == 200
-        dis_body = disable_res.json()
-        assert dis_body["enabled"] is False
-        assert dis_body["process_running"] is False
-        assert dis_body["process_pid"] is None
-        assert dis_body["allowed_apps"] == ["Notepad", "Calculator", "Code"]
-        assert app.state.desktop_client.is_running is False
+            disable_res = client.put(
+                "/api/v1/owner/desktop/config",
+                headers=owner_headers,
+                json={"enabled": False},
+            )
+            assert disable_res.status_code == 200
+            dis_body = disable_res.json()
+            assert dis_body["enabled"] is False
+            assert dis_body["allowed_apps"] == ["Notepad", "Calculator", "Code"]
 
-        # Immutable Ed25519 owner.admin.v1 Receipts recorded and verified
         rec_res = client.get("/api/v1/owner/receipts", headers=owner_headers)
         assert rec_res.status_code == 200
         rec_body = rec_res.json()
@@ -231,92 +272,81 @@ def test_desktop_config_validation_persistence_disable_closes_process_and_receip
         assert len(config_receipts) >= 2
 
 
-def test_desktop_connectivity_test_healthy_and_missing_binary(tmp_path: Path) -> None:
-    mock_script = _write_mock_mcp_script(tmp_path)
-
-    # 1. Healthy mock MCP stdio server works even while disabled=False and cleans up subprocess
-    healthy_app = _create_desktop_test_app(
-        tmp_path / "healthy",
-        desktop_command_override=[sys.executable, str(mock_script)],
-    )
+def test_desktop_connectivity_test_healthy_offline_and_unhealthy_driver(tmp_path: Path) -> None:
+    # 1. Healthy online Desktop Node works even while enabled=False
+    healthy_app = _create_desktop_test_app(tmp_path / "healthy")
     with TestClient(healthy_app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
-        res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
-        assert res.status_code == 200
-        body = res.json()
-        assert body["ok"] is True
-        assert body["enabled"] is False
-        assert body["binary_available"] is True
-        assert body["binary_resolved"]
-        assert body["driver_healthy"] is True
-        assert isinstance(body["driver_status"], dict)
-        assert body["driver_status"]["healthy"] is True
-        assert body["error"] is None
-        assert body["process_running"] is False
-        assert healthy_app.state.desktop_client.is_running is False
+        node_id, node_tok = _pair_node(client, healthy_app)
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_tok}"},
+        ) as ws:
+            _start_probe_node_simulator(ws)
+            res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ok"] is True
+            assert body["enabled"] is False
+            assert body["online"] is True
+            assert body["node_id"] == node_id
+            assert body["binary_available"] is True
+            assert body["driver_healthy"] is True
+            assert isinstance(body["driver_status"], dict)
+            assert body["driver_status"]["healthy"] is True
+            assert body["error"] is None
 
-    # 2. Missing binary degrades cleanly with HTTP 200 and structured error (no 500 crash)
-    missing_app = _create_desktop_test_app(
-        tmp_path / "missing",
-        desktop_command_override=[str(tmp_path / "does-not-exist-agent-desktop")],
-    )
-    with TestClient(missing_app) as client:
+    # 2. Offline (no connected Desktop Node) degrades cleanly with HTTP 200 and structured error
+    offline_app = _create_desktop_test_app(tmp_path / "offline")
+    with TestClient(offline_app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
         res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
         assert res.status_code == 200
         body = res.json()
         assert body["ok"] is False
+        assert body["online"] is False
         assert body["binary_available"] is False
         assert body["driver_healthy"] is False
         assert body["error"]
         assert body["detail"]
-        assert body["process_running"] is False
 
     # 3. Unhealthy OS driver payload returns driver_healthy=False and is reflected in GET /status
-    unhealthy_app = _create_desktop_test_app(
-        tmp_path / "unhealthy",
-        desktop_command_override=[sys.executable, str(mock_script)],
-    )
+    unhealthy_app = _create_desktop_test_app(tmp_path / "unhealthy")
     with TestClient(unhealthy_app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
-        unhealthy_app.state.desktop_store.update_config_sync(
-            session_name="unhealthy-driver",
-            updated_by="owner",
-        )
-        res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
-        assert res.status_code == 200
-        body = res.json()
-        assert body["ok"] is False
-        assert body["binary_available"] is True
-        assert body["driver_healthy"] is False
-        assert body["error"] and "Accessibility permission denied" in body["error"]
+        _, node_tok = _pair_node(client, unhealthy_app)
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_tok}"},
+        ) as ws:
+            _start_probe_node_simulator(
+                ws,
+                probe_response={
+                    "ok": False,
+                    "binary_available": True,
+                    "driver_healthy": False,
+                    "status": {"healthy": False, "error": "Accessibility permission denied"},
+                    "error": "Accessibility permission denied",
+                },
+            )
+            res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
+            assert res.status_code == 200
+            body = res.json()
+            assert body["ok"] is False
+            assert body["binary_available"] is True
+            assert body["driver_healthy"] is False
+            assert body["error"] and "Accessibility permission denied" in body["error"]
 
-        st = client.get("/api/v1/owner/desktop/status", headers=owner_headers).json()
-        assert st["binary_available"] is True
-        assert st["driver_healthy"] is False
-        assert st["driver_error"] and "Accessibility permission denied" in st["driver_error"]
-        assert st["last_probed_at"]
-
-        # Changing binary_path clears cached driver_healthy probe state
-        chg = client.put(
-            "/api/v1/owner/desktop/config",
-            headers=owner_headers,
-            json={"binary_path": str(tmp_path / "agent-desktop.cmd")},
-        )
-        assert chg.status_code == 200
-        assert chg.json()["driver_healthy"] is None
-        assert chg.json()["last_probed_at"] is None
+            st = client.get("/api/v1/owner/desktop/status", headers=owner_headers).json()
+            assert st["binary_available"] is True
+            assert st["driver_healthy"] is False
+            assert st["driver_error"] and "Accessibility permission denied" in st["driver_error"]
+            assert st["last_probed_at"]
 
 
 def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path: Path) -> None:
     """Kill Switch and PUT /config (enabled=False) cancel pending desktop approvals so re-enabling cannot replay them."""
-    import asyncio
-
-    mock_script = _write_mock_mcp_script(tmp_path)
-    app = _create_desktop_test_app(
-        tmp_path,
-        desktop_command_override=[sys.executable, str(mock_script)],
-    )
+    app = _create_desktop_test_app(tmp_path)
     with TestClient(app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
         client.put(
@@ -325,7 +355,6 @@ def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path:
             json={"enabled": True, "allowed_apps": ["Notepad"]},
         )
 
-        # 1. Kill-switch cancels pending desktop approval, leaves non-desktop approval untouched
         desk_appr_1 = asyncio.run(
             app.state.approval_store.create_pending(
                 session_id="s_ks_1",
@@ -360,7 +389,6 @@ def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path:
         assert stored_desk_1 is not None and stored_desk_1["status"] == "cancelled"
         assert stored_other is not None and stored_other["status"] == "pending"
 
-        # Re-enabling CANNOT replay the cancelled pre-kill-switch approval
         client.put(
             "/api/v1/owner/desktop/config",
             headers=owner_headers,
@@ -373,7 +401,6 @@ def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path:
         )
         assert replay_1.status_code == 409
 
-        # 2. Disabling via PUT /config (enabled=False) also cancels pending desktop approvals
         desk_appr_2 = asyncio.run(
             app.state.approval_store.create_pending(
                 session_id="s_dis_2",
@@ -407,18 +434,15 @@ def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path:
         assert replay_2.status_code == 409
 
 
-def test_desktop_kill_switch_terminates_live_process_and_records_verified_receipt(
+def test_desktop_kill_switch_disconnects_live_node_and_records_verified_receipt(
     tmp_path: Path,
 ) -> None:
-    mock_script = _write_mock_mcp_script(tmp_path)
-    app = _create_desktop_test_app(
-        tmp_path,
-        desktop_command_override=[sys.executable, str(mock_script)],
-    )
+    app = _create_desktop_test_app(tmp_path)
     leaked_secret = "sk-proj-desktopKillSwitchSecret99887766"
 
     with TestClient(app) as client:
         owner_headers, _ = _bootstrap_owner_and_alice(client)
+        node_id, node_tok = _pair_node(client, app)
 
         enable_res = client.put(
             "/api/v1/owner/desktop/config",
@@ -427,36 +451,36 @@ def test_desktop_kill_switch_terminates_live_process_and_records_verified_receip
         )
         assert enable_res.status_code == 200
 
-        # Launch live MCP subprocess on the app's own event loop via POST /test while enabled=True
-        probe_res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
-        assert probe_res.status_code == 200
-        probe_body = probe_res.json()
-        assert probe_body["ok"] is True
-        assert probe_body["process_running"] is True
-        live_pid = probe_body["process_pid"]
-        assert live_pid is not None and live_pid > 0
+        with client.websocket_connect(
+            "/api/v1/desktop-node/ws",
+            headers={"Authorization": f"Bearer {node_tok}"},
+        ) as ws:
+            thread, kills = _start_probe_node_simulator(ws)
+            probe_res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
+            assert probe_res.status_code == 200
+            assert probe_res.json()["ok"] is True
 
-        # Trigger Kill Switch via REST endpoint
-        kill_res = client.post(
-            "/api/v1/owner/desktop/kill-switch",
-            headers=owner_headers,
-            json={"reason": f"Emergency halt {leaked_secret}"},
-        )
-        assert kill_res.status_code == 200
-        assert leaked_secret not in kill_res.text
-        body = kill_res.json()
-        assert body["ok"] is True
-        assert body["was_running"] is True
-        assert body["terminated_pid"] == live_pid
-        assert body["last_kill_switch_at"]
-        assert body["receipt_hash"]
-        assert body["status"]["enabled"] is False
-        assert body["status"]["process_running"] is False
-        assert body["status"]["process_pid"] is None
-        assert body["status"]["last_kill_switch_at"] == body["last_kill_switch_at"]
-        assert app.state.desktop_client.is_running is False
+            kill_res = client.post(
+                "/api/v1/owner/desktop/kill-switch",
+                headers=owner_headers,
+                json={"reason": f"Emergency halt {leaked_secret}"},
+            )
+            assert kill_res.status_code == 200
+            assert leaked_secret not in kill_res.text
+            body = kill_res.json()
+            assert body["ok"] is True
+            assert body["was_running"] is True
+            assert body["disconnected_nodes"] == [node_id]
+            assert body["last_kill_switch_at"]
+            assert body["receipt_hash"]
+            assert body["status"]["enabled"] is False
+            assert body["status"]["online_node_count"] == 0
+            assert body["status"]["last_kill_switch_at"] == body["last_kill_switch_at"]
+            thread.join(timeout=3.0)
+            assert len(kills) == 1
+            assert kills[0]["type"] == "kill_switch"
+            assert app.state.desktop_node_hub.is_running is False
 
-        # Verify Ed25519 Receipt chain and zero secret leakage
         rec_res = client.get("/api/v1/owner/receipts", headers=owner_headers)
         assert rec_res.status_code == 200
         assert leaked_secret not in rec_res.text
@@ -472,6 +496,7 @@ def test_desktop_kill_switch_terminates_live_process_and_records_verified_receip
 
         raw_ledger = (tmp_path / "data" / "audit_receipts.jsonl").read_text(encoding="utf-8")
         assert leaked_secret not in raw_ledger
+        assert node_tok not in raw_ledger
 
 
 def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) -> None:
@@ -490,7 +515,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         js_text = js_res.text
         css_text = css_res.text
 
-        # 1. Dedicated Desktop Automation tab & required DOM controls
         assert 'data-tab="desktop"' in html_text
         assert 'id="tab-desktop"' in html_text
         for required_id in (
@@ -517,7 +541,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert f'id="{required_id}"' in html_text, f"Missing UI element id={required_id}"
 
-        # Required Vietnamese labels, security policy badges, and install quick-guide
         for label in (
             "Điều khiển máy tính",
             "Tắt mặc định",
@@ -537,7 +560,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert label in html_text, f"Missing label in UI: {label}"
 
-        # 2. JS wires all 4 desktop REST endpoints, dirty-form preservation, driver badge states, and scoped XSS escaping
         for expected_js in (
             'if (tabName === "desktop") await loadDesktopTab();',
             "bindDesktopEvents();",
@@ -551,7 +573,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert expected_js in js_text, f"Missing JS wiring: {expected_js}"
 
-        # Scope XSS & dead-code checks specifically to the desktop renderer section in ui/app.js
         desk_js_match = re.search(
             r"/\* ---------------- 12\. DESKTOP AUTOMATION.*?function bindDesktopEvents\(\)",
             js_text,
@@ -565,7 +586,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         assert "Driver OS lỗi" in desk_js
         assert "Binary: Sẵn sàng (chưa kiểm tra driver)" in desk_js
         assert desk_js.count("escapeHtml(") >= 6
-        # Ensure every innerHTML template in renderDesktopStatus / renderDesktopTestResult escapes user/server data
         for fn_name in ("renderDesktopStatus", "renderDesktopTestResult"):
             fn_m = re.search(
                 rf"function {fn_name}\(.*?\r?\n\}}\r?\n",
@@ -576,10 +596,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             fn_body = fn_m.group(0)
             assert "escapeHtml(" in fn_body, f"{fn_name} must escape HTML output"
 
-        # CSS defines prominent kill-switch button styling
         assert ".btn-kill-switch" in css_text
 
-        # 3. Glossary compliance on the desktop section
         m = re.search(
             r'<section id="tab-desktop".*?</section>',
             html_text,
@@ -598,7 +616,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert avoided not in desk_section_lower, f"Avoided glossary term found: {avoided}"
 
-    # 4. Setup documentation exists and is linked from HOME_NODE_GUIDE.md
     guide_path = repo_root / "docs" / "DESKTOP_AUTOMATION_GUIDE.md"
     home_guide_path = repo_root / "docs" / "HOME_NODE_GUIDE.md"
     assert guide_path.is_file()
@@ -620,7 +637,6 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         assert required_doc_term in guide_text, f"Missing setup guide detail: {required_doc_term}"
     assert "DESKTOP_AUTOMATION_GUIDE.md" in home_guide_path.read_text(encoding="utf-8")
 
-    # 5. Validate JS syntax with `node --check ui/app.js`
     node_bin = shutil.which("node")
     assert node_bin is not None, "node executable is required to validate ui/app.js syntax"
     proc = subprocess.run(

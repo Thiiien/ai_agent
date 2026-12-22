@@ -38,6 +38,7 @@ _KNOWN_TOKEN_RE = re.compile(
     r"|ya29\.[A-Za-z0-9._-]{16,}"
     r"|GOCSPX-[A-Za-z0-9_-]{12,}"
     r"|1//[A-Za-z0-9_-]{16,}"
+    r"|agdn_(?:pair_)?[A-Za-z0-9_-]{16,}"
     r")\b"
 )
 _PEM_PRIVATE_KEY_RE = re.compile(

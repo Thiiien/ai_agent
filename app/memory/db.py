@@ -305,6 +305,36 @@ CREATE TABLE IF NOT EXISTS desktop_automation_config (
     updated_at TEXT NOT NULL DEFAULT '',
     last_kill_switch_at TEXT NOT NULL DEFAULT ''
 );
+
+CREATE TABLE IF NOT EXISTS desktop_node_pairings (
+    code_hash TEXT PRIMARY KEY,
+    node_name TEXT NOT NULL DEFAULT '',
+    created_by TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT NOT NULL DEFAULT '',
+    node_id TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_node_pairings_expires
+    ON desktop_node_pairings(expires_at);
+
+CREATE TABLE IF NOT EXISTS desktop_nodes (
+    node_id TEXT PRIMARY KEY,
+    owner_user_id TEXT NOT NULL DEFAULT 'owner',
+    name TEXT NOT NULL DEFAULT '',
+    hostname TEXT NOT NULL DEFAULT '',
+    platform TEXT NOT NULL DEFAULT '',
+    token_hash TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'active',
+    binary_available INTEGER NOT NULL DEFAULT 0,
+    driver_healthy INTEGER,
+    driver_error TEXT,
+    last_seen_at TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    revoked_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_desktop_nodes_status
+    ON desktop_nodes(status, created_at DESC);
 """
 
 

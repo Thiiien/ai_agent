@@ -214,6 +214,137 @@ def extract_snapshot_app(payload: Any) -> str:
     return ""
 
 
+def enforce_app_policy_pre(
+    tool_name: str,
+    arguments: Mapping[str, Any],
+    allowed_apps: Sequence[str],
+    *,
+    snapshot_apps: Mapping[str, str],
+    last_active_app: str,
+) -> str:
+    """Fail-closed app allowlist and @snap-to-app validation shared by local MCP client and DesktopNodeHub."""
+    target_app = extract_target_app(arguments)
+
+    if tool_name in APP_TARGETED_ACTION_TOOLS:
+        if not allowed_apps:
+            raise DesktopPolicyError(
+                "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                "before executing desktop actions."
+            )
+        if not target_app:
+            raise DesktopPolicyError(
+                f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' target."
+            )
+        if not is_app_allowed(target_app, allowed_apps):
+            raise DesktopPolicyError(
+                f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+            )
+        return target_app
+
+    if tool_name in REF_ACTION_TOOLS:
+        if not allowed_apps:
+            raise DesktopPolicyError(
+                "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                "before executing desktop actions."
+            )
+        if target_app and not is_app_allowed(target_app, allowed_apps):
+            raise DesktopPolicyError(
+                f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+            )
+        ref_val = arguments.get("ref")
+        if isinstance(ref_val, str) and ref_val.strip():
+            snap_id = extract_snapshot_id_from_ref(ref_val)
+            if snap_id and snap_id in snapshot_apps:
+                snap_app = snapshot_apps[snap_id]
+                if not is_app_allowed(snap_app, allowed_apps):
+                    raise DesktopPolicyError(
+                        f"Snapshot ref '{ref_val}' targets '{snap_app}', which is not in Owner's allowed_apps."
+                    )
+                if target_app and _canonical_app_name(target_app) != _canonical_app_name(snap_app):
+                    raise DesktopPolicyError(
+                        f"Snapshot ref '{ref_val}' belongs to '{snap_app}', which mismatches target app '{target_app}'."
+                    )
+                return snap_app
+        if target_app:
+            return target_app
+        if last_active_app:
+            if not is_app_allowed(last_active_app, allowed_apps):
+                raise DesktopPolicyError(
+                    f"Active desktop application '{last_active_app}' is not in Owner's allowed_apps."
+                )
+            return last_active_app
+        raise DesktopPolicyError(
+            f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' or a ref from an allowlisted snapshot."
+        )
+
+    if tool_name == "desktop_snapshot":
+        if not allowed_apps:
+            raise DesktopPolicyError(
+                "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                "before capturing a desktop snapshot."
+            )
+        if target_app:
+            if not is_app_allowed(target_app, allowed_apps):
+                raise DesktopPolicyError(
+                    f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+                )
+            return target_app
+        if last_active_app and not is_app_allowed(last_active_app, allowed_apps):
+            raise DesktopPolicyError(
+                f"Active desktop application '{last_active_app}' is not in Owner's allowed_apps."
+            )
+        return ""
+
+    return target_app
+
+
+def evaluate_driver_health(payload: Any) -> tuple[bool, str | None]:
+    """Inspect a desktop_status payload and return (driver_healthy, sanitized_error)."""
+    if isinstance(payload, str):
+        parsed = parse_json_container(payload)
+        if parsed is not None:
+            return evaluate_driver_health(parsed)
+        return True, None
+    if not isinstance(payload, Mapping):
+        return True, None
+
+    raw_err = payload.get("error")
+    err_str = ""
+    if isinstance(raw_err, str) and raw_err.strip():
+        err_str = sanitize_desktop_text(raw_err.strip())
+    elif isinstance(raw_err, Mapping) and raw_err:
+        err_str = sanitize_desktop_text(str(raw_err.get("message") or raw_err))
+
+    for flag_key in (
+        "healthy",
+        "ok",
+        "driver_healthy",
+        "accessibility_granted",
+        "permissions_ok",
+    ):
+        if payload.get(flag_key) is False:
+            fallback = (
+                err_str
+                or sanitize_desktop_text(
+                    str(payload.get("message") or payload.get("detail") or "").strip()
+                )
+                or f"OS accessibility driver reported {flag_key}=false."
+            )
+            return False, fallback
+
+    if err_str:
+        return False, err_str
+
+    for nested_key in ("driver", "accessibility", "permissions"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, Mapping):
+            ok_nested, err_nested = evaluate_driver_health(nested)
+            if not ok_nested:
+                return False, err_nested
+
+    return True, None
+
+
 def extract_snapshot_id_from_ref(ref: str) -> str:
     token = str(ref or "").strip()
     if token.startswith("@") and ":" in token:

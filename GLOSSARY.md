@@ -112,6 +112,10 @@ _Avoid_: Auto-pairing daemon, Raw Config Flow proxy, Hardcoded vendor wizard
 Thiết bị phần cứng dạng máy tính đặt cố định tại nhà vận hành đồng bộ **Assistant Core**, **Home Assistant**, các **Device Bridge** cùng dịch vụ suy luận và giọng nói cục bộ liên tục 24/7 để phục vụ cả **Companion Device** lẫn các **Voice Station** trong nhà.
 _Avoid_: Smart hub box, Windows dev PC, Cloud gateway
 
+**Desktop Node**:
+Tiến trình tác tử cài đặt trên máy tính cá nhân do **Owner** sở hữu (Windows, macOS hoặc Linux) chủ động mở kết nối WebSocket đi ra tới **Assistant Core** bằng thông tin xác thực gắn riêng cho từng máy (được cấp sau khi đổi mã ghép nối dùng một lần có hạn dùng), dùng để chuyển tiếp an toàn tập công cụ điều khiển giao diện đồ họa cục bộ qua `agent-desktop` dưới sự kiểm soát của danh sách ứng dụng cho phép (`app allowlist`), **Taint Lock**, **Approval Request** mức `HIGH` **Risk Tier**, công tắc ngắt khẩn cấp từ xa và sổ cái **Receipt**.
+_Avoid_: Remote desktop agent, RDP server, VNC daemon, Unpaired local MCP
+
 **Voice Station**:
 Điểm thu âm và phát loa đặt trực tiếp trong không gian sinh hoạt của ngôi nhà (tích hợp trên **Home Node** hoặc mở rộng đa phòng qua **Home Assistant**), kích hoạt bằng tên đánh thức do **Owner** cấu hình tại **Owner Console** và mặc định vận hành trong phạm vi không gian chung tách biệt với **Companion Device** cá nhân.
 _Avoid_: Smart speaker bot, Always-recording mic, Shared companion device

@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import (
     get_approval_store,
-    get_desktop_client,
+    get_desktop_node_hub,
     get_desktop_store,
     get_receipt_ledger,
     require_owner,
@@ -19,7 +19,7 @@ from app.desktop.guards import (
     is_direct_desktop_owner,
     sanitize_desktop_text,
 )
-from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.node_hub import DesktopNodeHub
 from app.desktop.store import (
     MAX_BINARY_PATH_CHARS,
     DesktopConfigStore,
@@ -57,12 +57,19 @@ class OwnerDesktopKillSwitchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     reason: str = Field(default="owner_console_kill_switch", max_length=200)
+    node_id: str | None = Field(default=None, max_length=64)
+
+
+class OwnerDesktopTestRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    node_id: str | None = Field(default=None, max_length=64)
 
 
 async def _build_status_payload(
-    desktop_client: AgentDesktopMCPClient,
+    desktop_hub: DesktopNodeHub,
 ) -> dict[str, Any]:
-    rt = await desktop_client.get_runtime_status()
+    rt = await desktop_hub.get_runtime_status()
     raw_err = rt.get("binary_error")
     safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
     raw_driver_err = rt.get("driver_error")
@@ -94,15 +101,19 @@ async def _build_status_payload(
         "last_kill_switch_at": str(rt.get("last_kill_switch_at") or ""),
         "updated_at": str(rt.get("updated_at") or ""),
         "updated_by": str(rt.get("updated_by") or ""),
+        "online_node_count": int(rt.get("online_node_count", 0)),
+        "paired_node_count": int(rt.get("paired_node_count", 0)),
+        "online_node_ids": list(rt.get("online_node_ids") or []),
+        "nodes": list(rt.get("nodes") or []),
     }
 
 
 @router.get("/status")
 async def get_desktop_automation_status(
     _owner: Principal = Depends(_require_direct_desktop_owner),
-    desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
+    desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
 ) -> dict[str, Any]:
-    return await _build_status_payload(desktop_client)
+    return await _build_status_payload(desktop_hub)
 
 
 @router.put("/config")
@@ -110,11 +121,10 @@ async def update_desktop_automation_config(
     req: OwnerDesktopConfigRequest,
     owner: Principal = Depends(_require_direct_desktop_owner),
     desktop_store: DesktopConfigStore = Depends(get_desktop_store),
-    desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
+    desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
     approval_store: ApprovalStore = Depends(get_approval_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> dict[str, Any]:
-    prev_cfg = await desktop_store.get_config()
     try:
         clean_apps = (
             normalize_allowed_apps(req.allowed_apps)
@@ -138,20 +148,15 @@ async def update_desktop_automation_config(
             detail=str(exc),
         ) from exc
 
-    binary_changed = updated.binary_path != prev_cfg.binary_path
-    if binary_changed:
-        desktop_client.clear_probe_cache()
-    if not updated.enabled or binary_changed:
-        await desktop_client.aclose()
-
     cancelled_approvals = 0
     if not updated.enabled:
+        desktop_hub.abort_inflight_calls(reason="Desktop automation disabled by Owner configuration")
         cancelled_approvals = await approval_store.cancel_pending_for_tools(
             CURATED_DESKTOP_TOOLS,
             reason="Desktop automation disabled by Owner configuration",
         )
 
-    payload = await _build_status_payload(desktop_client)
+    payload = await _build_status_payload(desktop_hub)
     payload["cancelled_approvals"] = cancelled_approvals
     safe_apps = [redact_inline_secrets(app) for app in updated.allowed_apps]
     await ledger.append_receipt(
@@ -170,7 +175,7 @@ async def update_desktop_automation_config(
             "enabled": payload["enabled"],
             "allowed_apps": safe_apps,
             "binary_available": payload["binary_available"],
-            "process_running": payload["process_running"],
+            "online_node_count": payload["online_node_count"],
             "cancelled_approvals": cancelled_approvals,
         },
         metadata={
@@ -185,23 +190,28 @@ async def update_desktop_automation_config(
 
 @router.post("/test")
 async def test_desktop_automation_connectivity(
+    req: OwnerDesktopTestRequest | None = None,
     _owner: Principal = Depends(_require_direct_desktop_owner),
-    desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
+    desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
 ) -> dict[str, Any]:
-    probe = await desktop_client.probe_status()
+    target_node = req.node_id if req is not None else None
+    probe = await desktop_hub.probe_node(node_id=target_node)
     binary_available = bool(probe.get("binary_available", False))
     driver_healthy = bool(probe.get("driver_healthy", False))
-    ok = binary_available and driver_healthy
+    ok = bool(probe.get("ok", binary_available and driver_healthy))
     raw_err = probe.get("error")
     safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
     detail = (
-        "agent-desktop và OS accessibility driver hoạt động bình thường."
+        "Desktop Node, agent-desktop và OS accessibility driver hoạt động bình thường."
         if ok
-        else (safe_err or "Không thể kết nối tới agent-desktop.")
+        else (safe_err or "Không thể kết nối tới Desktop Node.")
     )
     return {
         "ok": ok,
         "enabled": bool(probe.get("enabled", False)),
+        "online": bool(probe.get("online", False)),
+        "node_id": probe.get("node_id"),
+        "node_name": probe.get("node_name"),
         "binary_configured": str(probe.get("binary_configured") or "agent-desktop"),
         "binary_available": binary_available,
         "binary_resolved": probe.get("binary_resolved"),
@@ -218,20 +228,30 @@ async def test_desktop_automation_connectivity(
 async def trigger_desktop_kill_switch(
     req: OwnerDesktopKillSwitchRequest | None = None,
     owner: Principal = Depends(_require_direct_desktop_owner),
-    desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
+    desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
 ) -> dict[str, Any]:
     body = req or OwnerDesktopKillSwitchRequest()
     reason = body.reason.strip() or "owner_console_kill_switch"
-    kill_res = await desktop_client.kill_switch(
-        actor_user_id=owner.user_id,
-        reason=reason,
-    )
-    runtime = await _build_status_payload(desktop_client)
+    try:
+        kill_res = await desktop_hub.kill_switch(
+            actor_user_id=owner.user_id,
+            node_id=body.node_id,
+            reason=reason,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+    runtime = await _build_status_payload(desktop_hub)
     was_running = bool(kill_res.get("was_running", False))
+    disconnected_nodes = list(kill_res.get("disconnected_nodes") or [])
     return {
         "ok": True,
+        "scope": str(kill_res.get("scope") or "global"),
+        "node_id": kill_res.get("node_id"),
+        "disconnected_nodes": disconnected_nodes,
         "message": (
-            "Đã kích hoạt Kill Switch: dừng ngay tiến trình agent-desktop MCP và tắt điều khiển máy tính."
+            "Đã kích hoạt Kill Switch: gửi lệnh ngắt khẩn cấp và đóng kết nối Desktop Node."
             if was_running
             else "Đã kích hoạt Kill Switch: điều khiển máy tính đã chuyển về trạng thái tắt."
         ),

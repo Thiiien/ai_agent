@@ -325,11 +325,11 @@ async def _prepare_chat_turn(
     has_google_connectors = bool(
         google_connectors is not None and await google_connectors.is_connected(user.user_id)
     )
-    desktop_client = getattr(request.app.state, "desktop_client", None)
+    desktop_hub = getattr(request.app.state, "desktop_node_hub", None)
     has_desktop_tools = bool(
         is_direct_desktop_owner(user)
-        and desktop_client is not None
-        and await desktop_client.is_enabled()
+        and desktop_hub is not None
+        and await desktop_hub.is_enabled()
     )
     use_conversational_fast = bool(
         exec_mode == "fast"
@@ -648,7 +648,7 @@ async def chat_sync(
                     routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
                     morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                     google_connectors=getattr(request.app.state, "google_connectors", None),
-                    desktop_client=getattr(request.app.state, "desktop_client", None),
+                    desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                 ) as tools:
                     if exec_mode == "workflow_plan":
                         wf_ctx = _build_workflow_context(loaded, profile_ctx)
@@ -1028,7 +1028,7 @@ async def chat_stream(
                         routine_scheduler=getattr(request.app.state, "routine_scheduler", None),
                         morning_digest_composer=getattr(request.app.state, "morning_digest_composer", None),
                         google_connectors=getattr(request.app.state, "google_connectors", None),
-                        desktop_client=getattr(request.app.state, "desktop_client", None),
+                        desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                     ) as tools:
                         if exec_mode == "workflow_plan":
                             wf_ctx = _build_workflow_context(loaded, profile_ctx)

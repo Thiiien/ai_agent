@@ -15,7 +15,8 @@ from app.connectors.store import ExternalConnectorStore
 from app.connectors.vault import CredentialVault
 from app.core.config import Settings, is_loopback_host, validate_user_id
 from app.core.llm_client import build_local_chat_client
-from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.node_hub import DesktopNodeHub
+from app.desktop.node_store import DesktopNodeStore
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
@@ -606,23 +607,39 @@ def get_desktop_store(
     return store
 
 
-def get_desktop_client(
+def get_desktop_node_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> DesktopNodeStore:
+    store = getattr(request.app.state, "desktop_node_store", None)
+    if isinstance(store, DesktopNodeStore):
+        return store
+    store = DesktopNodeStore(settings.data_dir / "ai_agent.db")
+    request.app.state.desktop_node_store = store
+    return store
+
+
+def get_desktop_node_hub(
     request: Request,
     settings: Settings = Depends(get_settings),
     store: DesktopConfigStore = Depends(get_desktop_store),
+    node_store: DesktopNodeStore = Depends(get_desktop_node_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
-) -> AgentDesktopMCPClient:
-    client = getattr(request.app.state, "desktop_client", None)
-    if isinstance(client, AgentDesktopMCPClient):
-        client.receipt_ledger = ledger
-        client.approval_store = approval_store
-        return client
-    client = AgentDesktopMCPClient(
+) -> DesktopNodeHub:
+    hub = getattr(request.app.state, "desktop_node_hub", None)
+    if isinstance(hub, DesktopNodeHub):
+        hub.config_store = store
+        hub.node_store = node_store
+        hub.receipt_ledger = ledger
+        hub.approval_store = approval_store
+        return hub
+    hub = DesktopNodeHub(
         store,
+        node_store,
         settings=settings,
         receipt_ledger=ledger,
         approval_store=approval_store,
     )
-    request.app.state.desktop_client = client
-    return client
+    request.app.state.desktop_node_hub = hub
+    return hub

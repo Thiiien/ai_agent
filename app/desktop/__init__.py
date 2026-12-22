@@ -12,6 +12,13 @@ from app.desktop.guards import (
     validate_curated_tool,
 )
 from app.desktop.mcp_client import AgentDesktopMCPClient
+from app.desktop.node_hub import DesktopNodeConnection, DesktopNodeHub
+from app.desktop.node_store import (
+    DesktopNodeRecord,
+    DesktopNodeStore,
+    PairingCodeError,
+    validate_desktop_node_id,
+)
 from app.desktop.store import (
     DesktopConfig,
     DesktopConfigStore,
@@ -37,9 +44,14 @@ __all__ = [
     "DesktopConfig",
     "DesktopConfigStore",
     "DesktopError",
+    "DesktopNodeConnection",
+    "DesktopNodeHub",
+    "DesktopNodeRecord",
+    "DesktopNodeStore",
     "DesktopPolicyError",
     "DesktopTimeoutError",
     "DesktopUnavailableError",
+    "PairingCodeError",
     "build_desktop_tools",
     "discover_binary",
     "is_app_allowed",
@@ -48,4 +60,5 @@ __all__ = [
     "sanitize_desktop_output",
     "sanitize_desktop_text",
     "validate_curated_tool",
+    "validate_desktop_node_id",
 ]

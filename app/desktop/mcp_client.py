@@ -1,0 +1,699 @@
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+from collections import deque
+from collections.abc import Mapping, Sequence
+from contextlib import suppress
+from pathlib import Path
+from typing import Any
+
+from app.core.config import Settings, validate_user_id
+from app.desktop.guards import (
+    APP_TARGETED_ACTION_TOOLS,
+    CURATED_ACTION_TOOLS,
+    CURATED_OBSERVATION_TOOLS,
+    REF_ACTION_TOOLS,
+    DesktopError,
+    DesktopPolicyError,
+    DesktopTimeoutError,
+    DesktopUnavailableError,
+    extract_snapshot_app,
+    extract_snapshot_id_from_ref,
+    extract_snapshot_ids_from_payload,
+    extract_target_app,
+    is_app_allowed,
+    sanitize_desktop_output,
+    sanitize_desktop_text,
+    validate_curated_tool,
+)
+from app.desktop.store import DesktopConfig, DesktopConfigStore, discover_binary
+from app.security.receipts import ReceiptLedger, receipt_hash
+
+MCP_PROTOCOL_VERSION = "2024-11-05"
+MCP_CLIENT_INFO = {"name": "aegis-assistant-core", "version": "1.0"}
+_STDIO_STREAM_LIMIT_BYTES = 4 * 1024 * 1024
+_STDERR_TAIL_LINES = 40
+_STDERR_LINE_MAX_CHARS = 240
+_CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+
+
+def _build_exec_argv(resolved_binary: str, mcp_args: Sequence[str]) -> list[str]:
+    if os.name == "nt" and Path(resolved_binary).suffix.lower() in _CMD_SHIM_SUFFIXES:
+        comspec = os.environ.get("COMSPEC", "cmd.exe").strip() or "cmd.exe"
+        return [comspec, "/d", "/c", resolved_binary, *mcp_args]
+    return [resolved_binary, *mcp_args]
+
+
+async def _terminate_subprocess(
+    proc: asyncio.subprocess.Process | None,
+    *,
+    wait_seconds: float = 2.0,
+) -> tuple[bool, int | None]:
+    if proc is None:
+        return False, None
+    pid = proc.pid
+    if proc.returncode is not None:
+        return False, pid
+
+    if proc.stdin is not None:
+        with suppress(Exception):
+            proc.stdin.close()
+
+    if os.name == "nt" and pid is not None:
+        # Terminate the full process tree on Windows (.cmd shims, launcher stubs, child drivers).
+        with suppress(Exception):
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill",
+                "/F",
+                "/T",
+                "/PID",
+                str(pid),
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=wait_seconds)
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+    else:
+        with suppress(ProcessLookupError, OSError):
+            proc.terminate()
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+        except asyncio.TimeoutError:
+            with suppress(ProcessLookupError, OSError):
+                proc.kill()
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+
+    if proc.returncode is None:
+        with suppress(ProcessLookupError, OSError):
+            proc.kill()
+        with suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
+    return True, pid
+
+
+class AgentDesktopMCPClient:
+    """Stdlib JSON-RPC 2.0 stdio MCP client for optional, Owner-gated agent-desktop automation."""
+
+    def __init__(
+        self,
+        store: DesktopConfigStore,
+        *,
+        settings: Settings | None = None,
+        receipt_ledger: ReceiptLedger | None = None,
+        call_timeout_seconds: float | None = None,
+        max_output_chars: int | None = None,
+        mcp_args: Sequence[str] = ("mcp",),
+    ) -> None:
+        self.store = store
+        self.settings = settings or store.settings
+        self.receipt_ledger = receipt_ledger
+        self.call_timeout_seconds = (
+            float(call_timeout_seconds)
+            if call_timeout_seconds is not None
+            else (
+                float(self.settings.agent_desktop_call_timeout_seconds)
+                if self.settings is not None
+                else 15.0
+            )
+        )
+        self.max_output_chars = (
+            int(max_output_chars)
+            if max_output_chars is not None
+            else (
+                int(self.settings.agent_desktop_max_output_chars)
+                if self.settings is not None
+                else 6000
+            )
+        )
+        self._mcp_args: tuple[str, ...] = tuple(str(a) for a in mcp_args)
+        self._lock = asyncio.Lock()
+        self._proc: asyncio.subprocess.Process | None = None
+        self._running_signature: tuple[str, str] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
+        self._request_id = 0
+        self._generation = 0
+        self._last_active_app: str = ""
+        self._snapshot_apps: dict[str, str] = {}
+
+    @property
+    def is_running(self) -> bool:
+        return self._proc is not None and self._proc.returncode is None
+
+    @property
+    def process_pid(self) -> int | None:
+        return self._proc.pid if self.is_running and self._proc is not None else None
+
+    def _next_id(self) -> int:
+        self._request_id += 1
+        return self._request_id
+
+    def _format_stderr_tail(self) -> str:
+        if not self._stderr_tail:
+            return ""
+        joined = " | ".join(self._stderr_tail)
+        return sanitize_desktop_text(joined)[:500]
+
+    async def _drain_stderr(self, stream: asyncio.StreamReader, tail: deque[str]) -> None:
+        try:
+            while True:
+                raw_line = await stream.readline()
+                if not raw_line:
+                    break
+                text = raw_line.decode("utf-8", errors="replace").strip()
+                if text:
+                    tail.append(sanitize_desktop_text(text)[:_STDERR_LINE_MAX_CHARS])
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            return
+
+    async def _reset_process_unlocked(self, target_proc: asyncio.subprocess.Process | None = None) -> None:
+        proc = target_proc if target_proc is not None else self._proc
+        stderr_task = self._stderr_task if proc is self._proc else None
+
+        if proc is self._proc:
+            self._proc = None
+            self._running_signature = None
+            self._stderr_task = None
+
+        await _terminate_subprocess(proc)
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await stderr_task
+
+    async def _send_json_line(
+        self,
+        proc: asyncio.subprocess.Process,
+        payload: Mapping[str, Any],
+    ) -> None:
+        if proc.stdin is None or proc.returncode is not None:
+            raise DesktopUnavailableError("agent-desktop MCP subprocess stdin is closed.")
+        encoded = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
+            "utf-8"
+        )
+        try:
+            proc.stdin.write(encoded)
+            await proc.stdin.drain()
+        except (BrokenPipeError, ConnectionResetError, OSError) as exc:
+            raise DesktopUnavailableError(
+                f"Failed to write to agent-desktop MCP subprocess: {type(exc).__name__}"
+            ) from exc
+
+    async def _read_response_for_id(
+        self,
+        proc: asyncio.subprocess.Process,
+        expected_id: int,
+    ) -> dict[str, Any]:
+        if proc.stdout is None:
+            raise DesktopUnavailableError("agent-desktop MCP subprocess stdout is unavailable.")
+        while True:
+            try:
+                raw_line = await proc.stdout.readline()
+            except ValueError as exc:
+                raise DesktopUnavailableError(
+                    "agent-desktop MCP response exceeded stdio buffer limit."
+                ) from exc
+            if not raw_line:
+                tail = self._format_stderr_tail()
+                detail = f" ({tail})" if tail else ""
+                raise DesktopUnavailableError(
+                    f"agent-desktop MCP subprocess exited unexpectedly{detail}."
+                )
+            text = raw_line.decode("utf-8", errors="replace").strip()
+            if not text:
+                continue
+            try:
+                msg = json.loads(text)
+            except json.JSONDecodeError:
+                # Ignore stray non-JSON stdout banner lines rather than failing prematurely.
+                continue
+            if not isinstance(msg, dict):
+                continue
+            if "id" not in msg:
+                # Server-initiated JSON-RPC notification; continue awaiting matching response.
+                continue
+            if msg.get("id") == expected_id:
+                return msg
+
+    async def _ensure_started_unlocked(self, config: DesktopConfig) -> asyncio.subprocess.Process:
+        effective_binary = self.store.effective_binary(config)
+        effective_session = self.store.effective_session(config)
+        resolved_path, available, err_msg = discover_binary(effective_binary)
+        if not available or not resolved_path:
+            raise DesktopUnavailableError(
+                err_msg or f"agent-desktop binary '{effective_binary}' is unavailable."
+            )
+
+        signature = (resolved_path, effective_session)
+        if self.is_running and self._proc is not None and self._running_signature == signature:
+            return self._proc
+
+        if self._proc is not None:
+            await self._reset_process_unlocked()
+
+        start_gen = self._generation
+        argv = _build_exec_argv(resolved_binary=resolved_path, mcp_args=self._mcp_args)
+        env = dict(os.environ)
+        if effective_session:
+            env["AGENT_DESKTOP_SESSION"] = effective_session
+
+        self._stderr_tail = deque(maxlen=_STDERR_TAIL_LINES)
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                *argv,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=_STDIO_STREAM_LIMIT_BYTES,
+                env=env,
+            )
+        except OSError as exc:
+            raise DesktopUnavailableError(
+                f"Failed to start agent-desktop MCP subprocess: {exc}"
+            ) from exc
+
+        stderr_task: asyncio.Task[None] | None = None
+        if proc.stderr is not None:
+            stderr_task = asyncio.create_task(self._drain_stderr(proc.stderr, self._stderr_tail))
+
+        self._proc = proc
+        self._running_signature = signature
+        self._stderr_task = stderr_task
+
+        try:
+            init_id = self._next_id()
+            await asyncio.wait_for(
+                self._handshake_unlocked(proc, init_id),
+                timeout=self.call_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            await self._reset_process_unlocked(proc)
+            raise DesktopTimeoutError(
+                f"agent-desktop MCP initialize handshake timed out after {self.call_timeout_seconds:.1f}s."
+            ) from exc
+        except Exception:
+            await self._reset_process_unlocked(proc)
+            raise
+
+        if self._generation != start_gen:
+            await self._reset_process_unlocked(proc)
+            raise DesktopPolicyError("Desktop automation was disabled by kill-switch during startup.")
+
+        return proc
+
+    async def _handshake_unlocked(
+        self,
+        proc: asyncio.subprocess.Process,
+        init_id: int,
+    ) -> None:
+        await self._send_json_line(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": init_id,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": MCP_PROTOCOL_VERSION,
+                    "capabilities": {},
+                    "clientInfo": dict(MCP_CLIENT_INFO),
+                },
+            },
+        )
+        response = await self._read_response_for_id(proc, init_id)
+        if "error" in response:
+            err_obj = response.get("error")
+            msg = (
+                sanitize_desktop_text(str(err_obj.get("message") or err_obj))
+                if isinstance(err_obj, Mapping)
+                else sanitize_desktop_text(str(err_obj))
+            )
+            raise DesktopUnavailableError(f"agent-desktop MCP initialize failed: {msg}")
+        await self._send_json_line(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            },
+        )
+
+    def _enforce_app_policy_pre(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        allowed_apps: Sequence[str],
+    ) -> str:
+        target_app = extract_target_app(arguments)
+
+        if tool_name in APP_TARGETED_ACTION_TOOLS:
+            if not allowed_apps:
+                raise DesktopPolicyError(
+                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                    "before executing desktop actions."
+                )
+            if not target_app:
+                raise DesktopPolicyError(
+                    f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' target."
+                )
+            if not is_app_allowed(target_app, allowed_apps):
+                raise DesktopPolicyError(
+                    f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+                )
+            return target_app
+
+        if tool_name in REF_ACTION_TOOLS:
+            if not allowed_apps:
+                raise DesktopPolicyError(
+                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                    "before executing desktop actions."
+                )
+            if target_app:
+                if not is_app_allowed(target_app, allowed_apps):
+                    raise DesktopPolicyError(
+                        f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+                    )
+                return target_app
+            ref_val = arguments.get("ref")
+            if isinstance(ref_val, str) and ref_val.strip():
+                snap_id = extract_snapshot_id_from_ref(ref_val)
+                if snap_id and snap_id in self._snapshot_apps:
+                    snap_app = self._snapshot_apps[snap_id]
+                    if not is_app_allowed(snap_app, allowed_apps):
+                        raise DesktopPolicyError(
+                            f"Snapshot ref '{ref_val}' targets '{snap_app}', which is not in Owner's allowed_apps."
+                        )
+                    return snap_app
+            if self._last_active_app and not is_app_allowed(self._last_active_app, allowed_apps):
+                raise DesktopPolicyError(
+                    f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
+                )
+            return self._last_active_app
+
+        if tool_name == "desktop_snapshot":
+            if target_app:
+                if not allowed_apps:
+                    raise DesktopPolicyError(
+                        "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                        "before snapshotting a targeted application."
+                    )
+                if not is_app_allowed(target_app, allowed_apps):
+                    raise DesktopPolicyError(
+                        f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+                    )
+                return target_app
+            if allowed_apps and self._last_active_app and not is_app_allowed(
+                self._last_active_app, allowed_apps
+            ):
+                raise DesktopPolicyError(
+                    f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
+                )
+
+        return target_app
+
+    def _extract_mcp_result(self, raw_result: Any) -> Any:
+        if not isinstance(raw_result, Mapping):
+            return raw_result
+        if raw_result.get("isError"):
+            content = raw_result.get("content")
+            parts: list[str] = []
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, Mapping) and item.get("text"):
+                        parts.append(str(item["text"]))
+            err_text = sanitize_desktop_text(" ".join(parts).strip()) or "Desktop tool returned an error."
+            raise DesktopError(err_text)
+
+        if "structuredContent" in raw_result and raw_result["structuredContent"] is not None:
+            return raw_result["structuredContent"]
+
+        content = raw_result.get("content")
+        if isinstance(content, list):
+            text_blocks = [
+                str(item.get("text") or "")
+                for item in content
+                if isinstance(item, Mapping) and item.get("type") == "text"
+            ]
+            if len(text_blocks) == 1 and len(content) == 1:
+                single = text_blocks[0].strip()
+                if len(single) >= 2 and single[0] in "{[" and single[-1] in "}]":
+                    try:
+                        parsed = json.loads(single)
+                        if isinstance(parsed, (dict, list)):
+                            return parsed
+                    except json.JSONDecodeError:
+                        pass
+                return text_blocks[0]
+            if text_blocks and len(text_blocks) == len(content):
+                return "\n".join(text_blocks)
+        return dict(raw_result)
+
+    async def _invoke_tool_unlocked(
+        self,
+        config: DesktopConfig,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+    ) -> Any:
+        proc = await self._ensure_started_unlocked(config)
+        req_id = self._next_id()
+        try:
+            await self._send_json_line(
+                proc,
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {
+                        "name": tool_name,
+                        "arguments": dict(arguments),
+                    },
+                },
+            )
+            response = await asyncio.wait_for(
+                self._read_response_for_id(proc, req_id),
+                timeout=self.call_timeout_seconds,
+            )
+        except asyncio.TimeoutError as exc:
+            await self._reset_process_unlocked(proc)
+            raise DesktopTimeoutError(
+                f"Desktop tool '{tool_name}' timed out after {self.call_timeout_seconds:.1f}s."
+            ) from exc
+        except DesktopUnavailableError:
+            await self._reset_process_unlocked(proc)
+            raise
+
+        if "error" in response:
+            err_obj = response.get("error")
+            if isinstance(err_obj, Mapping):
+                msg = sanitize_desktop_text(str(err_obj.get("message") or "Unknown MCP error"))
+            else:
+                msg = sanitize_desktop_text(str(err_obj))
+            raise DesktopError(f"Desktop tool '{tool_name}' failed: {msg}")
+
+        return self._extract_mcp_result(response.get("result"))
+
+    async def call_tool(
+        self,
+        tool_name: str,
+        arguments: Mapping[str, Any] | None = None,
+        *,
+        actor_user_id: str | None = None,
+        check_enabled: bool = True,
+    ) -> dict[str, Any]:
+        del actor_user_id  # Reserved for caller attribution / Ticket 02 integration.
+        clean_tool = validate_curated_tool(tool_name)
+        args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
+
+        config = await self.store.get_config()
+        if check_enabled and not config.enabled:
+            raise DesktopPolicyError(
+                "Desktop automation is disabled. Owner must explicitly enable it first."
+            )
+
+        async with self._lock:
+            # Re-read inside the single-flight lock so a concurrent kill-switch takes effect immediately.
+            config = await self.store.get_config()
+            if check_enabled and not config.enabled:
+                raise DesktopPolicyError(
+                    "Desktop automation is disabled. Owner must explicitly enable it first."
+                )
+
+            target_app = self._enforce_app_policy_pre(clean_tool, args_dict, config.allowed_apps)
+            raw_payload = await self._invoke_tool_unlocked(config, clean_tool, args_dict)
+
+            if clean_tool == "desktop_snapshot":
+                reported_app = extract_snapshot_app(raw_payload) or target_app
+                if reported_app:
+                    for snap_id in extract_snapshot_ids_from_payload(raw_payload):
+                        if len(self._snapshot_apps) >= 64:
+                            self._snapshot_apps.pop(next(iter(self._snapshot_apps)))
+                        self._snapshot_apps[snap_id] = reported_app
+                    if config.allowed_apps and not is_app_allowed(reported_app, config.allowed_apps):
+                        self._last_active_app = reported_app
+                        raise DesktopPolicyError(
+                            f"Snapshot captured application '{reported_app}', which is not in Owner's allowed_apps."
+                        )
+                    self._last_active_app = reported_app
+            elif clean_tool in APP_TARGETED_ACTION_TOOLS and target_app:
+                self._last_active_app = target_app
+
+        sanitized = sanitize_desktop_output(raw_payload, max_output_chars=self.max_output_chars)
+        was_truncated = (
+            bool(sanitized.get("truncated"))
+            if isinstance(sanitized, Mapping)
+            else (isinstance(sanitized, str) and sanitized.endswith("[truncated: true]"))
+        )
+        return {
+            "tool": clean_tool,
+            "ok": True,
+            "result": sanitized,
+            "truncated": was_truncated,
+        }
+
+    async def probe_status(self) -> dict[str, Any]:
+        """Non-mutating binary and OS accessibility driver health probe (works even while disabled)."""
+        config = await self.store.get_config()
+        effective_binary = self.store.effective_binary(config)
+        effective_session = self.store.effective_session(config)
+        resolved_path, available, err_msg = discover_binary(effective_binary)
+
+        base: dict[str, Any] = {
+            "enabled": config.enabled,
+            "binary_configured": effective_binary,
+            "binary_resolved": resolved_path,
+            "binary_available": available,
+            "session_name": effective_session,
+            "driver_healthy": False,
+            "status": None,
+            "error": err_msg,
+            "allowed_apps": list(config.allowed_apps),
+            "process_running": self.is_running,
+            "process_pid": self.process_pid,
+        }
+        if not available:
+            return base
+
+        async with self._lock:
+            config = await self.store.get_config()
+            keep_alive = config.enabled
+            try:
+                raw_status = await self._invoke_tool_unlocked(config, "desktop_status", {})
+                sanitized_status = sanitize_desktop_output(
+                    raw_status, max_output_chars=self.max_output_chars
+                )
+                base["driver_healthy"] = True
+                base["status"] = sanitized_status
+                base["error"] = None
+            except DesktopError as exc:
+                base["driver_healthy"] = False
+                base["error"] = sanitize_desktop_text(str(exc))
+            finally:
+                if not keep_alive:
+                    await self._reset_process_unlocked()
+
+        base["process_running"] = self.is_running
+        base["process_pid"] = self.process_pid
+        return base
+
+    async def kill_switch(
+        self,
+        actor_user_id: str,
+        *,
+        reason: str = "owner_kill_switch",
+    ) -> dict[str, Any]:
+        """Immediately disable desktop automation, terminate the MCP subprocess, and record a Receipt."""
+        clean_actor = validate_user_id(actor_user_id)
+        clean_reason = sanitize_desktop_text(str(reason or "owner_kill_switch"))[:200] or "owner_kill_switch"
+
+        updated_cfg = await self.store.record_kill_switch(updated_by=clean_actor)
+
+        # Terminate immediately without waiting on self._lock so hung calls abort at once.
+        self._generation += 1
+        proc = self._proc
+        stderr_task = self._stderr_task
+        self._proc = None
+        self._running_signature = None
+        self._stderr_task = None
+        self._last_active_app = ""
+        self._snapshot_apps.clear()
+
+        was_running, terminated_pid = await _terminate_subprocess(proc)
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await stderr_task
+
+        recorded_hash: str | None = None
+        if self.receipt_ledger is not None:
+            rec = await self.receipt_ledger.append_receipt(
+                receipt_type="owner.admin.v1",
+                user_id=clean_actor,
+                session_id="desktop_kill_switch",
+                tool_name="desktop_kill_switch",
+                risk_tier="high",
+                outcome="executed",
+                args_obj={"reason": clean_reason},
+                result_obj={
+                    "enabled": False,
+                    "was_running": was_running,
+                    "terminated_pid": terminated_pid,
+                    "last_kill_switch_at": updated_cfg.last_kill_switch_at,
+                },
+                metadata={
+                    "action": "desktop_kill_switch",
+                    "was_running": was_running,
+                    "reason": clean_reason,
+                },
+            )
+            recorded_hash = receipt_hash(rec)
+
+        return {
+            "enabled": False,
+            "was_running": was_running,
+            "terminated_pid": terminated_pid,
+            "last_kill_switch_at": updated_cfg.last_kill_switch_at,
+            "receipt_hash": recorded_hash,
+            "config": updated_cfg.to_dict(),
+        }
+
+    async def get_runtime_status(self) -> dict[str, Any]:
+        config = await self.store.get_config()
+        effective_binary = self.store.effective_binary(config)
+        effective_session = self.store.effective_session(config)
+        resolved_path, available, err_msg = discover_binary(effective_binary)
+        return {
+            "enabled": config.enabled,
+            "binary_configured": effective_binary,
+            "binary_resolved": resolved_path,
+            "binary_available": available,
+            "binary_error": err_msg,
+            "session_name": effective_session,
+            "process_running": self.is_running,
+            "process_pid": self.process_pid,
+            "allowed_apps": list(config.allowed_apps),
+            "curated_observation_tools": list(CURATED_OBSERVATION_TOOLS),
+            "curated_action_tools": list(CURATED_ACTION_TOOLS),
+            "last_kill_switch_at": config.last_kill_switch_at,
+            "updated_by": config.updated_by,
+            "updated_at": config.updated_at,
+        }
+
+    async def aclose(self) -> None:
+        self._generation += 1
+        proc = self._proc
+        stderr_task = self._stderr_task
+        self._proc = None
+        self._running_signature = None
+        self._stderr_task = None
+        self._last_active_app = ""
+        self._snapshot_apps.clear()
+        await _terminate_subprocess(proc)
+        if stderr_task is not None and not stderr_task.done():
+            stderr_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await stderr_task

@@ -288,6 +288,32 @@ class Settings(BaseSettings):
         default="",
         validation_alias=AliasChoices("connector_vault_key_path", "CONNECTOR_VAULT_KEY_PATH"),
     )
+    agent_desktop_binary: str = Field(
+        default="agent-desktop",
+        validation_alias=AliasChoices("agent_desktop_binary", "AGENT_DESKTOP_BINARY"),
+    )
+    agent_desktop_call_timeout_seconds: float = Field(
+        default=15.0,
+        ge=0.1,
+        le=120.0,
+        validation_alias=AliasChoices(
+            "agent_desktop_call_timeout_seconds",
+            "AGENT_DESKTOP_CALL_TIMEOUT_SECONDS",
+        ),
+    )
+    agent_desktop_max_output_chars: int = Field(
+        default=6000,
+        ge=256,
+        le=32000,
+        validation_alias=AliasChoices(
+            "agent_desktop_max_output_chars",
+            "AGENT_DESKTOP_MAX_OUTPUT_CHARS",
+        ),
+    )
+    agent_desktop_session: str = Field(
+        default="",
+        validation_alias=AliasChoices("agent_desktop_session", "AGENT_DESKTOP_SESSION"),
+    )
     _web_transport: Any = PrivateAttr(default=None)
     _dns_resolver: Any = PrivateAttr(default=None)
     _rerank_transport: Any = PrivateAttr(default=None)
@@ -405,6 +431,10 @@ class Settings(BaseSettings):
             ("http://", "https://")
         ):
             raise ValueError("GOOGLE_OAUTH_REDIRECT_URI must start with http:// or https://")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.agent_desktop_binary):
+            raise ValueError("AGENT_DESKTOP_BINARY must not contain control characters")
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in self.agent_desktop_session):
+            raise ValueError("AGENT_DESKTOP_SESSION must not contain control characters")
         if self.rag_parent_max_chars < self.rag_child_max_chars:
             self.rag_parent_max_chars = self.rag_child_max_chars
         if self.target_post_compact_tokens > self.max_history_approx_tokens:

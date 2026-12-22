@@ -795,7 +795,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
         "ai-agent-llm",
         "Modelfile.ai-agent",
         "num_thread 4",
-        "num_ctx 3072",
+        "num_ctx 8192",
         "Owner Console",
         "AEC",
         "SkipVoiceStation",
@@ -831,7 +831,7 @@ def test_home_node_setup_guides_document_required_topics() -> None:
     for required_line in (
         "FROM qwen2.5:3b",
         "PARAMETER num_thread 4",
-        "PARAMETER num_ctx 3072",
+        "PARAMETER num_ctx 8192",
         "PARAMETER num_predict 512",
         "PARAMETER temperature 0.2",
     ):

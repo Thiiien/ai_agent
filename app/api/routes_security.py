@@ -27,6 +27,7 @@ from app.api.schemas import (
 )
 from app.core.config import Settings
 from app.core.reasoning import sanitize_reply_text
+from app.desktop.guards import CURATED_DESKTOP_TOOLS
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.devices.tools import COMPANION_DEVICE_TOOL_NAMES
@@ -36,7 +37,12 @@ from app.memory.session_store import SessionStore, extract_readable_messages
 from app.rag.retriever import KnowledgeRetriever
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger, receipt_hash, verify_receipt_chain
-from app.security.risk_gate import ApprovalStore
+from app.security.risk_gate import (
+    ApprovalStore,
+    RiskGateMiddleware,
+    session_has_private_history,
+    session_has_untrusted_external_history,
+)
 
 router = APIRouter(prefix="/api/v1", tags=["security"])
 
@@ -277,15 +283,79 @@ async def decide_approval(
         if m["role"] == "user" and not m["text"].startswith("[Hệ thống:")
     ]
     latest_user_msg = prior_user_msgs[-1] if prior_user_msgs else "Xin chào"
-    try:
-        resp = await agent.run(followup_prompt, session=loaded.session)
-        clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
-    except Exception:  # noqa: BLE001
-        clean_reply = (
-            f"Đã phê duyệt và thực thi '{item['tool_name']}' hoàn tất. {tool_output}".strip()
-            if req.decision == "approve"
-            else f"Đã từ chối thực hiện '{item['tool_name']}'."
+    next_pending_approval: PendingApprovalItemDTO | None = None
+
+    if req.decision == "approve" and tool_name in CURATED_DESKTOP_TOOLS:
+        continuation_prompt = (
+            f"[Hệ thống: Yêu cầu phê duyệt {approval_id} cho công cụ '{item['tool_name']}' "
+            f"đã được CHẤP THUẬN và thực thi thành công. Kết quả: {tool_output}]. "
+            f"Yêu cầu ban đầu của người dùng là: {latest_user_msg!r}. "
+            "Nếu yêu cầu vẫn còn bước desktop tiếp theo chưa xong (ví dụ chụp desktop_snapshot "
+            "để lấy @ref rồi gọi desktop_type/desktop_click), hãy gọi công cụ tiếp theo ngay; "
+            "nếu mọi bước đã hoàn tất thì thông báo ngắn gọn bằng ngôn ngữ của người dùng."
         )
+        try:
+            next_gate = RiskGateMiddleware(
+                user=session_principal,
+                session_id=loaded.session_id,
+                approval_store=approval_store,
+                receipt_ledger=ledger,
+                session_has_private_data=session_has_private_history(loaded.session),
+                session_has_untrusted_external_data=session_has_untrusted_external_history(loaded.session),
+                companion_device_id=effective_device_id,
+            )
+            async with assistant_session_tools(
+                session_principal,
+                settings,
+                memory_store=memory_store,
+                knowledge_retriever=retriever,
+                risk_gate=next_gate,
+                user_question_hint=latest_user_msg,
+                companion_hub=companion_hub,
+                companion_device_id=companion_did,
+                desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
+            ) as next_tools:
+                cont_agent = create_personal_assistant(
+                    chat_client,
+                    tools=next_tools,
+                    middleware=[next_gate],
+                    knowledge_cutoff=settings.model_knowledge_cutoff,
+                )
+                resp = await cont_agent.run(continuation_prompt, session=loaded.session)
+                if next_gate.pending_approval is not None:
+                    pa = next_gate.pending_approval
+                    next_pending_approval = PendingApprovalItemDTO(
+                        approval_id=pa.approval_id,
+                        session_id=pa.session_id,
+                        user_id=pa.user_id,
+                        tool_name=pa.tool_name,
+                        arguments=pa.arguments,
+                        risk_tier=pa.risk_tier,
+                        requires_owner=pa.requires_owner,
+                        status="pending",
+                        created_at=pa.created_at,
+                        expires_at=pa.expires_at,
+                        taint_source=pa.taint_source,
+                        companion_device_id=pa.companion_device_id,
+                    )
+                    clean_reply = (
+                        f"Đã thực thi '{item['tool_name']}' thành công. "
+                        f"Bước tiếp theo '{pa.tool_name}' đang tạm dừng chờ bạn phê duyệt."
+                    )
+                else:
+                    clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
+        except Exception:  # noqa: BLE001
+            clean_reply = f"Đã phê duyệt và thực thi '{item['tool_name']}' hoàn tất. {tool_output}".strip()
+    else:
+        try:
+            resp = await agent.run(followup_prompt, session=loaded.session)
+            clean_reply = sanitize_reply_text(resp.text or "", user_message=latest_user_msg)
+        except Exception:  # noqa: BLE001
+            clean_reply = (
+                f"Đã phê duyệt và thực thi '{item['tool_name']}' hoàn tất. {tool_output}".strip()
+                if req.decision == "approve"
+                else f"Đã từ chối thực hiện '{item['tool_name']}'."
+            )
     await session_store.save(
         session_id=loaded.session_id,
         user_id=target_uid,
@@ -302,6 +372,7 @@ async def decide_approval(
         reply=clean_reply,
         approval_receipt_seq=int(human_rec["sequence"]),
         execution_receipt_seq=exec_seq,
+        pending_approval=next_pending_approval,
     )
 
 

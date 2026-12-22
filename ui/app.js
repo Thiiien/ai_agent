@@ -501,7 +501,10 @@ function attachInlineApprovalCard(bubble, appr) {
       )}</strong> (Receipt #${escapeHtml(res.approval_receipt_seq)}${
         res.execution_receipt_seq !== null ? ` → Exec #${escapeHtml(res.execution_receipt_seq)}` : ""
       }).</div>`;
-      appendChatBubble("assistant", res.reply);
+      const { bubble: nextBubble } = appendChatBubble("assistant", res.reply);
+      if (res.pending_approval) {
+        renderApprovalCard(nextBubble, res.pending_approval);
+      }
       await refreshGlobalHeaderAndUsers();
       await loadChatSessionsForActiveUser();
     } catch (err) {

@@ -165,11 +165,17 @@ def normalize_mcp_arguments(tool_name: str, arguments: Mapping[str, Any]) -> dic
             "force_electron_a11y",
             "timeout_ms",
         }
-        return {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
+        out = {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
+        # agent-desktop v1.4 rejects combining --window-id with --app; allowlist already checked app.
+        if out.get("window_id"):
+            out.pop("app", None)
+        out.setdefault("interactive_only", True)
+        return out
     if tool_name == "desktop_launch":
         allowed = {"app", "activate", "args", "cwd", "env", "no_attach", "timeout", "cdp"}
         out = {k: v for k, v in args.items() if k in allowed and v is not None and v != ""}
         out.setdefault("activate", True)
+        out.setdefault("timeout", 8000)
         return out
     if tool_name == "desktop_focus_window":
         allowed = {"app", "title", "window_id"}
@@ -236,6 +242,35 @@ def normalize_mcp_arguments(tool_name: str, arguments: Mapping[str, Any]) -> dic
             out["force"] = True
         return out
     return args
+
+
+def _pick_ambiguous_window_id(mcp_result: Any) -> str:
+    """Extract focused or first visible window_id from an agent-desktop AMBIGUOUS_TARGET payload."""
+    if not isinstance(mcp_result, Mapping):
+        return ""
+    container = mcp_result.get("structuredContent")
+    if not isinstance(container, Mapping):
+        for part in mcp_result.get("content") or ():
+            if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                parsed = parse_json_container(part["text"])
+                if isinstance(parsed, Mapping):
+                    container = parsed
+                    break
+    if not isinstance(container, Mapping):
+        return ""
+    err = container.get("error")
+    details = err.get("details") if isinstance(err, Mapping) else None
+    candidates = details.get("candidates") if isinstance(details, Mapping) else None
+    if not isinstance(candidates, list) or not candidates:
+        return ""
+    for cand in candidates:
+        if isinstance(cand, Mapping) and cand.get("is_focused") and cand.get("id"):
+            return str(cand["id"]).strip()
+    for cand in candidates:
+        if isinstance(cand, Mapping) and cand.get("visible", True) and cand.get("id"):
+            return str(cand["id"]).strip()
+    first = candidates[0]
+    return str(first.get("id") or "").strip() if isinstance(first, Mapping) else ""
 
 
 class AgentDesktopMCPClient:
@@ -629,7 +664,43 @@ class AgentDesktopMCPClient:
                 msg = sanitize_desktop_text(str(err_obj))
             raise DesktopError(f"Desktop tool '{tool_name}' failed: {msg}")
 
-        return self._extract_mcp_result(response.get("result"))
+        try:
+            return self._extract_mcp_result(response.get("result"))
+        except DesktopError as exc:
+            # When an allowlisted app (e.g. Notepad) has multiple open windows, agent-desktop
+            # returns AMBIGUOUS_TARGET with candidate window IDs. Retry once on the focused/first window.
+            if (
+                use_strict_schema
+                and tool_name == "desktop_snapshot"
+                and not wire_args.get("window_id")
+                and "AMBIGUOUS_TARGET" in str(exc)
+            ):
+                candidate_id = _pick_ambiguous_window_id(response.get("result"))
+                if candidate_id:
+                    retry_args = dict(wire_args)
+                    retry_args.pop("app", None)
+                    retry_args["window_id"] = candidate_id
+                    retry_id = self._next_id()
+
+                    async def _retry_send_and_read() -> dict[str, Any]:
+                        await self._send_json_line(
+                            proc,
+                            {
+                                "jsonrpc": "2.0",
+                                "id": retry_id,
+                                "method": "tools/call",
+                                "params": {"name": tool_name, "arguments": retry_args},
+                            },
+                        )
+                        return await self._read_response_for_id(proc, retry_id)
+
+                    retry_resp = await asyncio.wait_for(
+                        _retry_send_and_read(),
+                        timeout=self.call_timeout_seconds,
+                    )
+                    if "error" not in retry_resp:
+                        return self._extract_mcp_result(retry_resp.get("result"))
+            raise
 
     async def call_tool(
         self,

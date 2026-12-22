@@ -205,7 +205,7 @@ def extract_snapshot_app(payload: Any) -> str:
         val = payload.get(key)
         if isinstance(val, str) and val.strip():
             return val.strip()
-    for nested_key in ("window", "focused_window", "meta", "metadata", "context"):
+    for nested_key in ("data", "window", "focused_window", "meta", "metadata", "context"):
         nested = payload.get(nested_key)
         if isinstance(nested, Mapping):
             found = extract_snapshot_app(nested)

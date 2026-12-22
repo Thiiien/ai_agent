@@ -799,8 +799,17 @@ def test_normalize_mcp_arguments_matches_agent_desktop_v1_4_schemas() -> None:
     assert normalize_mcp_arguments("desktop_launch", {"app": "Notepad"}) == {
         "app": "Notepad",
         "activate": True,
+        "timeout": 8000,
     }
+    assert normalize_mcp_arguments(
+        "desktop_snapshot",
+        {"app": "Notepad", "window_id": "w-5111944", "max_depth": 6},
+    ) == {"window_id": "w-5111944", "max_depth": 6, "interactive_only": True}
     assert normalize_mcp_arguments(
         "desktop_focus_window",
         {"app": "Notepad", "title": "", "window_id": "w1"},
     ) == {"app": "Notepad", "window_id": "w1"}
+
+    from app.desktop.guards import extract_snapshot_app
+
+    assert extract_snapshot_app({"command": "snapshot", "data": {"app": "Notepad.exe"}}) == "Notepad.exe"

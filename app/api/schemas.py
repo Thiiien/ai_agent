@@ -181,6 +181,7 @@ class ApprovalDecisionResponse(BaseModel):
     reply: str
     approval_receipt_seq: int
     execution_receipt_seq: int | None = None
+    pending_approval: PendingApprovalItemDTO | None = None
 
 
 class AuditVerifyResponse(BaseModel):

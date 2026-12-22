@@ -184,7 +184,7 @@ Mở **Owner Console** tại `http://127.0.0.1:8001/ui/` → chọn tab **Home N
     ```dockerfile
     FROM qwen2.5:3b
     PARAMETER num_thread 4
-    PARAMETER num_ctx 3072
+    PARAMETER num_ctx 8192
     PARAMETER num_predict 512
     PARAMETER temperature 0.2
     ```

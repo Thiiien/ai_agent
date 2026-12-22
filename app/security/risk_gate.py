@@ -18,6 +18,11 @@ from app.api.schemas import ApprovalRequestDTO, ToolCallDTO
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
 from app.core.telemetry import TurnTelemetry
+from app.desktop.guards import (
+    CURATED_ACTION_TOOLS,
+    CURATED_OBSERVATION_TOOLS,
+    is_direct_desktop_owner,
+)
 from app.memory.db import connect_db, run_db
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger, ReceiptOutcome
@@ -68,17 +73,8 @@ TOOL_RISK_TIERS: dict[str, RiskTier] = {
     "list_google_tasks": "low",
     "create_google_task": "medium",
     "list_unread_gmail_summaries": "low",
-    "desktop_status": "low",
-    "desktop_list_apps": "low",
-    "desktop_list_windows": "low",
-    "desktop_snapshot": "low",
-    "desktop_launch": "high",
-    "desktop_focus_window": "high",
-    "desktop_click": "high",
-    "desktop_type": "high",
-    "desktop_set_value": "high",
-    "desktop_press": "high",
-    "desktop_scroll": "high",
+    **{name: "low" for name in CURATED_OBSERVATION_TOOLS},
+    **{name: "high" for name in CURATED_ACTION_TOOLS},
 }
 
 _COMPANION_DEVICE_TOOLS = frozenset(
@@ -112,25 +108,8 @@ _GOOGLE_WRITE_TOOLS = frozenset(
         "create_google_task",
     }
 )
-_DESKTOP_OBSERVATION_TOOLS = frozenset(
-    {
-        "desktop_status",
-        "desktop_list_apps",
-        "desktop_list_windows",
-        "desktop_snapshot",
-    }
-)
-_DESKTOP_ACTION_TOOLS = frozenset(
-    {
-        "desktop_launch",
-        "desktop_focus_window",
-        "desktop_click",
-        "desktop_type",
-        "desktop_set_value",
-        "desktop_press",
-        "desktop_scroll",
-    }
-)
+_DESKTOP_OBSERVATION_TOOLS = frozenset(CURATED_OBSERVATION_TOOLS)
+_DESKTOP_ACTION_TOOLS = frozenset(CURATED_ACTION_TOOLS)
 _DESKTOP_TOOLS = _DESKTOP_OBSERVATION_TOOLS | _DESKTOP_ACTION_TOOLS
 
 _WEB_EGRESS_TOOLS = frozenset({"web_search", "fetch_webpage"})
@@ -215,6 +194,8 @@ def session_has_private_history(session: Any) -> bool:
     state = getattr(session, "state", None)
     if not isinstance(state, dict):
         return False
+    if state.get("private_data_tainted"):
+        return True
     in_mem = state.get("in_memory")
     messages = (
         in_mem.get("messages", [])
@@ -367,6 +348,31 @@ class ApprovalStore:
                     "decision_reason = 'Cancelled due to new user turn in session' "
                     "WHERE session_id = ? AND status = 'pending'",
                     (session_id,),
+                )
+                conn.commit()
+                return cur.rowcount
+
+        return await run_db(_cancel)
+
+    async def cancel_pending_for_tools(
+        self,
+        tool_names: set[str] | frozenset[str],
+        reason: str,
+    ) -> int:
+        names = sorted({str(t).strip() for t in tool_names if str(t).strip()})
+        if not names:
+            return 0
+        await self.expire_stale()
+        clean_reason = reason.strip()[:500] or "Cancelled by policy"
+        placeholders = ",".join("?" for _ in names)
+
+        def _cancel() -> int:
+            with connect_db(self.db_path) as conn:
+                cur = conn.execute(
+                    f"UPDATE pending_approvals SET status = 'cancelled', "
+                    f"decision_reason = ? "
+                    f"WHERE status = 'pending' AND tool_name IN ({placeholders})",
+                    (clean_reason, *names),
                 )
                 conn.commit()
                 return cur.rowcount
@@ -826,6 +832,8 @@ class RiskGateMiddleware(FunctionMiddleware):
             tier = "high"
             if self.companion_private_tainted or self.session_has_companion_private_data:
                 taint_source = taint_source or "private_companion_data"
+            else:
+                taint_source = taint_source or "private_data_taint"
 
         if fn_name in _LOCAL_MUTATION_TOOLS and untrusted_tainted and connected_device_denial is None:
             tier = "high"
@@ -848,18 +856,25 @@ class RiskGateMiddleware(FunctionMiddleware):
             )
             return
 
-        # Pre-validate Owner-only desktop boundary (defense-in-depth for both LOW observation and HIGH action tools)
+        # Pre-validate Owner-only & interactive-only desktop boundary (defense-in-depth for both LOW observation and HIGH action tools)
+        is_unattended_routine = bool(
+            self.session_id.startswith("routine:")
+            or (self.receipt_metadata or {}).get("routine_id")
+        )
         if fn_name in _DESKTOP_TOOLS and (
-            not self.user.is_owner
-            or self.user.user_id == "shared_room"
-            or self.user.impersonated_by is not None
+            not is_direct_desktop_owner(self.user) or is_unattended_routine
         ):
+            denied_msg = (
+                f"AccessDenied: Công cụ desktop '{fn_name}' bị chặn trong Scheduled Routine tự chạy."
+                if is_unattended_routine
+                else f"AccessDenied: Công cụ desktop '{fn_name}' chỉ dành riêng cho Owner."
+            )
             await self._deny_tool_call(
                 context=context,
                 fn_name=fn_name,
                 tier=tier,
                 args_dict=args_dict,
-                denied_msg=f"AccessDenied: Công cụ desktop '{fn_name}' chỉ dành riêng cho Owner.",
+                denied_msg=denied_msg,
                 record=record,
             )
             return

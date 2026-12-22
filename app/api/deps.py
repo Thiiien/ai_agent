@@ -611,11 +611,18 @@ def get_desktop_client(
     settings: Settings = Depends(get_settings),
     store: DesktopConfigStore = Depends(get_desktop_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
+    approval_store: ApprovalStore = Depends(get_approval_store),
 ) -> AgentDesktopMCPClient:
     client = getattr(request.app.state, "desktop_client", None)
     if isinstance(client, AgentDesktopMCPClient):
         client.receipt_ledger = ledger
+        client.approval_store = approval_store
         return client
-    client = AgentDesktopMCPClient(store, settings=settings, receipt_ledger=ledger)
+    client = AgentDesktopMCPClient(
+        store,
+        settings=settings,
+        receipt_ledger=ledger,
+        approval_store=approval_store,
+    )
     request.app.state.desktop_client = client
     return client

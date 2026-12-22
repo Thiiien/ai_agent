@@ -1,12 +1,12 @@
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import (
+    get_approval_store,
     get_desktop_client,
     get_desktop_store,
     get_receipt_ledger,
@@ -14,7 +14,9 @@ from app.api.deps import (
 )
 from app.desktop.guards import (
     CURATED_ACTION_TOOLS,
+    CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
+    is_direct_desktop_owner,
     sanitize_desktop_text,
 )
 from app.desktop.mcp_client import AgentDesktopMCPClient
@@ -24,14 +26,12 @@ from app.desktop.store import (
     normalize_allowed_apps,
     validate_binary_path,
 )
-from app.desktop.tools import is_direct_desktop_owner
 from app.security.access_policy import Principal
 from app.security.receipts import ReceiptLedger
+from app.security.risk_gate import ApprovalStore
 from app.security.secret_guard import redact_inline_secrets
 
 router = APIRouter(prefix="/api/v1/owner/desktop", tags=["desktop-automation"])
-
-_BINARY_SHELL_METACHARS_RE = re.compile(r"[;&|<>`$^%\r\n\x00]")
 
 
 def _require_direct_desktop_owner(
@@ -43,13 +43,6 @@ def _require_direct_desktop_owner(
             detail="Direct Owner privilege required for desktop automation",
         )
     return owner
-
-
-def _validate_api_binary_path(raw: str) -> str:
-    clean = validate_binary_path(raw)
-    if clean and _BINARY_SHELL_METACHARS_RE.search(clean):
-        raise ValueError("binary_path contains disallowed shell metacharacters")
-    return clean
 
 
 class OwnerDesktopConfigRequest(BaseModel):
@@ -67,20 +60,23 @@ class OwnerDesktopKillSwitchRequest(BaseModel):
 
 
 async def _build_status_payload(
-    desktop_store: DesktopConfigStore,
     desktop_client: AgentDesktopMCPClient,
 ) -> dict[str, Any]:
-    cfg = await desktop_store.get_config()
     rt = await desktop_client.get_runtime_status()
     raw_err = rt.get("binary_error")
     safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
+    raw_driver_err = rt.get("driver_error")
+    safe_driver_err = sanitize_desktop_text(str(raw_driver_err)) if raw_driver_err else None
     return {
         "enabled": bool(rt.get("enabled", False)),
-        "binary_path": cfg.binary_path,
+        "binary_path": str(rt.get("binary_path") or ""),
         "binary_configured": str(rt.get("binary_configured") or "agent-desktop"),
         "binary_resolved": rt.get("binary_resolved"),
         "binary_available": bool(rt.get("binary_available", False)),
         "binary_error": safe_err,
+        "driver_healthy": rt.get("driver_healthy"),
+        "driver_error": safe_driver_err,
+        "last_probed_at": rt.get("last_probed_at"),
         "session_name": str(rt.get("session_name") or ""),
         "process_running": bool(rt.get("process_running", False)),
         "process_pid": rt.get("process_pid"),
@@ -104,10 +100,9 @@ async def _build_status_payload(
 @router.get("/status")
 async def get_desktop_automation_status(
     _owner: Principal = Depends(_require_direct_desktop_owner),
-    desktop_store: DesktopConfigStore = Depends(get_desktop_store),
     desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
 ) -> dict[str, Any]:
-    return await _build_status_payload(desktop_store, desktop_client)
+    return await _build_status_payload(desktop_client)
 
 
 @router.put("/config")
@@ -116,8 +111,10 @@ async def update_desktop_automation_config(
     owner: Principal = Depends(_require_direct_desktop_owner),
     desktop_store: DesktopConfigStore = Depends(get_desktop_store),
     desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
+    approval_store: ApprovalStore = Depends(get_approval_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
 ) -> dict[str, Any]:
+    prev_cfg = await desktop_store.get_config()
     try:
         clean_apps = (
             normalize_allowed_apps(req.allowed_apps)
@@ -125,7 +122,7 @@ async def update_desktop_automation_config(
             else None
         )
         clean_binary = (
-            _validate_api_binary_path(req.binary_path)
+            validate_binary_path(req.binary_path)
             if req.binary_path is not None
             else None
         )
@@ -141,10 +138,21 @@ async def update_desktop_automation_config(
             detail=str(exc),
         ) from exc
 
-    if not updated.enabled:
+    binary_changed = updated.binary_path != prev_cfg.binary_path
+    if binary_changed:
+        desktop_client.clear_probe_cache()
+    if not updated.enabled or binary_changed:
         await desktop_client.aclose()
 
-    payload = await _build_status_payload(desktop_store, desktop_client)
+    cancelled_approvals = 0
+    if not updated.enabled:
+        cancelled_approvals = await approval_store.cancel_pending_for_tools(
+            CURATED_DESKTOP_TOOLS,
+            reason="Desktop automation disabled by Owner configuration",
+        )
+
+    payload = await _build_status_payload(desktop_client)
+    payload["cancelled_approvals"] = cancelled_approvals
     safe_apps = [redact_inline_secrets(app) for app in updated.allowed_apps]
     await ledger.append_receipt(
         receipt_type="owner.admin.v1",
@@ -163,11 +171,13 @@ async def update_desktop_automation_config(
             "allowed_apps": safe_apps,
             "binary_available": payload["binary_available"],
             "process_running": payload["process_running"],
+            "cancelled_approvals": cancelled_approvals,
         },
         metadata={
             "action": "update_desktop_automation_config",
             "enabled": updated.enabled,
             "allowed_apps_count": len(safe_apps),
+            "cancelled_approvals": cancelled_approvals,
         },
     )
     return payload
@@ -208,7 +218,6 @@ async def test_desktop_automation_connectivity(
 async def trigger_desktop_kill_switch(
     req: OwnerDesktopKillSwitchRequest | None = None,
     owner: Principal = Depends(_require_direct_desktop_owner),
-    desktop_store: DesktopConfigStore = Depends(get_desktop_store),
     desktop_client: AgentDesktopMCPClient = Depends(get_desktop_client),
 ) -> dict[str, Any]:
     body = req or OwnerDesktopKillSwitchRequest()
@@ -217,7 +226,7 @@ async def trigger_desktop_kill_switch(
         actor_user_id=owner.user_id,
         reason=reason,
     )
-    runtime = await _build_status_payload(desktop_store, desktop_client)
+    runtime = await _build_status_payload(desktop_client)
     was_running = bool(kill_res.get("was_running", False))
     return {
         "ok": True,
@@ -228,6 +237,7 @@ async def trigger_desktop_kill_switch(
         ),
         "was_running": was_running,
         "terminated_pid": kill_res.get("terminated_pid"),
+        "cancelled_approvals": int(kill_res.get("cancelled_approvals", 0)),
         "last_kill_switch_at": str(kill_res.get("last_kill_switch_at") or ""),
         "receipt_hash": kill_res.get("receipt_hash"),
         "status": runtime,

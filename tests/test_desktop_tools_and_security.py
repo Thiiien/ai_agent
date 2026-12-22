@@ -8,11 +8,12 @@ from typing import Any
 
 import httpx
 import pytest
-from agent_framework import FunctionInvocationContext, MiddlewareTermination
+from agent_framework import FunctionInvocationContext, Message, MiddlewareTermination
 from agent_framework.openai import OpenAIChatCompletionClient
 from fastapi.testclient import TestClient
 from openai import AsyncOpenAI
 
+from app.api.routes_chat import _persist_turn_taint_state
 from app.agents.assistant import assistant_session_tools
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
@@ -30,6 +31,7 @@ from app.desktop import (
 from app.main import create_app
 from app.memory.db import init_db
 from app.memory.memory_store import MemoryStore
+from app.memory.session_store import compact_agent_session_history
 from app.scheduler.runner import RoutineScheduler
 from app.scheduler.store import RoutineStore
 from app.security.access_policy import OWNER_USER_ID, Principal
@@ -322,6 +324,37 @@ async def test_unattended_scheduled_routine_never_receives_desktop_tools(
         assert run_log.status == "completed"
         assert seen_tool_names  # LLM received normal tools
         assert set(seen_tool_names).isdisjoint(CURATED_DESKTOP_TOOLS)
+
+        # Defense-in-depth at RiskGateMiddleware execution boundary: even direct Owner in a
+        # routine:* session or with routine_id metadata is denied ALL desktop tools (LOW & HIGH).
+        owner = Principal.from_user_id(OWNER_USER_ID)
+        desk_tools = {t.name: t for t in build_desktop_tools(owner, client, settings=settings)}
+        approval_store = ApprovalStore(db_path)
+        for sess_id, meta, tool_name, args in (
+            ("routine:rt_abc", None, "desktop_status", {}),
+            ("routine:rt_abc", None, "desktop_launch", {"app": "Notepad"}),
+            ("custom_sess", {"routine_id": "rt_xyz"}, "desktop_snapshot", {"app": "Notepad"}),
+            ("custom_sess", {"routine_id": "rt_xyz"}, "desktop_click", {"ref": "@s1:e1", "app": "Notepad"}),
+        ):
+            gate = RiskGateMiddleware(
+                user=owner,
+                session_id=sess_id,
+                settings=settings,
+                ledger=ledger,
+                approval_store=approval_store,
+                receipt_metadata=meta,
+            )
+            ctx = FunctionInvocationContext(function=desk_tools[tool_name], arguments=args)
+            called = False
+
+            async def _never_call() -> None:
+                nonlocal called
+                called = True
+
+            await gate.process(ctx, _never_call)
+            assert called is False
+            assert gate.pending_approval is None
+            assert "AccessDenied" in str(ctx.result)
     finally:
         await client.aclose()
 
@@ -664,8 +697,10 @@ def test_fullstack_desktop_approvals_taint_lock_multiturn_and_receipts(
             json={"message": "FLOW_SNAP_THEN_WEB chụp màn hình rồi tìm web", "session_id": "desk_taint_web"},
         )
         assert r_snap_web.status_code == 202
-        assert r_snap_web.json()["approval_request"]["tool_name"] == "web_search"
-        assert r_snap_web.json()["approval_request"]["risk_tier"] == "high"
+        snap_web_appr = r_snap_web.json()["approval_request"]
+        assert snap_web_appr["tool_name"] == "web_search"
+        assert snap_web_appr["risk_tier"] == "high"
+        assert snap_web_appr["taint_source"] == "private_data_taint"
         assert web_queries_sent == []
 
         # 3. Same-turn Taint Lock: desktop_snapshot -> write_personal_note BLOCKED (202, untrusted_external_content)
@@ -834,3 +869,92 @@ def test_session_history_taint_detectors_recognize_desktop_observations() -> Non
     )
     assert session_has_private_history(obs_sess) is True
     assert session_has_untrusted_external_history(obs_sess) is True
+
+    # 3. Persisted private_data_tainted flag survives session history compaction!
+    compact_msgs: list[Message] = [
+        Message(role="user", contents=["Turn 1: check Notepad"]),
+        Message(
+            role="assistant",
+            contents=[{"type": "function_call", "name": "desktop_snapshot"}],
+        ),
+    ]
+    for i in range(2, 14):
+        compact_msgs.append(Message(role="user", contents=[f"Turn {i}: " + ("follow-up " * 15)]))
+        compact_msgs.append(Message(role="assistant", contents=[f"Reply {i}: " + ("ok " * 15)]))
+    compact_sess = _FakeSession({"in_memory": {"messages": compact_msgs}})
+    gate = RiskGateMiddleware(user=Principal.from_user_id(OWNER_USER_ID), session_id="s_compact")
+    gate.private_data_tainted = True
+    _persist_turn_taint_state(compact_sess, gate)
+    assert compact_sess.state["private_data_tainted"] is True
+    compact_agent_session_history(compact_sess, max_tail_tokens=20)
+    remaining = compact_sess.state["in_memory"]["messages"]
+    assert len(remaining) < len(compact_msgs)
+    assert all("Turn 1" not in str(getattr(m, "contents", "")) for m in remaining)
+    assert session_has_private_history(compact_sess) is True
+
+
+def test_fullstack_approved_replay_across_all_seven_desktop_action_tools(
+    tmp_path: Path, mock_mcp_script: Path
+) -> None:
+    """Verify Owner approval replay executes cleanly across all 7 curated HIGH desktop action tools."""
+    action_cases: list[tuple[str, dict[str, Any]]] = [
+        ("desktop_launch", {"app": "Notepad"}),
+        ("desktop_focus_window", {"app": "Notepad"}),
+        ("desktop_click", {"ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+        ("desktop_type", {"ref": "@s8f3k2p9:e8", "text": "Hello Aegis", "app": "Notepad"}),
+        ("desktop_set_value", {"ref": "@s8f3k2p9:e8", "value": "Updated value", "app": "Notepad"}),
+        ("desktop_press", {"key": "Enter", "ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+        ("desktop_scroll", {"direction": "down", "amount": 3, "ref": "@s8f3k2p9:e8", "app": "Notepad"}),
+    ]
+    assert {name for name, _ in action_cases} == set(CURATED_ACTION_TOOLS)
+    args_by_tool = dict(action_cases)
+
+    def mock_ollama(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        last = payload["messages"][-1]
+        prompt = str(last.get("content", ""))
+        for tool_name, tool_args in args_by_tool.items():
+            if f"RUN:{tool_name}" in prompt:
+                return _openai_tool_call_response(f"call_{tool_name}", tool_name, tool_args)
+        return _openai_text_response("Đã hoàn tất.")
+
+    settings = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "data",
+        sandbox_dir=tmp_path / "data" / "workspace_sandbox",
+        API_TOKENS="owner-secret-tok:owner",
+    )
+    owner_hdr = {"Authorization": "Bearer owner-secret-tok"}
+    app = create_app(
+        settings=settings,
+        chat_client=_make_maf_client(mock_ollama),
+        embed_fn=_const_embed,
+        enable_scheduler=False,
+        desktop_command_override=[sys.executable, str(mock_mcp_script)],
+    )
+
+    with TestClient(app) as client:
+        app.state.desktop_store.update_config_sync(
+            enabled=True,
+            allowed_apps=["Notepad"],
+            updated_by="owner",
+        )
+        for tool_name, _ in action_cases:
+            r_chat = client.post(
+                "/api/v1/chat",
+                headers=owner_hdr,
+                json={"message": f"RUN:{tool_name}", "session_id": f"sess_{tool_name}"},
+            )
+            assert r_chat.status_code == 202, f"Expected 202 for {tool_name}"
+            appr_id = r_chat.json()["approval_request"]["approval_id"]
+            r_appr = client.post(
+                f"/api/v1/approvals/{appr_id}/decide",
+                headers=owner_hdr,
+                json={"decision": "approve", "reason": f"Approve {tool_name}"},
+            )
+            assert r_appr.status_code == 200, f"Replay failed for {tool_name}: {r_appr.text}"
+            body = r_appr.json()
+            assert body["status"] == "approved"
+            assert f'"action": "{tool_name}"' in body["tool_output"]
+            assert body["approval_receipt_seq"] is not None
+            assert body["execution_receipt_seq"] is not None

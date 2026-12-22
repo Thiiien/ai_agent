@@ -21,7 +21,8 @@ MAX_SESSION_NAME_CHARS = 64
 
 _SESSION_NAME_RE = re.compile(r"^[a-zA-Z0-9._-]{1,64}$")
 _CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
-_CMD_UNSAFE_CHARS_RE = re.compile(r"[&|<>^%\r\n\x00]")
+_ALLOWED_BINARY_SUFFIXES = frozenset({".exe", ".cmd", ".bat"})
+_SHELL_METACHARS_RE = re.compile(r'[&|<>^%"!();`$\r\n\x00]')
 
 
 def _utc_now_iso() -> str:
@@ -62,6 +63,18 @@ def normalize_allowed_apps(raw_apps: Sequence[str] | str) -> list[str]:
     return cleaned
 
 
+def _check_cmd_shim_safe(path: str, args: Sequence[str] = ()) -> str | None:
+    if Path(path).suffix.lower() not in _CMD_SHIM_SUFFIXES:
+        return None
+    if _has_control_chars(path) or _SHELL_METACHARS_RE.search(path):
+        return "Resolved .cmd/.bat binary path contains unsafe shell characters."
+    for arg in args:
+        arg_str = str(arg)
+        if _has_control_chars(arg_str) or _SHELL_METACHARS_RE.search(arg_str):
+            return "Arguments for .cmd/.bat shim contain unsafe shell characters."
+    return None
+
+
 def validate_binary_path(raw: str | None) -> str:
     if raw is None:
         return ""
@@ -70,10 +83,24 @@ def validate_binary_path(raw: str | None) -> str:
     if _has_control_chars(raw):
         raise ValueError("binary_path must not contain control characters or null bytes")
     clean = raw.strip()
+    if not clean:
+        return ""
     if len(clean) > MAX_BINARY_PATH_CHARS:
         raise ValueError(f"binary_path exceeds maximum length of {MAX_BINARY_PATH_CHARS} characters")
-    if Path(clean).suffix.lower() in _CMD_SHIM_SUFFIXES and _CMD_UNSAFE_CHARS_RE.search(clean):
-        raise ValueError("binary_path for .cmd/.bat shim contains disallowed shell metacharacters")
+    if _SHELL_METACHARS_RE.search(clean):
+        raise ValueError("binary_path contains disallowed shell metacharacters")
+    parsed = Path(clean)
+    suffix_lower = parsed.suffix.casefold()
+    stem = (
+        parsed.name[: -len(parsed.suffix)].casefold()
+        if suffix_lower in _ALLOWED_BINARY_SUFFIXES
+        else parsed.name.casefold()
+    )
+    if stem != "agent-desktop":
+        raise ValueError(
+            "binary_path must point to the 'agent-desktop' executable "
+            "(basename must be 'agent-desktop', optionally with .exe, .cmd, or .bat)."
+        )
     return clean
 
 
@@ -122,34 +149,28 @@ def discover_binary(
             resolved = str(candidate.resolve())
             if os.name != "nt" and not os.access(resolved, os.X_OK):
                 return resolved, False, f"Configured agent-desktop binary '{configured}' is not executable."
-            if (
-                os.name == "nt"
-                and candidate.suffix.lower() in _CMD_SHIM_SUFFIXES
-                and _CMD_UNSAFE_CHARS_RE.search(resolved)
-            ):
-                return None, False, "Resolved .cmd/.bat binary path contains unsafe shell characters."
+            if os.name == "nt":
+                shim_err = _check_cmd_shim_safe(resolved)
+                if shim_err:
+                    return None, False, shim_err
             return resolved, True, None
         if os.name == "nt" and not candidate.suffix:
             found_win = shutil.which(str(candidate))
             if found_win:
                 resolved = str(Path(found_win).resolve())
-                if (
-                    Path(resolved).suffix.lower() in _CMD_SHIM_SUFFIXES
-                    and _CMD_UNSAFE_CHARS_RE.search(resolved)
-                ):
-                    return None, False, "Resolved .cmd/.bat binary path contains unsafe shell characters."
+                shim_err = _check_cmd_shim_safe(resolved)
+                if shim_err:
+                    return None, False, shim_err
                 return resolved, True, None
         return None, False, f"Configured agent-desktop binary not found at '{configured}'."
 
     found = shutil.which(configured)
     if found:
         resolved = str(Path(found).resolve())
-        if (
-            os.name == "nt"
-            and Path(resolved).suffix.lower() in _CMD_SHIM_SUFFIXES
-            and _CMD_UNSAFE_CHARS_RE.search(resolved)
-        ):
-            return None, False, "Resolved .cmd/.bat binary path contains unsafe shell characters."
+        if os.name == "nt":
+            shim_err = _check_cmd_shim_safe(resolved)
+            if shim_err:
+                return None, False, shim_err
         return resolved, True, None
 
     return (
@@ -252,24 +273,31 @@ class DesktopConfigStore:
         updated_by: str = "owner",
     ) -> DesktopConfig:
         clean_actor = validate_user_id(updated_by) if str(updated_by or "").strip() else "owner"
-        current = self.get_config_sync()
-
-        next_enabled = current.enabled if enabled is None else bool(enabled)
-        next_apps = (
-            current.allowed_apps
-            if allowed_apps is None
-            else tuple(normalize_allowed_apps(allowed_apps))
+        validated_apps = (
+            tuple(normalize_allowed_apps(allowed_apps)) if allowed_apps is not None else None
         )
-        next_binary = (
-            current.binary_path if binary_path is None else validate_binary_path(binary_path)
-        )
-        next_session = (
-            current.session_name if session_name is None else validate_session_name(session_name)
+        validated_binary = validate_binary_path(binary_path) if binary_path is not None else None
+        validated_session = (
+            validate_session_name(session_name) if session_name is not None else None
         )
         now = _utc_now_iso()
 
         self._ensure_db()
         with connect_db(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                """
+                SELECT enabled, allowed_apps_json, binary_path, session_name,
+                       updated_by, updated_at, last_kill_switch_at
+                FROM desktop_automation_config
+                WHERE id = 1
+                """
+            ).fetchone()
+            current = self._row_to_config(row)
+            next_enabled = current.enabled if enabled is None else bool(enabled)
+            next_apps = current.allowed_apps if validated_apps is None else validated_apps
+            next_binary = current.binary_path if validated_binary is None else validated_binary
+            next_session = current.session_name if validated_session is None else validated_session
             conn.execute(
                 """
                 INSERT INTO desktop_automation_config (
@@ -329,45 +357,35 @@ class DesktopConfigStore:
 
     def record_kill_switch_sync(self, *, updated_by: str = "owner") -> DesktopConfig:
         clean_actor = validate_user_id(updated_by) if str(updated_by or "").strip() else "owner"
-        current = self.get_config_sync()
         now = _utc_now_iso()
         self._ensure_db()
         with connect_db(self.db_path) as conn:
+            conn.execute("BEGIN IMMEDIATE")
             conn.execute(
                 """
                 INSERT INTO desktop_automation_config (
                     id, enabled, allowed_apps_json, binary_path, session_name,
                     updated_by, updated_at, last_kill_switch_at
                 )
-                VALUES (1, 0, ?, ?, ?, ?, ?, ?)
+                VALUES (1, 0, '[]', '', '', ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     enabled = 0,
-                    allowed_apps_json = excluded.allowed_apps_json,
-                    binary_path = excluded.binary_path,
-                    session_name = excluded.session_name,
                     updated_by = excluded.updated_by,
                     updated_at = excluded.updated_at,
                     last_kill_switch_at = excluded.last_kill_switch_at
                 """,
-                (
-                    json.dumps(list(current.allowed_apps), ensure_ascii=False),
-                    current.binary_path,
-                    current.session_name,
-                    clean_actor,
-                    now,
-                    now,
-                ),
+                (clean_actor, now, now),
             )
+            row = conn.execute(
+                """
+                SELECT enabled, allowed_apps_json, binary_path, session_name,
+                       updated_by, updated_at, last_kill_switch_at
+                FROM desktop_automation_config
+                WHERE id = 1
+                """
+            ).fetchone()
             conn.commit()
-        return DesktopConfig(
-            enabled=False,
-            allowed_apps=current.allowed_apps,
-            binary_path=current.binary_path,
-            session_name=current.session_name,
-            updated_by=clean_actor,
-            updated_at=now,
-            last_kill_switch_at=now,
-        )
+        return self._row_to_config(row)
 
     async def record_kill_switch(self, *, updated_by: str = "owner") -> DesktopConfig:
         return await run_db(

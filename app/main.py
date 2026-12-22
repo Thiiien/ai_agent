@@ -106,12 +106,11 @@ def create_app(
         resolved_settings._dns_resolver = dns_resolver
     if bridge_transport is not None:
         resolved_settings._bridge_transport = bridge_transport
-    desktop_mcp_args: tuple[str, ...] = ("mcp",)
-    if desktop_command_override:
-        cmd_parts = [str(p) for p in desktop_command_override if str(p).strip()]
-        if cmd_parts:
-            resolved_settings.agent_desktop_binary = cmd_parts[0]
-            desktop_mcp_args = tuple(cmd_parts[1:])
+    resolved_desktop_override: tuple[str, ...] | None = (
+        tuple(str(p) for p in desktop_command_override if str(p).strip()) or None
+        if desktop_command_override
+        else None
+    )
 
     db_file = resolved_settings.data_dir / "ai_agent.db"
     boot_config_loaded = db_file.is_file()
@@ -192,12 +191,14 @@ def create_app(
                 desktop_store,
                 settings=resolved_settings,
                 receipt_ledger=app.state.receipt_ledger,
-                mcp_args=desktop_mcp_args,
+                approval_store=app.state.approval_store,
+                desktop_command_override=resolved_desktop_override,
             )
             app.state.desktop_client = desktop_client
         else:
             desktop_client.store = desktop_store
             desktop_client.receipt_ledger = app.state.receipt_ledger
+            desktop_client.approval_store = app.state.approval_store
         proactive_engine = getattr(app.state, "proactive_engine", None)
         if not isinstance(proactive_engine, ProactiveAnnouncementEngine):
             proactive_engine = ProactiveAnnouncementEngine(
@@ -367,7 +368,8 @@ def create_app(
         initial_desktop_store,
         settings=resolved_settings,
         receipt_ledger=application.state.receipt_ledger,
-        mcp_args=desktop_mcp_args,
+        approval_store=application.state.approval_store,
+        desktop_command_override=resolved_desktop_override,
     )
     application.state.desktop_store = initial_desktop_store
     application.state.desktop_client = initial_desktop_client

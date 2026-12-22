@@ -15,13 +15,13 @@ from app.desktop.guards import (
     DesktopPolicyError,
     DesktopTimeoutError,
     DesktopUnavailableError,
+    is_direct_desktop_owner,
     sanitize_desktop_text,
 )
 from app.desktop.mcp_client import AgentDesktopMCPClient
 from app.security.access_policy import Principal
 from app.security.secret_guard import contains_secret_or_connection_string
 from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
-from app.voice_station.shared_room import SHARED_ROOM_USER_ID
 
 DESKTOP_OBSERVATION_TOOL_NAMES: frozenset[str] = frozenset(CURATED_OBSERVATION_TOOLS)
 DESKTOP_ACTION_TOOL_NAMES: frozenset[str] = frozenset(CURATED_ACTION_TOOLS)
@@ -35,15 +35,6 @@ _DESKTOP_SECRET_BLOCKED_TOOLS: frozenset[str] = frozenset(
         "desktop_launch",
     }
 )
-
-
-def is_direct_desktop_owner(user: Principal) -> bool:
-    """Return True strictly for the direct Owner Principal (never non-Owner, impersonated, or Shared Room)."""
-    return bool(
-        user.is_owner
-        and user.user_id != SHARED_ROOM_USER_ID
-        and user.impersonated_by is None
-    )
 
 
 def _require_desktop_owner(user: Principal) -> None:
@@ -76,7 +67,6 @@ def build_desktop_tools(
     """Build the 11 curated Owner-only desktop automation tools backed by AgentDesktopMCPClient."""
     _require_desktop_owner(user)
 
-    bound_uid = user.user_id
     max_chars = (
         int(settings.agent_desktop_max_output_chars)
         if settings is not None
@@ -95,11 +85,7 @@ def build_desktop_tools(
                 "qua ứng dụng Desktop (Secret Guard)."
             )
         try:
-            resp = await desktop_client.call_tool(
-                tool_name,
-                args,
-                actor_user_id=bound_uid,
-            )
+            resp = await desktop_client.call_tool(tool_name, args)
         except DesktopPolicyError as exc:
             detail = sanitize_desktop_text(str(exc))
             raise PermissionError(

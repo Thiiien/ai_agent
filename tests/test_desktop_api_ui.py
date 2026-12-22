@@ -158,13 +158,17 @@ def test_desktop_config_validation_persistence_disable_closes_process_and_receip
         )
         assert bad_apps.status_code == 400
 
-        # Control characters and shell metacharacters in binary_path rejected
+        # Control characters, shell metacharacters, and non-agent-desktop binaries rejected
         for bad_path in (
             "agent-desktop\nrm -rf /",
             "agent-desktop;whoami",
             "agent-desktop | cat /etc/passwd",
             "agent-desktop & calc",
             "$(whoami)",
+            "powershell.exe",
+            "cmd.exe",
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+            'agent-desktop"foo',
         ):
             bad_bin = client.put(
                 "/api/v1/owner/desktop/config",
@@ -267,6 +271,140 @@ def test_desktop_connectivity_test_healthy_and_missing_binary(tmp_path: Path) ->
         assert body["error"]
         assert body["detail"]
         assert body["process_running"] is False
+
+    # 3. Unhealthy OS driver payload returns driver_healthy=False and is reflected in GET /status
+    unhealthy_app = _create_desktop_test_app(
+        tmp_path / "unhealthy",
+        desktop_command_override=[sys.executable, str(mock_script)],
+    )
+    with TestClient(unhealthy_app) as client:
+        owner_headers, _ = _bootstrap_owner_and_alice(client)
+        unhealthy_app.state.desktop_store.update_config_sync(
+            session_name="unhealthy-driver",
+            updated_by="owner",
+        )
+        res = client.post("/api/v1/owner/desktop/test", headers=owner_headers)
+        assert res.status_code == 200
+        body = res.json()
+        assert body["ok"] is False
+        assert body["binary_available"] is True
+        assert body["driver_healthy"] is False
+        assert body["error"] and "Accessibility permission denied" in body["error"]
+
+        st = client.get("/api/v1/owner/desktop/status", headers=owner_headers).json()
+        assert st["binary_available"] is True
+        assert st["driver_healthy"] is False
+        assert st["driver_error"] and "Accessibility permission denied" in st["driver_error"]
+        assert st["last_probed_at"]
+
+        # Changing binary_path clears cached driver_healthy probe state
+        chg = client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"binary_path": str(tmp_path / "agent-desktop.cmd")},
+        )
+        assert chg.status_code == 200
+        assert chg.json()["driver_healthy"] is None
+        assert chg.json()["last_probed_at"] is None
+
+
+def test_kill_switch_and_disable_cancel_pending_desktop_approvals_only(tmp_path: Path) -> None:
+    """Kill Switch and PUT /config (enabled=False) cancel pending desktop approvals so re-enabling cannot replay them."""
+    import asyncio
+
+    mock_script = _write_mock_mcp_script(tmp_path)
+    app = _create_desktop_test_app(
+        tmp_path,
+        desktop_command_override=[sys.executable, str(mock_script)],
+    )
+    with TestClient(app) as client:
+        owner_headers, _ = _bootstrap_owner_and_alice(client)
+        client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"enabled": True, "allowed_apps": ["Notepad"]},
+        )
+
+        # 1. Kill-switch cancels pending desktop approval, leaves non-desktop approval untouched
+        desk_appr_1 = asyncio.run(
+            app.state.approval_store.create_pending(
+                session_id="s_ks_1",
+                user_id="owner",
+                tool_name="desktop_launch",
+                arguments={"app": "Notepad"},
+                risk_tier="high",
+                requires_owner=True,
+            )
+        )
+        other_appr = asyncio.run(
+            app.state.approval_store.create_pending(
+                session_id="s_ks_other",
+                user_id="owner",
+                tool_name="delete_sandbox_file",
+                arguments={"path": "notes.md"},
+                risk_tier="high",
+                requires_owner=False,
+            )
+        )
+
+        ks_res = client.post(
+            "/api/v1/owner/desktop/kill-switch",
+            headers=owner_headers,
+            json={"reason": "stale approval guard"},
+        )
+        assert ks_res.status_code == 200
+        assert ks_res.json()["cancelled_approvals"] == 1
+
+        stored_desk_1 = asyncio.run(app.state.approval_store.get_by_id(desk_appr_1.approval_id))
+        stored_other = asyncio.run(app.state.approval_store.get_by_id(other_appr.approval_id))
+        assert stored_desk_1 is not None and stored_desk_1["status"] == "cancelled"
+        assert stored_other is not None and stored_other["status"] == "pending"
+
+        # Re-enabling CANNOT replay the cancelled pre-kill-switch approval
+        client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"enabled": True},
+        )
+        replay_1 = client.post(
+            f"/api/v1/approvals/{desk_appr_1.approval_id}/decide",
+            headers=owner_headers,
+            json={"decision": "approve", "reason": "Try stale replay"},
+        )
+        assert replay_1.status_code == 409
+
+        # 2. Disabling via PUT /config (enabled=False) also cancels pending desktop approvals
+        desk_appr_2 = asyncio.run(
+            app.state.approval_store.create_pending(
+                session_id="s_dis_2",
+                user_id="owner",
+                tool_name="desktop_click",
+                arguments={"ref": "@s1:e1", "app": "Notepad"},
+                risk_tier="high",
+                requires_owner=True,
+            )
+        )
+        dis_res = client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"enabled": False},
+        )
+        assert dis_res.status_code == 200
+        assert dis_res.json()["cancelled_approvals"] == 1
+
+        stored_desk_2 = asyncio.run(app.state.approval_store.get_by_id(desk_appr_2.approval_id))
+        assert stored_desk_2 is not None and stored_desk_2["status"] == "cancelled"
+        client.put(
+            "/api/v1/owner/desktop/config",
+            headers=owner_headers,
+            json={"enabled": True},
+        )
+        replay_2 = client.post(
+            f"/api/v1/approvals/{desk_appr_2.approval_id}/decide",
+            headers=owner_headers,
+            json={"decision": "approve", "reason": "Try stale replay after disable"},
+        )
+        assert replay_2.status_code == 409
 
 
 def test_desktop_kill_switch_terminates_live_process_and_records_verified_receipt(
@@ -399,7 +537,7 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         ):
             assert label in html_text, f"Missing label in UI: {label}"
 
-        # 2. JS wires all 4 desktop REST endpoints, dirty-form preservation, and XSS escaping
+        # 2. JS wires all 4 desktop REST endpoints, dirty-form preservation, driver badge states, and scoped XSS escaping
         for expected_js in (
             'if (tabName === "desktop") await loadDesktopTab();',
             "bindDesktopEvents();",
@@ -410,9 +548,33 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "renderDesktopStatus",
             "renderDesktopTestResult",
             'dataset.dirty !== "1"',
-            "escapeHtml(",
         ):
             assert expected_js in js_text, f"Missing JS wiring: {expected_js}"
+
+        # Scope XSS & dead-code checks specifically to the desktop renderer section in ui/app.js
+        desk_js_match = re.search(
+            r"/\* ---------------- 12\. DESKTOP AUTOMATION.*?function bindDesktopEvents\(\)",
+            js_text,
+            flags=re.DOTALL,
+        )
+        assert desk_js_match is not None
+        desk_js = desk_js_match.group(0)
+        assert "desktopUiState" not in desk_js
+        assert "Binary: Chưa cài" in desk_js
+        assert "Binary & Driver OS: Sẵn sàng" in desk_js
+        assert "Driver OS lỗi" in desk_js
+        assert "Binary: Sẵn sàng (chưa kiểm tra driver)" in desk_js
+        assert desk_js.count("escapeHtml(") >= 6
+        # Ensure every innerHTML template in renderDesktopStatus / renderDesktopTestResult escapes user/server data
+        for fn_name in ("renderDesktopStatus", "renderDesktopTestResult"):
+            fn_m = re.search(
+                rf"function {fn_name}\(.*?\r?\n\}}\r?\n",
+                desk_js,
+                flags=re.DOTALL,
+            )
+            assert fn_m is not None, f"Could not extract {fn_name}"
+            fn_body = fn_m.group(0)
+            assert "escapeHtml(" in fn_body, f"{fn_name} must escape HTML output"
 
         # CSS defines prominent kill-switch button styling
         assert ".btn-kill-switch" in css_text

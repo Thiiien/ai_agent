@@ -3,33 +3,47 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import suppress
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.core.config import Settings, validate_user_id
 from app.desktop.guards import (
     APP_TARGETED_ACTION_TOOLS,
     CURATED_ACTION_TOOLS,
+    CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
     REF_ACTION_TOOLS,
     DesktopError,
     DesktopPolicyError,
     DesktopTimeoutError,
     DesktopUnavailableError,
+    _canonical_app_name,
     extract_snapshot_app,
     extract_snapshot_id_from_ref,
     extract_snapshot_ids_from_payload,
     extract_target_app,
     is_app_allowed,
+    parse_json_container,
     sanitize_desktop_output,
     sanitize_desktop_text,
     validate_curated_tool,
 )
-from app.desktop.store import DesktopConfig, DesktopConfigStore, discover_binary
+from app.desktop.store import (
+    DesktopConfig,
+    DesktopConfigStore,
+    _check_cmd_shim_safe,
+    _utc_now_iso,
+    discover_binary,
+    validate_binary_path,
+)
 from app.security.receipts import ReceiptLedger, receipt_hash
+
+if TYPE_CHECKING:
+    from app.security.risk_gate import ApprovalStore
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_CLIENT_INFO = {"name": "aegis-assistant-core", "version": "1.0"}
@@ -37,13 +51,71 @@ _STDIO_STREAM_LIMIT_BYTES = 4 * 1024 * 1024
 _STDERR_TAIL_LINES = 40
 _STDERR_LINE_MAX_CHARS = 240
 _CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_SENSITIVE_ENV_RE = re.compile(
+    r"(?:_(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL)|^DATABASE_URL$|^AEGIS.*TOKEN|^GOOGLE_OAUTH_|^(?:APIKEY|TOKEN|SECRET|PASSWORD)$)",
+    re.IGNORECASE,
+)
+
+
+def _build_child_env(effective_session: str) -> dict[str, str]:
+    env = {k: v for k, v in os.environ.items() if not _SENSITIVE_ENV_RE.search(k)}
+    if effective_session:
+        env["AGENT_DESKTOP_SESSION"] = effective_session
+    return env
 
 
 def _build_exec_argv(resolved_binary: str, mcp_args: Sequence[str]) -> list[str]:
     if os.name == "nt" and Path(resolved_binary).suffix.lower() in _CMD_SHIM_SUFFIXES:
+        shim_err = _check_cmd_shim_safe(resolved_binary, mcp_args)
+        if shim_err:
+            raise DesktopPolicyError(shim_err)
         comspec = os.environ.get("COMSPEC", "cmd.exe").strip() or "cmd.exe"
         return [comspec, "/d", "/c", resolved_binary, *mcp_args]
     return [resolved_binary, *mcp_args]
+
+
+def _evaluate_driver_health(payload: Any) -> tuple[bool, str | None]:
+    if isinstance(payload, str):
+        parsed = parse_json_container(payload)
+        if parsed is not None:
+            return _evaluate_driver_health(parsed)
+        return True, None
+    if not isinstance(payload, Mapping):
+        return True, None
+
+    raw_err = payload.get("error")
+    err_str = ""
+    if isinstance(raw_err, str) and raw_err.strip():
+        err_str = sanitize_desktop_text(raw_err.strip())
+    elif isinstance(raw_err, Mapping) and raw_err:
+        err_str = sanitize_desktop_text(str(raw_err.get("message") or raw_err))
+
+    for flag_key in (
+        "healthy",
+        "ok",
+        "driver_healthy",
+        "accessibility_granted",
+        "permissions_ok",
+    ):
+        if payload.get(flag_key) is False:
+            fallback = (
+                err_str
+                or sanitize_desktop_text(str(payload.get("message") or payload.get("detail") or "").strip())
+                or f"OS accessibility driver reported {flag_key}=false."
+            )
+            return False, fallback
+
+    if err_str:
+        return False, err_str
+
+    for nested_key in ("driver", "accessibility", "permissions"):
+        nested = payload.get(nested_key)
+        if isinstance(nested, Mapping):
+            ok_nested, err_nested = _evaluate_driver_health(nested)
+            if not ok_nested:
+                return False, err_nested
+
+    return True, None
 
 
 async def _terminate_subprocess(
@@ -73,7 +145,13 @@ async def _terminate_subprocess(
                 stdout=asyncio.subprocess.DEVNULL,
                 stderr=asyncio.subprocess.DEVNULL,
             )
-            await asyncio.wait_for(killer.wait(), timeout=wait_seconds)
+            try:
+                await asyncio.wait_for(killer.wait(), timeout=wait_seconds)
+            except asyncio.TimeoutError:
+                with suppress(ProcessLookupError, OSError):
+                    killer.kill()
+                with suppress(asyncio.TimeoutError, Exception):
+                    await asyncio.wait_for(killer.wait(), timeout=1.0)
         with suppress(asyncio.TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=wait_seconds)
     else:
@@ -104,13 +182,16 @@ class AgentDesktopMCPClient:
         *,
         settings: Settings | None = None,
         receipt_ledger: ReceiptLedger | None = None,
+        approval_store: ApprovalStore | None = None,
         call_timeout_seconds: float | None = None,
         max_output_chars: int | None = None,
         mcp_args: Sequence[str] = ("mcp",),
+        desktop_command_override: Sequence[str] | None = None,
     ) -> None:
         self.store = store
         self.settings = settings or store.settings
         self.receipt_ledger = receipt_ledger
+        self.approval_store = approval_store
         self.call_timeout_seconds = (
             float(call_timeout_seconds)
             if call_timeout_seconds is not None
@@ -130,15 +211,37 @@ class AgentDesktopMCPClient:
             )
         )
         self._mcp_args: tuple[str, ...] = tuple(str(a) for a in mcp_args)
+        override_parts = (
+            tuple(str(p) for p in desktop_command_override if str(p).strip())
+            if desktop_command_override
+            else ()
+        )
+        # Programmatic/test injection only; never exposed via HTTP API.
+        self._command_override: tuple[str, ...] | None = override_parts or None
         self._lock = asyncio.Lock()
         self._proc: asyncio.subprocess.Process | None = None
-        self._running_signature: tuple[str, str] | None = None
+        self._running_signature: tuple[str, tuple[str, ...], str] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
         self._stderr_tail: deque[str] = deque(maxlen=_STDERR_TAIL_LINES)
         self._request_id = 0
         self._generation = 0
         self._last_active_app: str = ""
         self._snapshot_apps: dict[str, str] = {}
+        self._driver_healthy: bool | None = None
+        self._driver_error: str | None = None
+        self._last_probed_at: str | None = None
+
+    def clear_probe_cache(self) -> None:
+        self._driver_healthy = None
+        self._driver_error = None
+        self._last_probed_at = None
+
+    def _resolve_command(self, config: DesktopConfig) -> tuple[str, tuple[str, ...]]:
+        if config.binary_path:
+            return validate_binary_path(config.binary_path), self._mcp_args
+        if self._command_override:
+            return self._command_override[0], self._command_override[1:]
+        return self.store.effective_binary(config), self._mcp_args
 
     @property
     def is_running(self) -> bool:
@@ -162,14 +265,27 @@ class AgentDesktopMCPClient:
         return sanitize_desktop_text(joined)[:500]
 
     async def _drain_stderr(self, stream: asyncio.StreamReader, tail: deque[str]) -> None:
+        buf = ""
+        max_buf = _STDERR_LINE_MAX_CHARS * 4
         try:
             while True:
-                raw_line = await stream.readline()
-                if not raw_line:
+                chunk = await stream.read(4096)
+                if not chunk:
                     break
-                text = raw_line.decode("utf-8", errors="replace").strip()
-                if text:
-                    tail.append(sanitize_desktop_text(text)[:_STDERR_LINE_MAX_CHARS])
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    text = line.strip()
+                    if text:
+                        tail.append(sanitize_desktop_text(text)[:_STDERR_LINE_MAX_CHARS])
+                if len(buf) > max_buf:
+                    text = buf[:_STDERR_LINE_MAX_CHARS].strip()
+                    if text:
+                        tail.append(sanitize_desktop_text(text)[:_STDERR_LINE_MAX_CHARS])
+                    buf = ""
+            final_text = buf.strip()
+            if final_text:
+                tail.append(sanitize_desktop_text(final_text)[:_STDERR_LINE_MAX_CHARS])
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -241,11 +357,14 @@ class AgentDesktopMCPClient:
             if "id" not in msg:
                 # Server-initiated JSON-RPC notification; continue awaiting matching response.
                 continue
-            if msg.get("id") == expected_id:
+            if type(msg.get("id")) is int and msg.get("id") == expected_id:
                 return msg
 
     async def _ensure_started_unlocked(self, config: DesktopConfig) -> asyncio.subprocess.Process:
-        effective_binary = self.store.effective_binary(config)
+        try:
+            effective_binary, effective_args = self._resolve_command(config)
+        except ValueError as exc:
+            raise DesktopPolicyError(str(exc)) from exc
         effective_session = self.store.effective_session(config)
         resolved_path, available, err_msg = discover_binary(effective_binary)
         if not available or not resolved_path:
@@ -253,7 +372,7 @@ class AgentDesktopMCPClient:
                 err_msg or f"agent-desktop binary '{effective_binary}' is unavailable."
             )
 
-        signature = (resolved_path, effective_session)
+        signature = (resolved_path, effective_args, effective_session)
         if self.is_running and self._proc is not None and self._running_signature == signature:
             return self._proc
 
@@ -261,10 +380,8 @@ class AgentDesktopMCPClient:
             await self._reset_process_unlocked()
 
         start_gen = self._generation
-        argv = _build_exec_argv(resolved_binary=resolved_path, mcp_args=self._mcp_args)
-        env = dict(os.environ)
-        if effective_session:
-            env["AGENT_DESKTOP_SESSION"] = effective_session
+        argv = _build_exec_argv(resolved_binary=resolved_path, mcp_args=effective_args)
+        env = _build_child_env(effective_session)
 
         self._stderr_tail = deque(maxlen=_STDERR_TAIL_LINES)
         try:
@@ -280,6 +397,10 @@ class AgentDesktopMCPClient:
             raise DesktopUnavailableError(
                 f"Failed to start agent-desktop MCP subprocess: {exc}"
             ) from exc
+
+        if self._generation != start_gen:
+            await _terminate_subprocess(proc)
+            raise DesktopPolicyError("Desktop automation was disabled by kill-switch during startup.")
 
         stderr_task: asyncio.Task[None] | None = None
         if proc.stderr is not None:
@@ -376,12 +497,10 @@ class AgentDesktopMCPClient:
                     "Desktop application allowlist is empty. Owner must configure allowed_apps "
                     "before executing desktop actions."
                 )
-            if target_app:
-                if not is_app_allowed(target_app, allowed_apps):
-                    raise DesktopPolicyError(
-                        f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
-                    )
-                return target_app
+            if target_app and not is_app_allowed(target_app, allowed_apps):
+                raise DesktopPolicyError(
+                    f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+                )
             ref_val = arguments.get("ref")
             if isinstance(ref_val, str) and ref_val.strip():
                 snap_id = extract_snapshot_id_from_ref(ref_val)
@@ -391,31 +510,42 @@ class AgentDesktopMCPClient:
                         raise DesktopPolicyError(
                             f"Snapshot ref '{ref_val}' targets '{snap_app}', which is not in Owner's allowed_apps."
                         )
+                    if target_app and _canonical_app_name(target_app) != _canonical_app_name(snap_app):
+                        raise DesktopPolicyError(
+                            f"Snapshot ref '{ref_val}' belongs to '{snap_app}', which mismatches target app '{target_app}'."
+                        )
                     return snap_app
-            if self._last_active_app and not is_app_allowed(self._last_active_app, allowed_apps):
-                raise DesktopPolicyError(
-                    f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
-                )
-            return self._last_active_app
+            if target_app:
+                return target_app
+            if self._last_active_app:
+                if not is_app_allowed(self._last_active_app, allowed_apps):
+                    raise DesktopPolicyError(
+                        f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
+                    )
+                return self._last_active_app
+            raise DesktopPolicyError(
+                f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' or a ref from an allowlisted snapshot."
+            )
 
         if tool_name == "desktop_snapshot":
+            if not allowed_apps:
+                raise DesktopPolicyError(
+                    "Desktop application allowlist is empty. Owner must configure allowed_apps "
+                    "before capturing a desktop snapshot."
+                )
             if target_app:
-                if not allowed_apps:
-                    raise DesktopPolicyError(
-                        "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                        "before snapshotting a targeted application."
-                    )
                 if not is_app_allowed(target_app, allowed_apps):
                     raise DesktopPolicyError(
                         f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
                     )
                 return target_app
-            if allowed_apps and self._last_active_app and not is_app_allowed(
+            if self._last_active_app and not is_app_allowed(
                 self._last_active_app, allowed_apps
             ):
                 raise DesktopPolicyError(
                     f"Active desktop application '{self._last_active_app}' is not in Owner's allowed_apps."
                 )
+            return ""
 
         return target_app
 
@@ -443,15 +573,8 @@ class AgentDesktopMCPClient:
                 if isinstance(item, Mapping) and item.get("type") == "text"
             ]
             if len(text_blocks) == 1 and len(content) == 1:
-                single = text_blocks[0].strip()
-                if len(single) >= 2 and single[0] in "{[" and single[-1] in "}]":
-                    try:
-                        parsed = json.loads(single)
-                        if isinstance(parsed, (dict, list)):
-                            return parsed
-                    except json.JSONDecodeError:
-                        pass
-                return text_blocks[0]
+                parsed = parse_json_container(text_blocks[0])
+                return parsed if parsed is not None else text_blocks[0]
             if text_blocks and len(text_blocks) == len(content):
                 return "\n".join(text_blocks)
         return dict(raw_result)
@@ -464,7 +587,8 @@ class AgentDesktopMCPClient:
     ) -> Any:
         proc = await self._ensure_started_unlocked(config)
         req_id = self._next_id()
-        try:
+
+        async def _send_and_read() -> dict[str, Any]:
             await self._send_json_line(
                 proc,
                 {
@@ -477,8 +601,11 @@ class AgentDesktopMCPClient:
                     },
                 },
             )
+            return await self._read_response_for_id(proc, req_id)
+
+        try:
             response = await asyncio.wait_for(
-                self._read_response_for_id(proc, req_id),
+                _send_and_read(),
                 timeout=self.call_timeout_seconds,
             )
         except asyncio.TimeoutError as exc:
@@ -504,16 +631,12 @@ class AgentDesktopMCPClient:
         self,
         tool_name: str,
         arguments: Mapping[str, Any] | None = None,
-        *,
-        actor_user_id: str | None = None,
-        check_enabled: bool = True,
     ) -> dict[str, Any]:
-        del actor_user_id  # Reserved for caller attribution / Ticket 02 integration.
         clean_tool = validate_curated_tool(tool_name)
         args_dict = dict(arguments) if isinstance(arguments, Mapping) else {}
 
         config = await self.store.get_config()
-        if check_enabled and not config.enabled:
+        if not config.enabled:
             raise DesktopPolicyError(
                 "Desktop automation is disabled. Owner must explicitly enable it first."
             )
@@ -521,27 +644,36 @@ class AgentDesktopMCPClient:
         async with self._lock:
             # Re-read inside the single-flight lock so a concurrent kill-switch takes effect immediately.
             config = await self.store.get_config()
-            if check_enabled and not config.enabled:
+            if not config.enabled:
                 raise DesktopPolicyError(
                     "Desktop automation is disabled. Owner must explicitly enable it first."
                 )
 
             target_app = self._enforce_app_policy_pre(clean_tool, args_dict, config.allowed_apps)
+            call_gen = self._generation
             raw_payload = await self._invoke_tool_unlocked(config, clean_tool, args_dict)
+            if self._generation != call_gen:
+                raise DesktopPolicyError(
+                    "Desktop automation was disabled by kill-switch during execution."
+                )
 
             if clean_tool == "desktop_snapshot":
-                reported_app = extract_snapshot_app(raw_payload) or target_app
-                if reported_app:
-                    for snap_id in extract_snapshot_ids_from_payload(raw_payload):
-                        if len(self._snapshot_apps) >= 64:
-                            self._snapshot_apps.pop(next(iter(self._snapshot_apps)))
-                        self._snapshot_apps[snap_id] = reported_app
-                    if config.allowed_apps and not is_app_allowed(reported_app, config.allowed_apps):
-                        self._last_active_app = reported_app
-                        raise DesktopPolicyError(
-                            f"Snapshot captured application '{reported_app}', which is not in Owner's allowed_apps."
-                        )
-                    self._last_active_app = reported_app
+                reported_app = extract_snapshot_app(raw_payload)
+                effective_app = reported_app or target_app
+                if not effective_app:
+                    raise DesktopPolicyError(
+                        "Snapshot did not report an identifiable application; refusing to return unverified screen data."
+                    )
+                for snap_id in extract_snapshot_ids_from_payload(raw_payload):
+                    if len(self._snapshot_apps) >= 64:
+                        self._snapshot_apps.pop(next(iter(self._snapshot_apps)))
+                    self._snapshot_apps[snap_id] = effective_app
+                if not is_app_allowed(effective_app, config.allowed_apps):
+                    self._last_active_app = effective_app
+                    raise DesktopPolicyError(
+                        f"Snapshot captured application '{effective_app}', which is not in Owner's allowed_apps."
+                    )
+                self._last_active_app = effective_app
             elif clean_tool in APP_TARGETED_ACTION_TOOLS and target_app:
                 self._last_active_app = target_app
 
@@ -561,9 +693,14 @@ class AgentDesktopMCPClient:
     async def probe_status(self) -> dict[str, Any]:
         """Non-mutating binary and OS accessibility driver health probe (works even while disabled)."""
         config = await self.store.get_config()
-        effective_binary = self.store.effective_binary(config)
         effective_session = self.store.effective_session(config)
-        resolved_path, available, err_msg = discover_binary(effective_binary)
+        probed_at = _utc_now_iso()
+        try:
+            effective_binary, _ = self._resolve_command(config)
+            resolved_path, available, err_msg = discover_binary(effective_binary)
+        except ValueError as exc:
+            effective_binary = config.binary_path or "agent-desktop"
+            resolved_path, available, err_msg = None, False, str(exc)
 
         base: dict[str, Any] = {
             "enabled": config.enabled,
@@ -574,11 +711,15 @@ class AgentDesktopMCPClient:
             "driver_healthy": False,
             "status": None,
             "error": err_msg,
+            "last_probed_at": probed_at,
             "allowed_apps": list(config.allowed_apps),
             "process_running": self.is_running,
             "process_pid": self.process_pid,
         }
         if not available:
+            self._driver_healthy = False
+            self._driver_error = sanitize_desktop_text(err_msg) if err_msg else None
+            self._last_probed_at = probed_at
             return base
 
         async with self._lock:
@@ -589,12 +730,20 @@ class AgentDesktopMCPClient:
                 sanitized_status = sanitize_desktop_output(
                     raw_status, max_output_chars=self.max_output_chars
                 )
-                base["driver_healthy"] = True
+                driver_ok, driver_err = _evaluate_driver_health(raw_status)
+                base["driver_healthy"] = driver_ok
                 base["status"] = sanitized_status
-                base["error"] = None
+                base["error"] = driver_err
+                self._driver_healthy = driver_ok
+                self._driver_error = driver_err
+                self._last_probed_at = probed_at
             except DesktopError as exc:
+                err_clean = sanitize_desktop_text(str(exc))
                 base["driver_healthy"] = False
-                base["error"] = sanitize_desktop_text(str(exc))
+                base["error"] = err_clean
+                self._driver_healthy = False
+                self._driver_error = err_clean
+                self._last_probed_at = probed_at
             finally:
                 if not keep_alive:
                     await self._reset_process_unlocked()
@@ -603,19 +752,7 @@ class AgentDesktopMCPClient:
         base["process_pid"] = self.process_pid
         return base
 
-    async def kill_switch(
-        self,
-        actor_user_id: str,
-        *,
-        reason: str = "owner_kill_switch",
-    ) -> dict[str, Any]:
-        """Immediately disable desktop automation, terminate the MCP subprocess, and record a Receipt."""
-        clean_actor = validate_user_id(actor_user_id)
-        clean_reason = sanitize_desktop_text(str(reason or "owner_kill_switch"))[:200] or "owner_kill_switch"
-
-        updated_cfg = await self.store.record_kill_switch(updated_by=clean_actor)
-
-        # Terminate immediately without waiting on self._lock so hung calls abort at once.
+    async def _force_stop(self, *, clear_probe: bool = False) -> tuple[bool, int | None]:
         self._generation += 1
         proc = self._proc
         stderr_task = self._stderr_task
@@ -624,12 +761,37 @@ class AgentDesktopMCPClient:
         self._stderr_task = None
         self._last_active_app = ""
         self._snapshot_apps.clear()
+        if clear_probe:
+            self.clear_probe_cache()
 
         was_running, terminated_pid = await _terminate_subprocess(proc)
         if stderr_task is not None and not stderr_task.done():
             stderr_task.cancel()
             with suppress(asyncio.CancelledError, Exception):
                 await stderr_task
+        return was_running, terminated_pid
+
+    async def kill_switch(
+        self,
+        actor_user_id: str,
+        *,
+        reason: str = "owner_kill_switch",
+    ) -> dict[str, Any]:
+        """Immediately disable desktop automation, terminate the MCP subprocess, cancel pending approvals, and record a Receipt."""
+        clean_actor = validate_user_id(actor_user_id)
+        clean_reason = sanitize_desktop_text(str(reason or "owner_kill_switch"))[:200] or "owner_kill_switch"
+
+        updated_cfg = await self.store.record_kill_switch(updated_by=clean_actor)
+
+        # Terminate immediately without waiting on self._lock so hung calls abort at once.
+        was_running, terminated_pid = await self._force_stop(clear_probe=True)
+
+        cancelled_approvals = 0
+        if self.approval_store is not None:
+            cancelled_approvals = await self.approval_store.cancel_pending_for_tools(
+                CURATED_DESKTOP_TOOLS,
+                reason=f"Desktop automation disabled by kill switch ({clean_reason})",
+            )
 
         recorded_hash: str | None = None
         if self.receipt_ledger is not None:
@@ -645,11 +807,13 @@ class AgentDesktopMCPClient:
                     "enabled": False,
                     "was_running": was_running,
                     "terminated_pid": terminated_pid,
+                    "cancelled_approvals": cancelled_approvals,
                     "last_kill_switch_at": updated_cfg.last_kill_switch_at,
                 },
                 metadata={
                     "action": "desktop_kill_switch",
                     "was_running": was_running,
+                    "cancelled_approvals": cancelled_approvals,
                     "reason": clean_reason,
                 },
             )
@@ -659,6 +823,7 @@ class AgentDesktopMCPClient:
             "enabled": False,
             "was_running": was_running,
             "terminated_pid": terminated_pid,
+            "cancelled_approvals": cancelled_approvals,
             "last_kill_switch_at": updated_cfg.last_kill_switch_at,
             "receipt_hash": recorded_hash,
             "config": updated_cfg.to_dict(),
@@ -666,15 +831,23 @@ class AgentDesktopMCPClient:
 
     async def get_runtime_status(self) -> dict[str, Any]:
         config = await self.store.get_config()
-        effective_binary = self.store.effective_binary(config)
         effective_session = self.store.effective_session(config)
-        resolved_path, available, err_msg = discover_binary(effective_binary)
+        try:
+            effective_binary, _ = self._resolve_command(config)
+            resolved_path, available, err_msg = discover_binary(effective_binary)
+        except ValueError as exc:
+            effective_binary = config.binary_path or "agent-desktop"
+            resolved_path, available, err_msg = None, False, str(exc)
         return {
             "enabled": config.enabled,
+            "binary_path": config.binary_path,
             "binary_configured": effective_binary,
             "binary_resolved": resolved_path,
             "binary_available": available,
             "binary_error": err_msg,
+            "driver_healthy": self._driver_healthy,
+            "driver_error": self._driver_error,
+            "last_probed_at": self._last_probed_at,
             "session_name": effective_session,
             "process_running": self.is_running,
             "process_pid": self.process_pid,
@@ -687,16 +860,4 @@ class AgentDesktopMCPClient:
         }
 
     async def aclose(self) -> None:
-        self._generation += 1
-        proc = self._proc
-        stderr_task = self._stderr_task
-        self._proc = None
-        self._running_signature = None
-        self._stderr_task = None
-        self._last_active_app = ""
-        self._snapshot_apps.clear()
-        await _terminate_subprocess(proc)
-        if stderr_task is not None and not stderr_task.done():
-            stderr_task.cancel()
-            with suppress(asyncio.CancelledError, Exception):
-                await stderr_task
+        await self._force_stop()

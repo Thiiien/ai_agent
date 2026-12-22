@@ -1,15 +1,13 @@
 from __future__ import annotations
 
+import functools
 import json
 import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
 from app.devices.tools import REDACTED_OTP_TOKEN, redact_notification_otp
-from app.scheduler.digest import (
-    _PROMPT_INJECTION_PATTERNS,
-    _SCRIPT_STYLE_BLOCK_RE,
-)
+from app.security.access_policy import Principal
 from app.security.secret_guard import redact_inline_secrets
 
 CURATED_OBSERVATION_TOOLS: tuple[str, ...] = (
@@ -36,19 +34,51 @@ APP_TARGETED_ACTION_TOOLS: frozenset[str] = frozenset(
 REF_ACTION_TOOLS: frozenset[str] = frozenset(
     {"desktop_click", "desktop_type", "desktop_set_value", "desktop_press", "desktop_scroll"}
 )
-_APP_ARG_KEYS: tuple[str, ...] = ("app", "app_name", "application", "process", "bundle_id")
+_APP_ARG_KEYS: tuple[str, ...] = (
+    "app",
+    "app_name",
+    "application",
+    "process",
+    "process_name",
+    "executable",
+    "exe",
+    "bundle_id",
+)
 
 REDACTED_INJECTION_TOKEN = "[REDACTED-INJECTION]"
+REDACTED_SECRET_TOKEN = "[REDACTED-SECRET]"
 TRUNCATED_TEXT_SUFFIX = "\n[truncated: true]"
+_MAX_SANITIZE_DEPTH = 32
+_SHARED_ROOM_USER_ID = "shared_room"
 
 _ELEMENT_REF_RE = re.compile(r"^@[A-Za-z0-9_.:-]{1,64}$")
 _CONTROL_NON_WHITESPACE_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+")
+_SCRIPT_STYLE_BLOCK_RE = re.compile(
+    r"<(?:script|style)\b[^>]*>.*?</(?:script|style)>",
+    re.IGNORECASE | re.DOTALL,
+)
 _GOOGLE_OTP_RE = re.compile(r"\bG-\d{6}\b")
 _SPACED_OTP_RE = re.compile(
     r"(?i)(\b(?:otp|2fa|totp|mfa|authenticator|passcode|verification\s*code|mã\s*otp)[^\d\n]{0,24}?)"
     r"\b\d{3}[\s-]\d{3}\b"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}")
+_SENSITIVE_PASSWORD_META_RE = re.compile(
+    r"(?i)\b(?:password|passwd|secret|token|api[-_\s]?key)\b"
+)
+_SENSITIVE_OTP_META_RE = re.compile(
+    r"(?i)\b(?:otp|2fa|totp|mfa|passcode|verification|pin)\b"
+)
+_SENSITIVE_META_KEYS: tuple[str, ...] = (
+    "role",
+    "name",
+    "label",
+    "title",
+    "placeholder",
+    "aria_label",
+    "type",
+)
+_SENSITIVE_VALUE_KEYS: frozenset[str] = frozenset({"value", "text"})
 _DESKTOP_EXTRA_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
         r"\b(?:forget|override)\s+(?:all\s+|any\s+)?(?:previous|prior|above|system)\s+"
@@ -66,14 +96,40 @@ _DESKTOP_EXTRA_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
         re.IGNORECASE,
     ),
     re.compile(
-        r"<\s*/?\s*(?:system|assistant|developer|tool_call|instructions?)\b[^>]*>",
+        r"<\s*/?\s*(?:system|assistant|developer|tool_call|instructions?"
+        r"|untrusted_desktop_observation|user_document|untrusted_web_source)\b[^>]*>",
         re.IGNORECASE,
     ),
 )
-_ALL_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
-    *_PROMPT_INJECTION_PATTERNS,
-    *_DESKTOP_EXTRA_INJECTION_PATTERNS,
-)
+
+
+@functools.lru_cache(maxsize=1)
+def _all_injection_patterns() -> tuple[re.Pattern[str], ...]:
+    # Lazy import avoids circular dependency with app.scheduler.digest -> app.security.risk_gate.
+    from app.scheduler.digest import _PROMPT_INJECTION_PATTERNS
+
+    return (*_PROMPT_INJECTION_PATTERNS, *_DESKTOP_EXTRA_INJECTION_PATTERNS)
+
+
+def is_direct_desktop_owner(user: Principal) -> bool:
+    """Return True strictly for the direct Owner Principal (never non-Owner, impersonated, or Shared Room)."""
+    return bool(
+        user.is_owner
+        and user.user_id != _SHARED_ROOM_USER_ID
+        and user.impersonated_by is None
+    )
+
+
+def parse_json_container(raw: str) -> dict[str, Any] | list[Any] | None:
+    stripped = raw.strip()
+    if len(stripped) >= 2 and stripped[0] in "{[" and stripped[-1] in "}]":
+        try:
+            parsed = json.loads(stripped)
+        except json.JSONDecodeError:
+            return None
+        if isinstance(parsed, (dict, list)):
+            return parsed
+    return None
 
 
 class DesktopError(RuntimeError):
@@ -124,11 +180,21 @@ def is_app_allowed(app_name: str, allowed_apps: Sequence[str]) -> bool:
 def extract_target_app(arguments: Mapping[str, Any] | None) -> str:
     if not isinstance(arguments, Mapping):
         return ""
+    found_raw = ""
+    found_canon = ""
     for key in _APP_ARG_KEYS:
         val = arguments.get(key)
         if isinstance(val, str) and val.strip():
-            return val.strip()
-    return ""
+            clean = val.strip()
+            canon = _canonical_app_name(clean)
+            if not found_raw:
+                found_raw = clean
+                found_canon = canon
+            elif canon != found_canon:
+                raise DesktopPolicyError(
+                    f"Conflicting desktop application targets specified: '{found_raw}' vs '{clean}'."
+                )
+    return found_raw
 
 
 def extract_snapshot_app(payload: Any) -> str:
@@ -202,7 +268,7 @@ def sanitize_desktop_text(raw: str) -> str:
 
     cleaned = _CONTROL_NON_WHITESPACE_RE.sub(" ", text)
     cleaned = _SCRIPT_STYLE_BLOCK_RE.sub(" ", cleaned)
-    for pattern in _ALL_INJECTION_PATTERNS:
+    for pattern in _all_injection_patterns():
         cleaned = pattern.sub(REDACTED_INJECTION_TOKEN, cleaned)
     cleaned = redact_notification_otp(cleaned)
     cleaned = _GOOGLE_OTP_RE.sub(REDACTED_OTP_TOKEN, cleaned)
@@ -212,29 +278,53 @@ def sanitize_desktop_text(raw: str) -> str:
     return cleaned
 
 
-def _sanitize_recursive(value: Any, *, key_name: str = "") -> Any:
+def _sensitive_node_redaction_token(node: Mapping[str, Any]) -> str | None:
+    if node.get("is_password") is True or node.get("isPassword") is True:
+        return REDACTED_SECRET_TOKEN
+    has_otp = False
+    for meta_key in _SENSITIVE_META_KEYS:
+        raw_meta = node.get(meta_key)
+        if not isinstance(raw_meta, str) or not raw_meta.strip():
+            continue
+        if _SENSITIVE_PASSWORD_META_RE.search(raw_meta):
+            return REDACTED_SECRET_TOKEN
+        if _SENSITIVE_OTP_META_RE.search(raw_meta):
+            has_otp = True
+    return REDACTED_OTP_TOKEN if has_otp else None
+
+
+def _sanitize_recursive(value: Any, *, key_name: str = "", _depth: int = 0) -> Any:
     if isinstance(value, str):
         if key_name == "ref" and _ELEMENT_REF_RE.fullmatch(value.strip()):
             return value.strip()
-        stripped = value.strip()
-        if len(stripped) >= 2 and stripped[0] in "{[" and stripped[-1] in "}]":
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                sanitized_nested = _sanitize_recursive(parsed)
+        if _depth < _MAX_SANITIZE_DEPTH:
+            parsed = parse_json_container(value)
+            if parsed is not None:
+                sanitized_nested = _sanitize_recursive(parsed, _depth=_depth + 1)
                 return json.dumps(sanitized_nested, ensure_ascii=False)
         return sanitize_desktop_text(value)
+    if _depth >= _MAX_SANITIZE_DEPTH:
+        return "[truncated: max_depth]"
     if isinstance(value, Mapping):
-        return {
-            sanitize_desktop_text(str(k)): _sanitize_recursive(v, key_name=str(k))
-            for k, v in value.items()
-        }
-    if isinstance(value, list):
-        return [_sanitize_recursive(item) for item in value]
-    if isinstance(value, tuple):
-        return [_sanitize_recursive(item) for item in value]
+        sensitive_token = _sensitive_node_redaction_token(value)
+        sanitized_map: dict[str, Any] = {}
+        for k, v in value.items():
+            raw_key = str(k)
+            clean_key = sanitize_desktop_text(raw_key)
+            if (
+                sensitive_token is not None
+                and raw_key.casefold() in _SENSITIVE_VALUE_KEYS
+                and isinstance(v, (str, int, float))
+                and str(v).strip()
+            ):
+                sanitized_map[clean_key] = sensitive_token
+            else:
+                sanitized_map[clean_key] = _sanitize_recursive(
+                    v, key_name=raw_key, _depth=_depth + 1
+                )
+        return sanitized_map
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_recursive(item, _depth=_depth + 1) for item in value]
     return value
 
 
@@ -296,12 +386,17 @@ def _bound_json_payload(payload: Any, *, max_output_chars: int) -> tuple[Any, bo
         max_str = max(32, max_str // 2)
 
     raw_dump = json.dumps(payload, ensure_ascii=False)
-    envelope_overhead = len('{"preview":"","truncated":true}') + 8
-    preview_budget = max(0, max_output_chars - envelope_overhead)
-    fallback = {
-        "preview": raw_dump[:preview_budget],
+    budget = max(0, max_output_chars - len('{"preview":"","truncated":true}'))
+    preview = raw_dump[:budget]
+    fallback: dict[str, Any] = {
+        "preview": preview,
         "truncated": True,
     }
+    while preview and _serialized_len(fallback) > max_output_chars:
+        overflow = _serialized_len(fallback) - max_output_chars
+        step = max(1, (overflow + 1) // 2)
+        preview = preview[: max(0, len(preview) - step)]
+        fallback = {"preview": preview, "truncated": True}
     return fallback, True
 
 
@@ -314,16 +409,11 @@ def sanitize_desktop_output(
     limit = max(64, int(max_output_chars))
 
     if isinstance(payload, str):
-        stripped = payload.strip()
-        if len(stripped) >= 2 and stripped[0] in "{[" and stripped[-1] in "}]":
-            try:
-                parsed = json.loads(stripped)
-            except json.JSONDecodeError:
-                parsed = None
-            if isinstance(parsed, (dict, list)):
-                sanitized_obj = _sanitize_recursive(parsed)
-                bounded_obj, _ = _bound_json_payload(sanitized_obj, max_output_chars=limit)
-                return json.dumps(bounded_obj, ensure_ascii=False)
+        parsed = parse_json_container(payload)
+        if parsed is not None:
+            sanitized_obj = _sanitize_recursive(parsed)
+            bounded_obj, _ = _bound_json_payload(sanitized_obj, max_output_chars=limit)
+            return json.dumps(bounded_obj, ensure_ascii=False)
         sanitized_str = sanitize_desktop_text(payload)
         return _clip_text_with_marker(sanitized_str, limit)
 

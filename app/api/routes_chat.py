@@ -39,6 +39,7 @@ from app.api.deps import (
 from app.api.schemas import ChatMetricsDTO, ChatRequest, ChatResponse, CitationDTO
 from app.bridges.store import BridgeStore
 from app.core.config import Settings
+from app.desktop.guards import is_direct_desktop_owner
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.core.llm_client import is_tool_calling_unsupported_error
@@ -191,6 +192,8 @@ def _persist_turn_taint_state(session: Any, gate: RiskGateMiddleware) -> None:
     state = getattr(session, "state", None)
     if not isinstance(state, dict):
         return
+    if gate.private_data_tainted:
+        state["private_data_tainted"] = True
     if gate.companion_private_tainted:
         state["companion_private_tainted"] = True
     if gate.untrusted_web_tainted or gate.untrusted_external_tainted:
@@ -324,8 +327,7 @@ async def _prepare_chat_turn(
     )
     desktop_client = getattr(request.app.state, "desktop_client", None)
     has_desktop_tools = bool(
-        user.is_owner
-        and user.impersonated_by is None
+        is_direct_desktop_owner(user)
         and desktop_client is not None
         and await desktop_client.is_enabled()
     )

@@ -3623,10 +3623,6 @@ function bindConnectorEvents() {
 
 /* ---------------- 12. DESKTOP AUTOMATION (AGENT-DESKTOP) ---------------- */
 
-const desktopUiState = {
-  lastStatus: null,
-};
-
 function parseDesktopAllowedApps(raw) {
   return String(raw || "")
     .split(/[\n,;]+/)
@@ -3636,7 +3632,6 @@ function parseDesktopAllowedApps(raw) {
 
 function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (!data) return;
-  desktopUiState.lastStatus = data;
 
   const enabledBadge = $("desk-enabled-badge");
   const binaryBadge = $("desk-binary-badge");
@@ -3660,10 +3655,19 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   }
 
   if (binaryBadge) {
-    binaryBadge.className = `badge ${binAvail ? "badge-ok" : "badge-warn"}`;
-    binaryBadge.textContent = binAvail
-      ? "Binary & Driver OS: Sẵn sàng"
-      : "Binary & Driver OS: Chưa cài";
+    if (!binAvail) {
+      binaryBadge.className = "badge badge-warn";
+      binaryBadge.textContent = "Binary: Chưa cài";
+    } else if (data.driver_healthy === true) {
+      binaryBadge.className = "badge badge-ok";
+      binaryBadge.textContent = "Binary & Driver OS: Sẵn sàng";
+    } else if (data.driver_healthy === false) {
+      binaryBadge.className = "badge badge-danger";
+      binaryBadge.textContent = "Driver OS lỗi";
+    } else {
+      binaryBadge.className = "badge badge-neutral";
+      binaryBadge.textContent = "Binary: Sẵn sàng (chưa kiểm tra driver)";
+    }
   }
 
   if (processBadge) {
@@ -3720,7 +3724,11 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   }
 
   if (binaryErrEl) {
-    const errMsg = !binAvail ? String(data.binary_error || "").trim() : "";
+    const errMsg = !binAvail
+      ? String(data.binary_error || "").trim()
+      : data.driver_healthy === false
+        ? String(data.driver_error || "").trim()
+        : "";
     binaryErrEl.textContent = errMsg;
     binaryErrEl.classList.toggle("hidden", !errMsg);
   }

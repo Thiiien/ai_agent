@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Awaitable, Callable, Mapping
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -32,6 +33,7 @@ from app.tools.web_learning import get_runtime_web_policy, validate_external_htt
 
 RiskTier = Literal["low", "medium", "high"]
 APPROVAL_TTL_MINUTES = 15
+logger = logging.getLogger(__name__)
 
 _SANDBOX_PATH_ARG_BY_TOOL: dict[str, str] = {
     "list_sandbox_files": "sub_dir",
@@ -572,6 +574,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         secret_input_detected: bool = False,
         ledger: ReceiptLedger | None = None,
         approval_store: ApprovalStore | None = None,
+        experience_store: Any | None = None,
         telemetry: TurnTelemetry | None = None,
         approval_target_user_id: str | None = None,
         approval_requires_owner: bool = False,
@@ -588,6 +591,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         self.secret_input_detected = secret_input_detected
         self.ledger = ledger
         self.approval_store = approval_store
+        self.experience_store = experience_store
         self.telemetry = telemetry
         self.approval_target_user_id = (approval_target_user_id or "").strip() or None
         self.approval_requires_owner = bool(approval_requires_owner)
@@ -631,6 +635,7 @@ class RiskGateMiddleware(FunctionMiddleware):
         outcome: ReceiptOutcome = "executed"
         sse_outcome = "ok"
         res_str = ""
+        caught_exc: BaseException | None = None
         try:
             raw_res = await tool_obj.invoke(arguments=args_dict)
             res_str = _stringify_result(raw_res)
@@ -660,11 +665,13 @@ class RiskGateMiddleware(FunctionMiddleware):
         except PermissionError as exc:
             outcome = "denied"
             sse_outcome = "denied"
+            caught_exc = exc
             res_str = f"AccessDenied: {exc}"
             raise
         except Exception as exc:
             outcome = "error"
             sse_outcome = "error_final"
+            caught_exc = exc
             res_str = f"ToolError: {exc}"
             raise
         finally:
@@ -676,6 +683,8 @@ class RiskGateMiddleware(FunctionMiddleware):
                 result_obj=res_str,
                 record=record,
                 tool_obj=tool_obj,
+                experience_error_text=str(caught_exc) if caught_exc is not None else res_str,
+                experience_exc=caught_exc,
             )
             self.sse_events.append(
                 (
@@ -750,6 +759,34 @@ class RiskGateMiddleware(FunctionMiddleware):
             return self._tool_companion_device_id
         return None
 
+    async def _maybe_capture_experience(
+        self,
+        *,
+        fn_name: str,
+        outcome: ReceiptOutcome,
+        args_dict: Mapping[str, Any],
+        error_text: str,
+        exc: BaseException | None = None,
+    ) -> None:
+        if self.experience_store is None or outcome not in ("error", "denied"):
+            return
+        if (
+            self.untrusted_web_tainted
+            or self.untrusted_external_tainted
+            or self.session_has_untrusted_external_data
+        ):
+            return
+        try:
+            await self.experience_store.capture_tool_failure(
+                tool_name=fn_name,
+                outcome=outcome,
+                args_dict=args_dict,
+                error_text=error_text,
+                exc=exc,
+            )
+        except Exception as capture_exc:  # noqa: BLE001
+            logger.warning("Experience auto-capture skipped for '%s': %s", fn_name, capture_exc)
+
     async def _record_receipt(
         self,
         *,
@@ -760,6 +797,8 @@ class RiskGateMiddleware(FunctionMiddleware):
         result_obj: Any,
         record: ToolCallDTO,
         tool_obj: Any = None,
+        experience_error_text: str | None = None,
+        experience_exc: BaseException | None = None,
     ) -> None:
         if self.telemetry is not None:
             self.telemetry.record_tool(outcome)
@@ -779,6 +818,19 @@ class RiskGateMiddleware(FunctionMiddleware):
                 metadata=self.receipt_metadata,
             )
             record.receipt_seq = int(rec["sequence"])
+        if outcome in ("error", "denied"):
+            err_text = (
+                experience_error_text
+                if experience_error_text is not None
+                else _stringify_result(result_obj)
+            )
+            await self._maybe_capture_experience(
+                fn_name=fn_name,
+                outcome=outcome,
+                args_dict=args_dict,
+                error_text=err_text,
+                exc=experience_exc,
+            )
 
     async def process(
         self,
@@ -1039,6 +1091,7 @@ class RiskGateMiddleware(FunctionMiddleware):
 
         outcome: ReceiptOutcome = "executed"
         sse_outcome = "ok"
+        caught_exc: BaseException | None = None
         try:
             if self._failure_counts.get(fn_name, 0) >= 2:
                 outcome = "error"
@@ -1052,9 +1105,11 @@ class RiskGateMiddleware(FunctionMiddleware):
         except PermissionError as exc:
             outcome = "denied"
             sse_outcome = "denied"
+            caught_exc = exc
             context.result = f"AccessDenied: {exc}"
         except (FileNotFoundError, ValueError, ValidationError, RuntimeError) as exc:
             outcome = "error"
+            caught_exc = exc
             count = self._failure_counts.get(fn_name, 0) + 1
             self._failure_counts[fn_name] = count
             if count == 1:
@@ -1118,6 +1173,8 @@ class RiskGateMiddleware(FunctionMiddleware):
             result_obj=res_str,
             record=record,
             tool_obj=context.function,
+            experience_error_text=str(caught_exc) if caught_exc is not None else res_str,
+            experience_exc=caught_exc,
         )
         self.sse_events.append(
             (

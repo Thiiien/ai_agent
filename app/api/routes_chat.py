@@ -30,6 +30,7 @@ from app.api.deps import (
     get_companion_hub,
     get_companion_store,
     get_current_user,
+    get_experience_store,
     get_knowledge_retriever,
     get_memory_store,
     get_receipt_ledger,
@@ -43,6 +44,11 @@ from app.core.config import Settings
 from app.desktop.guards import is_direct_desktop_owner
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
+from app.experience.store import (
+    ExperienceStore,
+    format_active_lessons_context,
+    infer_active_domains_from_tools,
+)
 from app.core.llm_client import is_tool_calling_unsupported_error
 from app.core.reasoning import (
     ReasoningStreamFilter,
@@ -408,6 +414,26 @@ async def _prepare_chat_turn(
     )
 
 
+def _merge_instructions_extra(*parts: str) -> str:
+    return "\n\n".join(p.strip() for p in parts if p and p.strip())
+
+
+async def _build_experience_lessons_context(
+    experience_store: ExperienceStore | None,
+    query: str,
+    active_domains: list[str],
+) -> str:
+    if experience_store is None:
+        return ""
+    lessons = await experience_store.select_active_lessons_for_turn(
+        query,
+        active_domains,
+        max_items=5,
+        max_chars=1500,
+    )
+    return format_active_lessons_context(lessons, max_items=5, max_chars=1500)
+
+
 def _build_turn_runtime(
     prep: _PreparedChatTurn,
     *,
@@ -416,6 +442,7 @@ def _build_turn_runtime(
     retriever: KnowledgeRetriever,
     ledger: ReceiptLedger,
     approval_store: ApprovalStore,
+    experience_store: ExperienceStore | None = None,
     chat_client: Any,
     telemetry: Any,
 ) -> tuple[
@@ -440,6 +467,7 @@ def _build_turn_runtime(
         secret_input_detected=prep.secret_in_msg,
         ledger=ledger,
         approval_store=approval_store,
+        experience_store=experience_store,
         telemetry=telemetry,
     )
     citations: list[CitationDTO] = []
@@ -474,6 +502,7 @@ async def chat_sync(
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
+    experience_store: ExperienceStore = Depends(get_experience_store),
     bridge_store: BridgeStore = Depends(get_bridge_store),
     companion_store: CompanionDeviceStore = Depends(get_companion_store),
     companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
@@ -546,6 +575,7 @@ async def chat_sync(
             retriever=retriever,
             ledger=ledger,
             approval_store=approval_store,
+            experience_store=experience_store,
             chat_client=chat_client,
             telemetry=telemetry,
         )
@@ -662,9 +692,15 @@ async def chat_sync(
                         ),
                     )
                 else:
+                    single_pass_domains = (
+                        ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
+                    )
+                    lessons_ctx = await _build_experience_lessons_context(
+                        experience_store, safe_message, single_pass_domains
+                    )
                     fast_agent = create_fast_synthesis_assistant(
                         chat_client,
-                        instructions_extra=profile_ctx,
+                        instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
                         internal_only=internal_doc,
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
@@ -695,8 +731,14 @@ async def chat_sync(
                     google_connectors=getattr(request.app.state, "google_connectors", None),
                     desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                 ) as tools:
+                    lessons_ctx = await _build_experience_lessons_context(
+                        experience_store,
+                        safe_message,
+                        infer_active_domains_from_tools(tools),
+                    )
+                    turn_extra = _merge_instructions_extra(profile_ctx, lessons_ctx)
                     if exec_mode == "workflow_plan":
-                        wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                        wf_ctx = _build_workflow_context(loaded, turn_extra)
                         workflow, _ = build_plan_execute_review_workflow(
                             chat_client,
                             instructions_extra=wf_ctx,
@@ -718,7 +760,7 @@ async def chat_sync(
                     else:
                         agent = create_personal_assistant(
                             chat_client,
-                            instructions_extra=profile_ctx,
+                            instructions_extra=turn_extra,
                             tools=tools,
                             middleware=[rolling_mw, gate, grounded_mw],
                             knowledge_cutoff=settings.model_knowledge_cutoff,
@@ -806,6 +848,7 @@ async def chat_stream(
     retriever: KnowledgeRetriever = Depends(get_knowledge_retriever),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     approval_store: ApprovalStore = Depends(get_approval_store),
+    experience_store: ExperienceStore = Depends(get_experience_store),
     bridge_store: BridgeStore = Depends(get_bridge_store),
     companion_store: CompanionDeviceStore = Depends(get_companion_store),
     companion_hub: CompanionRealtimeHub = Depends(get_companion_hub),
@@ -959,9 +1002,15 @@ async def chat_stream(
                     while gate.sse_events:
                         ev_name, ev_data = gate.sse_events.pop(0)
                         yield _format_sse(ev_name, ev_data)
+                    single_pass_domains = (
+                        ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
+                    )
+                    lessons_ctx = await _build_experience_lessons_context(
+                        experience_store, safe_message, single_pass_domains
+                    )
                     fast_agent = create_fast_synthesis_assistant(
                         chat_client,
-                        instructions_extra=profile_ctx,
+                        instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
                         internal_only=internal_doc,
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
@@ -1043,9 +1092,15 @@ async def chat_stream(
                         yield _format_sse("token", {"text": direct_reply})
                         final_streamed = direct_reply
                     else:
+                        single_pass_domains = (
+                            ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
+                        )
+                        lessons_ctx = await _build_experience_lessons_context(
+                            experience_store, safe_message, single_pass_domains
+                        )
                         fast_agent = create_fast_synthesis_assistant(
                             chat_client,
-                            instructions_extra=profile_ctx,
+                            instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
                             internal_only=internal_doc,
                             knowledge_cutoff=settings.model_knowledge_cutoff,
                             middleware=[rolling_mw, grounded_mw],
@@ -1081,8 +1136,14 @@ async def chat_stream(
                         google_connectors=getattr(request.app.state, "google_connectors", None),
                         desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                     ) as tools:
+                        lessons_ctx = await _build_experience_lessons_context(
+                            experience_store,
+                            safe_message,
+                            infer_active_domains_from_tools(tools),
+                        )
+                        turn_extra = _merge_instructions_extra(profile_ctx, lessons_ctx)
                         if exec_mode == "workflow_plan":
-                            wf_ctx = _build_workflow_context(loaded, profile_ctx)
+                            wf_ctx = _build_workflow_context(loaded, turn_extra)
                             workflow, _ = build_plan_execute_review_workflow(
                                 chat_client,
                                 instructions_extra=wf_ctx,
@@ -1113,7 +1174,7 @@ async def chat_stream(
                         else:
                             agent = create_personal_assistant(
                                 chat_client,
-                                instructions_extra=profile_ctx,
+                                instructions_extra=turn_extra,
                                 tools=tools,
                                 middleware=[rolling_mw, gate, grounded_mw],
                                 knowledge_cutoff=settings.model_knowledge_cutoff,

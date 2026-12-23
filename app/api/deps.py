@@ -20,6 +20,7 @@ from app.desktop.node_store import DesktopNodeStore
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
+from app.experience.store import ExperienceStore
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
 from app.rag.ingestor import KnowledgeIngestor
@@ -283,6 +284,18 @@ def get_approval_store(
         return store
     store = ApprovalStore(settings.data_dir / "ai_agent.db")
     request.app.state.approval_store = store
+    return store
+
+
+def get_experience_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> ExperienceStore:
+    store = getattr(request.app.state, "experience_store", None)
+    if isinstance(store, ExperienceStore):
+        return store
+    store = ExperienceStore(settings.data_dir / "ai_agent.db")
+    request.app.state.experience_store = store
     return store
 
 

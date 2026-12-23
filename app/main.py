@@ -15,6 +15,7 @@ from app.api.routes_chat import router as chat_router
 from app.api.routes_connectors import router as connectors_router
 from app.api.routes_desktop import router as desktop_router
 from app.api.routes_devices import router as devices_router
+from app.api.routes_experience import router as experience_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
@@ -40,6 +41,7 @@ from app.desktop.relay_routes import router as desktop_relay_router
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
+from app.experience.store import ExperienceStore
 from app.core.llm_client import (
     build_local_chat_client,
     close_chat_client,
@@ -137,6 +139,7 @@ def create_app(
         app.state.session_store = SessionStore(db_path)
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
+        app.state.experience_store = ExperienceStore(db_path)
         app.state.companion_store = CompanionDeviceStore(db_path)
         companion_hub = getattr(app.state, "companion_hub", None)
         if not isinstance(companion_hub, CompanionRealtimeHub):
@@ -343,6 +346,7 @@ def create_app(
     application.state.session_store = SessionStore(db_file)
     application.state.memory_store = MemoryStore(db_file)
     application.state.approval_store = ApprovalStore(db_file)
+    application.state.experience_store = ExperienceStore(db_file)
     application.state.companion_store = CompanionDeviceStore(db_file)
     initial_companion_hub = CompanionRealtimeHub()
     application.state.companion_hub = initial_companion_hub
@@ -440,6 +444,7 @@ def create_app(
     application.include_router(connectors_router)
     application.include_router(desktop_router)
     application.include_router(desktop_relay_router)
+    application.include_router(experience_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)

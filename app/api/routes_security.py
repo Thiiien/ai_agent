@@ -11,6 +11,7 @@ from app.api.deps import (
     get_companion_hub,
     get_companion_store,
     get_current_user,
+    get_experience_store,
     get_knowledge_retriever,
     get_memory_store,
     get_receipt_ledger,
@@ -31,6 +32,7 @@ from app.desktop.guards import CURATED_DESKTOP_TOOLS
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
 from app.devices.tools import COMPANION_DEVICE_TOOL_NAMES
+from app.experience.store import ExperienceStore
 from app.memory.db import run_db
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore, extract_readable_messages
@@ -73,6 +75,7 @@ async def decide_approval(
     user: Principal = Depends(get_current_user),
     settings: Settings = Depends(get_settings),
     approval_store: ApprovalStore = Depends(get_approval_store),
+    experience_store: ExperienceStore = Depends(get_experience_store),
     ledger: ReceiptLedger = Depends(get_receipt_ledger),
     session_store: SessionStore = Depends(get_session_store),
     memory_store: MemoryStore = Depends(get_memory_store),
@@ -299,7 +302,8 @@ async def decide_approval(
                 user=session_principal,
                 session_id=loaded.session_id,
                 approval_store=approval_store,
-                receipt_ledger=ledger,
+                ledger=ledger,
+                experience_store=experience_store,
                 session_has_private_data=session_has_private_history(loaded.session),
                 session_has_untrusted_external_data=session_has_untrusted_external_history(loaded.session),
                 companion_device_id=effective_device_id,

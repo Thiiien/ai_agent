@@ -335,6 +335,56 @@ CREATE TABLE IF NOT EXISTS desktop_nodes (
 );
 CREATE INDEX IF NOT EXISTS idx_desktop_nodes_status
     ON desktop_nodes(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS experience_lessons (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    lesson_id TEXT NOT NULL UNIQUE,
+    domain TEXT NOT NULL DEFAULT 'general',
+    cue TEXT NOT NULL,
+    cue_norm TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    evidence TEXT NOT NULL DEFAULT '',
+    source TEXT NOT NULL DEFAULT 'owner_manual',
+    status TEXT NOT NULL DEFAULT 'pending',
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    tool_name TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    approved_by TEXT NOT NULL DEFAULT '',
+    approved_at TEXT NOT NULL DEFAULT ''
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_experience_lessons_domain_cue
+    ON experience_lessons(domain, cue_norm);
+CREATE INDEX IF NOT EXISTS idx_experience_lessons_status_updated
+    ON experience_lessons(status, updated_at DESC);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS experience_lessons_fts USING fts5(
+    domain,
+    cue,
+    lesson,
+    evidence,
+    tool_name,
+    content='experience_lessons',
+    content_rowid='id',
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS experience_lessons_ai AFTER INSERT ON experience_lessons BEGIN
+    INSERT INTO experience_lessons_fts(rowid, domain, cue, lesson, evidence, tool_name)
+    VALUES (new.id, new.domain, new.cue, new.lesson, new.evidence, new.tool_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS experience_lessons_ad AFTER DELETE ON experience_lessons BEGIN
+    INSERT INTO experience_lessons_fts(experience_lessons_fts, rowid, domain, cue, lesson, evidence, tool_name)
+    VALUES ('delete', old.id, old.domain, old.cue, old.lesson, old.evidence, old.tool_name);
+END;
+
+CREATE TRIGGER IF NOT EXISTS experience_lessons_au AFTER UPDATE ON experience_lessons BEGIN
+    INSERT INTO experience_lessons_fts(experience_lessons_fts, rowid, domain, cue, lesson, evidence, tool_name)
+    VALUES ('delete', old.id, old.domain, old.cue, old.lesson, old.evidence, old.tool_name);
+    INSERT INTO experience_lessons_fts(rowid, domain, cue, lesson, evidence, tool_name)
+    VALUES (new.id, new.domain, new.cue, new.lesson, new.evidence, new.tool_name);
+END;
 """
 
 

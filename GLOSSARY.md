@@ -143,5 +143,17 @@ Quy tắc cô lập luồng dữ liệu trong một lượt tương tác: khi **
 _Avoid_: Firewall, Prompt warning, Model self-censorship
 
 **Receipt**:
-Bằng chứng kiểm toán bất biến ghi nhận một lần thực thi công cụ, **Device Action**, lệnh hoặc sự kiện trên **Connected Device**, quyết định trên **Approval Request**, hoặc một lần từ chối theo **Access Policy** gắn với **User** (và **Companion Device** hoặc **Device Bridge** liên quan), liên kết nối tiếp để phát hiện mọi sự can thiệp hậu kiểm.
+Bằng chứng kiểm toán bất biến ghi nhận một lần thực thi công cụ, **Device Action**, lệnh hoặc sự kiện trên **Connected Device**, quyết định trên **Approval Request**, thay đổi quản trị trên **Experience Library** hoặc **Harness Proposal**, hoặc một lần từ chối theo **Access Policy** gắn với **User** (và **Companion Device** hoặc **Device Bridge** liên quan), liên kết nối tiếp để phát hiện mọi sự can thiệp hậu kiểm.
 _Avoid_: Log line, Debug trace, Event record
+
+**Experience Library**:
+Kho bài học vận hành cấp hệ thống (`cue / lesson / evidence`) thuộc quyền quản trị của **Owner**, ghi nhận các lỗi hoặc từ chối công cụ không mang tính nhất thời dưới trạng thái chờ duyệt (`pending`) trước khi được **Owner** phê duyệt sang `active` để tiêm có giới hạn vào ngữ cảnh suy luận của **Assistant**; hoàn toàn tách biệt với **Memory** cá nhân theo từng **User**, tài liệu tham khảo trong **Knowledge Base** / **Learned Knowledge** và sổ cái kiểm toán **Receipt**.
+_Avoid_: Agent memory, Learned knowledge, Error log, Auto-prompt cache
+
+**Harness Surface**:
+Tập các tệp hướng dẫn dạng Markdown có cấu trúc kiểm soát (prompt hệ thống và hướng dẫn sử dụng công cụ của **Assistant**) được phép tinh chỉnh bởi luồng tối ưu hóa, tách biệt hoàn toàn với mã nguồn Python và các rào chắn an toàn tất định của **Assistant Core** (**Access Policy**, **Risk Tier**, **Approval Request**, **Taint Lock**, **Receipt**).
+_Avoid_: Source code patch, Policy override, Runtime hack
+
+**Harness Proposal**:
+Bản đề xuất chỉnh sửa có thể kiểm định và hoàn tác trên **Harness Surface** kèm kết quả đánh giá ngoại tuyến (`k=1`), luôn giữ ở trạng thái chờ duyệt và chỉ được áp dụng khi **Owner** trực tiếp phê duyệt có ghi sổ cái **Receipt**.
+_Avoid_: Auto-deploy prompt, Unreviewed self-edit, Live hotfix

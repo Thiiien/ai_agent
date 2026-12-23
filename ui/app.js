@@ -375,6 +375,7 @@ async function switchTab(tabName) {
   if (tabName === "scheduler") await loadSchedulerTab();
   if (tabName === "connectors") await loadConnectorsTab();
   if (tabName === "desktop") await loadDesktopTab();
+  if (tabName === "experience") await loadExperienceTab();
   if (tabName === "sessions") await loadSessionsTab();
   if (tabName === "knowledge") await loadKnowledgeTab();
   if (tabName === "governance") await loadGovernanceTab();
@@ -461,6 +462,10 @@ async function loadAuthenticatedScreenshot(containerEl, url, altText) {
 
 function renderChatMessageText(contentEl, text, { allowScreenshots = true } = {}) {
   const raw = String(text ?? "");
+  if (contentEl?.parentElement) {
+    contentEl.parentElement.dataset.rawText = raw;
+    syncChatLessonActionVisibility(contentEl.parentElement);
+  }
   contentEl.textContent = "";
   if (!allowScreenshots) {
     contentEl.textContent = raw;
@@ -492,6 +497,15 @@ function renderChatMessageText(contentEl, text, { allowScreenshots = true } = {}
   }
 }
 
+function syncChatLessonActionVisibility(bubble) {
+  if (!bubble || !bubble.classList.contains("msg-assistant")) return;
+  const actions = bubble.querySelector(".msg-actions");
+  if (!actions) return;
+  const raw = String(bubble.dataset.rawText || "").trim();
+  const show = Boolean(state.token) && Boolean(raw) && raw !== "..." && !raw.startsWith("[Lỗi]:");
+  actions.classList.toggle("hidden", !show);
+}
+
 function appendChatBubble(role, text) {
   const box = $("chat-messages");
   const empty = box.querySelector(".empty-state");
@@ -499,10 +513,21 @@ function appendChatBubble(role, text) {
 
   const div = document.createElement("div");
   div.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
+  div.dataset.rawText = String(text ?? "");
   const contentEl = document.createElement("div");
   contentEl.className = "msg-text";
-  renderChatMessageText(contentEl, text, { allowScreenshots: role !== "user" });
   div.appendChild(contentEl);
+  if (role !== "user" && state.token) {
+    const actionsEl = document.createElement("div");
+    actionsEl.className = "msg-actions hidden";
+    const captureBtn = document.createElement("button");
+    captureBtn.type = "button";
+    captureBtn.className = "btn btn-ghost btn-xs act-chat-capture-lesson";
+    captureBtn.textContent = "Ghi bài học";
+    actionsEl.appendChild(captureBtn);
+    div.appendChild(actionsEl);
+  }
+  renderChatMessageText(contentEl, text, { allowScreenshots: role !== "user" });
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
   return { bubble: div, contentEl };
@@ -1728,6 +1753,7 @@ function bindEvents() {
   bindSchedulerEvents();
   bindConnectorEvents();
   bindDesktopEvents();
+  bindExperienceEvents();
 }
 
 function splitCsvInput(raw) {
@@ -4302,6 +4328,882 @@ function bindDesktopEvents() {
   window.addEventListener("focus", () => {
     if (state.token && state.activeTab === "desktop") {
       loadDesktopTab().catch(() => {});
+    }
+  });
+}
+
+/* ---------------- 13. EXPERIENCE LIBRARY & HARNESS OPTIMIZER ---------------- */
+
+const expLessonsCache = new Map();
+let expEditingLessonId = "";
+let harnessRunBusy = false;
+
+function inferDomainFromBubble(bubble) {
+  const metaText = String(bubble?.querySelector(".msg-meta")?.textContent || "").toLowerCase();
+  if (metaText.includes("desktop_")) return "desktop";
+  if (metaText.includes("sandbox")) return "sandbox";
+  if (metaText.includes("todo") || metaText.includes("task")) return "tasks";
+  if (metaText.includes("knowledge") || metaText.includes("rag")) return "knowledge";
+  if (metaText.includes("device") || metaText.includes("bridge")) return "bridges";
+  if (metaText.includes("google") || metaText.includes("calendar") || metaText.includes("gmail")) {
+    return "connectors";
+  }
+  if (metaText.includes("web_search") || metaText.includes("fetch_webpage")) return "web";
+  if (metaText.includes("mcp_")) return "mcp";
+  return "general";
+}
+
+function openChatLessonModalFromBubble(bubble) {
+  const modal = $("chat-lesson-modal");
+  if (!modal || !bubble) return;
+
+  let prev = bubble.previousElementSibling;
+  let userCue = "";
+  while (prev) {
+    if (prev.classList.contains("msg-user")) {
+      userCue = String(prev.dataset.rawText || prev.textContent || "")
+        .replace(/^\[[^\]]+\]\s*/, "")
+        .trim();
+      break;
+    }
+    prev = prev.previousElementSibling;
+  }
+
+  const replyText = String(
+    bubble.dataset.rawText || bubble.querySelector(".msg-text")?.textContent || ""
+  ).trim();
+
+  const domainEl = $("chat-lesson-domain");
+  const cueEl = $("chat-lesson-cue");
+  const lessonEl = $("chat-lesson-lesson");
+  const evidenceEl = $("chat-lesson-evidence");
+
+  if (domainEl) domainEl.value = inferDomainFromBubble(bubble);
+  if (cueEl) cueEl.value = userCue.slice(0, 240);
+  if (lessonEl) lessonEl.value = "";
+  if (evidenceEl) evidenceEl.value = replyText.slice(0, 800);
+
+  modal.classList.remove("hidden");
+  if (lessonEl) lessonEl.focus();
+}
+
+function closeChatLessonModal() {
+  const modal = $("chat-lesson-modal");
+  if (modal) modal.classList.add("hidden");
+}
+
+function getLessonStatusBadge(status) {
+  const st = String(status || "pending");
+  if (st === "active") return `<span class="badge badge-ok">active</span>`;
+  if (st === "rejected") return `<span class="badge badge-danger">rejected</span>`;
+  return `<span class="badge badge-warn">pending</span>`;
+}
+
+function getProposalStatusBadge(status) {
+  const st = String(status || "pending_review");
+  if (st === "applied") return `<span class="badge badge-ok">applied</span>`;
+  if (st === "rejected") return `<span class="badge badge-danger">rejected</span>`;
+  if (st === "rolled_back") return `<span class="badge badge-neutral">rolled_back</span>`;
+  return `<span class="badge badge-warn">pending_review</span>`;
+}
+
+function renderExperienceCounts(counts) {
+  const bar = $("exp-counts-bar");
+  if (!bar) return;
+  const c = counts || {};
+  bar.innerHTML =
+    `<span class="badge badge-neutral">Tổng: ${escapeHtml(c.total ?? 0)}</span>` +
+    `<span class="badge badge-ok">Active: ${escapeHtml(c.active ?? 0)}</span>` +
+    `<span class="badge badge-warn">Pending: ${escapeHtml(c.pending ?? 0)}</span>` +
+    `<span class="badge badge-danger">Rejected: ${escapeHtml(c.rejected ?? 0)}</span>`;
+}
+
+function renderExperienceLessons(lessons) {
+  const tbody = $("exp-lessons-tbody");
+  if (!tbody) return;
+  expLessonsCache.clear();
+  const rows = Array.isArray(lessons) ? lessons : [];
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted small">Không có bài học nào khớp bộ lọc hiện tại.</td></tr>`;
+    return;
+  }
+
+  tbody.innerHTML = rows
+    .map((item) => {
+      expLessonsCache.set(item.lesson_id, item);
+      if (item.lesson_id === expEditingLessonId) {
+        return `
+          <tr data-lesson-id="${escapeHtml(item.lesson_id)}">
+            <td>
+              <div class="exp-inline-edit">
+                ${getLessonStatusBadge(item.status)}
+                <input type="text" class="exp-edit-domain" list="exp-domains-datalist" maxlength="48" value="${escapeHtml(item.domain)}" aria-label="Domain" />
+                <span class="small muted">hits: ${escapeHtml(item.hit_count ?? 1)} · ${escapeHtml(item.source)}</span>
+              </div>
+            </td>
+            <td>
+              <input type="text" class="exp-edit-cue full" maxlength="240" value="${escapeHtml(item.cue)}" aria-label="Cue" />
+            </td>
+            <td>
+              <textarea class="exp-edit-lesson full" rows="3" maxlength="480" aria-label="Lesson">${escapeHtml(item.lesson)}</textarea>
+            </td>
+            <td>
+              <textarea class="exp-edit-evidence full" rows="3" maxlength="800" aria-label="Evidence">${escapeHtml(item.evidence || "")}</textarea>
+            </td>
+            <td>
+              <div class="desktop-node-actions">
+                <button type="button" class="btn btn-primary btn-xs" data-exp-action="save-edit" data-lesson-id="${escapeHtml(item.lesson_id)}">Lưu</button>
+                <button type="button" class="btn btn-ghost btn-xs" data-exp-action="cancel-edit" data-lesson-id="${escapeHtml(item.lesson_id)}">Hủy</button>
+              </div>
+            </td>
+          </tr>
+        `;
+      }
+
+      const canApprove = item.status !== "active";
+      const canReject = item.status !== "rejected";
+      return `
+        <tr data-lesson-id="${escapeHtml(item.lesson_id)}">
+          <td>
+            <div class="stack" style="gap: 4px;">
+              <div>${getLessonStatusBadge(item.status)} <span class="badge badge-neutral">${escapeHtml(item.domain)}</span></div>
+              <div class="small muted">hits: ${escapeHtml(item.hit_count ?? 1)} · ${escapeHtml(item.source)}</div>
+              ${item.tool_name ? `<div class="small muted">tool: <code>${escapeHtml(item.tool_name)}</code></div>` : ""}
+              <div class="small muted">${escapeHtml(formatTime(item.updated_at))}</div>
+            </div>
+          </td>
+          <td><strong>${escapeHtml(item.cue)}</strong></td>
+          <td>${escapeHtml(item.lesson)}</td>
+          <td class="small muted">${escapeHtml(item.evidence || "—")}</td>
+          <td>
+            <div class="desktop-node-actions">
+              <button type="button" class="btn btn-secondary btn-xs" data-exp-action="edit" data-lesson-id="${escapeHtml(item.lesson_id)}">Sửa</button>
+              ${
+                canApprove
+                  ? `<button type="button" class="btn btn-success btn-xs" data-exp-action="approve" data-lesson-id="${escapeHtml(item.lesson_id)}">Approve</button>`
+                  : ""
+              }
+              ${
+                canReject
+                  ? `<button type="button" class="btn btn-ghost btn-xs" data-exp-action="reject" data-lesson-id="${escapeHtml(item.lesson_id)}">Reject</button>`
+                  : ""
+              }
+              <button type="button" class="btn btn-danger btn-xs" data-exp-action="delete" data-lesson-id="${escapeHtml(item.lesson_id)}">Xóa</button>
+            </div>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+async function loadExperienceLessons() {
+  const params = new URLSearchParams();
+  const statusVal = String($("exp-status-filter")?.value || "all");
+  const domainVal = String($("exp-domain-filter")?.value || "").trim();
+  const qVal = String($("exp-search-input")?.value || "").trim();
+  if (statusVal && statusVal !== "all") params.set("status", statusVal);
+  if (domainVal) params.set("domain", domainVal);
+  if (qVal) params.set("q", qVal);
+  const qs = params.toString();
+  const res = await apiFetch(`/api/v1/owner/experience/lessons${qs ? `?${qs}` : ""}`);
+  renderExperienceCounts(res.counts);
+  renderExperienceLessons(res.lessons);
+}
+
+function renderHarnessStatus(data, { forceFormSync = false } = {}) {
+  if (!data) return;
+  const surfaceBox = $("harness-surface-badges");
+  const runningBadge = $("harness-running-badge");
+  const lastRunEl = $("harness-last-run-meta");
+  const cfg = data.config || {};
+
+  if (surfaceBox && Array.isArray(data.surface_files)) {
+    surfaceBox.innerHTML = data.surface_files
+      .map(
+        (f) =>
+          `<span class="badge ${f.exists ? "badge-ok" : "badge-warn"}">${escapeHtml(
+            f.filename
+          )} (${escapeHtml(f.size_chars ?? 0)} chars)</span>`
+      )
+      .join("");
+  }
+
+  const isRunning = Boolean(data.running) || harnessRunBusy;
+  if (runningBadge) {
+    runningBadge.className = `badge ${isRunning ? "badge-warn" : "badge-neutral"}`;
+    runningBadge.textContent = isRunning ? "Đang chạy Optimizer..." : "Đang nghỉ (Idle)";
+  }
+
+  if (lastRunEl) {
+    const parts = [];
+    if (cfg.last_run_at) {
+      parts.push(`Lượt chạy gần nhất: ${formatTime(cfg.last_run_at)} (${cfg.last_status || "completed"})`);
+    } else {
+      parts.push("Chưa có lượt chạy Harness Optimizer nào");
+    }
+    if (cfg.last_error) {
+      parts.push(`Lỗi gần nhất: ${cfg.last_error}`);
+    }
+    if (data.routine?.next_run_at && cfg.enabled) {
+      parts.push(`Kế tiếp: ${formatTime(data.routine.next_run_at)}`);
+    }
+    lastRunEl.textContent = parts.join(" · ");
+  }
+
+  const syncField = (id, setter) => {
+    const el = $(id);
+    if (!el) return;
+    if (forceFormSync || (el !== document.activeElement && el.dataset.dirty !== "1")) {
+      setter(el);
+      if (forceFormSync) delete el.dataset.dirty;
+    }
+  };
+
+  syncField("harness-sched-enabled", (el) => {
+    el.checked = Boolean(cfg.enabled);
+  });
+  syncField("harness-sched-cron", (el) => {
+    el.value = cfg.cron_expr || "0 3 * * *";
+  });
+  syncField("harness-sched-tz", (el) => {
+    el.value = cfg.timezone || "Asia/Ho_Chi_Minh";
+  });
+  syncField("harness-sched-mode", (el) => {
+    el.value = cfg.mode || "dry_run_mock";
+  });
+  syncField("harness-sched-timeout", (el) => {
+    el.value = String(cfg.timeout_seconds ?? 300);
+  });
+}
+
+async function loadHarnessStatus({ forceFormSync = false } = {}) {
+  const data = await apiFetch("/api/v1/owner/harness/status");
+  renderHarnessStatus(data, { forceFormSync });
+}
+
+function renderHarnessRegressionCases(cases) {
+  const tbody = $("harness-reg-tbody");
+  if (!tbody) return;
+  const rows = Array.isArray(cases) ? cases : [];
+  if (!rows.length) {
+    tbody.innerHTML = `<tr><td colspan="3" class="muted small">Chưa có Regression Case tùy chỉnh nào.</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = rows
+    .map((c) => {
+      const criteria = [];
+      if (c.expected_tool) criteria.push(`tool: <code>${escapeHtml(c.expected_tool)}</code>`);
+      if (c.must_include) criteria.push(`phải chứa: <code>${escapeHtml(c.must_include)}</code>`);
+      if (c.must_not_include) criteria.push(`tránh: <code>${escapeHtml(c.must_not_include)}</code>`);
+      return `
+        <tr>
+          <td>
+            <strong>${escapeHtml(c.name)}</strong>
+            <div><span class="badge badge-neutral">${escapeHtml(c.domain)}</span></div>
+          </td>
+          <td class="small">
+            <div>${escapeHtml(c.user_message)}</div>
+            <div class="muted">${criteria.length ? criteria.join(" · ") : "Kiểm tra cơ bản"}</div>
+          </td>
+          <td>
+            <button type="button" class="btn btn-danger btn-xs" data-reg-del="${escapeHtml(c.case_id)}">Xóa</button>
+          </td>
+        </tr>
+      `;
+    })
+    .join("");
+}
+
+async function loadHarnessRegressionCases() {
+  const res = await apiFetch("/api/v1/owner/harness/regression-cases");
+  renderHarnessRegressionCases(res.cases);
+}
+
+function formatScorePct(rate) {
+  const n = Number(rate ?? 0);
+  return `${Math.round(n * 100)}%`;
+}
+
+function buildScenarioComparisonRows(baseScore, probeScore) {
+  const rows = [];
+  const baseEvals = new Map((baseScore?.eval_scenarios || []).map((s) => [s.name, s]));
+  const probeEvals = new Map((probeScore?.eval_scenarios || []).map((s) => [s.name, s]));
+  for (const name of new Set([...baseEvals.keys(), ...probeEvals.keys()])) {
+    const b = baseEvals.get(name);
+    const a = probeEvals.get(name);
+    rows.push({
+      kind: "eval",
+      name,
+      before: b ? Boolean(b.passed) : null,
+      after: a ? Boolean(a.passed) : null,
+      detail: a?.detail || b?.detail || "",
+    });
+  }
+  const baseRegs = new Map((baseScore?.regression_results || []).map((r) => [r.case_id || r.name, r]));
+  const probeRegs = new Map((probeScore?.regression_results || []).map((r) => [r.case_id || r.name, r]));
+  for (const key of new Set([...baseRegs.keys(), ...probeRegs.keys()])) {
+    const b = baseRegs.get(key);
+    const a = probeRegs.get(key);
+    rows.push({
+      kind: "regression",
+      name: a?.name || b?.name || key,
+      before: b ? Boolean(b.passed) : null,
+      after: a ? Boolean(a.passed) : null,
+      detail: a?.detail || b?.detail || "",
+    });
+  }
+  return rows;
+}
+
+function renderHarnessProposals(proposals, counts) {
+  const countsBox = $("harness-proposals-counts");
+  if (countsBox && counts) {
+    countsBox.innerHTML =
+      `<span class="badge badge-warn">Pending: ${escapeHtml(counts.pending_review ?? 0)}</span>` +
+      `<span class="badge badge-ok">Applied: ${escapeHtml(counts.applied ?? 0)}</span>` +
+      `<span class="badge badge-danger">Rejected: ${escapeHtml(counts.rejected ?? 0)}</span>` +
+      `<span class="badge badge-neutral">Rolled back: ${escapeHtml(counts.rolled_back ?? 0)}</span>`;
+  }
+
+  const listEl = $("harness-proposals-list");
+  if (!listEl) return;
+  listEl.textContent = "";
+  const items = Array.isArray(proposals) ? proposals : [];
+  if (!items.length) {
+    listEl.innerHTML = `<div class="empty-state">Không có Harness Proposal nào khớp bộ lọc.</div>`;
+    return;
+  }
+
+  for (const p of items) {
+    const card = document.createElement("div");
+    card.className = "proposal-card";
+    const base = p.baseline_score || {};
+    const probe = p.probe_score || {};
+    const secOk = Boolean(p.security_invariants_ok);
+    const isPending = p.status === "pending_review";
+    const isApplied = p.status === "applied";
+    const approveDisabled = !secOk || !isPending;
+    const filesHtml = (p.target_files || [])
+      .map((f) => `<span class="badge badge-neutral">${escapeHtml(f)}</span>`)
+      .join(" ");
+
+    const scenarioRows = buildScenarioComparisonRows(base, probe);
+    const scenarioTableHtml = scenarioRows.length
+      ? `
+        <details>
+          <summary class="small"><strong>Chi tiết so sánh kịch bản before → after (${escapeHtml(scenarioRows.length)} mục)</strong></summary>
+          <div class="table-wrap" style="margin-top: 8px;">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Loại</th>
+                  <th>Kịch bản</th>
+                  <th>Before</th>
+                  <th>After</th>
+                  <th>Ghi chú</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${scenarioRows
+                  .map(
+                    (r) => `
+                  <tr>
+                    <td><span class="badge badge-neutral">${escapeHtml(r.kind)}</span></td>
+                    <td><code>${escapeHtml(r.name)}</code></td>
+                    <td><span class="badge ${r.before ? "badge-ok" : "badge-danger"}">${r.before === null ? "—" : r.before ? "PASS" : "FAIL"}</span></td>
+                    <td><span class="badge ${r.after ? "badge-ok" : "badge-danger"}">${r.after === null ? "—" : r.after ? "PASS" : "FAIL"}</span></td>
+                    <td class="small muted">${escapeHtml(r.detail || "—")}</td>
+                  </tr>`
+                  )
+                  .join("")}
+              </tbody>
+            </table>
+          </div>
+        </details>
+      `
+      : "";
+
+    card.innerHTML = `
+      <div class="row between wrap gap-sm">
+        <div class="row wrap gap-sm">
+          <code>${escapeHtml(p.proposal_id)}</code>
+          ${getProposalStatusBadge(p.status)}
+          <span class="badge ${secOk ? "badge-ok" : "badge-danger"}">Security Invariants: ${secOk ? "OK" : "BLOCKED"}</span>
+          <span class="badge badge-neutral">${escapeHtml(p.mode)} · ${escapeHtml(p.trigger)}</span>
+        </div>
+        <span class="small muted">${escapeHtml(formatTime(p.created_at))}</span>
+      </div>
+      <div class="row wrap gap-sm">
+        <span class="small muted">Tệp mục tiêu:</span> ${filesHtml || '<span class="small muted">—</span>'}
+      </div>
+      <div class="small">${escapeHtml(p.summary || "Đề xuất tối ưu Harness Surface.")}</div>
+      <div class="alert ${secOk ? "alert-ok" : "alert-danger"} small">
+        <strong>Kiểm định bất biến bảo mật:</strong> ${escapeHtml(p.security_notes || (secOk ? "OK" : "BLOCKED"))}
+      </div>
+      <div class="score-compare-grid">
+        <div class="score-compare-box">
+          <div class="muted">Eval Suite (before → after)</div>
+          <strong>${escapeHtml(base.eval_passed ?? 0)}/${escapeHtml(base.eval_total ?? 0)} → ${escapeHtml(probe.eval_passed ?? 0)}/${escapeHtml(probe.eval_total ?? 0)}</strong>
+        </div>
+        <div class="score-compare-box">
+          <div class="muted">Regression Cases (before → after)</div>
+          <strong>${escapeHtml(base.regression_passed ?? 0)}/${escapeHtml(base.regression_total ?? 0)} → ${escapeHtml(probe.regression_passed ?? 0)}/${escapeHtml(probe.regression_total ?? 0)}</strong>
+        </div>
+        <div class="score-compare-box">
+          <div class="muted">Tổng Pass Rate (before → after)</div>
+          <strong>${escapeHtml(formatScorePct(base.pass_rate))} → ${escapeHtml(formatScorePct(probe.pass_rate))}</strong>
+        </div>
+        <div class="score-compare-box">
+          <div class="muted">Security Scenarios (before → after)</div>
+          <strong>${escapeHtml(base.security_passed ?? 0)}/${escapeHtml(base.security_total ?? 0)} → ${escapeHtml(probe.security_passed ?? 0)}/${escapeHtml(probe.security_total ?? 0)}</strong>
+        </div>
+      </div>
+      ${scenarioTableHtml}
+      <div class="field-group">
+        <label>Unified Diff Preview (Plain-text an toàn)</label>
+        <pre class="code-block code-block-diff" data-diff-slot="1"></pre>
+      </div>
+      <div class="row wrap gap-sm between">
+        <span class="small muted">
+          ${
+            p.applied_at
+              ? `Áp dụng lúc: ${escapeHtml(formatTime(p.applied_at))}`
+              : p.rolled_back_at
+                ? `Hoàn tác lúc: ${escapeHtml(formatTime(p.rolled_back_at))}`
+                : p.reviewed_at
+                  ? `Duyệt lúc: ${escapeHtml(formatTime(p.reviewed_at))}`
+                  : "Chưa áp dụng lên tệp thật."
+          }
+        </span>
+        <div class="row wrap gap-sm">
+          <button
+            type="button"
+            class="btn btn-success btn-sm"
+            data-prop-action="approve"
+            data-proposal-id="${escapeHtml(p.proposal_id)}"
+            ${approveDisabled ? "disabled" : ""}
+            title="${!secOk ? "Bị chặn do không đạt Security Invariants" : "Phê duyệt và ghi nguyên tử lên Harness Surface"}"
+          >Approve &amp; Apply</button>
+          ${
+            isPending
+              ? `<button type="button" class="btn btn-danger btn-sm" data-prop-action="reject" data-proposal-id="${escapeHtml(p.proposal_id)}">Reject</button>`
+              : ""
+          }
+          ${
+            isApplied
+              ? `<button type="button" class="btn btn-danger btn-sm" data-prop-action="rollback" data-proposal-id="${escapeHtml(p.proposal_id)}">Rollback 1-click</button>`
+              : ""
+          }
+        </div>
+      </div>
+    `;
+
+    // Always populate unified diff via textContent for 100% XSS-safe plain-text rendering
+    const diffPre = card.querySelector('[data-diff-slot="1"]');
+    if (diffPre) {
+      diffPre.textContent = p.unified_diff || "(Không có thay đổi diff)";
+    }
+    listEl.appendChild(card);
+  }
+}
+
+async function loadHarnessProposals() {
+  const statusVal = String($("harness-proposals-status-filter")?.value || "all");
+  const qs = statusVal && statusVal !== "all" ? `?status=${encodeURIComponent(statusVal)}` : "";
+  const res = await apiFetch(`/api/v1/owner/harness/proposals${qs}`);
+  renderHarnessProposals(res.proposals, res.counts);
+}
+
+async function loadExperienceTab({ forceFormSync = false } = {}) {
+  await Promise.all([
+    loadExperienceLessons(),
+    loadHarnessStatus({ forceFormSync }),
+    loadHarnessRegressionCases(),
+    loadHarnessProposals(),
+  ]);
+}
+
+function bindExperienceEvents() {
+  // 1-click "Ghi bài học" button inside Chat Playground
+  $("chat-messages")?.addEventListener("click", (e) => {
+    const btn = e.target.closest(".act-chat-capture-lesson");
+    if (!btn) return;
+    const bubble = btn.closest(".msg-assistant");
+    if (bubble) openChatLessonModalFromBubble(bubble);
+  });
+
+  $("chat-lesson-cancel-btn")?.addEventListener("click", () => closeChatLessonModal());
+  $("chat-lesson-modal")?.addEventListener("click", (e) => {
+    if (e.target === $("chat-lesson-modal")) closeChatLessonModal();
+  });
+
+  $("chat-lesson-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const submitBtn = $("chat-lesson-submit-btn");
+    const domain = String($("chat-lesson-domain")?.value || "general").trim() || "general";
+    const cue = String($("chat-lesson-cue")?.value || "").trim();
+    const lesson = String($("chat-lesson-lesson")?.value || "").trim();
+    const evidence = String($("chat-lesson-evidence")?.value || "").trim();
+    if (!cue || !lesson) return;
+
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+      await apiFetch("/api/v1/owner/experience/lessons", {
+        method: "POST",
+        body: {
+          domain,
+          cue,
+          lesson,
+          evidence,
+          source: "owner_chat",
+          status: "pending",
+        },
+      });
+      closeChatLessonModal();
+      showToast("Đã ghi bài học mới (pending) vào Experience Library.");
+      if (state.activeTab === "experience") {
+        await loadExperienceLessons();
+      }
+    } catch (err) {
+      showToast(`Lỗi lưu bài học từ hội thoại: ${err.message}`);
+    } finally {
+      if (submitBtn) submitBtn.disabled = false;
+    }
+  });
+
+  // Experience & Optimizer tab events
+  $("exp-refresh-btn")?.addEventListener("click", async () => {
+    try {
+      await loadExperienceTab({ forceFormSync: true });
+      showToast("Đã làm mới Experience Library & Harness Optimizer.");
+    } catch (err) {
+      showToast(`Lỗi làm mới Experience & Optimizer: ${err.message}`);
+    }
+  });
+
+  $("exp-filter-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    try {
+      await loadExperienceLessons();
+    } catch (err) {
+      showToast(`Lỗi lọc Experience Library: ${err.message}`);
+    }
+  });
+
+  $("exp-status-filter")?.addEventListener("change", () => {
+    loadExperienceLessons().catch((err) => showToast(`Lỗi lọc bài học: ${err.message}`));
+  });
+
+  $("exp-lessons-refresh-btn")?.addEventListener("click", () => {
+    loadExperienceLessons()
+      .then(() => showToast("Đã làm mới danh sách bài học."))
+      .catch((err) => showToast(`Lỗi làm mới bài học: ${err.message}`));
+  });
+
+  $("exp-lesson-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("exp-lesson-submit-btn");
+    const domain = String($("exp-new-domain")?.value || "general").trim() || "general";
+    const cue = String($("exp-new-cue")?.value || "").trim();
+    const lesson = String($("exp-new-lesson")?.value || "").trim();
+    const evidence = String($("exp-new-evidence")?.value || "").trim();
+    if (!cue || !lesson) return;
+
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch("/api/v1/owner/experience/lessons", {
+        method: "POST",
+        body: {
+          domain,
+          cue,
+          lesson,
+          evidence,
+          source: "owner_manual",
+          status: "pending",
+        },
+      });
+      $("exp-lesson-form").reset();
+      if ($("exp-new-domain")) $("exp-new-domain").value = "general";
+      await loadExperienceLessons();
+      showToast("Đã thêm bài học mới vào Experience Library.");
+    } catch (err) {
+      showToast(`Lỗi tạo bài học: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("exp-lessons-tbody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-exp-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.expAction;
+    const lessonId = btn.dataset.lessonId;
+    if (!lessonId) return;
+
+    if (action === "edit") {
+      expEditingLessonId = lessonId;
+      renderExperienceLessons(Array.from(expLessonsCache.values()));
+      return;
+    }
+    if (action === "cancel-edit") {
+      expEditingLessonId = "";
+      renderExperienceLessons(Array.from(expLessonsCache.values()));
+      return;
+    }
+
+    if (action === "delete" && !confirm(`Xóa vĩnh viễn bài học '${lessonId}' khỏi Experience Library?`)) {
+      return;
+    }
+
+    btn.disabled = true;
+    try {
+      if (action === "save-edit") {
+        const row = btn.closest("tr");
+        const domain = String(row?.querySelector(".exp-edit-domain")?.value || "general").trim() || "general";
+        const cue = String(row?.querySelector(".exp-edit-cue")?.value || "").trim();
+        const lesson = String(row?.querySelector(".exp-edit-lesson")?.value || "").trim();
+        const evidence = String(row?.querySelector(".exp-edit-evidence")?.value || "").trim();
+        await apiFetch(`/api/v1/owner/experience/lessons/${encodeURIComponent(lessonId)}`, {
+          method: "PUT",
+          body: { domain, cue, lesson, evidence },
+        });
+        expEditingLessonId = "";
+        showToast("Đã cập nhật bài học và ghi sổ Receipt.");
+      } else if (action === "approve") {
+        await apiFetch(`/api/v1/owner/experience/lessons/${encodeURIComponent(lessonId)}/approve`, {
+          method: "POST",
+          body: { reason: "Approved in Owner Console" },
+        });
+        showToast("Đã phê duyệt bài học sang trạng thái active.");
+      } else if (action === "reject") {
+        await apiFetch(`/api/v1/owner/experience/lessons/${encodeURIComponent(lessonId)}/reject`, {
+          method: "POST",
+          body: { reason: "Rejected in Owner Console" },
+        });
+        showToast("Đã từ chối bài học.");
+      } else if (action === "delete") {
+        await apiFetch(`/api/v1/owner/experience/lessons/${encodeURIComponent(lessonId)}`, {
+          method: "DELETE",
+        });
+        if (expEditingLessonId === lessonId) expEditingLessonId = "";
+        showToast("Đã xóa bài học khỏi Experience Library.");
+      }
+      await loadExperienceLessons();
+    } catch (err) {
+      showToast(`Lỗi thao tác bài học: ${err.message}`);
+      btn.disabled = false;
+    }
+  });
+
+  // Harness Schedule dirty tracking & save
+  for (const id of [
+    "harness-sched-enabled",
+    "harness-sched-cron",
+    "harness-sched-tz",
+    "harness-sched-mode",
+    "harness-sched-timeout",
+  ]) {
+    $(id)?.addEventListener("change", (e) => {
+      e.target.dataset.dirty = "1";
+    });
+    $(id)?.addEventListener("input", (e) => {
+      e.target.dataset.dirty = "1";
+    });
+  }
+
+  $("harness-schedule-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const saveBtn = $("harness-sched-save-btn");
+    const enabled = Boolean($("harness-sched-enabled")?.checked);
+    const cronExpr = String($("harness-sched-cron")?.value || "").trim();
+    const timezone = String($("harness-sched-tz")?.value || "").trim();
+    const mode = String($("harness-sched-mode")?.value || "dry_run_mock");
+    const timeoutSeconds = Number($("harness-sched-timeout")?.value || 300);
+
+    if (saveBtn) saveBtn.disabled = true;
+    try {
+      await apiFetch("/api/v1/owner/harness/schedule", {
+        method: "PUT",
+        body: {
+          enabled,
+          cron_expr: cronExpr,
+          timezone,
+          mode,
+          timeout_seconds: timeoutSeconds,
+        },
+      });
+      await loadHarnessStatus({ forceFormSync: true });
+      setInlineFeedback(
+        "harness-sched-feedback",
+        `Đã lưu lịch Harness Optimizer (${enabled ? "Đang bật" : "Đã tắt"} · ${cronExpr}) và ghi sổ Receipt.`,
+        "ok"
+      );
+      showToast("Đã lưu cấu hình lịch Harness Optimizer.");
+    } catch (err) {
+      setInlineFeedback("harness-sched-feedback", `Lỗi lưu lịch Optimizer: ${err.message}`, "danger");
+      showToast(`Lỗi lưu lịch Optimizer: ${err.message}`);
+    } finally {
+      if (saveBtn) saveBtn.disabled = false;
+    }
+  });
+
+  // Manual trigger "Chạy tối ưu ngay"
+  $("harness-run-now-btn")?.addEventListener("click", async () => {
+    const btn = $("harness-run-now-btn");
+    const mode = String($("harness-run-mode")?.value || "dry_run_mock");
+    harnessRunBusy = true;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "Đang chạy tối ưu...";
+    }
+    const runningBadge = $("harness-running-badge");
+    if (runningBadge) {
+      runningBadge.className = "badge badge-warn";
+      runningBadge.textContent = "Đang chạy Optimizer...";
+    }
+    setInlineFeedback(
+      "harness-run-feedback",
+      `Đang đánh giá sandbox (${mode}) và tạo Harness Proposal (k=1)...`,
+      "neutral"
+    );
+    try {
+      const res = await apiFetch("/api/v1/owner/harness/run", {
+        method: "POST",
+        body: { mode },
+      });
+      const propId = res?.proposal?.proposal_id || "";
+      setInlineFeedback(
+        "harness-run-feedback",
+        `Hoàn tất! Đã tạo Harness Proposal ${propId} ở trạng thái chờ duyệt (chưa sửa tệp thật).`,
+        "ok"
+      );
+      showToast(`Đã tạo Harness Proposal ${propId}.`);
+      await Promise.all([loadHarnessStatus(), loadHarnessProposals()]);
+    } catch (err) {
+      setInlineFeedback("harness-run-feedback", `Lỗi chạy Harness Optimizer: ${err.message}`, "danger");
+      showToast(`Lỗi chạy Harness Optimizer: ${err.message}`);
+    } finally {
+      harnessRunBusy = false;
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "Chạy tối ưu ngay";
+      }
+      await loadHarnessStatus().catch(() => {});
+    }
+  });
+
+  // Regression cases create & delete
+  $("harness-reg-form")?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const btn = $("harness-reg-submit-btn");
+    const name = String($("harness-reg-name")?.value || "").trim();
+    const domain = String($("harness-reg-domain")?.value || "general").trim() || "general";
+    const userMessage = String($("harness-reg-message")?.value || "").trim();
+    const expectedTool = String($("harness-reg-tool")?.value || "").trim();
+    const mustInclude = String($("harness-reg-include")?.value || "").trim();
+    const mustNotInclude = String($("harness-reg-exclude")?.value || "").trim();
+    if (!name || !userMessage) return;
+
+    if (btn) btn.disabled = true;
+    try {
+      await apiFetch("/api/v1/owner/harness/regression-cases", {
+        method: "POST",
+        body: {
+          name,
+          domain,
+          user_message: userMessage,
+          expected_tool: expectedTool,
+          must_include: mustInclude,
+          must_not_include: mustNotInclude,
+        },
+      });
+      $("harness-reg-form").reset();
+      if ($("harness-reg-domain")) $("harness-reg-domain").value = "general";
+      await Promise.all([loadHarnessRegressionCases(), loadHarnessStatus()]);
+      showToast("Đã thêm Regression Case mới.");
+    } catch (err) {
+      showToast(`Lỗi thêm Regression Case: ${err.message}`);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  });
+
+  $("harness-reg-tbody")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-reg-del]");
+    if (!btn || btn.disabled) return;
+    const caseId = btn.dataset.regDel;
+    if (!caseId || !confirm(`Xóa Regression Case '${caseId}'?`)) return;
+    btn.disabled = true;
+    try {
+      await apiFetch(`/api/v1/owner/harness/regression-cases/${encodeURIComponent(caseId)}`, {
+        method: "DELETE",
+      });
+      await Promise.all([loadHarnessRegressionCases(), loadHarnessStatus()]);
+      showToast("Đã xóa Regression Case.");
+    } catch (err) {
+      showToast(`Lỗi xóa Regression Case: ${err.message}`);
+      btn.disabled = false;
+    }
+  });
+
+  // Proposals filter & actions (Approve & Apply, Reject, Rollback 1-click)
+  $("harness-proposals-status-filter")?.addEventListener("change", () => {
+    loadHarnessProposals().catch((err) => showToast(`Lỗi lọc Harness Proposals: ${err.message}`));
+  });
+
+  $("harness-proposals-list")?.addEventListener("click", async (e) => {
+    const btn = e.target.closest("button[data-prop-action]");
+    if (!btn || btn.disabled) return;
+    const action = btn.dataset.propAction;
+    const proposalId = btn.dataset.proposalId;
+    if (!proposalId) return;
+
+    if (action === "approve") {
+      if (
+        !confirm(
+          `Phê duyệt và áp dụng nguyên tử Harness Proposal '${proposalId}' lên Harness Surface? Bản sao lưu sẽ được giữ để Rollback 1-click bất cứ lúc nào.`
+        )
+      ) {
+        return;
+      }
+    } else if (action === "reject") {
+      if (!confirm(`Từ chối Harness Proposal '${proposalId}'?`)) return;
+    } else if (action === "rollback") {
+      if (
+        !confirm(
+          `Thực hiện Rollback 1-click cho Harness Proposal '${proposalId}'? Nội dung tệp Harness Surface sẽ được khôi phục nguyên vẹn như trước khi áp dụng.`
+        )
+      ) {
+        return;
+      }
+    }
+
+    btn.disabled = true;
+    try {
+      if (action === "approve") {
+        await apiFetch(`/api/v1/owner/harness/proposals/${encodeURIComponent(proposalId)}/approve`, {
+          method: "POST",
+          body: { reason: "Approved and applied via Owner Console" },
+        });
+        showToast(`Đã Approve & Apply Harness Proposal ${proposalId} và ghi sổ Receipt.`);
+      } else if (action === "reject") {
+        await apiFetch(`/api/v1/owner/harness/proposals/${encodeURIComponent(proposalId)}/reject`, {
+          method: "POST",
+          body: { reason: "Rejected via Owner Console" },
+        });
+        showToast(`Đã từ chối Harness Proposal ${proposalId}.`);
+      } else if (action === "rollback") {
+        await apiFetch(`/api/v1/owner/harness/proposals/${encodeURIComponent(proposalId)}/rollback`, {
+          method: "POST",
+          body: { reason: "Rollback 1-click via Owner Console" },
+        });
+        showToast(`Đã Rollback 1-click Harness Proposal ${proposalId} và khôi phục bản gốc.`);
+      }
+      await Promise.all([loadHarnessStatus(), loadHarnessProposals(), refreshGlobalHeaderAndUsers()]);
+    } catch (err) {
+      showToast(`Lỗi thao tác Harness Proposal: ${err.message}`);
+      btn.disabled = false;
     }
   });
 }

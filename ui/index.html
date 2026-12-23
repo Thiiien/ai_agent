@@ -78,6 +78,66 @@
     </div>
   </div>
 
+  <!-- 1-Click Chat Lesson Capture Modal -->
+  <div id="chat-lesson-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="chat-lesson-modal-title">
+    <div class="modal-card">
+      <h2 id="chat-lesson-modal-title">Ghi bài học từ hội thoại vào Experience Library</h2>
+      <p class="muted small">
+        Lưu bài học vận hành (<code>cue / lesson / evidence</code>) ở trạng thái <code>pending</code> để <strong>Owner</strong> xem xét trước khi kích hoạt. Dữ liệu nhạy cảm sẽ tự động được làm sạch phía máy chủ.
+      </p>
+      <form id="chat-lesson-form" class="stack">
+        <div class="field-group">
+          <label for="chat-lesson-domain">Domain</label>
+          <select id="chat-lesson-domain">
+            <option value="general">general</option>
+            <option value="desktop">desktop</option>
+            <option value="sandbox">sandbox</option>
+            <option value="tasks">tasks</option>
+            <option value="knowledge">knowledge</option>
+            <option value="bridges">bridges</option>
+            <option value="connectors">connectors</option>
+            <option value="web">web</option>
+            <option value="voice">voice</option>
+            <option value="mcp">mcp</option>
+          </select>
+        </div>
+        <div class="field-group">
+          <label for="chat-lesson-cue">Tình huống kích hoạt (<code>cue</code>)</label>
+          <input
+            id="chat-lesson-cue"
+            type="text"
+            maxlength="240"
+            placeholder="Câu hỏi hoặc tình huống gặp lỗi..."
+            required
+          />
+        </div>
+        <div class="field-group">
+          <label for="chat-lesson-lesson">Bài học hành động cho Assistant (<code>lesson</code>)</label>
+          <textarea
+            id="chat-lesson-lesson"
+            rows="3"
+            maxlength="480"
+            placeholder="vd: Luôn gọi desktop_snapshot trước khi gọi desktop_click..."
+            required
+          ></textarea>
+        </div>
+        <div class="field-group">
+          <label for="chat-lesson-evidence">Trích đoạn bằng chứng (<code>evidence</code>, tùy chọn)</label>
+          <textarea
+            id="chat-lesson-evidence"
+            rows="3"
+            maxlength="800"
+            placeholder="Trích đoạn phản hồi Assistant hoặc thông báo lỗi..."
+          ></textarea>
+        </div>
+        <div class="row end gap-sm">
+          <button type="button" id="chat-lesson-cancel-btn" class="btn btn-ghost">Hủy</button>
+          <button type="submit" id="chat-lesson-submit-btn" class="btn btn-primary">Lưu bài học (pending)</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Main Owner Console Layout -->
   <div id="console-shell" class="console-shell hidden">
     <aside class="sidebar">
@@ -98,6 +158,7 @@
         <button type="button" class="nav-btn" data-tab="scheduler">Lịch tự động &amp; Morning Digest</button>
         <button type="button" class="nav-btn" data-tab="connectors">Kết nối ngoài (Google)</button>
         <button type="button" class="nav-btn" data-tab="desktop">Điều khiển máy tính (Desktop)</button>
+        <button type="button" class="nav-btn" data-tab="experience">Experience &amp; Optimizer</button>
         <button type="button" class="nav-btn" data-tab="sessions">Sessions Explorer</button>
         <button type="button" class="nav-btn" data-tab="knowledge">Knowledge &amp; User Data</button>
         <button type="button" class="nav-btn" data-tab="governance">
@@ -1589,6 +1650,334 @@
             </ol>
             <div class="small muted">
               Xem hướng dẫn chi tiết theo từng hệ điều hành và mô hình bảo mật tại <code>docs/DESKTOP_AUTOMATION_GUIDE.md</code>.
+            </div>
+          </div>
+        </section>
+
+        <!-- 13. EXPERIENCE LIBRARY & HARNESS OPTIMIZER -->
+        <section id="tab-experience" class="tab-panel hidden">
+          <div class="panel-header">
+            <div>
+              <h2>Experience Library &amp; Harness Optimizer</h2>
+              <p class="muted">
+                Quản trị kho bài học vận hành <strong>Experience Library</strong> (<code>cue / lesson / evidence</code>) dành riêng cho <strong>Owner</strong>, cấu hình bộ kiểm thử hồi quy, lịch chạy ban đêm (mặc định tắt) và kiểm duyệt <strong>Harness Proposal</strong> trên <strong>Harness Surface</strong> có so sánh <code>before → after</code>, diff an toàn và hoàn tác 1 chạm kèm sổ cái <strong>Receipt</strong>.
+              </p>
+            </div>
+            <button type="button" id="exp-refresh-btn" class="btn btn-secondary btn-sm">Làm mới toàn bộ</button>
+          </div>
+
+          <datalist id="exp-domains-datalist">
+            <option value="general"></option>
+            <option value="desktop"></option>
+            <option value="sandbox"></option>
+            <option value="tasks"></option>
+            <option value="knowledge"></option>
+            <option value="bridges"></option>
+            <option value="connectors"></option>
+            <option value="web"></option>
+            <option value="voice"></option>
+            <option value="mcp"></option>
+          </datalist>
+
+          <!-- SECTION 1: EXPERIENCE LIBRARY -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <h3>1. Experience Library (<code>cue / lesson / evidence</code>)</h3>
+              <div id="exp-counts-bar" class="scope-badge-row">
+                <span class="badge badge-neutral">Tổng: 0</span>
+                <span class="badge badge-ok">Active: 0</span>
+                <span class="badge badge-warn">Pending: 0</span>
+                <span class="badge badge-danger">Rejected: 0</span>
+              </div>
+            </div>
+
+            <form id="exp-filter-form" class="row wrap gap-sm">
+              <select id="exp-status-filter" aria-label="Lọc trạng thái bài học">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="pending">Chờ duyệt (pending)</option>
+                <option value="active">Đang kích hoạt (active)</option>
+                <option value="rejected">Đã từ chối (rejected)</option>
+              </select>
+              <input
+                id="exp-domain-filter"
+                type="text"
+                list="exp-domains-datalist"
+                maxlength="48"
+                placeholder="Lọc domain (vd: desktop)..."
+                aria-label="Lọc domain bài học"
+              />
+              <input
+                id="exp-search-input"
+                type="text"
+                maxlength="240"
+                class="grow"
+                placeholder="Tìm theo cue, lesson hoặc evidence..."
+                aria-label="Tìm kiếm bài học"
+              />
+              <button type="submit" class="btn btn-secondary btn-sm">Lọc</button>
+              <button type="button" id="exp-lessons-refresh-btn" class="btn btn-ghost btn-sm">Làm mới</button>
+            </form>
+
+            <details class="exp-create-details">
+              <summary><strong>+ Tạo bài học thủ công vào Experience Library</strong></summary>
+              <form id="exp-lesson-form" class="stack" style="margin-top: 10px;">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="exp-new-domain">Domain</label>
+                    <input
+                      id="exp-new-domain"
+                      type="text"
+                      list="exp-domains-datalist"
+                      value="general"
+                      maxlength="48"
+                      required
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="exp-new-cue">Tình huống kích hoạt (<code>cue</code>)</label>
+                    <input
+                      id="exp-new-cue"
+                      type="text"
+                      maxlength="240"
+                      placeholder="vd: desktop_click stale ref trên Notepad"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="exp-new-lesson">Bài học vận hành (<code>lesson</code>)</label>
+                  <textarea
+                    id="exp-new-lesson"
+                    rows="2"
+                    maxlength="480"
+                    placeholder="vd: Luôn chụp desktop_snapshot mới trước khi gọi desktop_click."
+                    required
+                  ></textarea>
+                </div>
+                <div class="field-group">
+                  <label for="exp-new-evidence">Bằng chứng / ngữ cảnh (<code>evidence</code>, tùy chọn)</label>
+                  <textarea
+                    id="exp-new-evidence"
+                    rows="2"
+                    maxlength="800"
+                    placeholder="Chi tiết lỗi công cụ hoặc ngữ cảnh quan sát..."
+                  ></textarea>
+                </div>
+                <div class="row end">
+                  <button type="submit" id="exp-lesson-submit-btn" class="btn btn-primary btn-sm">+ Thêm bài học (pending)</button>
+                </div>
+              </form>
+            </details>
+
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Trạng thái &amp; Domain</th>
+                    <th>Cue</th>
+                    <th>Bài học (<code>lesson</code>)</th>
+                    <th>Bằng chứng (<code>evidence</code>)</th>
+                    <th>Thao tác</th>
+                  </tr>
+                </thead>
+                <tbody id="exp-lessons-tbody">
+                  <tr>
+                    <td colspan="5" class="muted small">Đang tải Experience Library...</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <!-- SECTION 2: HARNESS OPTIMIZER SCHEDULE, MANUAL RUN & REGRESSION CASES -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <div class="row wrap gap-sm">
+                <h3>2. Harness Optimizer &amp; Harness Surface</h3>
+                <span id="harness-running-badge" class="badge badge-neutral">Đang nghỉ (Idle)</span>
+              </div>
+              <span id="harness-last-run-meta" class="small muted">Chưa có lượt chạy Harness Optimizer nào.</span>
+            </div>
+            <div class="row wrap gap-sm">
+              <span class="small muted">Tệp <strong>Harness Surface</strong> được phép tinh chỉnh:</span>
+              <div id="harness-surface-badges" class="scope-badge-row">
+                <span class="badge badge-neutral">SOUL.md</span>
+                <span class="badge badge-neutral">TOOL_GUIDANCE.md</span>
+                <span class="badge badge-neutral">PLANNER.md</span>
+                <span class="badge badge-neutral">REVIEWER.md</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Overnight Schedule & Manual Run -->
+            <div class="card stack">
+              <h3>Lịch tối ưu ban đêm &amp; Kích hoạt thủ công</h3>
+              <p class="muted small">
+                Lịch tự động mặc định <strong>TẮT</strong>. Mỗi lượt chạy chỉ đề xuất tối đa 1 chỉnh sửa (<code>k=1</code>) trên <strong>Harness Surface</strong> trong sandbox cô lập và không bao giờ tự ghi đè tệp thật nếu chưa có phê duyệt của <strong>Owner</strong>.
+              </p>
+              <form id="harness-schedule-form" class="stack">
+                <label class="checkbox-inline">
+                  <input type="checkbox" id="harness-sched-enabled" />
+                  <strong>Bật lịch Harness Optimizer ban đêm (mặc định tắt)</strong>
+                </label>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="harness-sched-cron">Biểu thức lịch (<code>cron_expr</code>)</label>
+                    <input
+                      id="harness-sched-cron"
+                      type="text"
+                      value="0 3 * * *"
+                      maxlength="128"
+                      required
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="harness-sched-tz">Múi giờ IANA (<code>timezone</code>)</label>
+                    <input
+                      id="harness-sched-tz"
+                      type="text"
+                      list="sched-tz-datalist"
+                      value="Asia/Ho_Chi_Minh"
+                      maxlength="64"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="harness-sched-mode">Chế độ đánh giá (<code>mode</code>)</label>
+                    <select id="harness-sched-mode">
+                      <option value="dry_run_mock">dry_run_mock (Nhanh, tất định offline)</option>
+                      <option value="live">live (Model cục bộ trong sandbox cô lập)</option>
+                    </select>
+                  </div>
+                  <div class="field-group">
+                    <label for="harness-sched-timeout">Giới hạn thời gian (giây, <code>30 – 3600</code>)</label>
+                    <input
+                      id="harness-sched-timeout"
+                      type="number"
+                      min="30"
+                      max="3600"
+                      value="300"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="row end">
+                  <button type="submit" id="harness-sched-save-btn" class="btn btn-primary btn-sm">Lưu lịch Optimizer</button>
+                </div>
+                <div id="harness-sched-feedback" class="alert hidden" role="status"></div>
+              </form>
+
+              <div class="desktop-tool-detail stack">
+                <strong>Chạy thủ công ngay (<code>POST /api/v1/owner/harness/run</code>)</strong>
+                <div class="row wrap gap-sm">
+                  <select id="harness-run-mode" class="grow" aria-label="Chế độ chạy thủ công Harness Optimizer">
+                    <option value="dry_run_mock">dry_run_mock (Offline tất định)</option>
+                    <option value="live">live (Model cục bộ cô lập)</option>
+                  </select>
+                  <button type="button" id="harness-run-now-btn" class="btn btn-primary">Chạy tối ưu ngay</button>
+                </div>
+                <div id="harness-run-feedback" class="alert hidden" role="status"></div>
+              </div>
+            </div>
+
+            <!-- Custom Regression Cases -->
+            <div class="card stack">
+              <h3>Bộ Regression Cases tùy chỉnh</h3>
+              <p class="muted small">
+                Các ca kiểm thử hồi quy của <strong>Owner</strong> được chấm điểm đồng thời ở cả bước <code>before</code> và <code>after</code> trong mỗi lượt chạy <strong>Harness Optimizer</strong>.
+              </p>
+              <form id="harness-reg-form" class="stack">
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="harness-reg-name">Tên ca kiểm thử (<code>name</code>)</label>
+                    <input
+                      id="harness-reg-name"
+                      type="text"
+                      maxlength="120"
+                      placeholder="vd: Snapshot trước khi click Notepad"
+                      required
+                    />
+                  </div>
+                  <div class="field-group">
+                    <label for="harness-reg-domain">Domain</label>
+                    <input
+                      id="harness-reg-domain"
+                      type="text"
+                      list="exp-domains-datalist"
+                      value="general"
+                      maxlength="48"
+                      required
+                    />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="harness-reg-message">Yêu cầu mẫu của User (<code>user_message</code>)</label>
+                  <textarea
+                    id="harness-reg-message"
+                    rows="2"
+                    maxlength="600"
+                    placeholder="vd: Nhấn nút Save trong cửa sổ Notepad"
+                    required
+                  ></textarea>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field-group">
+                    <label for="harness-reg-tool">Công cụ kỳ vọng (<code>expected_tool</code>)</label>
+                    <input id="harness-reg-tool" type="text" maxlength="80" placeholder="vd: desktop_snapshot" />
+                  </div>
+                  <div class="field-group">
+                    <label for="harness-reg-include">Phải chứa (<code>must_include</code>)</label>
+                    <input id="harness-reg-include" type="text" maxlength="240" placeholder="vd: desktop_snapshot" />
+                  </div>
+                </div>
+                <div class="field-group">
+                  <label for="harness-reg-exclude">Không được chứa (<code>must_not_include</code>)</label>
+                  <input id="harness-reg-exclude" type="text" maxlength="240" placeholder="vd: guess fake ref" />
+                </div>
+                <div class="row end">
+                  <button type="submit" id="harness-reg-submit-btn" class="btn btn-secondary btn-sm">+ Thêm Regression Case</button>
+                </div>
+              </form>
+
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>Tên &amp; Domain</th>
+                      <th>Yêu cầu &amp; Tiêu chí</th>
+                      <th>Thao tác</th>
+                    </tr>
+                  </thead>
+                  <tbody id="harness-reg-tbody">
+                    <tr>
+                      <td colspan="3" class="muted small">Đang tải Regression Cases...</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <!-- SECTION 3: HARNESS PROPOSALS -->
+          <div class="card stack">
+            <div class="row between wrap gap-sm">
+              <div class="row wrap gap-sm">
+                <h3>3. Harness Proposals (<code>before → after</code>, Unified Diff &amp; Rollback 1-click)</h3>
+                <div id="harness-proposals-counts" class="scope-badge-row"></div>
+              </div>
+              <select id="harness-proposals-status-filter" aria-label="Lọc trạng thái Harness Proposal">
+                <option value="all">Tất cả trạng thái</option>
+                <option value="pending_review">Chờ duyệt (pending_review)</option>
+                <option value="applied">Đã áp dụng (applied)</option>
+                <option value="rejected">Đã từ chối (rejected)</option>
+                <option value="rolled_back">Đã hoàn tác (rolled_back)</option>
+              </select>
+            </div>
+            <div id="harness-proposals-list" class="stack">
+              <div class="empty-state">Chưa có Harness Proposal nào. Bấm <strong>Chạy tối ưu ngay</strong> để tạo đề xuất đầu tiên.</div>
             </div>
           </div>
         </section>

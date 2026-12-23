@@ -1440,6 +1440,7 @@
               <span class="badge badge-ok">Chỉ Owner</span>
               <span class="badge badge-neutral">Quan sát: LOW + Taint Lock</span>
               <span class="badge badge-warn">Thao tác: HIGH Approval Request</span>
+              <span id="desk-policy-mode-badge" class="badge badge-warn">Toàn quyền mọi ứng dụng (allowlist trống)</span>
             </div>
 
             <div id="desk-meta" class="small muted">Đang tải trạng thái điều khiển máy tính...</div>
@@ -1529,9 +1530,10 @@
 
             <!-- Global Configuration Form -->
             <div class="card stack">
-              <h3>Cấu hình bật/tắt &amp; danh sách ứng dụng được phép</h3>
+              <h3>Cấu hình bật/tắt &amp; phạm vi ứng dụng (<code>app allowlist</code> tùy chọn)</h3>
               <p class="muted small">
-                Chỉ khai báo các ứng dụng ít rủi ro trong <code>app allowlist</code>. Mọi ứng dụng ngoài danh sách sẽ bị <strong>Assistant Core</strong> từ chối tức thì trước khi chuyển tiếp tới <strong>Desktop Node</strong>.
+                <strong>Để trống = Toàn quyền điều khiển mọi ứng dụng trên PC</strong> (mọi thao tác vẫn bắt buộc qua <strong>Approval Request</strong> mức <code>HIGH</code> của <strong>Owner</strong>, <strong>Taint Lock</strong> hai chiều, Secret Guard và <strong>Kill Switch</strong>).
+                <strong>Nhập danh sách app (tùy chọn)</strong> nếu muốn giới hạn chỉ cho phép một số ứng dụng cụ thể (vd: <code>Notepad</code>, <code>Calculator</code>).
               </p>
               <form id="desk-config-form" class="stack">
                 <label class="checkbox-inline">
@@ -1541,12 +1543,12 @@
 
                 <div class="field-group">
                   <label for="desk-allowed-apps">
-                    Danh sách ứng dụng được phép (<code>app allowlist</code> — mỗi dòng hoặc ngăn cách dấu phẩy)
+                    Danh sách ứng dụng được phép (<code>app allowlist</code> — tùy chọn; để trống = toàn quyền mọi ứng dụng trên PC)
                   </label>
                   <textarea
                     id="desk-allowed-apps"
                     rows="4"
-                    placeholder="Notepad&#10;Calculator&#10;Code"
+                    placeholder="Để trống = Toàn quyền điều khiển mọi ứng dụng trên PC&#10;Hoặc nhập danh sách app (tùy chọn, vd: Notepad, Calculator)"
                   ></textarea>
                 </div>
 
@@ -1579,7 +1581,7 @@
                 <strong>Linux (AT-SPI)</strong> cài <code>at-spi2-core</code> và chạy trong phiên desktop X11/Wayland.
               </li>
               <li>
-                <strong>Bước 2 — Ghép nối PC &amp; kiểm tra</strong>: Bấm <strong>Tạo mã ghép nối PC</strong> ở trên rồi chạy lệnh <code>python -m desktop_node --server ... --pair-code ... --install-binary</code> trên PC. Khi PC hiện <strong>Online</strong> trong bảng, bấm <strong>Kiểm tra</strong>, khai báo <code>app allowlist</code> rồi mới bật và bấm <strong>Lưu cấu hình</strong>.
+                <strong>Bước 2 — Ghép nối PC &amp; kiểm tra</strong>: Bấm <strong>Tạo mã ghép nối PC</strong> ở trên rồi chạy lệnh <code>python -m desktop_node --server ... --pair-code ... --install-binary</code> trên PC. Khi PC hiện <strong>Online</strong> trong bảng, bấm <strong>Kiểm tra</strong>, để trống <code>app allowlist</code> để toàn quyền điều khiển mọi ứng dụng (hoặc nhập danh sách app tùy chọn để giới hạn) rồi bật và bấm <strong>Lưu cấu hình</strong>.
               </li>
               <li>
                 <strong>Vận hành an toàn</strong>: Mọi thao tác <code>HIGH</code> luôn qua <strong>Approval Request</strong> và mọi nội dung màn hình chịu <strong>Taint Lock</strong>. Có thể bấm <strong>Kill Switch</strong> hoặc <strong>Thu hồi</strong> ngay trên từng PC hoặc toàn hệ thống để ngắt tức thì và ghi sổ cái <strong>Receipt</strong>.

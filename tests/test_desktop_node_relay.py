@@ -226,6 +226,8 @@ def test_glossary_and_adr_0010_define_desktop_node() -> None:
         "Owner",
         "WebSocket",
         "app allowlist",
+        "allowed_apps",
+        "fail-closed",
         "Taint Lock",
         "Approval Request",
         "Kill Switch",
@@ -588,6 +590,34 @@ def test_fullstack_relay_pair_ws_tools_multinode_killswitch_revoke_and_receipts(
                     {"ref": "@s8f3k2p9:e1", "app": "Calculator"},
                 )
             assert len(calls1) == calls_before
+
+            # 7b. Clearing allowed_apps enables full PC control over WS while still catching @snap & target conflicts!
+            app.state.desktop_store.update_config_sync(allowed_apps=[], updated_by="owner")
+            snap_fc = client.portal.call(hub.call_tool, "desktop_snapshot", {"app": "Code"})
+            assert snap_fc["ok"] is True
+            launch_fc = client.portal.call(hub.call_tool, "desktop_launch", {"app": "Code"})
+            assert launch_fc["ok"] is True
+            click_fc = client.portal.call(hub.call_tool, "desktop_click", {"ref": "@s_untracked:e2"})
+            assert click_fc["ok"] is True
+            calls_before_fc_err = len(calls1)
+            with pytest.raises(DesktopPolicyError, match="mismatches target app"):
+                client.portal.call(
+                    hub.call_tool,
+                    "desktop_click",
+                    {"ref": "@s8f3k2p9:e1", "app": "Notepad"},
+                )
+            with pytest.raises(DesktopPolicyError, match="Conflicting"):
+                client.portal.call(
+                    hub.call_tool,
+                    "desktop_launch",
+                    {"app": "Code", "exe": "powershell.exe"},
+                )
+            assert len(calls1) == calls_before_fc_err
+
+            # Restore non-empty allowlist for subsequent restricted-mode assertions
+            app.state.desktop_store.update_config_sync(
+                allowed_apps=["Notepad", "Calculator"], updated_by="owner"
+            )
 
             # 8. HIGH desktop_launch & desktop_click pause for Owner Approval Request -> replay over WS!
             r_launch = client.post(

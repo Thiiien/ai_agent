@@ -183,13 +183,14 @@ def build_desktop_tools(
     @tool(
         description=(
             "Chụp cây trợ năng (accessibility snapshot) kèm mã tham chiếu @ref của ứng dụng "
-            "trong danh sách cho phép (tự động che OTP/bí mật và kích hoạt Taint Lock hai chiều)."
+            "trên Desktop Node (tự động che OTP/bí mật và kích hoạt Taint Lock hai chiều; "
+            "tuân thủ app allowlist nếu Owner cấu hình)."
         )
     )
     async def desktop_snapshot(
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist cần chụp snapshot (tùy chọn)"),
+            Field(description="Tên ứng dụng cần chụp snapshot (tùy chọn)"),
         ] = "",
         window_id: Annotated[
             str,
@@ -217,15 +218,16 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Khởi chạy / mở mới một ứng dụng máy tính nằm trong danh sách cho phép của Owner "
-            "(ví dụ: mở Notepad, Calculator). Dùng công cụ này khi Owner yêu cầu mở một ứng dụng "
+            "Khởi chạy / mở mới một ứng dụng máy tính trên Desktop Node của Owner "
+            "(ví dụ: mở Notepad, Calculator; tuân thủ app allowlist nếu Owner cấu hình). "
+            "Dùng công cụ này khi Owner yêu cầu mở một ứng dụng "
             "(mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
     async def desktop_launch(
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist cần khởi chạy (ví dụ: 'Notepad')"),
+            Field(description="Tên ứng dụng cần khởi chạy (ví dụ: 'Notepad')"),
         ],
         args: Annotated[
             list[str] | None,
@@ -243,7 +245,7 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Đưa cửa sổ của một ứng dụng ĐÃ ĐANG MỞ trong allowlist lên trước; "
+            "Đưa cửa sổ của một ứng dụng ĐÃ ĐANG MỞ lên trước; "
             "KHÔNG dùng để mở ứng dụng chưa chạy (hãy dùng desktop_launch để mở mới; "
             "mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
@@ -251,7 +253,7 @@ def build_desktop_tools(
     async def desktop_focus_window(
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist cần đưa lên trước"),
+            Field(description="Tên ứng dụng cần đưa lên trước"),
         ],
         window_id: Annotated[
             str,
@@ -286,7 +288,7 @@ def build_desktop_tools(
         ],
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
         ] = "",
         button: Annotated[
             Literal["left", "right", "middle"],
@@ -327,7 +329,7 @@ def build_desktop_tools(
         ],
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
         ] = "",
         clear_first: Annotated[
             bool,
@@ -369,7 +371,7 @@ def build_desktop_tools(
         ],
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
         ] = "",
         node_id: Annotated[
             str | None,
@@ -401,7 +403,7 @@ def build_desktop_tools(
         ] = "",
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
         ] = "",
         modifiers: Annotated[
             list[str] | None,
@@ -442,7 +444,7 @@ def build_desktop_tools(
         ] = "",
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng trong allowlist (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
         ] = "",
         node_id: Annotated[
             str | None,

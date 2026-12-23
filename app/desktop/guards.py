@@ -222,15 +222,21 @@ def enforce_app_policy_pre(
     snapshot_apps: Mapping[str, str],
     last_active_app: str,
 ) -> str:
-    """Fail-closed app allowlist and @snap-to-app validation shared by local MCP client and DesktopNodeHub."""
+    """App policy and @snap-to-app validation shared by local MCP client and DesktopNodeHub.
+
+    When ``allowed_apps`` is empty, Owner grants full PC control across all desktop applications
+    (still gated by curated tools, conflicting-target checks, @snap mismatch checks, Owner-only,
+    HIGH Approval Request, Taint Lock, Secret Guard, and Kill Switch). When ``allowed_apps`` is
+    non-empty, fail-closed allowlist enforcement restricts observations and actions strictly to
+    the listed applications.
+    """
+    tool_name = validate_curated_tool(tool_name)
     target_app = extract_target_app(arguments)
+    restrict_apps = bool(allowed_apps)
 
     if tool_name in APP_TARGETED_ACTION_TOOLS:
-        if not allowed_apps:
-            raise DesktopPolicyError(
-                "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                "before executing desktop actions."
-            )
+        if not restrict_apps:
+            return target_app
         if not target_app:
             raise DesktopPolicyError(
                 f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' target."
@@ -242,21 +248,18 @@ def enforce_app_policy_pre(
         return target_app
 
     if tool_name in REF_ACTION_TOOLS:
-        if not allowed_apps:
-            raise DesktopPolicyError(
-                "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                "before executing desktop actions."
-            )
-        if target_app and not is_app_allowed(target_app, allowed_apps):
+        if restrict_apps and target_app and not is_app_allowed(target_app, allowed_apps):
             raise DesktopPolicyError(
                 f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
             )
         ref_val = arguments.get("ref")
+        if not (isinstance(ref_val, str) and ref_val.strip()):
+            ref_val = arguments.get("ref_id")
         if isinstance(ref_val, str) and ref_val.strip():
             snap_id = extract_snapshot_id_from_ref(ref_val)
             if snap_id and snap_id in snapshot_apps:
                 snap_app = snapshot_apps[snap_id]
-                if not is_app_allowed(snap_app, allowed_apps):
+                if restrict_apps and not is_app_allowed(snap_app, allowed_apps):
                     raise DesktopPolicyError(
                         f"Snapshot ref '{ref_val}' targets '{snap_app}', which is not in Owner's allowed_apps."
                     )
@@ -268,21 +271,20 @@ def enforce_app_policy_pre(
         if target_app:
             return target_app
         if last_active_app:
-            if not is_app_allowed(last_active_app, allowed_apps):
+            if restrict_apps and not is_app_allowed(last_active_app, allowed_apps):
                 raise DesktopPolicyError(
                     f"Active desktop application '{last_active_app}' is not in Owner's allowed_apps."
                 )
             return last_active_app
+        if not restrict_apps:
+            return ""
         raise DesktopPolicyError(
             f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' or a ref from an allowlisted snapshot."
         )
 
     if tool_name == "desktop_snapshot":
-        if not allowed_apps:
-            raise DesktopPolicyError(
-                "Desktop application allowlist is empty. Owner must configure allowed_apps "
-                "before capturing a desktop snapshot."
-            )
+        if not restrict_apps:
+            return target_app
         if target_app:
             if not is_app_allowed(target_app, allowed_apps):
                 raise DesktopPolicyError(
@@ -308,18 +310,21 @@ def enforce_snapshot_policy_post(
     last_active_app: str,
 ) -> tuple[str, DesktopPolicyError | None]:
     """Post-call snapshot app verification and @snap-to-app tracking shared by MCP client and hub."""
+    restrict_apps = bool(allowed_apps)
     if tool_name == "desktop_snapshot":
         reported_app = extract_snapshot_app(raw_payload)
         effective_app = reported_app or target_app
         if not effective_app:
-            raise DesktopPolicyError(
-                "Snapshot did not report an identifiable application; refusing to return unverified screen data."
-            )
+            if restrict_apps:
+                raise DesktopPolicyError(
+                    "Snapshot did not report an identifiable application; refusing to return unverified screen data."
+                )
+            return "", None
         for snap_id in extract_snapshot_ids_from_payload(raw_payload):
             if len(snapshot_apps) >= 64:
                 snapshot_apps.pop(next(iter(snapshot_apps)))
             snapshot_apps[snap_id] = effective_app
-        if not is_app_allowed(effective_app, allowed_apps):
+        if restrict_apps and not is_app_allowed(effective_app, allowed_apps):
             return (
                 effective_app,
                 DesktopPolicyError(

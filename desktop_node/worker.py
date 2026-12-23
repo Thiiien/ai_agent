@@ -165,8 +165,9 @@ class _LocalWorkerConfigStore:
 
     Assistant Core's DesktopNodeHub owns the global enable/disable policy gate; on the PC
     side, the worker runs with enabled=True and syncs allowed_apps from each tool call frame
-    so AgentDesktopMCPClient still enforces curated tools, allowlist, @snap binding, env
-    secret filtering, and output sanitization locally as defense-in-depth.
+    so AgentDesktopMCPClient still enforces curated tools, optional allowlist (empty = full PC
+    control under Owner HIGH approval), @snap binding, env secret filtering, and output
+    sanitization locally as defense-in-depth.
     """
 
     settings = None

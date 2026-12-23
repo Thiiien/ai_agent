@@ -179,6 +179,7 @@ async def _build_status_payload(
     safe_err = sanitize_desktop_text(str(raw_err)) if raw_err else None
     raw_driver_err = rt.get("driver_error")
     safe_driver_err = sanitize_desktop_text(str(raw_driver_err)) if raw_driver_err else None
+    allowed_apps = list(rt.get("allowed_apps") or [])
     return {
         "enabled": bool(rt.get("enabled", False)),
         "binary_path": str(rt.get("binary_path") or ""),
@@ -192,7 +193,8 @@ async def _build_status_payload(
         "session_name": str(rt.get("session_name") or ""),
         "process_running": bool(rt.get("process_running", False)),
         "process_pid": rt.get("process_pid"),
-        "allowed_apps": list(rt.get("allowed_apps") or []),
+        "allowed_apps": allowed_apps,
+        "full_control_mode": len(allowed_apps) == 0,
         "curated_observation_tools": list(
             rt.get("curated_observation_tools") or CURATED_OBSERVATION_TOOLS
         ),
@@ -349,6 +351,7 @@ async def update_desktop_automation_config(
         result_obj={
             "enabled": payload["enabled"],
             "allowed_apps": safe_apps,
+            "full_control_mode": len(safe_apps) == 0,
             "binary_available": payload["binary_available"],
             "online_node_count": payload["online_node_count"],
             "cancelled_approvals": cancelled_approvals,
@@ -357,6 +360,7 @@ async def update_desktop_automation_config(
             "action": "update_desktop_automation_config",
             "enabled": updated.enabled,
             "allowed_apps_count": len(safe_apps),
+            "full_control_mode": len(safe_apps) == 0,
             "cancelled_approvals": cancelled_approvals,
         },
     )

@@ -673,6 +673,63 @@ async def test_e2e_desktop_node_pair_relay_probe_guards_kill_switch_and_revoke(
         assert sent_frames[-1]["error_code"] == "policy"
         assert "1Password" in (sent_frames[-1]["error"] or "")
 
+        # Empty allowed_apps permits arbitrary apps locally while still blocking non-curated tools & @snap mismatch
+        await worker._handle_tool_call(
+            cap_ws,
+            cap_lock,
+            {
+                "type": "desktop_tool_call",
+                "request_id": "req_full_launch",
+                "tool_name": "desktop_launch",
+                "arguments": {"app": "Calculator"},
+                "allowed_apps": [],
+            },
+        )
+        assert sent_frames[-1]["ok"] is True
+        assert sent_frames[-1]["result"]["action"] == "desktop_launch"
+
+        await worker._handle_tool_call(
+            cap_ws,
+            cap_lock,
+            {
+                "type": "desktop_tool_call",
+                "request_id": "req_full_click_untargeted",
+                "tool_name": "desktop_click",
+                "arguments": {"ref": "@s_any:e2"},
+                "allowed_apps": [],
+            },
+        )
+        assert sent_frames[-1]["ok"] is True
+
+        await worker._handle_tool_call(
+            cap_ws,
+            cap_lock,
+            {
+                "type": "desktop_tool_call",
+                "request_id": "req_full_snap_mismatch",
+                "tool_name": "desktop_click",
+                "arguments": {"ref": "@s8f3k2p9:e1", "app": "Calculator"},
+                "allowed_apps": [],
+            },
+        )
+        assert sent_frames[-1]["ok"] is False
+        assert sent_frames[-1]["error_code"] == "policy"
+        assert "mismatches target app" in (sent_frames[-1]["error"] or "")
+
+        await worker._handle_tool_call(
+            cap_ws,
+            cap_lock,
+            {
+                "type": "desktop_tool_call",
+                "request_id": "req_full_bad_tool",
+                "tool_name": "shell_exec",
+                "arguments": {"cmd": "whoami"},
+                "allowed_apps": [],
+            },
+        )
+        assert sent_frames[-1]["ok"] is False
+        assert sent_frames[-1]["error_code"] == "policy"
+
         # 6. Remote Kill Switch terminates running mock MCP subprocess immediately and stops worker cleanly.
         assert worker.mcp_client.is_running is True
         mcp_proc = worker.mcp_client._proc

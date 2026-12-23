@@ -370,31 +370,64 @@ async def test_curated_tool_allowlist_and_app_allowlist_enforcement(
     try:
         await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
 
-        # Non-curated tools are rejected immediately
+        # Empty allowlist = Full PC Control mode (under Owner HIGH Approval Request in assistant layer)
+        rt_full = await client.get_runtime_status()
+        assert rt_full["full_control_mode"] is True
+
+        # Non-curated tools are STILL rejected immediately in full-control mode
         for bad_tool in ("desktop_exec", "desktop_screenshot", "shell_exec", "unknown_tool", ""):
             with pytest.raises(DesktopPolicyError, match="not allowed"):
                 await client.call_tool(bad_tool)
 
-        # Discovery observation tools remain usable with empty allowlist so Owner can inspect apps
+        # Conflicting app keys are STILL rejected in full-control mode
+        with pytest.raises(DesktopPolicyError, match="Conflicting"):
+            await client.call_tool(
+                "desktop_launch",
+                {"app": "Notepad", "exe": "powershell.exe"},
+            )
+
+        # Discovery, targeted/untargeted snapshot, and all action tools work across ANY app
         apps_res = await client.call_tool("desktop_list_apps")
         assert "Notepad" in apps_res["result"]["apps"]
         win_res = await client.call_tool("desktop_list_windows")
         assert win_res["ok"] is True
 
-        # Empty allowlist blocks actions AND both targeted & untargeted desktop_snapshot
-        with pytest.raises(DesktopPolicyError, match="allowlist is empty"):
-            await client.call_tool("desktop_launch", {"app": "Notepad"})
-        with pytest.raises(DesktopPolicyError, match="allowlist is empty"):
-            await client.call_tool("desktop_focus_window", {"app": "Notepad"})
-        with pytest.raises(DesktopPolicyError, match="allowlist is empty"):
-            await client.call_tool("desktop_click", {"ref": "@s8f3k2p9:e8"})
-        with pytest.raises(DesktopPolicyError, match="allowlist is empty"):
-            await client.call_tool("desktop_snapshot", {"app": "Notepad"})
-        with pytest.raises(DesktopPolicyError, match="allowlist is empty"):
-            await client.call_tool("desktop_snapshot", {})
+        assert (await client.call_tool("desktop_launch", {"app": "Calculator"}))["result"]["ok"] is True
+        assert (await client.call_tool("desktop_focus_window", {"app": "Calculator"}))["result"]["ok"] is True
+        assert (await client.call_tool("desktop_focus_window", {"window_id": "w1"}))["result"]["ok"] is True
+        assert (await client.call_tool("desktop_click", {"ref": "@s_any:e1"}))["result"]["ok"] is True
+        assert (
+            await client.call_tool("desktop_type", {"ref": "@s_any:e2", "text": "hello"})
+        )["result"]["ok"] is True
+        assert (
+            await client.call_tool("desktop_press", {"key": "Enter"})
+        )["result"]["ok"] is True
+        assert (
+            await client.call_tool("desktop_scroll", {"direction": "down", "amount": 2})
+        )["result"]["ok"] is True
 
-        # Configure allowlist with Notepad
+        # Both targeted and untargeted desktop_snapshot (even without reported app) succeed
+        snap_any = await client.call_tool(
+            "desktop_snapshot", {"app": "Calculator", "_snap_id": "s_fc_calc"}
+        )
+        assert snap_any["result"]["elements"][0]["ref"] == "@s_fc_calc:e8"
+        snap_untargeted = await client.call_tool("desktop_snapshot", {})
+        assert snap_untargeted["ok"] is True
+        snap_omit = await client.call_tool("desktop_snapshot", {"_omit_app": True})
+        assert snap_omit["ok"] is True
+
+        # @snap-to-explicit-app mismatch is STILL rejected even when allowed_apps is empty
+        with pytest.raises(DesktopPolicyError, match="mismatches target app"):
+            await client.call_tool("desktop_click", {"ref": "@s_fc_calc:e8", "app": "Notepad"})
+
+        # Configure non-empty allowlist with Notepad -> strict fail-closed enforcement activates
         await store.update_config(allowed_apps=["Notepad"], updated_by="owner")
+        rt_restricted = await client.get_runtime_status()
+        assert rt_restricted["full_control_mode"] is False
+
+        # Ref captured from Calculator during full-control mode is blocked once allowlist restricts to Notepad
+        with pytest.raises(DesktopPolicyError, match="not in Owner's allowed_apps"):
+            await client.call_tool("desktop_click", {"ref": "@s_fc_calc:e8"})
 
         # Fail-closed REF_ACTION_TOOLS: omitted app with empty _last_active_app and unknown ref is REJECTED
         with pytest.raises(DesktopPolicyError, match="requires an explicit allowlisted"):

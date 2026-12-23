@@ -3784,6 +3784,7 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   const nodesBadge = $("desk-nodes-badge");
   const nodesSummaryEl = $("desk-nodes-summary");
   const binaryBadge = $("desk-binary-badge");
+  const policyModeBadge = $("desk-policy-mode-badge");
   const toolCountsEl = $("desk-tool-counts");
   const metaEl = $("desk-meta");
   const binaryErrEl = $("desk-binary-error");
@@ -3794,6 +3795,11 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
 
   const isEnabled = Boolean(data.enabled);
   const binAvail = Boolean(data.binary_available);
+  const allowedAppsList = Array.isArray(data.allowed_apps) ? data.allowed_apps : [];
+  const isFullControl =
+    typeof data.full_control_mode === "boolean"
+      ? data.full_control_mode
+      : allowedAppsList.length === 0;
   const onlineCount = Number(data.online_node_count || 0);
   const pairedCount = Number(data.paired_node_count || 0);
   const nodesLabel = `${onlineCount}/${pairedCount} PC đang online`;
@@ -3801,6 +3807,13 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (enabledBadge) {
     enabledBadge.className = `badge ${isEnabled ? "badge-ok" : "badge-neutral"}`;
     enabledBadge.textContent = isEnabled ? "Đang bật" : "Tắt mặc định";
+  }
+
+  if (policyModeBadge) {
+    policyModeBadge.className = `badge ${isFullControl ? "badge-warn" : "badge-ok"}`;
+    policyModeBadge.textContent = isFullControl
+      ? "Toàn quyền mọi ứng dụng (allowlist trống)"
+      : `Giới hạn allowlist: ${allowedAppsList.length} ứng dụng`;
   }
 
   if (nodesBadge) {
@@ -3854,10 +3867,10 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (metaEl) {
     const parts = [
       `Desktop Nodes: ${nodesLabel}`,
-      `Allowlist: ${
-        Array.isArray(data.allowed_apps) && data.allowed_apps.length
-          ? `${data.allowed_apps.length} ứng dụng`
-          : "Chưa cấu hình"
+      `Phạm vi ứng dụng: ${
+        isFullControl
+          ? "Toàn quyền mọi ứng dụng trên PC (qua HIGH Approval Request)"
+          : `Giới hạn ${allowedAppsList.length} ứng dụng trong allowlist`
       }`,
     ];
     if (data.last_kill_switch_at) {
@@ -4057,11 +4070,14 @@ function bindDesktopEvents() {
         },
       });
       renderDesktopStatus(saved, { forceFormSync: true });
+      const savedAppsCount = Array.isArray(saved.allowed_apps) ? saved.allowed_apps.length : 0;
+      const scopeSummary =
+        savedAppsCount > 0
+          ? `Giới hạn ${savedAppsCount} ứng dụng trong allowlist`
+          : "Toàn quyền mọi ứng dụng trên PC (qua HIGH Approval Request)";
       setInlineFeedback(
         "desk-config-feedback",
-        `Đã lưu cấu hình (${saved.enabled ? "Đang bật" : "Đã tắt"} · ${
-          (saved.allowed_apps || []).length
-        } ứng dụng được phép) và ghi sổ Receipt.`,
+        `Đã lưu cấu hình (${saved.enabled ? "Đang bật" : "Đã tắt"} · ${scopeSummary}) và ghi sổ Receipt.`,
         "ok"
       );
       showToast("Đã lưu cấu hình điều khiển máy tính.");

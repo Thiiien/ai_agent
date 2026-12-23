@@ -919,6 +919,7 @@ class AgentDesktopMCPClient:
             "process_running": self.is_running,
             "process_pid": self.process_pid,
             "allowed_apps": list(config.allowed_apps),
+            "full_control_mode": len(config.allowed_apps) == 0,
             "curated_observation_tools": list(CURATED_OBSERVATION_TOOLS),
             "curated_action_tools": list(CURATED_ACTION_TOOLS),
             "last_kill_switch_at": config.last_kill_switch_at,

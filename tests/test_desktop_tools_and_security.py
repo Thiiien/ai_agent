@@ -1042,3 +1042,94 @@ def test_fullstack_approved_replay_across_all_seven_desktop_action_tools(
                 assert f'"action": "{tool_name}"' in body["tool_output"]
                 assert body["approval_receipt_seq"] is not None
                 assert body["execution_receipt_seq"] is not None
+
+
+@pytest.mark.asyncio
+async def test_empty_allowlist_full_pc_control_still_enforces_owner_high_approval_taint_secret_and_kill_switch(
+    tmp_path: Path,
+) -> None:
+    """Empty allowed_apps grants full PC control across any app while preserving every core security invariant."""
+    settings, store, hub, ledger = await _build_desktop_stack(tmp_path)
+    owner = Principal.from_user_id(OWNER_USER_ID)
+    alice = Principal.from_user_id("alice")
+    approval_store = ApprovalStore(settings.data_dir / "ai_agent.db")
+
+    try:
+        # 1. Disabled-by-default still blocks even with empty allowed_apps
+        tools = {t.name: t for t in build_desktop_tools(owner, hub, settings=settings)}
+        with pytest.raises(PermissionError, match="disabled"):
+            await tools["desktop_launch"].invoke(arguments={"app": "Calculator"})
+
+        # 2. Enable with empty allowed_apps -> Owner-only isolation still holds
+        await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
+        async with assistant_session_tools(alice, settings, desktop_hub=hub) as alice_tools:
+            assert {t.name for t in alice_tools}.isdisjoint(CURATED_DESKTOP_TOOLS)
+
+        # 3. Observation works across any app and still activates two-way Taint Lock
+        obs_gate = RiskGateMiddleware(
+            user=owner,
+            session_id="fc_obs",
+            settings=settings,
+            ledger=ledger,
+            approval_store=approval_store,
+        )
+        obs_ctx = FunctionInvocationContext(
+            function=tools["desktop_snapshot"], arguments={"app": "Calculator"}
+        )
+
+        async def _run_obs() -> None:
+            obs_ctx.result = await tools["desktop_snapshot"].invoke(
+                arguments={"app": "Calculator"}
+            )
+
+        await obs_gate.process(obs_ctx, _run_obs)
+        assert '<untrusted_desktop_observation tool="desktop_snapshot">' in _tool_text(obs_ctx.result)
+        assert obs_gate.private_data_tainted is True
+        assert obs_gate.untrusted_external_tainted is True
+
+        # 4. Every action tool across arbitrary apps still requires Owner HIGH Approval Request
+        fc_actions: list[tuple[str, dict[str, Any]]] = [
+            ("desktop_launch", {"app": "Calculator"}),
+            ("desktop_focus_window", {"app": "Code"}),
+            ("desktop_click", {"ref": "@s_any:e1"}),
+            ("desktop_type", {"ref": "@s_any:e2", "text": "Hello"}),
+            ("desktop_set_value", {"ref": "@s_any:e3", "value": "42"}),
+            ("desktop_press", {"key": "Enter"}),
+            ("desktop_scroll", {"direction": "down", "amount": 2}),
+        ]
+        for action_name, action_args in fc_actions:
+            gate = RiskGateMiddleware(
+                user=owner,
+                session_id=f"fc_{action_name}",
+                settings=settings,
+                ledger=ledger,
+                approval_store=approval_store,
+            )
+            ctx = FunctionInvocationContext(function=tools[action_name], arguments=action_args)
+
+            async def _never() -> None:
+                raise AssertionError("Action must pause for Owner HIGH Approval Request")
+
+            with pytest.raises(MiddlewareTermination):
+                await gate.process(ctx, _never)
+            assert gate.pending_approval is not None
+            assert gate.pending_approval.risk_tier == "high"
+            stored = await approval_store.get_by_id(gate.pending_approval.approval_id)
+            assert stored is not None and stored["requires_owner"] is True
+
+            # Direct invocation (simulating post-approval replay) succeeds in full-control mode
+            out = _tool_text(await tools[action_name].invoke(arguments=action_args))
+            assert f'"action": "{action_name}"' in out
+
+        # 5. Secret Guard still blocks inline secrets in full-control mode
+        with pytest.raises(PermissionError, match="Secret Guard"):
+            await tools["desktop_type"].invoke(
+                arguments={"ref": "@s_any:e2", "text": "OPENAI_API_KEY=sk-proj-abc12345678901234567890"}
+            )
+
+        # 6. Kill Switch still immediately disables and blocks subsequent actions
+        await hub.kill_switch(OWNER_USER_ID, reason="full_control_emergency_stop")
+        with pytest.raises(PermissionError, match="disabled"):
+            await tools["desktop_launch"].invoke(arguments={"app": "Calculator"})
+    finally:
+        await hub.aclose()

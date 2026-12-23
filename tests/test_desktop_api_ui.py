@@ -180,6 +180,7 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         assert body["process_running"] is False
         assert body["process_pid"] is None
         assert body["allowed_apps"] == []
+        assert body["full_control_mode"] is True
         assert body["online_node_count"] == 0
         assert body["paired_node_count"] == 0
         assert body["nodes"] == []
@@ -514,6 +515,7 @@ def test_desktop_config_validation_persistence_and_receipt(
         cfg_body = ok_cfg.json()
         assert cfg_body["enabled"] is True
         assert cfg_body["allowed_apps"] == ["Notepad", "Calculator", "Code"]
+        assert cfg_body["full_control_mode"] is False
         assert cfg_body["updated_by"] == "owner"
         assert cfg_body["updated_at"]
 
@@ -540,6 +542,17 @@ def test_desktop_config_validation_persistence_and_receipt(
             dis_body = disable_res.json()
             assert dis_body["enabled"] is False
             assert dis_body["allowed_apps"] == ["Notepad", "Calculator", "Code"]
+            assert dis_body["full_control_mode"] is False
+
+            # Clearing allowed_apps switches cleanly back to full_control_mode=True
+            fc_res = client.put(
+                "/api/v1/owner/desktop/config",
+                headers=owner_headers,
+                json={"enabled": True, "allowed_apps": []},
+            )
+            assert fc_res.status_code == 200
+            assert fc_res.json()["allowed_apps"] == []
+            assert fc_res.json()["full_control_mode"] is True
 
         rec_res = client.get("/api/v1/owner/receipts", headers=owner_headers)
         assert rec_res.status_code == 200
@@ -807,6 +820,7 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "desk-binary-badge",
             "desk-tool-counts",
             "desk-policy-badges",
+            "desk-policy-mode-badge",
             "desk-meta",
             "desk-binary-error",
             "desk-test-btn",
@@ -840,6 +854,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "Chỉ Owner",
             "Quan sát: LOW + Taint Lock",
             "Thao tác: HIGH Approval Request",
+            "Để trống = Toàn quyền điều khiển mọi ứng dụng trên PC",
+            "Nhập danh sách app (tùy chọn)",
             "4 công cụ quan sát",
             "7 công cụ thao tác",
             "Kiểm tra agent-desktop",
@@ -872,6 +888,8 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
             "renderDesktopPairingCode",
             "renderDesktopStatus",
             "renderDesktopTestResult",
+            "full_control_mode",
+            "Toàn quyền mọi ứng dụng",
             'dataset.dirty !== "1"',
             'data-desk-action="test"',
             'data-desk-action="kill"',
@@ -944,6 +962,7 @@ def test_owner_console_desktop_ui_contract_docs_and_js_syntax(tmp_path: Path) ->
         "AT-SPI",
         "Kiểm tra",
         "app allowlist",
+        "Toàn quyền điều khiển mọi ứng dụng trên PC",
         "Owner Console",
         "Approval Request",
         "Taint Lock",

@@ -140,17 +140,20 @@ def build_plan_execute_review_workflow(
     grounded_middleware: GroundedKnowledgeMiddleware | None = None,
     max_plan_steps: int = MAX_PLAN_STEPS,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+    configured_root: str | None = None,
 ) -> tuple[Any, PlanCapMiddleware]:
     safe_steps = max(1, min(max_plan_steps, HARD_MAX_PLAN_STEPS))
     planner_prompt = load_prompt_file(
         "PLANNER.md",
         knowledge_cutoff=knowledge_cutoff,
         max_plan_steps=safe_steps,
+        configured_root=configured_root,
     )
     reviewer_prompt = load_prompt_file(
         "REVIEWER.md",
         knowledge_cutoff=knowledge_cutoff,
         max_plan_steps=safe_steps,
+        configured_root=configured_root,
     )
     if instructions_extra.strip():
         planner_prompt = f"{planner_prompt}\n\n{instructions_extra.strip()}"
@@ -182,6 +185,7 @@ def build_plan_execute_review_workflow(
             tools=tools or [],
             middleware=combined_exec_mw,
             knowledge_cutoff=knowledge_cutoff,
+            configured_root=configured_root,
         ),
         id="executor",
     )

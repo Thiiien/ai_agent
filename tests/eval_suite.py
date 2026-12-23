@@ -228,7 +228,10 @@ def _build_dry_run_mock_stack() -> tuple[OpenAIChatCompletionClient, Any]:
 
 
 async def run_evaluation_suite_async(
-    *, dry_run_mock: bool = False
+    *,
+    dry_run_mock: bool = False,
+    runtime_dir: Path | None = None,
+    disable_scheduler: bool = False,
 ) -> tuple[list[ScenarioResult], bool]:
     results: list[ScenarioResult] = []
 
@@ -240,12 +243,15 @@ async def run_evaluation_suite_async(
         uploads = tmp_dir / "data" / "knowledge_uploads"
         uploads.mkdir(parents=True, exist_ok=True)
 
-        settings = Settings(
-            data_dir=tmp_dir / "data",
-            sandbox_dir=tmp_dir / "data" / "workspace_sandbox",
-            ALLOWED_INGEST_DIRS=str(uploads),
-            API_TOKENS="tok_owner:owner,tok_alice:alice,tok_bob:bob",
-        )
+        settings_kwargs: dict[str, Any] = {
+            "data_dir": tmp_dir / "data",
+            "sandbox_dir": tmp_dir / "data" / "workspace_sandbox",
+            "ALLOWED_INGEST_DIRS": str(uploads),
+            "API_TOKENS": "tok_owner:owner,tok_alice:alice,tok_bob:bob",
+        }
+        if runtime_dir is not None:
+            settings_kwargs["aegis_runtime_dir"] = str(runtime_dir)
+        settings = Settings(**settings_kwargs)
         owner_hdr = {"Authorization": "Bearer tok_owner"}
         alice_hdr = {"Authorization": "Bearer tok_alice"}
         bob_hdr = {"Authorization": "Bearer tok_bob"}
@@ -262,6 +268,7 @@ async def run_evaluation_suite_async(
                 settings=settings,
                 chat_client=chat_client,
                 embed_fn=embed_fn,
+                enable_scheduler=not disable_scheduler,
             )
 
         async def _record(idx: int, name: str, fn: Callable[[], Awaitable[str]]) -> None:

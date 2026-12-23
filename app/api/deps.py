@@ -20,6 +20,8 @@ from app.desktop.node_store import DesktopNodeStore
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
+from app.experience.optimizer import HarnessOptimizer
+from app.experience.optimizer_store import HarnessOptimizerStore
 from app.experience.store import ExperienceStore
 from app.memory.memory_store import MemoryStore
 from app.memory.session_store import SessionStore
@@ -297,6 +299,39 @@ def get_experience_store(
     store = ExperienceStore(settings.data_dir / "ai_agent.db")
     request.app.state.experience_store = store
     return store
+
+
+def get_harness_optimizer_store(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+) -> HarnessOptimizerStore:
+    store = getattr(request.app.state, "harness_optimizer_store", None)
+    if isinstance(store, HarnessOptimizerStore):
+        return store
+    store = HarnessOptimizerStore(settings.data_dir / "ai_agent.db")
+    request.app.state.harness_optimizer_store = store
+    return store
+
+
+def get_harness_optimizer(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    store: HarnessOptimizerStore = Depends(get_harness_optimizer_store),
+    experience_store: ExperienceStore = Depends(get_experience_store),
+    ledger: ReceiptLedger = Depends(get_receipt_ledger),
+) -> HarnessOptimizer:
+    optimizer = getattr(request.app.state, "harness_optimizer", None)
+    if isinstance(optimizer, HarnessOptimizer):
+        return optimizer
+    optimizer = HarnessOptimizer(
+        settings=settings,
+        store=store,
+        experience_store=experience_store,
+        receipt_ledger=ledger,
+        chat_client_provider=lambda: getattr(request.app.state, "chat_client", None),
+    )
+    request.app.state.harness_optimizer = optimizer
+    return optimizer
 
 
 def get_bridge_store(
@@ -589,6 +624,7 @@ def get_routine_scheduler(
     memory_store: MemoryStore = Depends(get_memory_store),
     hub: VoiceStationHub = Depends(get_voice_station_hub),
     composer: MorningDigestComposer = Depends(get_morning_digest_composer),
+    harness_optimizer: HarnessOptimizer = Depends(get_harness_optimizer),
 ) -> RoutineScheduler:
     scheduler = getattr(request.app.state, "routine_scheduler", None)
     if isinstance(scheduler, RoutineScheduler):
@@ -604,6 +640,7 @@ def get_routine_scheduler(
         chat_client=getattr(request.app.state, "chat_client", None),
     )
     scheduler.register_handler("morning_digest", composer.handle_routine)
+    scheduler.register_handler("harness_optimizer", harness_optimizer.handle_scheduled_routine)
     request.app.state.routine_scheduler = scheduler
     return scheduler
 

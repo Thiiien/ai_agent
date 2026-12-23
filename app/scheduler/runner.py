@@ -275,6 +275,7 @@ class RoutineScheduler:
                     tools=tools,
                     middleware=[gate],
                     knowledge_cutoff=self.settings.model_knowledge_cutoff,
+                    configured_root=self.settings.aegis_runtime_dir,
                 )
                 try:
                     resp = await agent.run(ctx.routine.prompt)

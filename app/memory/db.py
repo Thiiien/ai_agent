@@ -385,6 +385,61 @@ CREATE TRIGGER IF NOT EXISTS experience_lessons_au AFTER UPDATE ON experience_le
     INSERT INTO experience_lessons_fts(rowid, domain, cue, lesson, evidence, tool_name)
     VALUES (new.id, new.domain, new.cue, new.lesson, new.evidence, new.tool_name);
 END;
+
+CREATE TABLE IF NOT EXISTS harness_regression_cases (
+    case_id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    domain TEXT NOT NULL DEFAULT 'general',
+    user_message TEXT NOT NULL,
+    expected_tool TEXT NOT NULL DEFAULT '',
+    must_include TEXT NOT NULL DEFAULT '',
+    must_not_include TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_by TEXT NOT NULL DEFAULT 'owner',
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_harness_regression_cases_enabled
+    ON harness_regression_cases(enabled, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS harness_proposals (
+    proposal_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT 'pending_review',
+    mode TEXT NOT NULL DEFAULT 'dry_run_mock',
+    target_files_json TEXT NOT NULL DEFAULT '[]',
+    unified_diff TEXT NOT NULL DEFAULT '',
+    proposed_contents_json TEXT NOT NULL DEFAULT '{}',
+    backup_contents_json TEXT NOT NULL DEFAULT '{}',
+    baseline_score_json TEXT NOT NULL DEFAULT '{}',
+    probe_score_json TEXT NOT NULL DEFAULT '{}',
+    security_invariants_ok INTEGER NOT NULL DEFAULT 0,
+    security_notes TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    lesson_ids_json TEXT NOT NULL DEFAULT '[]',
+    trigger TEXT NOT NULL DEFAULT 'manual',
+    created_at TEXT NOT NULL,
+    reviewed_by TEXT NOT NULL DEFAULT '',
+    reviewed_at TEXT NOT NULL DEFAULT '',
+    applied_at TEXT NOT NULL DEFAULT '',
+    rolled_back_at TEXT NOT NULL DEFAULT '',
+    review_reason TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_harness_proposals_status_created
+    ON harness_proposals(status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS harness_optimizer_config (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    enabled INTEGER NOT NULL DEFAULT 0,
+    cron_expr TEXT NOT NULL DEFAULT '0 3 * * *',
+    timezone TEXT NOT NULL DEFAULT 'Asia/Ho_Chi_Minh',
+    mode TEXT NOT NULL DEFAULT 'dry_run_mock',
+    timeout_seconds INTEGER NOT NULL DEFAULT 300,
+    last_run_at TEXT NOT NULL DEFAULT '',
+    last_status TEXT NOT NULL DEFAULT '',
+    last_error TEXT NOT NULL DEFAULT '',
+    updated_by TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL DEFAULT ''
+);
 """
 
 

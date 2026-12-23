@@ -18,15 +18,15 @@ from app.scheduler.cron import (
     format_utc_iso,
     validate_schedule,
 )
-from app.security.access_policy import Principal
+from app.security.access_policy import OWNER_USER_ID, Principal
 from app.voice_station.store import validate_station_id
 
-RoutineKind = Literal["prompt", "morning_digest"]
+RoutineKind = Literal["prompt", "morning_digest", "harness_optimizer"]
 RoutineStatus = Literal["active", "paused", "completed"]
 RunTrigger = Literal["scheduled", "manual", "test"]
 RunStatus = Literal["completed", "blocked_approval", "suppressed_quiet_hours", "error"]
 
-VALID_ROUTINE_KINDS: frozenset[str] = frozenset({"prompt", "morning_digest"})
+VALID_ROUTINE_KINDS: frozenset[str] = frozenset({"prompt", "morning_digest", "harness_optimizer"})
 VALID_ROUTINE_STATUSES: frozenset[str] = frozenset({"active", "paused", "completed"})
 VALID_RUN_TRIGGERS: frozenset[str] = frozenset({"scheduled", "manual", "test"})
 VALID_RUN_STATUSES: frozenset[str] = frozenset(
@@ -242,6 +242,8 @@ class RoutineStore:
         clean_uid = validate_user_id(str(user_id or "").strip())
         clean_name = _clean_name(name)
         clean_kind = _clean_kind(kind)
+        if clean_kind == "harness_optimizer" and clean_uid != OWNER_USER_ID:
+            raise PermissionError("Scheduled Routine kind 'harness_optimizer' is restricted to Owner")
         clean_prompt = _clean_prompt(prompt, clean_kind)
         clean_status = _clean_status(status)
         clean_station = _clean_station_id(station_id)

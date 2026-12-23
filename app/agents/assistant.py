@@ -48,11 +48,13 @@ __all__ = [
     "RiskTier",
     "TurnToolTracker",
     "assistant_session_tools",
+    "clear_prompt_cache",
     "create_conversational_assistant",
     "create_fast_synthesis_assistant",
     "create_personal_assistant",
     "format_profile_context",
     "get_tool_risk_tier",
+    "load_optional_prompt_file",
     "load_prompt_file",
 ]
 
@@ -63,15 +65,56 @@ def _read_prompt_cached(path_str: str, mtime_ns: int) -> str:
     return Path(path_str).read_text(encoding="utf-8").strip()
 
 
+def clear_prompt_cache() -> None:
+    _read_prompt_cached.cache_clear()
+
+
+def _resolve_prompts_directory(
+    *,
+    configured_root: str | Path | None = None,
+    prompts_dir: str | Path | None = None,
+) -> Path:
+    if prompts_dir is not None:
+        return Path(prompts_dir).resolve()
+    return resolve_runtime_dir("prompts", configured_root=configured_root)
+
+
 def load_prompt_file(
     filename: str,
     *,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
     max_plan_steps: int = 4,
     configured_root: str | Path | None = None,
+    prompts_dir: str | Path | None = None,
 ) -> str:
-    target = resolve_runtime_dir("prompts", configured_root=configured_root) / filename
+    target = (
+        _resolve_prompts_directory(configured_root=configured_root, prompts_dir=prompts_dir)
+        / filename
+    )
     raw = _read_prompt_cached(str(target), target.stat().st_mtime_ns)
+    return (
+        raw.replace("{{MODEL_KNOWLEDGE_CUTOFF}}", knowledge_cutoff)
+        .replace("{{MAX_PLAN_STEPS}}", str(max_plan_steps))
+    )
+
+
+def load_optional_prompt_file(
+    filename: str,
+    *,
+    knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+    max_plan_steps: int = 4,
+    configured_root: str | Path | None = None,
+    prompts_dir: str | Path | None = None,
+) -> str:
+    target = (
+        _resolve_prompts_directory(configured_root=configured_root, prompts_dir=prompts_dir)
+        / filename
+    )
+    if not target.is_file():
+        return ""
+    raw = _read_prompt_cached(str(target), target.stat().st_mtime_ns)
+    if not raw:
+        return ""
     return (
         raw.replace("{{MODEL_KNOWLEDGE_CUTOFF}}", knowledge_cutoff)
         .replace("{{MAX_PLAN_STEPS}}", str(max_plan_steps))
@@ -285,9 +328,23 @@ def create_personal_assistant(
     tools: list[Any] | None = None,
     middleware: list[Any] | None = None,
     knowledge_cutoff: str = DEFAULT_KNOWLEDGE_CUTOFF,
+    configured_root: str | Path | None = None,
+    prompts_dir: str | Path | None = None,
 ) -> Any:
-    soul = load_prompt_file("SOUL.md", knowledge_cutoff=knowledge_cutoff)
-    instructions = f"{soul}\n\n{instructions_extra.strip()}" if instructions_extra.strip() else soul
+    soul = load_prompt_file(
+        "SOUL.md",
+        knowledge_cutoff=knowledge_cutoff,
+        configured_root=configured_root,
+        prompts_dir=prompts_dir,
+    )
+    tool_guidance = load_optional_prompt_file(
+        "TOOL_GUIDANCE.md",
+        knowledge_cutoff=knowledge_cutoff,
+        configured_root=configured_root,
+        prompts_dir=prompts_dir,
+    )
+    parts = [part for part in (soul, tool_guidance, instructions_extra.strip()) if part]
+    instructions = "\n\n".join(parts)
     mw_list = list(middleware or [])
     if not any(isinstance(m, GroundedKnowledgeMiddleware) for m in mw_list):
         mw_list.append(GroundedKnowledgeMiddleware(chat_client, knowledge_cutoff=knowledge_cutoff))

@@ -16,6 +16,7 @@ from app.api.routes_connectors import router as connectors_router
 from app.api.routes_desktop import router as desktop_router
 from app.api.routes_devices import router as devices_router
 from app.api.routes_experience import router as experience_router
+from app.api.routes_harness import router as harness_router
 from app.api.routes_health import router as health_router
 from app.api.routes_knowledge import router as knowledge_router
 from app.api.routes_memory import router as memory_router
@@ -41,6 +42,8 @@ from app.desktop.relay_routes import router as desktop_relay_router
 from app.desktop.store import DesktopConfigStore
 from app.devices.hub import CompanionRealtimeHub
 from app.devices.store import CompanionDeviceStore
+from app.experience.optimizer import HarnessOptimizer
+from app.experience.optimizer_store import HarnessOptimizerStore
 from app.experience.store import ExperienceStore
 from app.core.llm_client import (
     build_local_chat_client,
@@ -140,6 +143,7 @@ def create_app(
         app.state.memory_store = MemoryStore(db_path)
         app.state.approval_store = ApprovalStore(db_path)
         app.state.experience_store = ExperienceStore(db_path)
+        app.state.harness_optimizer_store = HarnessOptimizerStore(db_path)
         app.state.companion_store = CompanionDeviceStore(db_path)
         companion_hub = getattr(app.state, "companion_hub", None)
         if not isinstance(companion_hub, CompanionRealtimeHub):
@@ -306,7 +310,26 @@ def create_app(
             routine_scheduler.knowledge_retriever = getattr(app.state, "knowledge_retriever", None)
             routine_scheduler.voice_station_hub = app.state.voice_station_hub
             routine_scheduler.chat_client = app.state.chat_client
+        harness_optimizer = getattr(app.state, "harness_optimizer", None)
+        if not isinstance(harness_optimizer, HarnessOptimizer):
+            harness_optimizer = HarnessOptimizer(
+                settings=resolved_settings,
+                store=app.state.harness_optimizer_store,
+                experience_store=app.state.experience_store,
+                receipt_ledger=app.state.receipt_ledger,
+                chat_client_provider=lambda: getattr(app.state, "chat_client", None),
+            )
+            app.state.harness_optimizer = harness_optimizer
+        else:
+            harness_optimizer.store = app.state.harness_optimizer_store
+            harness_optimizer.experience_store = app.state.experience_store
+            harness_optimizer.receipt_ledger = app.state.receipt_ledger
+            harness_optimizer._chat_client_provider = lambda: getattr(app.state, "chat_client", None)
         routine_scheduler.register_handler("morning_digest", morning_digest_composer.handle_routine)
+        routine_scheduler.register_handler(
+            "harness_optimizer",
+            harness_optimizer.handle_scheduled_routine,
+        )
         if enable_scheduler:
             routine_scheduler.start()
         try:
@@ -347,6 +370,7 @@ def create_app(
     application.state.memory_store = MemoryStore(db_file)
     application.state.approval_store = ApprovalStore(db_file)
     application.state.experience_store = ExperienceStore(db_file)
+    application.state.harness_optimizer_store = HarnessOptimizerStore(db_file)
     application.state.companion_store = CompanionDeviceStore(db_file)
     initial_companion_hub = CompanionRealtimeHub()
     application.state.companion_hub = initial_companion_hub
@@ -422,7 +446,19 @@ def create_app(
         poll_interval_seconds=scheduler_poll_interval,
         clock=scheduler_clock,
     )
+    initial_harness_optimizer = HarnessOptimizer(
+        settings=resolved_settings,
+        store=application.state.harness_optimizer_store,
+        experience_store=application.state.experience_store,
+        receipt_ledger=application.state.receipt_ledger,
+        chat_client_provider=lambda: getattr(application.state, "chat_client", None),
+    )
+    application.state.harness_optimizer = initial_harness_optimizer
     initial_routine_scheduler.register_handler("morning_digest", initial_digest_composer.handle_routine)
+    initial_routine_scheduler.register_handler(
+        "harness_optimizer",
+        initial_harness_optimizer.handle_scheduled_routine,
+    )
     application.state.routine_scheduler = initial_routine_scheduler
     if chroma_client is not None or embed_fn is not None:
         ingestor = KnowledgeIngestor(
@@ -445,6 +481,7 @@ def create_app(
     application.include_router(desktop_router)
     application.include_router(desktop_relay_router)
     application.include_router(experience_router)
+    application.include_router(harness_router)
     application.include_router(bridges_router)
     application.include_router(devices_router)
     application.include_router(weather_router)

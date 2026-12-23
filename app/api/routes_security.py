@@ -180,6 +180,7 @@ async def decide_approval(
     agent = create_personal_assistant(
         chat_client,
         knowledge_cutoff=settings.model_knowledge_cutoff,
+        configured_root=settings.aegis_runtime_dir,
     )
     raw_session_id = str(item["session_id"])
     # Shared-room Voice Station approvals escalate to Owner; keep Owner's decision in an
@@ -324,6 +325,7 @@ async def decide_approval(
                     tools=next_tools,
                     middleware=[next_gate],
                     knowledge_cutoff=settings.model_knowledge_cutoff,
+                    configured_root=settings.aegis_runtime_dir,
                 )
                 resp = await cont_agent.run(continuation_prompt, session=loaded.session)
                 if next_gate.pending_approval is not None:

@@ -342,6 +342,7 @@ async def _prepare_chat_turn(
     probe_agent = create_personal_assistant(
         chat_client,
         knowledge_cutoff=settings.model_knowledge_cutoff,
+        configured_root=settings.aegis_runtime_dir,
     )
     loaded = await _prepare_session(req, user, store, probe_agent)
     await approval_store.cancel_pending_for_session(loaded.session_id)
@@ -747,6 +748,7 @@ async def chat_sync(
                             grounded_middleware=grounded_mw,
                             max_plan_steps=settings.max_plan_steps,
                             knowledge_cutoff=settings.model_knowledge_cutoff,
+                            configured_root=settings.aegis_runtime_dir,
                         )
                         raw_plan_reply = await run_plan_workflow_sync(workflow, safe_message)
                         if gate.pending_approval is None:
@@ -764,6 +766,7 @@ async def chat_sync(
                             tools=tools,
                             middleware=[rolling_mw, gate, grounded_mw],
                             knowledge_cutoff=settings.model_knowledge_cutoff,
+                            configured_root=settings.aegis_runtime_dir,
                         )
                         resp = await agent.run(safe_message, session=loaded.session)
                         reply_text = (
@@ -1178,6 +1181,7 @@ async def chat_stream(
                                 tools=tools,
                                 middleware=[rolling_mw, gate, grounded_mw],
                                 knowledge_cutoff=settings.model_knowledge_cutoff,
+                                configured_root=settings.aegis_runtime_dir,
                             )
                             sse_filter = ReasoningStreamFilter()
                             emitted_tokens: list[str] = []

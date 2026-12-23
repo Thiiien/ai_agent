@@ -1133,3 +1133,124 @@ async def test_empty_allowlist_full_pc_control_still_enforces_owner_high_approva
             await tools["desktop_launch"].invoke(arguments={"app": "Calculator"})
     finally:
         await hub.aclose()
+
+
+@pytest.mark.asyncio
+async def test_tool_schemas_no_fake_refs_optional_ref_soul_routing_and_launch_with_text_approval(
+    tmp_path: Path,
+) -> None:
+    """Verify zero hardcoded fake @refs in tool schemas, optional ref on type/set_value,
+    SOUL.md one-call launch+text routing, and HIGH Approval + Secret Guard on desktop_launch.text."""
+    import re
+
+    from app.agents.assistant import load_prompt_file
+
+    settings, store, hub, ledger = await _build_desktop_stack(tmp_path)
+    owner = Principal.from_user_id(OWNER_USER_ID)
+    approval_store = ApprovalStore(settings.data_dir / "ai_agent.db")
+
+    try:
+        await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+        tools = {t.name: t for t in build_desktop_tools(owner, hub, settings=settings)}
+
+        # 1. Zero hardcoded fake @ref literals (like @s8f3k2p9:e1) in any tool or field description
+        fake_ref_pattern = re.compile(r"@[A-Za-z0-9_.-]+:[A-Za-z0-9_.-]+")
+        for tool_name, tool_obj in tools.items():
+            desc = str(getattr(tool_obj, "description", "") or "")
+            assert not fake_ref_pattern.search(desc), f"Fake @ref example in {tool_name} description"
+            schema = tool_obj.parameters()
+            schema_json = json.dumps(schema, ensure_ascii=False)
+            assert "@s8f3k2p9" not in schema_json
+            assert not fake_ref_pattern.search(schema_json), f"Fake @ref example in {tool_name} schema"
+
+        # 2. ref is optional on desktop_type & desktop_set_value; text is optional on desktop_launch
+        type_schema = tools["desktop_type"].parameters()
+        assert "text" in type_schema.get("required", [])
+        assert "ref" not in type_schema.get("required", [])
+
+        set_schema = tools["desktop_set_value"].parameters()
+        assert "value" in set_schema.get("required", [])
+        assert "ref" not in set_schema.get("required", [])
+
+        launch_schema = tools["desktop_launch"].parameters()
+        assert "app" in launch_schema.get("required", [])
+        assert "text" in launch_schema.get("properties", {})
+        assert "text" not in launch_schema.get("required", [])
+
+        # 3. SOUL.md instructs one-call desktop_launch(app=..., text=...) and forbids fake @refs
+        soul_text = load_prompt_file("SOUL.md")
+        assert 'desktop_launch(app="Notepad", text="...")' in soul_text
+        assert "never invent or guess fake `@ref` IDs" in soul_text
+
+        # 4. desktop_launch(app="Notepad", text="Chuẩn bị làm việc A") pauses for HIGH Approval with text verbatim
+        launch_args = {"app": "Notepad", "text": "Chuẩn bị làm việc A"}
+        gate = RiskGateMiddleware(
+            user=owner,
+            session_id="sess_launch_text",
+            settings=settings,
+            ledger=ledger,
+            approval_store=approval_store,
+        )
+        ctx = FunctionInvocationContext(function=tools["desktop_launch"], arguments=launch_args)
+
+        async def _never() -> None:
+            raise AssertionError("desktop_launch must pause for HIGH Approval Request")
+
+        with pytest.raises(MiddlewareTermination):
+            await gate.process(ctx, _never)
+
+        assert gate.pending_approval is not None
+        assert gate.pending_approval.tool_name == "desktop_launch"
+        assert gate.pending_approval.risk_tier == "high"
+        assert gate.pending_approval.arguments == launch_args
+        stored = await approval_store.get_by_id(gate.pending_approval.approval_id)
+        assert stored is not None
+        assert stored["arguments"] == launch_args
+        assert stored["requires_owner"] is True
+
+        # Approved replay passes text cleanly through DesktopNodeHub
+        replayed = _tool_text(await tools["desktop_launch"].invoke(arguments=launch_args))
+        assert '"action": "desktop_launch"' in replayed
+        assert "Chuẩn bị làm việc A" in replayed
+
+        # 5. Secret Guard blocks inline secrets in desktop_launch.text before Approval AND on direct invoke
+        secret_launch_args = {
+            "app": "Notepad",
+            "text": "OPENAI_API_KEY=sk-proj-launchsecret123456789012345",
+        }
+        sec_gate = RiskGateMiddleware(
+            user=owner,
+            session_id="sess_launch_secret",
+            settings=settings,
+            ledger=ledger,
+            approval_store=approval_store,
+        )
+        sec_ctx = FunctionInvocationContext(
+            function=tools["desktop_launch"],
+            arguments=secret_launch_args,
+        )
+        await sec_gate.process(sec_ctx, _never)
+        assert sec_gate.pending_approval is None
+        assert "AccessDenied" in str(sec_ctx.result)
+        assert "sk-proj-launchsecret123456789012345" not in str(sec_ctx.result)
+
+        with pytest.raises(PermissionError, match="Secret Guard"):
+            await tools["desktop_launch"].invoke(arguments=secret_launch_args)
+
+        # 6. desktop_type & desktop_set_value work with omitted ref through approval and replay
+        type_out = _tool_text(
+            await tools["desktop_type"].invoke(arguments={"text": "Direct text", "app": "Notepad"})
+        )
+        assert '"action": "desktop_type"' in type_out
+        assert '"ref"' not in type_out
+
+        set_out = _tool_text(
+            await tools["desktop_set_value"].invoke(arguments={"value": "Direct val", "app": "Notepad"})
+        )
+        assert '"action": "desktop_set_value"' in set_out
+        assert '"ref"' not in set_out
+
+        assert verify_receipt_chain(ledger.jsonl_path)["valid"] is True
+        assert "sk-proj-launchsecret123456789012345" not in ledger.jsonl_path.read_text(encoding="utf-8")
+    finally:
+        await hub.aclose()

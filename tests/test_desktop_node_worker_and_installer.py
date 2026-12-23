@@ -922,3 +922,200 @@ async def test_worker_reconnect_backoff_heartbeat_and_local_snap_mismatch(
     assert mismatch_reply.get("ok") is False
     assert mismatch_reply.get("error_code") == "policy"
     assert "mismatches target app" in str(mismatch_reply.get("error") or "")
+
+
+@pytest.mark.asyncio
+async def test_e2e_worker_launch_with_text_and_auto_resolve_type_over_websocket(
+    tmp_path: Path,
+) -> None:
+    """End-to-end DesktopNodeHub -> WebSocket -> DesktopNodeWorker -> AgentDesktopMCPClient
+    verification for single-call desktop_launch(..., text=...) and omitted/stale-ref desktop_type."""
+    mock_script = tmp_path / "mock_launch_type_mcp.py"
+    mock_script.write_text(
+        textwrap.dedent(
+            """
+            import json
+            import sys
+
+            def send(obj):
+                sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+                sys.stdout.flush()
+
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                params = msg.get("params") or {}
+
+                if method == "initialize":
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                            "capabilities": {"tools": {}},
+                            "serverInfo": {"name": "mock-e2e-desktop", "version": "1.4.1"},
+                        },
+                    })
+                    continue
+                if method == "notifications/initialized":
+                    continue
+                if method != "tools/call":
+                    continue
+
+                name = params.get("name", "")
+                args = params.get("arguments") or {}
+
+                if name == "desktop_status":
+                    payload = {"driver": "uia", "healthy": True}
+                elif name == "desktop_snapshot":
+                    app_name = str(args.get("app") or "Notepad")
+                    payload = {
+                        "command": "snapshot",
+                        "data": {
+                            "app": app_name,
+                            "tree": {
+                                "role": "window",
+                                "name": f"Untitled - {app_name}",
+                                "children": [
+                                    {
+                                        "ref_id": "@s_ws:e5",
+                                        "role": "document",
+                                        "role_description": "edit",
+                                        "name": "Text editor",
+                                        "available_actions": ["Focus", "TypeText", "SetValue"],
+                                    }
+                                ],
+                            },
+                        },
+                    }
+                elif name == "desktop_type" and str(args.get("ref_id") or args.get("ref") or "") == "@s_stale:e9":
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [{"type": "text", "text": "STALE_REF: element no longer valid"}],
+                            "isError": True,
+                        },
+                    })
+                    continue
+                else:
+                    payload = {"action": name, "arguments": args, "ok": True}
+
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                        "isError": False,
+                    },
+                })
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    app, server, server_task, base_url = await _start_live_core(tmp_path)
+    worker: DesktopNodeWorker | None = None
+    worker_task: asyncio.Task[None] | None = None
+    try:
+        hub = app.state.desktop_node_hub
+        node_store = app.state.desktop_node_store
+        desktop_store = app.state.desktop_store
+
+        pair_code, _, _ = await node_store.create_pairing_code(
+            created_by=OWNER_USER_ID,
+            node_name="LaunchType PC",
+            ttl_seconds=300,
+        )
+        creds = await asyncio.to_thread(
+            pair_with_server,
+            base_url,
+            pair_code,
+            name="LaunchType PC",
+            cred_path=tmp_path / "creds" / "node.json",
+        )
+        worker = DesktopNodeWorker(
+            creds,
+            heartbeat_seconds=2.0,
+            call_timeout_seconds=10.0,
+            reconnect_initial_seconds=0.1,
+            reconnect_max_seconds=0.5,
+            desktop_command_override=(sys.executable, str(mock_script)),
+        )
+        worker.mcp_client._launch_text_retry_delays = (0.01, 0.01, 0.01, 0.01)
+        worker_task = asyncio.create_task(worker.run())
+
+        await _wait_until(
+            lambda: (
+                (conn := hub.get_connection(creds.node_id)) is not None
+                and conn.driver_healthy is True
+            ),
+            timeout=10.0,
+        )
+
+        await desktop_store.update_config(
+            enabled=True,
+            allowed_apps=["Notepad"],
+            updated_by=OWNER_USER_ID,
+        )
+
+        # 1. Single-call desktop_launch(app="Notepad", text="Chuẩn bị làm việc A") over WebSocket
+        launch_res = await hub.call_tool(
+            "desktop_launch",
+            {"app": "Notepad", "text": "Chuẩn bị làm việc A"},
+            node_id=creds.node_id,
+        )
+        assert launch_res["ok"] is True
+        assert launch_res["result"]["ok"] is True
+        assert launch_res["result"]["text_typed"] is True
+        assert launch_res["result"]["target_ref"] == "@s_ws:e5"
+        assert launch_res["result"]["type_result"]["arguments"]["text"] == "Chuẩn bị làm việc A"
+
+        # 2. Omitted-ref desktop_type over WebSocket auto-resolves Notepad editor
+        type_res = await hub.call_tool(
+            "desktop_type",
+            {"text": "Second line", "app": "Notepad"},
+            node_id=creds.node_id,
+        )
+        assert type_res["ok"] is True
+        assert type_res["result"]["arguments"]["ref_id"] == "@s_ws:e5"
+        assert type_res["result"]["arguments"]["text"] == "Second line"
+
+        # 3. Stale-ref desktop_type over WebSocket recovers automatically
+        stale_res = await hub.call_tool(
+            "desktop_type",
+            {"ref": "@s_stale:e9", "text": "Recovered line", "app": "Notepad"},
+            node_id=creds.node_id,
+        )
+        assert stale_res["ok"] is True
+        assert stale_res["result"]["arguments"]["ref_id"] == "@s_ws:e5"
+        assert stale_res["result"]["arguments"]["text"] == "Recovered line"
+
+        # 4. Allowlist still blocks disallowed app for launch+text and omitted-ref type
+        from app.desktop.guards import DesktopPolicyError
+
+        with pytest.raises(DesktopPolicyError, match="not in Owner's"):
+            await hub.call_tool(
+                "desktop_launch",
+                {"app": "Calculator", "text": "blocked"},
+                node_id=creds.node_id,
+            )
+        with pytest.raises(DesktopPolicyError, match="not in Owner's"):
+            await hub.call_tool(
+                "desktop_type",
+                {"text": "blocked", "app": "Calculator"},
+                node_id=creds.node_id,
+            )
+    finally:
+        if worker is not None:
+            await worker.aclose()
+        if worker_task is not None and not worker_task.done():
+            worker_task.cancel()
+            with pytest.raises((asyncio.CancelledError, Exception)):
+                await worker_task
+        server.should_exit = True
+        await asyncio.wait_for(server_task, timeout=10.0)

@@ -829,7 +829,7 @@ def test_normalize_mcp_arguments_matches_agent_desktop_v1_4_schemas() -> None:
         "desktop_press",
         {"key": "Enter", "modifiers": ["Control", "Shift"], "ref": "@s1:e5", "app": "Notepad"},
     ) == {"combo": "ctrl+shift+return", "app": "Notepad"}
-    assert normalize_mcp_arguments("desktop_launch", {"app": "Notepad"}) == {
+    assert normalize_mcp_arguments("desktop_launch", {"app": "Notepad", "text": "Chuẩn bị làm việc A"}) == {
         "app": "Notepad",
         "activate": True,
         "timeout": 8000,
@@ -846,3 +846,355 @@ def test_normalize_mcp_arguments_matches_agent_desktop_v1_4_schemas() -> None:
     from app.desktop.guards import extract_snapshot_app
 
     assert extract_snapshot_app({"command": "snapshot", "data": {"app": "Notepad.exe"}}) == "Notepad.exe"
+
+
+def test_find_editable_text_ref_nested_flat_priority_and_sensitive_exclusion() -> None:
+    from app.desktop.guards import find_editable_text_ref
+
+    # 1. Windows 11 Notepad nested agent-desktop v1.4 tree: tier-1 (action + editable role) beats earlier combobox
+    notepad_tree = {
+        "command": "snapshot",
+        "data": {
+            "app": "Notepad.exe",
+            "window": {"id": "w-1", "title": "Untitled - Notepad"},
+            "tree": {
+                "role": "window",
+                "name": "Untitled - Notepad",
+                "children": [
+                    {
+                        "ref_id": "@s_np:e1",
+                        "role": "button",
+                        "name": "File",
+                        "available_actions": ["Click"],
+                    },
+                    {
+                        "ref_id": "@s_np:e2",
+                        "role": "combobox",
+                        "name": "Zoom",
+                    },
+                    {
+                        "ref_id": "@s_np:e5",
+                        "role": "document",
+                        "role_description": "edit",
+                        "name": "Text editor",
+                        "available_actions": ["Focus", "TypeText", "SetValue"],
+                    },
+                ],
+            },
+        },
+    }
+    assert find_editable_text_ref(notepad_tree) == "@s_np:e5"
+    assert find_editable_text_ref(json.dumps(notepad_tree, ensure_ascii=False)) == "@s_np:e5"
+
+    # 2. Flat element list without available_actions falls back to tier-2 editable role
+    flat_payload = {
+        "app": "Notepad",
+        "elements": [
+            {"ref": "@s_flat:e1", "role": "button", "name": "Save"},
+            {"ref": "@s_flat:e2", "role": "textbox", "name": "Editor"},
+        ],
+    }
+    assert find_editable_text_ref(flat_payload) == "@s_flat:e2"
+
+    # 3. Tier-3 action-only fallback when role is custom
+    action_only = {
+        "elements": [
+            {"ref_id": "@s_act:e3", "role": "custom_canvas", "available_actions": ["SetValue"]},
+        ]
+    }
+    assert find_editable_text_ref(action_only) == "@s_act:e3"
+
+    # 4. Never selects sensitive (password/OTP/secret) or disabled/readonly fields
+    sensitive_only = {
+        "elements": [
+            {"ref": "@s_sec:e1", "role": "password", "name": "Pass", "available_actions": ["TypeText"]},
+            {"ref": "@s_sec:e2", "role": "textbox", "is_password": True, "available_actions": ["TypeText"]},
+            {"ref": "@s_sec:e3", "role": "textbox", "name": "Enter OTP", "available_actions": ["TypeText"]},
+            {"ref": "@s_sec:e4", "role": "edit", "role_description": "Password box", "available_actions": ["SetValue"]},
+            {"ref": "@s_sec:e5", "role": "textbox", "name": "Read only", "readonly": True, "available_actions": ["TypeText"]},
+            {"ref": "@s_sec:e6", "role": "textbox", "name": "Disabled", "enabled": False, "available_actions": ["TypeText"]},
+        ]
+    }
+    assert find_editable_text_ref(sensitive_only) == ""
+
+    mixed_sensitive = {
+        "elements": [
+            *sensitive_only["elements"],
+            {"ref": "@s_sec:e9", "role": "textarea", "name": "Notes", "available_actions": ["TypeText"]},
+        ]
+    }
+    assert find_editable_text_ref(mixed_sensitive) == "@s_sec:e9"
+
+    # 5. Depth guard > 32 returns empty cleanly without RecursionError
+    deep: dict[str, object] = {
+        "ref_id": "@s_deep:e1",
+        "role": "textbox",
+        "available_actions": ["TypeText"],
+    }
+    for _ in range(40):
+        deep = {"children": [deep]}
+    assert find_editable_text_ref(deep) == ""
+
+
+AUTO_RESOLVE_MCP_SERVER_CODE = textwrap.dedent(
+    """
+    import json
+    import sys
+
+    snap_count = 0
+
+    def send(obj):
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+        sys.stdout.flush()
+
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        msg = json.loads(line)
+        method = msg.get("method")
+        req_id = msg.get("id")
+        params = msg.get("params") or {}
+
+        if method == "initialize":
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "auto-resolve-mock", "version": "1.4.1"},
+                },
+            })
+            continue
+        if method == "notifications/initialized":
+            continue
+        if method != "tools/call":
+            continue
+
+        name = params.get("name", "")
+        args = params.get("arguments") or {}
+
+        if name == "desktop_launch":
+            if "text" in args:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "unexpected field `text` on desktop_launch"}],
+                        "isError": True,
+                    },
+                })
+                continue
+            payload = {"command": "launch", "ok": True, "app": args.get("app", ""), "args": args}
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            })
+            continue
+
+        if name == "desktop_snapshot":
+            snap_count += 1
+            app = str(args.get("app") or "")
+            if app.lower() == "slownotepad" and snap_count == 1:
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": "WINDOW_NOT_FOUND: app still starting"}],
+                        "isError": True,
+                    },
+                })
+                continue
+            if app.lower() == "calculator":
+                payload = {
+                    "command": "snapshot",
+                    "data": {
+                        "app": "Calculator",
+                        "tree": {
+                            "role": "window",
+                            "name": "Calculator",
+                            "children": [
+                                {"ref_id": "@s_calc:e1", "role": "button", "name": "Seven", "available_actions": ["Click"]},
+                            ],
+                        },
+                    },
+                }
+            elif app.lower() == "untrusted":
+                payload = {
+                    "command": "snapshot",
+                    "data": {
+                        "app": "1Password",
+                        "tree": {
+                            "role": "window",
+                            "name": "1Password",
+                            "children": [
+                                {"ref_id": "@s_1p:e1", "role": "textbox", "name": "Search", "available_actions": ["TypeText"]},
+                            ],
+                        },
+                    },
+                }
+            else:
+                payload = {
+                    "command": "snapshot",
+                    "data": {
+                        "app": app or "Notepad.exe",
+                        "tree": {
+                            "role": "window",
+                            "name": "Untitled - Notepad",
+                            "children": [
+                                {"ref_id": f"@s_live{snap_count}:e1", "role": "button", "name": "File", "available_actions": ["Click"]},
+                                {
+                                    "ref_id": f"@s_live{snap_count}:e5",
+                                    "role": "document",
+                                    "role_description": "edit",
+                                    "name": "Text editor",
+                                    "available_actions": ["Focus", "TypeText", "SetValue"],
+                                },
+                            ],
+                        },
+                    },
+                }
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            })
+            continue
+
+        if name in ("desktop_type", "desktop_set_value"):
+            ref_id = str(args.get("ref_id") or args.get("ref") or "")
+            if ref_id == "@s_stale:e1":
+                err_code = "STALE_REF" if name == "desktop_type" else "REF_NOT_FOUND"
+                send({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": f"{err_code}: element {ref_id} no longer exists"}],
+                        "isError": True,
+                    },
+                })
+                continue
+            payload = {"action": name, "ref_id": ref_id, "args": args, "ok": True}
+            send({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": False,
+                },
+            })
+            continue
+    """
+)
+
+
+@pytest.mark.asyncio
+async def test_auto_resolve_editable_ref_and_launch_with_text(tmp_path: Path) -> None:
+    from app.desktop.guards import DesktopError
+
+    script = tmp_path / "auto_resolve_mcp.py"
+    script.write_text(AUTO_RESOLVE_MCP_SERVER_CODE, encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "sandbox",
+        agent_desktop_binary=sys.executable,
+        agent_desktop_call_timeout_seconds=5.0,
+    )
+    store = DesktopConfigStore(data_dir / "ai_agent.db", settings=settings)
+    client = AgentDesktopMCPClient(
+        store,
+        settings=settings,
+        mcp_args=(str(script),),
+        launch_text_retry_delays=(0.01, 0.01, 0.01, 0.01),
+    )
+    try:
+        # 1. With allowlist ["Notepad", "SlowNotepad"]: auto-resolve omitted ref & recover stale ref
+        await store.update_config(
+            enabled=True,
+            allowed_apps=["Notepad", "SlowNotepad"],
+            updated_by="owner",
+        )
+
+        # Omitted ref on desktop_type auto-snapshots Notepad and resolves @s_live*:e5
+        res_type = await client.call_tool("desktop_type", {"text": "Hello Auto", "app": "Notepad"})
+        assert res_type["ok"] is True
+        assert res_type["result"]["ref_id"].endswith(":e5")
+        assert res_type["result"]["args"]["text"] == "Hello Auto"
+
+        # Omitted ref on desktop_set_value auto-snapshots Notepad and resolves @s_live*:e5
+        res_set = await client.call_tool("desktop_set_value", {"value": "Value Auto", "app": "Notepad"})
+        assert res_set["ok"] is True
+        assert res_set["result"]["ref_id"].endswith(":e5")
+        assert res_set["result"]["args"]["value"] == "Value Auto"
+
+        # Stale ref on desktop_type & desktop_set_value recovers automatically in one retry
+        res_recover_type = await client.call_tool(
+            "desktop_type",
+            {"ref": "@s_stale:e1", "text": "Recovered type", "app": "Notepad"},
+        )
+        assert res_recover_type["ok"] is True
+        assert res_recover_type["result"]["ref_id"].endswith(":e5")
+        assert res_recover_type["result"]["args"]["text"] == "Recovered type"
+
+        res_recover_set = await client.call_tool(
+            "desktop_set_value",
+            {"ref": "@s_stale:e1", "value": "Recovered value", "app": "Notepad"},
+        )
+        assert res_recover_set["ok"] is True
+        assert res_recover_set["result"]["ref_id"].endswith(":e5")
+        assert res_recover_set["result"]["args"]["value"] == "Recovered value"
+
+        # Non-empty allowlist STILL blocks disallowed apps on omitted ref
+        with pytest.raises(DesktopPolicyError, match="not in Owner's"):
+            await client.call_tool("desktop_type", {"text": "Blocked", "app": "Calculator"})
+
+        # 2. Single-approval desktop_launch(..., text=...) retries until window appears and types text
+        res_launch = await client.call_tool(
+            "desktop_launch",
+            {"app": "SlowNotepad", "text": "Chuẩn bị làm việc A"},
+        )
+        assert res_launch["ok"] is True
+        launch_data = res_launch["result"]
+        assert launch_data["ok"] is True
+        assert launch_data["text_typed"] is True
+        assert launch_data["target_ref"].endswith(":e5")
+        assert launch_data["type_result"]["args"]["text"] == "Chuẩn bị làm việc A"
+
+        # 3. Full-control mode (empty allowlist): app with no editable field behaves clearly
+        await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
+
+        with pytest.raises(DesktopError, match="editable text field"):
+            await client.call_tool("desktop_type", {"text": "No box", "app": "Calculator"})
+
+        res_calc_launch = await client.call_tool(
+            "desktop_launch",
+            {"app": "Calculator", "text": "123"},
+        )
+        assert res_calc_launch["ok"] is True
+        calc_data = res_calc_launch["result"]
+        assert calc_data["ok"] is True
+        assert calc_data["text_typed"] is False
+        assert calc_data["target_ref"] is None
+        assert "no editable text field" in calc_data["text_entry_error"].lower()
+
+        # 4. Kill Switch aborts desktop_launch(..., text=...) polling sleep immediately
+        client._launch_text_retry_delays = (5.0, 5.0, 5.0, 5.0)
+        launch_task = asyncio.create_task(
+            client.call_tool("desktop_launch", {"app": "Notepad", "text": "Aborted text"})
+        )
+        await asyncio.sleep(0.1)
+        await client.kill_switch("owner", reason="abort_launch_text")
+        with pytest.raises(DesktopPolicyError, match="kill-switch"):
+            await asyncio.wait_for(launch_task, timeout=1.5)
+    finally:
+        await client.aclose()

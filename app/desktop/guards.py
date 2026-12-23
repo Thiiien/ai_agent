@@ -71,6 +71,7 @@ _SENSITIVE_OTP_META_RE = re.compile(
 )
 _SENSITIVE_META_KEYS: tuple[str, ...] = (
     "role",
+    "role_description",
     "name",
     "label",
     "title",
@@ -78,6 +79,11 @@ _SENSITIVE_META_KEYS: tuple[str, ...] = (
     "aria_label",
     "type",
 )
+_PRIMARY_EDITABLE_ROLES: frozenset[str] = frozenset(
+    {"textfield", "textarea", "document", "edit", "textbox", "richedit"}
+)
+_FALLBACK_EDITABLE_ROLES: frozenset[str] = _PRIMARY_EDITABLE_ROLES | frozenset({"combobox"})
+_TEXT_ENTRY_ACTIONS: frozenset[str] = frozenset({"typetext", "setvalue"})
 _SENSITIVE_VALUE_KEYS: frozenset[str] = frozenset({"value", "text"})
 _DESKTOP_EXTRA_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(
@@ -461,6 +467,89 @@ def _sensitive_node_redaction_token(node: Mapping[str, Any]) -> str | None:
         if _SENSITIVE_OTP_META_RE.search(raw_meta):
             has_otp = True
     return REDACTED_OTP_TOKEN if has_otp else None
+
+
+def _is_sensitive_node(node: Mapping[str, Any]) -> bool:
+    return _sensitive_node_redaction_token(node) is not None
+
+
+def _normalize_ui_token(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[\s_-]+", "", raw.strip().casefold())
+
+
+def find_editable_text_ref(snapshot_payload: Any) -> str:
+    """Locate the primary non-sensitive editable text field @ref from an accessibility snapshot."""
+    if isinstance(snapshot_payload, str):
+        parsed = parse_json_container(snapshot_payload)
+        if parsed is None:
+            return ""
+        snapshot_payload = parsed
+
+    tier1 = ""
+    tier2 = ""
+    tier3 = ""
+
+    def _walk(obj: Any, depth: int) -> None:
+        nonlocal tier1, tier2, tier3
+        if tier1 or depth > _MAX_SANITIZE_DEPTH:
+            return
+        if isinstance(obj, Mapping):
+            if obj.get("is_password") is True or obj.get("isPassword") is True:
+                return
+
+            disabled = (
+                obj.get("enabled") is False
+                or obj.get("is_enabled") is False
+                or obj.get("disabled") is True
+                or obj.get("readonly") is True
+                or obj.get("read_only") is True
+            )
+            raw_ref = obj.get("ref_id")
+            if not (isinstance(raw_ref, str) and raw_ref.strip()):
+                raw_ref = obj.get("ref")
+            ref = (
+                raw_ref.strip()
+                if isinstance(raw_ref, str) and _ELEMENT_REF_RE.fullmatch(raw_ref.strip())
+                else ""
+            )
+
+            if ref and not disabled and not _is_sensitive_node(obj):
+                role_norm = _normalize_ui_token(obj.get("role"))
+                raw_actions = obj.get("available_actions")
+                if not isinstance(raw_actions, (list, tuple)):
+                    raw_actions = obj.get("actions")
+                actions_norm: set[str] = set()
+                if isinstance(raw_actions, (list, tuple)):
+                    for act in raw_actions:
+                        tok = _normalize_ui_token(act)
+                        if tok:
+                            actions_norm.add(tok)
+                has_text_action = bool(actions_norm & _TEXT_ENTRY_ACTIONS)
+
+                if has_text_action and role_norm in _PRIMARY_EDITABLE_ROLES:
+                    tier1 = ref
+                    return
+                if not tier2 and role_norm in _FALLBACK_EDITABLE_ROLES:
+                    tier2 = ref
+                elif not tier3 and has_text_action:
+                    tier3 = ref
+
+            for val in obj.values():
+                if tier1:
+                    return
+                if isinstance(val, (Mapping, list, tuple)):
+                    _walk(val, depth + 1)
+        elif isinstance(obj, (list, tuple)):
+            for item in obj:
+                if tier1:
+                    return
+                if isinstance(item, (Mapping, list, tuple)):
+                    _walk(item, depth + 1)
+
+    _walk(snapshot_payload, 0)
+    return tier1 or tier2 or tier3
 
 
 def _sanitize_recursive(value: Any, *, key_name: str = "", _depth: int = 0) -> Any:

@@ -220,8 +220,9 @@ def build_desktop_tools(
         description=(
             "Khởi chạy / mở mới một ứng dụng máy tính trên Desktop Node của Owner "
             "(ví dụ: mở Notepad, Calculator; tuân thủ app allowlist nếu Owner cấu hình). "
-            "Dùng công cụ này khi Owner yêu cầu mở một ứng dụng "
-            "(mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
+            "Nếu Owner muốn mở ứng dụng VÀ viết/tạo/nhập nội dung văn bản bên trong, "
+            "hãy truyền luôn nội dung đó vào tham số text để hoàn tất trong MỘT lần phê duyệt "
+            "(chặn mật khẩu/API key; mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
     async def desktop_launch(
@@ -229,6 +230,15 @@ def build_desktop_tools(
             str,
             Field(description="Tên ứng dụng cần khởi chạy (ví dụ: 'Notepad')"),
         ],
+        text: Annotated[
+            str,
+            Field(
+                description=(
+                    "Nội dung văn bản tùy chọn cần tự động nhập vào khung soạn thảo chính ngay sau khi "
+                    "mở ứng dụng (không chứa mật khẩu hoặc khóa bí mật)"
+                )
+            ),
+        ] = "",
         args: Annotated[
             list[str] | None,
             Field(description="Tham số dòng lệnh tùy chọn cho ứng dụng (không chứa khóa bí mật)"),
@@ -239,6 +249,8 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {"app": app.strip()}
+        if text:
+            payload["text"] = text
         if args:
             payload["args"] = [str(a) for a in args]
         return await _invoke_desktop("desktop_launch", payload, node_id=node_id)
@@ -284,7 +296,7 @@ def build_desktop_tools(
     async def desktop_click(
         ref: Annotated[
             str,
-            Field(description="Mã phần tử @ref lấy từ desktop_snapshot (ví dụ '@s8f3k2p9:e1')"),
+            Field(description="Mã phần tử @ref thật lấy trực tiếp từ desktop_snapshot (không tự bịa mã @ref)"),
         ],
         app: Annotated[
             str,
@@ -314,22 +326,28 @@ def build_desktop_tools(
 
     @tool(
         description=(
-            "Nhập văn bản vào phần tử giao diện theo mã @ref (chặn mật khẩu/API key; "
+            "Nhập văn bản vào ứng dụng hoặc phần tử @ref (có thể bỏ trống ref cùng với app "
+            "để Desktop Node tự động chụp snapshot và tìm khung nhập liệu chính; chặn mật khẩu/API key; "
             "mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
     async def desktop_type(
-        ref: Annotated[
-            str,
-            Field(description="Mã phần tử @ref lấy từ desktop_snapshot"),
-        ],
         text: Annotated[
             str,
             Field(description="Nội dung văn bản cần nhập (không chứa mật khẩu hoặc khóa bí mật)"),
         ],
+        ref: Annotated[
+            str,
+            Field(
+                description=(
+                    "Mã phần tử @ref thật lấy từ desktop_snapshot (tùy chọn — bỏ trống cùng với app "
+                    "để tự động tìm khung nhập liệu chính; không tự bịa mã @ref)"
+                )
+            ),
+        ] = "",
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn, khuyến nghị khi bỏ trống ref)"),
         ] = "",
         clear_first: Annotated[
             bool,
@@ -345,33 +363,40 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {
-            "ref": ref.strip(),
             "text": text,
             "clear_first": bool(clear_first),
             "submit": bool(submit),
         }
+        if ref.strip():
+            payload["ref"] = ref.strip()
         if app.strip():
             payload["app"] = app.strip()
         return await _invoke_desktop("desktop_type", payload, node_id=node_id)
 
     @tool(
         description=(
-            "Gán giá trị trực tiếp cho trường nhập liệu theo mã @ref (chặn mật khẩu/API key; "
+            "Gán giá trị trực tiếp cho trường nhập liệu trên ứng dụng (có thể bỏ trống ref cùng với app "
+            "để Desktop Node tự động chụp snapshot và tìm khung nhập liệu chính; chặn mật khẩu/API key; "
             "mức rủi ro HIGH — luôn cần phê duyệt của Owner)."
         )
     )
     async def desktop_set_value(
-        ref: Annotated[
-            str,
-            Field(description="Mã phần tử @ref lấy từ desktop_snapshot"),
-        ],
         value: Annotated[
             str,
             Field(description="Giá trị cần gán (không chứa mật khẩu hoặc khóa bí mật)"),
         ],
+        ref: Annotated[
+            str,
+            Field(
+                description=(
+                    "Mã phần tử @ref thật lấy từ desktop_snapshot (tùy chọn — bỏ trống cùng với app "
+                    "để tự động tìm khung nhập liệu chính; không tự bịa mã @ref)"
+                )
+            ),
+        ] = "",
         app: Annotated[
             str,
-            Field(description="Tên ứng dụng mục tiêu (tùy chọn)"),
+            Field(description="Tên ứng dụng mục tiêu (tùy chọn, khuyến nghị khi bỏ trống ref)"),
         ] = "",
         node_id: Annotated[
             str | None,
@@ -379,9 +404,10 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {
-            "ref": ref.strip(),
             "value": value,
         }
+        if ref.strip():
+            payload["ref"] = ref.strip()
         if app.strip():
             payload["app"] = app.strip()
         return await _invoke_desktop("desktop_set_value", payload, node_id=node_id)

@@ -22,6 +22,8 @@ from app.desktop.guards import (
     enforce_app_policy_pre,
     enforce_snapshot_policy_post,
     evaluate_driver_health,
+    extract_target_app,
+    find_editable_text_ref,
     parse_json_container,
     sanitize_desktop_output,
     sanitize_desktop_text,
@@ -46,6 +48,16 @@ _STDIO_STREAM_LIMIT_BYTES = 4 * 1024 * 1024
 _STDERR_TAIL_LINES = 40
 _STDERR_LINE_MAX_CHARS = 240
 _CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
+_DEFAULT_LAUNCH_TEXT_RETRY_DELAYS: tuple[float, ...] = (0.35, 0.6, 0.9, 1.2)
+_STALE_REF_ERROR_MARKERS: tuple[str, ...] = (
+    "stale_ref",
+    "ref_not_found",
+    "not_found",
+    "invalid_ref",
+    "unknown ref",
+    "missing field `ref_id`",
+    "missing field 'ref_id'",
+)
 _SENSITIVE_ENV_RE = re.compile(
     r"(?:_(?:KEY|TOKEN|SECRET|PASSWORD|PASS|CREDENTIAL)|^DATABASE_URL$|^AEGIS.*TOKEN|^GOOGLE_OAUTH_|^(?:APIKEY|TOKEN|SECRET|PASSWORD)$)",
     re.IGNORECASE,
@@ -273,6 +285,13 @@ def _pick_ambiguous_window_id(mcp_result: Any) -> str:
     return str(first.get("id") or "").strip() if isinstance(first, Mapping) else ""
 
 
+def _is_stale_or_missing_ref_error(exc: Exception) -> bool:
+    if isinstance(exc, (DesktopPolicyError, DesktopTimeoutError, DesktopUnavailableError)):
+        return False
+    msg = str(exc).casefold()
+    return any(marker in msg for marker in _STALE_REF_ERROR_MARKERS)
+
+
 class AgentDesktopMCPClient:
     """Stdlib JSON-RPC 2.0 stdio MCP client for optional, Owner-gated agent-desktop automation."""
 
@@ -287,6 +306,7 @@ class AgentDesktopMCPClient:
         max_output_chars: int | None = None,
         mcp_args: Sequence[str] = ("--headed", "mcp"),
         desktop_command_override: Sequence[str] | None = None,
+        launch_text_retry_delays: Sequence[float] = _DEFAULT_LAUNCH_TEXT_RETRY_DELAYS,
     ) -> None:
         self.store = store
         self.settings = settings or store.settings
@@ -318,7 +338,10 @@ class AgentDesktopMCPClient:
         )
         # Programmatic/test injection only; never exposed via HTTP API.
         self._command_override: tuple[str, ...] | None = override_parts or None
+        delays = tuple(max(0.0, float(d)) for d in launch_text_retry_delays)
+        self._launch_text_retry_delays: tuple[float, ...] = delays or _DEFAULT_LAUNCH_TEXT_RETRY_DELAYS
         self._lock = asyncio.Lock()
+        self._abort_event = asyncio.Event()
         self._proc: asyncio.subprocess.Process | None = None
         self._running_signature: tuple[str, tuple[str, ...], str] | None = None
         self._stderr_task: asyncio.Task[None] | None = None
@@ -702,6 +725,39 @@ class AgentDesktopMCPClient:
                         return self._extract_mcp_result(retry_resp.get("result"))
             raise
 
+    async def _resolve_editable_ref_unlocked(
+        self,
+        config: DesktopConfig,
+        *,
+        target_app: str,
+        allowed_apps: Sequence[str],
+        call_gen: int,
+    ) -> str:
+        if self._generation != call_gen:
+            raise DesktopPolicyError(
+                "Desktop automation was disabled by kill-switch during execution."
+            )
+        snap_args: dict[str, Any] = {"interactive_only": True, "max_depth": 8}
+        if target_app:
+            snap_args["app"] = target_app
+        snap_payload = await self._invoke_tool_unlocked(config, "desktop_snapshot", snap_args)
+        if self._generation != call_gen:
+            raise DesktopPolicyError(
+                "Desktop automation was disabled by kill-switch during execution."
+            )
+        new_active, post_err = enforce_snapshot_policy_post(
+            "desktop_snapshot",
+            snap_payload,
+            allowed_apps,
+            target_app=target_app,
+            snapshot_apps=self._snapshot_apps,
+            last_active_app=self._last_active_app,
+        )
+        self._last_active_app = new_active
+        if post_err is not None:
+            raise post_err
+        return find_editable_text_ref(snap_payload)
+
     async def call_tool(
         self,
         tool_name: str,
@@ -726,7 +782,131 @@ class AgentDesktopMCPClient:
 
             target_app = self._enforce_app_policy_pre(clean_tool, args_dict, config.allowed_apps)
             call_gen = self._generation
-            raw_payload = await self._invoke_tool_unlocked(config, clean_tool, args_dict)
+            abort_event = asyncio.Event()
+            self._abort_event = abort_event
+            if self._generation != call_gen:
+                raise DesktopPolicyError(
+                    "Desktop automation was disabled by kill-switch during execution."
+                )
+
+            if clean_tool in ("desktop_type", "desktop_set_value"):
+                ref_val = str(args_dict.get("ref_id") or args_dict.get("ref") or "").strip()
+                if not ref_val:
+                    resolved_ref = await self._resolve_editable_ref_unlocked(
+                        config,
+                        target_app=target_app,
+                        allowed_apps=config.allowed_apps,
+                        call_gen=call_gen,
+                    )
+                    if not resolved_ref:
+                        app_hint = f" '{target_app}'" if target_app else ""
+                        raise DesktopError(
+                            f"Could not find an editable text field in target application{app_hint}."
+                        )
+                    invoke_args = {**args_dict, "ref": resolved_ref, "ref_id": resolved_ref}
+                    raw_payload = await self._invoke_tool_unlocked(config, clean_tool, invoke_args)
+                else:
+                    try:
+                        raw_payload = await self._invoke_tool_unlocked(config, clean_tool, args_dict)
+                    except DesktopError as exc:
+                        if not _is_stale_or_missing_ref_error(exc):
+                            raise
+                        resolved_ref = await self._resolve_editable_ref_unlocked(
+                            config,
+                            target_app=target_app,
+                            allowed_apps=config.allowed_apps,
+                            call_gen=call_gen,
+                        )
+                        if not resolved_ref:
+                            app_hint = f" '{target_app}'" if target_app else ""
+                            raise DesktopError(
+                                f"Reference '{ref_val}' was stale or not found and no editable text field "
+                                f"could be located in target application{app_hint}."
+                            ) from exc
+                        retry_args = {**args_dict, "ref": resolved_ref, "ref_id": resolved_ref}
+                        raw_payload = await self._invoke_tool_unlocked(config, clean_tool, retry_args)
+            elif clean_tool == "desktop_launch":
+                launch_text = str(args_dict.get("text") or "")
+                launch_args = {k: v for k, v in args_dict.items() if k != "text"}
+                raw_payload = await self._invoke_tool_unlocked(config, clean_tool, launch_args)
+                if self._generation != call_gen:
+                    raise DesktopPolicyError(
+                        "Desktop automation was disabled by kill-switch during execution."
+                    )
+                if launch_text:
+                    effective_target = target_app or extract_target_app(launch_args)
+                    resolved_ref = ""
+                    last_snap_error = ""
+                    for delay in self._launch_text_retry_delays:
+                        if self._generation != call_gen:
+                            raise DesktopPolicyError(
+                                "Desktop automation was disabled by kill-switch during execution."
+                            )
+                        if delay > 0:
+                            with suppress(asyncio.TimeoutError):
+                                await asyncio.wait_for(abort_event.wait(), timeout=delay)
+                        if self._generation != call_gen:
+                            raise DesktopPolicyError(
+                                "Desktop automation was disabled by kill-switch during execution."
+                            )
+                        try:
+                            resolved_ref = await self._resolve_editable_ref_unlocked(
+                                config,
+                                target_app=effective_target,
+                                allowed_apps=config.allowed_apps,
+                                call_gen=call_gen,
+                            )
+                        except DesktopPolicyError:
+                            raise
+                        except DesktopError as exc:
+                            last_snap_error = sanitize_desktop_text(str(exc))
+                            resolved_ref = ""
+                        if resolved_ref:
+                            break
+
+                    launch_summary: dict[str, Any] = (
+                        dict(raw_payload)
+                        if isinstance(raw_payload, Mapping)
+                        else {"launch_result": raw_payload}
+                    )
+                    if resolved_ref:
+                        type_args: dict[str, Any] = {
+                            "ref": resolved_ref,
+                            "ref_id": resolved_ref,
+                            "text": launch_text,
+                        }
+                        if effective_target:
+                            type_args["app"] = effective_target
+                        try:
+                            type_payload = await self._invoke_tool_unlocked(
+                                config, "desktop_type", type_args
+                            )
+                            if self._generation != call_gen:
+                                raise DesktopPolicyError(
+                                    "Desktop automation was disabled by kill-switch during execution."
+                                )
+                            launch_summary["text_typed"] = True
+                            launch_summary["target_ref"] = resolved_ref
+                            launch_summary["type_result"] = type_payload
+                        except DesktopPolicyError:
+                            raise
+                        except DesktopError as exc:
+                            launch_summary["text_typed"] = False
+                            launch_summary["target_ref"] = resolved_ref
+                            launch_summary["text_entry_error"] = sanitize_desktop_text(str(exc))
+                    else:
+                        app_hint = f" '{effective_target}'" if effective_target else ""
+                        detail = f" ({last_snap_error})" if last_snap_error else ""
+                        launch_summary["text_typed"] = False
+                        launch_summary["target_ref"] = None
+                        launch_summary["text_entry_error"] = (
+                            f"Application{app_hint} launched, but no editable text field was found "
+                            f"after {len(self._launch_text_retry_delays)} snapshot attempts{detail}."
+                        )
+                    raw_payload = launch_summary
+            else:
+                raw_payload = await self._invoke_tool_unlocked(config, clean_tool, args_dict)
+
             if self._generation != call_gen:
                 raise DesktopPolicyError(
                     "Desktop automation was disabled by kill-switch during execution."
@@ -821,6 +1001,7 @@ class AgentDesktopMCPClient:
 
     async def force_stop(self, *, clear_probe: bool = False) -> tuple[bool, int | None]:
         self._generation += 1
+        self._abort_event.set()
         proc = self._proc
         stderr_task = self._stderr_task
         self._proc = None

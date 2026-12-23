@@ -208,6 +208,8 @@ def test_owner_console_experience_and_harness_ui_contract_and_js_syntax(tmp_path
             "/rollback",
             'method: "PUT"',
             'method: "DELETE"',
+            'e.key !== "Escape"',
+            "closeChatLessonModal()",
         ):
             assert expected_js in js_text, f"Missing JS wiring: {expected_js}"
 

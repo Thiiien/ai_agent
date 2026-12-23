@@ -435,6 +435,32 @@ async def _build_experience_lessons_context(
     return format_active_lessons_context(lessons, max_items=5, max_chars=1500)
 
 
+async def _resolve_turn_experience_context(
+    experience_store: ExperienceStore | None,
+    *,
+    query: str,
+    profile_ctx: str,
+    active_domains: list[str] | None = None,
+    db_path: Any = None,
+    settings: Settings | None = None,
+    web_policy: Any = None,
+) -> str:
+    if active_domains is not None:
+        domains = active_domains
+    else:
+        policy = web_policy
+        if policy is None and db_path is not None and settings is not None:
+            policy = await get_runtime_web_policy(db_path, settings)
+        enable_web = bool(getattr(policy, "enable_web_search", False))
+        domains = ["knowledge", "web"] if enable_web else ["knowledge"]
+    lessons_ctx = await _build_experience_lessons_context(
+        experience_store,
+        query,
+        domains,
+    )
+    return _merge_instructions_extra(profile_ctx, lessons_ctx)
+
+
 def _build_turn_runtime(
     prep: _PreparedChatTurn,
     *,
@@ -618,9 +644,16 @@ async def chat_sync(
                     session=loaded.session,
                     kb_changed=kb_changed,
                 )
+                turn_extra = await _resolve_turn_experience_context(
+                    experience_store,
+                    query=safe_message,
+                    profile_ctx=profile_ctx,
+                    db_path=retriever.db_path,
+                    settings=settings,
+                )
                 fast_agent = create_fast_synthesis_assistant(
                     chat_client,
-                    instructions_extra=profile_ctx,
+                    instructions_extra=turn_extra,
                     internal_only=internal_doc,
                     knowledge_cutoff=settings.model_knowledge_cutoff,
                     middleware=[rolling_mw, grounded_mw],
@@ -693,15 +726,15 @@ async def chat_sync(
                         ),
                     )
                 else:
-                    single_pass_domains = (
-                        ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
-                    )
-                    lessons_ctx = await _build_experience_lessons_context(
-                        experience_store, safe_message, single_pass_domains
+                    turn_extra = await _resolve_turn_experience_context(
+                        experience_store,
+                        query=safe_message,
+                        profile_ctx=profile_ctx,
+                        web_policy=web_policy,
                     )
                     fast_agent = create_fast_synthesis_assistant(
                         chat_client,
-                        instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
+                        instructions_extra=turn_extra,
                         internal_only=internal_doc,
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
@@ -732,12 +765,12 @@ async def chat_sync(
                     google_connectors=getattr(request.app.state, "google_connectors", None),
                     desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                 ) as tools:
-                    lessons_ctx = await _build_experience_lessons_context(
+                    turn_extra = await _resolve_turn_experience_context(
                         experience_store,
-                        safe_message,
-                        infer_active_domains_from_tools(tools),
+                        query=safe_message,
+                        profile_ctx=profile_ctx,
+                        active_domains=infer_active_domains_from_tools(tools),
                     )
-                    turn_extra = _merge_instructions_extra(profile_ctx, lessons_ctx)
                     if exec_mode == "workflow_plan":
                         wf_ctx = _build_workflow_context(loaded, turn_extra)
                         workflow, _ = build_plan_execute_review_workflow(
@@ -932,6 +965,7 @@ async def chat_stream(
                 retriever=retriever,
                 ledger=ledger,
                 approval_store=approval_store,
+                experience_store=experience_store,
                 chat_client=chat_client,
                 telemetry=telemetry,
             )
@@ -1005,15 +1039,16 @@ async def chat_stream(
                     while gate.sse_events:
                         ev_name, ev_data = gate.sse_events.pop(0)
                         yield _format_sse(ev_name, ev_data)
-                    single_pass_domains = (
-                        ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
-                    )
-                    lessons_ctx = await _build_experience_lessons_context(
-                        experience_store, safe_message, single_pass_domains
+                    turn_extra = await _resolve_turn_experience_context(
+                        experience_store,
+                        query=safe_message,
+                        profile_ctx=profile_ctx,
+                        db_path=retriever.db_path,
+                        settings=settings,
                     )
                     fast_agent = create_fast_synthesis_assistant(
                         chat_client,
-                        instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
+                        instructions_extra=turn_extra,
                         internal_only=internal_doc,
                         knowledge_cutoff=settings.model_knowledge_cutoff,
                         middleware=[rolling_mw, grounded_mw],
@@ -1095,15 +1130,15 @@ async def chat_stream(
                         yield _format_sse("token", {"text": direct_reply})
                         final_streamed = direct_reply
                     else:
-                        single_pass_domains = (
-                            ["knowledge", "web"] if web_policy.enable_web_search else ["knowledge"]
-                        )
-                        lessons_ctx = await _build_experience_lessons_context(
-                            experience_store, safe_message, single_pass_domains
+                        turn_extra = await _resolve_turn_experience_context(
+                            experience_store,
+                            query=safe_message,
+                            profile_ctx=profile_ctx,
+                            web_policy=web_policy,
                         )
                         fast_agent = create_fast_synthesis_assistant(
                             chat_client,
-                            instructions_extra=_merge_instructions_extra(profile_ctx, lessons_ctx),
+                            instructions_extra=turn_extra,
                             internal_only=internal_doc,
                             knowledge_cutoff=settings.model_knowledge_cutoff,
                             middleware=[rolling_mw, grounded_mw],
@@ -1139,12 +1174,12 @@ async def chat_stream(
                         google_connectors=getattr(request.app.state, "google_connectors", None),
                         desktop_hub=getattr(request.app.state, "desktop_node_hub", None),
                     ) as tools:
-                        lessons_ctx = await _build_experience_lessons_context(
+                        turn_extra = await _resolve_turn_experience_context(
                             experience_store,
-                            safe_message,
-                            infer_active_domains_from_tools(tools),
+                            query=safe_message,
+                            profile_ctx=profile_ctx,
+                            active_domains=infer_active_domains_from_tools(tools),
                         )
-                        turn_extra = _merge_instructions_extra(profile_ctx, lessons_ctx)
                         if exec_mode == "workflow_plan":
                             wf_ctx = _build_workflow_context(loaded, turn_extra)
                             workflow, _ = build_plan_execute_review_workflow(
@@ -1155,6 +1190,7 @@ async def chat_stream(
                                 grounded_middleware=grounded_mw,
                                 max_plan_steps=settings.max_plan_steps,
                                 knowledge_cutoff=settings.model_knowledge_cutoff,
+                                configured_root=settings.aegis_runtime_dir,
                             )
                             async for ev_type, payload in stream_plan_workflow(workflow, safe_message):
                                 while gate.sse_events:

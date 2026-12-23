@@ -405,6 +405,13 @@ class RoutineStore:
 
                 new_name = existing.name if name is _UNSET else _clean_name(str(name))
                 new_kind = existing.kind if kind is _UNSET else _clean_kind(str(kind))
+                if new_kind == "harness_optimizer" and (
+                    existing.user_id != OWNER_USER_ID
+                    or (user is not None and not user.is_owner)
+                ):
+                    raise PermissionError(
+                        "Scheduled Routine kind 'harness_optimizer' is restricted to Owner"
+                    )
                 new_prompt = (
                     _clean_prompt(existing.prompt, new_kind)
                     if prompt is _UNSET

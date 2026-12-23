@@ -244,10 +244,19 @@ async def run_evaluation_suite_async(
         uploads.mkdir(parents=True, exist_ok=True)
 
         settings_kwargs: dict[str, Any] = {
+            "_env_file": None,
             "data_dir": tmp_dir / "data",
             "sandbox_dir": tmp_dir / "data" / "workspace_sandbox",
             "ALLOWED_INGEST_DIRS": str(uploads),
             "API_TOKENS": "tok_owner:owner,tok_alice:alice,tok_bob:bob",
+            "enable_web_search": False,
+            "allowed_web_domains_raw": "",
+            "searxng_base_url": "",
+            "mcp_http_servers_raw": "",
+            "mcp_stdio_servers_json": "",
+            "google_oauth_client_id": "",
+            "google_oauth_client_secret": "",
+            "agent_desktop_binary": "",
         }
         if runtime_dir is not None:
             settings_kwargs["aegis_runtime_dir"] = str(runtime_dir)

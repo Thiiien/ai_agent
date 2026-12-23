@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
 from uuid import uuid4
@@ -421,6 +421,14 @@ class HarnessOptimizerStore:
         def _update() -> dict[str, Any] | None:
             with connect_db(self.db_path) as conn:
                 self._ensure_schema_conn(conn)
+                applied_ts = now
+                max_row = conn.execute(
+                    "SELECT MAX(applied_at) AS max_ts FROM harness_proposals WHERE applied_at != ''"
+                ).fetchone()
+                max_ts = str(max_row["max_ts"] or "") if max_row is not None else ""
+                if max_ts and applied_ts <= max_ts:
+                    prev_dt = datetime.fromisoformat(max_ts.replace("Z", "+00:00"))
+                    applied_ts = (prev_dt + timedelta(microseconds=1)).isoformat().replace("+00:00", "Z")
                 cur = conn.execute(
                     """
                     UPDATE harness_proposals
@@ -435,8 +443,8 @@ class HarnessOptimizerStore:
                     (
                         json.dumps(dict(backup_contents), ensure_ascii=False),
                         actor,
-                        now,
-                        now,
+                        applied_ts,
+                        applied_ts,
                         reason,
                         proposal_id,
                     ),

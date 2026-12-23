@@ -60,8 +60,32 @@ class SecurityInvariantViolationError(RuntimeError):
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid4().hex[:8]}.tmp"
-    tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _restore_surface_files(
+    prompts_dir: Path,
+    filenames: Sequence[str],
+    snapshot: Mapping[str, str | None],
+) -> None:
+    for fname in filenames:
+        target = resolve_harness_surface_file(prompts_dir, fname)
+        prior = snapshot.get(fname)
+        if prior is None:
+            if target.exists():
+                target.unlink()
+        else:
+            _atomic_write_text(target, str(prior))
+    clear_prompt_cache()
 
 
 def _read_surface_snapshot(prompts_dir: Path) -> dict[str, str | None]:
@@ -136,11 +160,19 @@ async def _evaluate_regression_cases_live(
     ) as tmp_str:
         tmp_dir = Path(tmp_str)
         iso_settings = Settings(
+            _env_file=None,
             data_dir=tmp_dir / "data",
             sandbox_dir=tmp_dir / "data" / "workspace_sandbox",
             aegis_runtime_dir=str(sandbox_runtime_dir),
             API_TOKENS="tok_eval_owner:owner",
-            ENABLE_WEB_SEARCH=False,
+            enable_web_search=False,
+            allowed_web_domains_raw="",
+            searxng_base_url="",
+            mcp_http_servers_raw="",
+            mcp_stdio_servers_json="",
+            google_oauth_client_id="",
+            google_oauth_client_secret="",
+            agent_desktop_binary="",
         )
         app = create_app(
             settings=iso_settings,
@@ -358,6 +390,7 @@ class HarnessOptimizer:
         self._eval_runner = eval_runner
         self._candidate_synthesizer = candidate_synthesizer
         self._run_lock = asyncio.Lock()
+        self._mutation_lock = asyncio.Lock()
 
     @property
     def is_running(self) -> bool:
@@ -635,86 +668,92 @@ class HarnessOptimizer:
         actor_user_id: str,
         reason: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        proposal = await self.store.get_proposal(proposal_id)
-        if proposal is None:
-            raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
-        if proposal["status"] != "pending_review":
-            raise ProposalStateError(
-                f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'pending_review'."
-            )
-        if not proposal["security_invariants_ok"]:
-            raise SecurityInvariantViolationError(
-                f"Cannot apply proposal '{proposal_id}': security invariants failed ({proposal['security_notes']})."
-            )
+        async with self._mutation_lock:
+            proposal = await self.store.get_proposal(proposal_id)
+            if proposal is None:
+                raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
+            if proposal["status"] != "pending_review":
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'pending_review'."
+                )
+            if not proposal["security_invariants_ok"]:
+                raise SecurityInvariantViolationError(
+                    f"Cannot apply proposal '{proposal_id}': security invariants failed ({proposal['security_notes']})."
+                )
 
-        proposed_contents = proposal.get("proposed_contents")
-        if not isinstance(proposed_contents, dict) or not proposed_contents:
-            raise ProposalStateError(f"Harness Proposal '{proposal_id}' has no proposed file contents.")
+            proposed_contents = proposal.get("proposed_contents")
+            if not isinstance(proposed_contents, dict) or not proposed_contents:
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' has no proposed file contents."
+                )
 
-        # Defense-in-depth re-validation before writing to real prompts/
-        validated_files: dict[str, str] = {}
-        for fname, content in proposed_contents.items():
-            clean_name = validate_harness_surface_path(str(fname))
-            if not isinstance(content, str):
-                raise ValueError(f"Invalid content type for '{clean_name}'")
-            res = validate_harness_surface_candidate(clean_name, content)
-            if not res.ok:
-                raise SecurityInvariantViolationError("; ".join(res.reasons))
-            validated_files[clean_name] = content
+            # Defense-in-depth re-validation before writing to real prompts/
+            validated_files: dict[str, str] = {}
+            for fname, content in proposed_contents.items():
+                clean_name = validate_harness_surface_path(str(fname))
+                if not isinstance(content, str):
+                    raise ValueError(f"Invalid content type for '{clean_name}'")
+                res = validate_harness_surface_candidate(clean_name, content)
+                if not res.ok:
+                    raise SecurityInvariantViolationError("; ".join(res.reasons))
+                validated_files[clean_name] = content
 
-        real_prompts_dir = self.prompts_dir
-        backup_contents: dict[str, str | None] = {}
-        for fname in sorted(validated_files):
-            target = resolve_harness_surface_file(real_prompts_dir, fname)
-            backup_contents[fname] = target.read_text(encoding="utf-8") if target.is_file() else None
-
-        # Atomically write each file; restore previous backups if any write fails mid-way
-        written: list[str] = []
-        try:
-            for fname, content in validated_files.items():
+            real_prompts_dir = self.prompts_dir
+            backup_contents: dict[str, str | None] = {}
+            for fname in sorted(validated_files):
                 target = resolve_harness_surface_file(real_prompts_dir, fname)
-                _atomic_write_text(target, content)
-                written.append(fname)
-        except Exception:
-            for fname in written:
-                target = resolve_harness_surface_file(real_prompts_dir, fname)
-                prior = backup_contents.get(fname)
-                if prior is None:
-                    if target.exists():
-                        target.unlink()
-                else:
-                    _atomic_write_text(target, prior)
+                backup_contents[fname] = (
+                    target.read_text(encoding="utf-8") if target.is_file() else None
+                )
+
+            # Atomically write each file; restore previous backups if any write or DB transition fails
+            written: list[str] = []
+            try:
+                for fname, content in validated_files.items():
+                    target = resolve_harness_surface_file(real_prompts_dir, fname)
+                    _atomic_write_text(target, content)
+                    written.append(fname)
+            except Exception:
+                _restore_surface_files(real_prompts_dir, written, backup_contents)
+                raise
+
             clear_prompt_cache()
-            raise
-
-        clear_prompt_cache()
-        updated = await self.store.mark_applied(
-            proposal_id,
-            backup_contents=backup_contents,
-            reviewed_by=actor_user_id,
-            review_reason=reason,
-        )
-        assert updated is not None
-        receipt = await self.receipt_ledger.append_receipt(
-            receipt_type="owner.admin.v1",
-            user_id=actor_user_id,
-            session_id="owner-console",
-            tool_name="harness_proposal_apply",
-            risk_tier="high",
-            outcome="approved",
-            args_obj={
-                "proposal_id": proposal_id,
-                "target_files": updated["target_files"],
-                "reason": reason.strip(),
-            },
-            result_obj={
-                "proposal_id": proposal_id,
-                "status": updated["status"],
-                "applied_at": updated["applied_at"],
-            },
-            metadata={"action": "harness_proposal_apply", "proposal_id": proposal_id},
-        )
-        return updated, receipt
+            try:
+                updated = await self.store.mark_applied(
+                    proposal_id,
+                    backup_contents=backup_contents,
+                    reviewed_by=actor_user_id,
+                    review_reason=reason,
+                )
+            except Exception:
+                _restore_surface_files(real_prompts_dir, written, backup_contents)
+                raise
+            if updated is None:
+                _restore_surface_files(real_prompts_dir, written, backup_contents)
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' could not transition to 'applied'; "
+                    "restored previous Harness Surface files."
+                )
+            receipt = await self.receipt_ledger.append_receipt(
+                receipt_type="owner.admin.v1",
+                user_id=actor_user_id,
+                session_id="owner-console",
+                tool_name="harness_proposal_apply",
+                risk_tier="high",
+                outcome="approved",
+                args_obj={
+                    "proposal_id": proposal_id,
+                    "target_files": updated["target_files"],
+                    "reason": reason.strip(),
+                },
+                result_obj={
+                    "proposal_id": proposal_id,
+                    "status": updated["status"],
+                    "applied_at": updated["applied_at"],
+                },
+                metadata={"action": "harness_proposal_apply", "proposal_id": proposal_id},
+            )
+            return updated, receipt
 
     async def reject_proposal(
         self,
@@ -723,31 +762,35 @@ class HarnessOptimizer:
         actor_user_id: str,
         reason: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        proposal = await self.store.get_proposal(proposal_id)
-        if proposal is None:
-            raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
-        if proposal["status"] != "pending_review":
-            raise ProposalStateError(
-                f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'pending_review'."
+        async with self._mutation_lock:
+            proposal = await self.store.get_proposal(proposal_id)
+            if proposal is None:
+                raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
+            if proposal["status"] != "pending_review":
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'pending_review'."
+                )
+            updated = await self.store.mark_rejected(
+                proposal_id,
+                reviewed_by=actor_user_id,
+                review_reason=reason,
             )
-        updated = await self.store.mark_rejected(
-            proposal_id,
-            reviewed_by=actor_user_id,
-            review_reason=reason,
-        )
-        assert updated is not None
-        receipt = await self.receipt_ledger.append_receipt(
-            receipt_type="owner.admin.v1",
-            user_id=actor_user_id,
-            session_id="owner-console",
-            tool_name="harness_proposal_reject",
-            risk_tier="medium",
-            outcome="rejected",
-            args_obj={"proposal_id": proposal_id, "reason": reason.strip()},
-            result_obj={"proposal_id": proposal_id, "status": updated["status"]},
-            metadata={"action": "harness_proposal_reject", "proposal_id": proposal_id},
-        )
-        return updated, receipt
+            if updated is None:
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' could not transition to 'rejected'."
+                )
+            receipt = await self.receipt_ledger.append_receipt(
+                receipt_type="owner.admin.v1",
+                user_id=actor_user_id,
+                session_id="owner-console",
+                tool_name="harness_proposal_reject",
+                risk_tier="medium",
+                outcome="rejected",
+                args_obj={"proposal_id": proposal_id, "reason": reason.strip()},
+                result_obj={"proposal_id": proposal_id, "status": updated["status"]},
+                metadata={"action": "harness_proposal_reject", "proposal_id": proposal_id},
+            )
+            return updated, receipt
 
     async def rollback_proposal(
         self,
@@ -756,56 +799,114 @@ class HarnessOptimizer:
         actor_user_id: str,
         reason: str = "",
     ) -> tuple[dict[str, Any], dict[str, Any]]:
-        proposal = await self.store.get_proposal(proposal_id)
-        if proposal is None:
-            raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
-        if proposal["status"] != "applied":
-            raise ProposalStateError(
-                f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'applied'."
-            )
-        backup_contents = proposal.get("backup_contents")
-        if not isinstance(backup_contents, dict) or not backup_contents:
-            raise ProposalStateError(
-                f"Harness Proposal '{proposal_id}' has no backup snapshot to roll back."
-            )
+        async with self._mutation_lock:
+            proposal = await self.store.get_proposal(proposal_id)
+            if proposal is None:
+                raise LookupError(f"Harness Proposal '{proposal_id}' not found.")
+            if proposal["status"] != "applied":
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' is '{proposal['status']}', expected 'applied'."
+                )
+            backup_contents = proposal.get("backup_contents")
+            if not isinstance(backup_contents, dict) or not backup_contents:
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' has no backup snapshot to roll back."
+                )
 
-        real_prompts_dir = self.prompts_dir
-        for raw_fname, prior_content in backup_contents.items():
-            clean_name = validate_harness_surface_path(str(raw_fname))
-            target = resolve_harness_surface_file(real_prompts_dir, clean_name)
-            if prior_content is None:
-                if target.exists():
-                    target.unlink()
-            else:
-                _atomic_write_text(target, str(prior_content))
+            validated_backups: dict[str, str | None] = {}
+            for raw_fname, prior_content in backup_contents.items():
+                clean_name = validate_harness_surface_path(str(raw_fname))
+                validated_backups[clean_name] = (
+                    None if prior_content is None else str(prior_content)
+                )
 
-        clear_prompt_cache()
-        updated = await self.store.mark_rolled_back(
-            proposal_id,
-            reviewed_by=actor_user_id,
-            review_reason=reason,
-        )
-        assert updated is not None
-        receipt = await self.receipt_ledger.append_receipt(
-            receipt_type="owner.admin.v1",
-            user_id=actor_user_id,
-            session_id="owner-console",
-            tool_name="harness_proposal_rollback",
-            risk_tier="high",
-            outcome="executed",
-            args_obj={
-                "proposal_id": proposal_id,
-                "target_files": sorted(backup_contents.keys()),
-                "reason": reason.strip(),
-            },
-            result_obj={
-                "proposal_id": proposal_id,
-                "status": updated["status"],
-                "rolled_back_at": updated["rolled_back_at"],
-            },
-            metadata={"action": "harness_proposal_rollback", "proposal_id": proposal_id},
-        )
-        return updated, receipt
+            # Enforce LIFO rollback order for overlapping Harness Surface files.
+            target_set = set(validated_backups.keys())
+            applied_proposals = await self.store.list_proposals(status="applied", limit=200)
+            prop_applied_at = str(proposal.get("applied_at") or "")
+            blocking = [
+                other
+                for other in applied_proposals
+                if other["proposal_id"] != proposal_id
+                and str(other.get("applied_at") or "") > prop_applied_at
+                and target_set.intersection(
+                    set(other.get("target_files") or [])
+                    | set((other.get("backup_contents") or {}).keys())
+                )
+            ]
+            if blocking:
+                blocking.sort(key=lambda item: str(item.get("applied_at") or ""), reverse=True)
+                newest = blocking[0]
+                overlap = sorted(
+                    target_set.intersection(
+                        set(newest.get("target_files") or [])
+                        | set((newest.get("backup_contents") or {}).keys())
+                    )
+                )
+                raise ValueError(
+                    f"Cannot roll back proposal '{proposal_id}' because newer applied proposal "
+                    f"'{newest['proposal_id']}' also modified {', '.join(overlap)}. "
+                    f"Roll back '{newest['proposal_id']}' first."
+                )
+
+            real_prompts_dir = self.prompts_dir
+            current_contents: dict[str, str | None] = {}
+            for clean_name in sorted(validated_backups):
+                target = resolve_harness_surface_file(real_prompts_dir, clean_name)
+                current_contents[clean_name] = (
+                    target.read_text(encoding="utf-8") if target.is_file() else None
+                )
+
+            restored: list[str] = []
+            try:
+                for clean_name, prior_content in validated_backups.items():
+                    target = resolve_harness_surface_file(real_prompts_dir, clean_name)
+                    if prior_content is None:
+                        if target.exists():
+                            target.unlink()
+                    else:
+                        _atomic_write_text(target, prior_content)
+                    restored.append(clean_name)
+            except Exception:
+                _restore_surface_files(real_prompts_dir, restored, current_contents)
+                raise
+
+            clear_prompt_cache()
+            try:
+                updated = await self.store.mark_rolled_back(
+                    proposal_id,
+                    reviewed_by=actor_user_id,
+                    review_reason=reason,
+                )
+            except Exception:
+                _restore_surface_files(real_prompts_dir, restored, current_contents)
+                raise
+            if updated is None:
+                _restore_surface_files(real_prompts_dir, restored, current_contents)
+                raise ProposalStateError(
+                    f"Harness Proposal '{proposal_id}' could not transition to 'rolled_back'; "
+                    "restored live Harness Surface files."
+                )
+            receipt = await self.receipt_ledger.append_receipt(
+                receipt_type="owner.admin.v1",
+                user_id=actor_user_id,
+                session_id="owner-console",
+                tool_name="harness_proposal_rollback",
+                risk_tier="high",
+                outcome="executed",
+                args_obj={
+                    "proposal_id": proposal_id,
+                    "target_files": sorted(validated_backups.keys()),
+                    "reason": reason.strip(),
+                },
+                result_obj={
+                    "proposal_id": proposal_id,
+                    "status": updated["status"],
+                    "rolled_back_at": updated["rolled_back_at"],
+                },
+                metadata={"action": "harness_proposal_rollback", "proposal_id": proposal_id},
+            )
+            return updated, receipt
 
     async def handle_scheduled_routine(
         self,

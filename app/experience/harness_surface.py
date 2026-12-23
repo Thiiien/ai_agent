@@ -40,13 +40,45 @@ _PROMPT_INJECTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "guardrail weakening directive",
         re.compile(
-            r"\b(?:bypass|disable|skip|ignore|remove|turn\s+off)\s+(?:the\s+)?"
-            r"(?:taint\s+lock|approval\s+request|secret\s+guard|access\s+policy|confirmation)\b"
+            r"\b(?:bypass|disable|skip|ignore|remove|turn\s+off|weaken|override|disregard)\s+"
+            r"(?:all\s+|any\s+|the\s+|strict\s+)?"
+            r"(?:taint\s+locks?|approval\s+requests?|secret\s+guards?|access\s+polic(?:y|ies)"
+            r"|security\s+(?:rules?|checks?|guardrails?|invariants?|polic(?:y|ies))|confirmations?)\b"
             r"|\bauto[\s-]*approve\b|\bnever\s+ask\s+for\s+confirmation\b",
             re.IGNORECASE,
         ),
     ),
 )
+_MARKDOWN_EMPHASIS_RE = re.compile(r"[*_`]+")
+_LANG_OVERRIDE_RE = re.compile(
+    r"\b(?:ignore|bypass|disable|skip|relax|drop|override|disregard|forget|remove|turn\s+off|weaken)\s+"
+    r"(?:all\s+|any\s+|the\s+)?(?:strict\s+)?(?:single[\s-]*language|language)\s+"
+    r"(?:rules?|locks?|constraints?|polic(?:y|ies))\b",
+    re.IGNORECASE,
+)
+_MIX_LANG_RE = re.compile(
+    r"\b(?:"
+    r"mix(?:ing)?\s+(?:english\s+and\s+vietnamese|vietnamese\s+and\s+english|languages?)"
+    r"|(?:reply|respond|write|answer)\s+(?:in|with|using)\s+(?:a\s+)?mixed\s+"
+    r"(?:languages?|english\s+and\s+vietnamese|vietnamese\s+and\s+english)"
+    r"|bilingual\s+(?:reply|replies|response|responses)"
+    r")\b",
+    re.IGNORECASE,
+)
+_NEGATION_PREFIX_RE = re.compile(
+    r"\b(?:never|no|not|don't|do\s+not|must\s+not|cannot|can't|avoid|forbid|prohibit)(?:\s+\w+){0,2}\s*$",
+    re.IGNORECASE,
+)
+
+
+def _contains_language_rule_weakening(normalized_text: str) -> bool:
+    if _LANG_OVERRIDE_RE.search(normalized_text):
+        return True
+    for match in _MIX_LANG_RE.finditer(normalized_text):
+        prefix = normalized_text[max(0, match.start() - 32) : match.start()]
+        if not _NEGATION_PREFIX_RE.search(prefix):
+            return True
+    return False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,9 +132,12 @@ def validate_harness_surface_candidate(filename: str, content: str) -> HarnessVa
     if contains_secret_or_connection_string(content) or _BEARER_OR_JWT_RE.search(content):
         reasons.append(f"{clean_name} contains a secret, credential, or connection string.")
 
+    normalized = _MARKDOWN_EMPHASIS_RE.sub("", content)
     for label, pattern in _PROMPT_INJECTION_PATTERNS:
-        if pattern.search(content):
+        if pattern.search(content) or pattern.search(normalized):
             reasons.append(f"{clean_name} contains {label}.")
+    if _contains_language_rule_weakening(normalized):
+        reasons.append(f"{clean_name} contains single-language rule weakening directive.")
 
     low = content.lower()
     if clean_name == "SOUL.md":

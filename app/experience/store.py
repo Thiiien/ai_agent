@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -390,11 +391,33 @@ def _build_index_markdown(rows: Sequence[Mapping[str, Any]], updated_at: str) ->
     return "\n".join(lines).rstrip() + "\n"
 
 
+_INDEX_LOCKS_GUARD = threading.Lock()
+_INDEX_LOCKS: dict[Path, threading.Lock] = {}
+
+
+def _get_index_lock(path: Path) -> threading.Lock:
+    resolved = path.resolve()
+    with _INDEX_LOCKS_GUARD:
+        lock = _INDEX_LOCKS.get(resolved)
+        if lock is None:
+            lock = threading.Lock()
+            _INDEX_LOCKS[resolved] = lock
+        return lock
+
+
 def _atomic_write_text(path: Path, content: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = path.parent / f".{path.name}.{uuid4().hex[:8]}.tmp"
-    tmp_path.write_text(content, encoding="utf-8")
-    os.replace(tmp_path, path)
+    tmp_path = path.parent / f".{path.stem}.{uuid4().hex}.tmp"
+    try:
+        tmp_path.write_text(content, encoding="utf-8")
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
+        raise
 
 
 class ExperienceStore:
@@ -404,6 +427,7 @@ class ExperienceStore:
         self.db_path = Path(db_path)
         self.index_path = index_path or (self.db_path.parent / "experience_library" / "INDEX.md")
         self._schema_ready = False
+        self._index_lock = _get_index_lock(self.index_path)
 
     def _ensure_schema_conn(self, conn: sqlite3.Connection) -> None:
         if self._schema_ready:
@@ -412,13 +436,14 @@ class ExperienceStore:
         self._schema_ready = True
 
     def _export_index_conn(self, conn: sqlite3.Connection) -> None:
-        rows = [
-            _row_to_dict(r)
-            for r in conn.execute(
-                "SELECT * FROM experience_lessons ORDER BY status ASC, hit_count DESC, updated_at DESC"
-            ).fetchall()
-        ]
-        _atomic_write_text(self.index_path, _build_index_markdown(rows, _utc_now_iso()))
+        with self._index_lock:
+            rows = [
+                _row_to_dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM experience_lessons ORDER BY status ASC, hit_count DESC, updated_at DESC"
+                ).fetchall()
+            ]
+            _atomic_write_text(self.index_path, _build_index_markdown(rows, _utc_now_iso()))
 
     async def record_lesson(
         self,
@@ -454,91 +479,111 @@ class ExperienceStore:
         eff_approved_by = approved_by.strip() if effective_status == "active" else ""
         eff_approved_at = now if effective_status == "active" else ""
 
+        def _update_existing_conn(conn: sqlite3.Connection, existing: sqlite3.Row) -> dict[str, Any]:
+            ex = _row_to_dict(existing)
+            new_hits = ex["hit_count"] + 1
+            merged_evidence = _merge_evidence(ex["evidence"], clean_evidence)
+            merged_tool = ex["tool_name"] or clean_tool
+            next_status = ex["status"]
+            next_lesson = ex["lesson"]
+            next_approved_by = ex["approved_by"]
+            next_approved_at = ex["approved_at"]
+
+            # Never downgrade an active lesson; auto-capture also preserves rejected decisions.
+            if source != "auto_tool_error":
+                if ex["status"] != "active":
+                    next_lesson = clean_lesson
+                    if effective_status == "active":
+                        next_status = "active"
+                        next_approved_by = eff_approved_by or "owner"
+                        next_approved_at = now
+            conn.execute(
+                """
+                UPDATE experience_lessons
+                SET lesson = ?, evidence = ?, status = ?, hit_count = ?, tool_name = ?,
+                    updated_at = ?, approved_by = ?, approved_at = ?
+                WHERE lesson_id = ?
+                """,
+                (
+                    next_lesson,
+                    merged_evidence,
+                    next_status,
+                    new_hits,
+                    merged_tool,
+                    now,
+                    next_approved_by,
+                    next_approved_at,
+                    ex["lesson_id"],
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM experience_lessons WHERE lesson_id = ?",
+                (ex["lesson_id"],),
+            ).fetchone()
+            if row is None:
+                raise RuntimeError(f"Experience lesson '{ex['lesson_id']}' vanished during update.")
+            return _row_to_dict(row)
+
         def _write() -> tuple[dict[str, Any], bool]:
             with connect_db(self.db_path) as conn:
                 self._ensure_schema_conn(conn)
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     "SELECT * FROM experience_lessons WHERE domain = ? AND cue_norm = ?",
                     (clean_domain, cue_norm),
                 ).fetchone()
                 if existing is not None:
-                    ex = _row_to_dict(existing)
-                    new_hits = ex["hit_count"] + 1
-                    merged_evidence = _merge_evidence(ex["evidence"], clean_evidence)
-                    merged_tool = ex["tool_name"] or clean_tool
-                    next_status = ex["status"]
-                    next_lesson = ex["lesson"]
-                    next_approved_by = ex["approved_by"]
-                    next_approved_at = ex["approved_at"]
-
-                    # Never downgrade an active lesson; auto-capture also preserves rejected decisions.
-                    if source != "auto_tool_error":
-                        if ex["status"] != "active":
-                            next_lesson = clean_lesson
-                            if effective_status == "active":
-                                next_status = "active"
-                                next_approved_by = eff_approved_by or "owner"
-                                next_approved_at = now
-                    conn.execute(
-                        """
-                        UPDATE experience_lessons
-                        SET lesson = ?, evidence = ?, status = ?, hit_count = ?, tool_name = ?,
-                            updated_at = ?, approved_by = ?, approved_at = ?
-                        WHERE lesson_id = ?
-                        """,
-                        (
-                            next_lesson,
-                            merged_evidence,
-                            next_status,
-                            new_hits,
-                            merged_tool,
-                            now,
-                            next_approved_by,
-                            next_approved_at,
-                            ex["lesson_id"],
-                        ),
-                    )
-                    row = conn.execute(
-                        "SELECT * FROM experience_lessons WHERE lesson_id = ?",
-                        (ex["lesson_id"],),
-                    ).fetchone()
+                    updated_dict = _update_existing_conn(conn, existing)
                     conn.commit()
                     self._export_index_conn(conn)
-                    assert row is not None
-                    return _row_to_dict(row), False
+                    return updated_dict, False
 
                 lesson_id = f"exp_{uuid4().hex[:10]}"
-                conn.execute(
-                    """
-                    INSERT INTO experience_lessons (
-                        lesson_id, domain, cue, cue_norm, lesson, evidence,
-                        source, status, hit_count, tool_name,
-                        created_at, updated_at, approved_by, approved_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        lesson_id,
-                        clean_domain,
-                        clean_cue,
-                        cue_norm,
-                        clean_lesson,
-                        clean_evidence,
-                        source,
-                        effective_status,
-                        clean_tool,
-                        now,
-                        now,
-                        eff_approved_by,
-                        eff_approved_at,
-                    ),
-                )
+                try:
+                    conn.execute(
+                        """
+                        INSERT INTO experience_lessons (
+                            lesson_id, domain, cue, cue_norm, lesson, evidence,
+                            source, status, hit_count, tool_name,
+                            created_at, updated_at, approved_by, approved_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            lesson_id,
+                            clean_domain,
+                            clean_cue,
+                            cue_norm,
+                            clean_lesson,
+                            clean_evidence,
+                            source,
+                            effective_status,
+                            clean_tool,
+                            now,
+                            now,
+                            eff_approved_by,
+                            eff_approved_at,
+                        ),
+                    )
+                except sqlite3.IntegrityError:
+                    raced = conn.execute(
+                        "SELECT * FROM experience_lessons WHERE domain = ? AND cue_norm = ?",
+                        (clean_domain, cue_norm),
+                    ).fetchone()
+                    if raced is None:
+                        raise
+                    updated_dict = _update_existing_conn(conn, raced)
+                    conn.commit()
+                    self._export_index_conn(conn)
+                    return updated_dict, False
+
                 row = conn.execute(
                     "SELECT * FROM experience_lessons WHERE lesson_id = ?",
                     (lesson_id,),
                 ).fetchone()
                 conn.commit()
                 self._export_index_conn(conn)
-                assert row is not None
+                if row is None:
+                    raise RuntimeError(f"Experience lesson '{lesson_id}' vanished after insert.")
                 return _row_to_dict(row), True
 
         return await run_db(_write)
@@ -560,10 +605,14 @@ class ExperienceStore:
 
         clean_tool = scrub_experience_text(tool_name, max_chars=MAX_TOOL_NAME_CHARS) or "tool"
         domain = infer_experience_domain(clean_tool)
-        first_line = str(error_text or "").strip().splitlines()[0] if str(error_text or "").strip() else outcome
+        raw_error = str(error_text or "").strip()
+        # Redact multi-line secrets (e.g. PEM keys) before line splitting or truncation.
+        redacted_error = redact_inline_secrets(raw_error) if raw_error else ""
+        first_line = redacted_error.splitlines()[0] if redacted_error else outcome
         short_reason = scrub_experience_text(first_line, max_chars=160)
         if not short_reason:
             return None
+        error_detail = scrub_experience_text(first_line, max_chars=240)
 
         cue = f"{clean_tool} ({outcome}): {short_reason}"
         if outcome == "denied":
@@ -573,10 +622,12 @@ class ExperienceStore:
         args_preview = ""
         if args_dict:
             try:
-                args_preview = json.dumps(dict(args_dict), ensure_ascii=False, default=str)[:240]
+                raw_args = json.dumps(dict(args_dict), ensure_ascii=False, default=str)
             except Exception:  # noqa: BLE001
-                args_preview = str(args_dict)[:240]
-        evidence = f"tool={clean_tool} outcome={outcome} args={args_preview} error={first_line}"
+                raw_args = str(args_dict)
+            # Scrub full raw args BEFORE truncating so long PEM/JWT/Bearer/DB URIs are never sliced mid-match.
+            args_preview = scrub_experience_text(raw_args, max_chars=240)
+        evidence = f"tool={clean_tool} outcome={outcome} args={args_preview} error={error_detail}"
         item, _ = await self.record_lesson(
             domain=domain,
             cue=cue,

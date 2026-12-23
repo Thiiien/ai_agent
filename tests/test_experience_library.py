@@ -725,3 +725,249 @@ def test_chat_auto_captures_pending_and_injects_approved_active_lessons(tmp_path
         assert len(sys_prompt[block_start:]) <= 1500
 
 
+async def test_capture_tool_failure_scrubs_long_secrets_before_truncation_and_concurrent_dedup(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    store = ExperienceStore(tmp_path / "ai_agent.db")
+
+    # Place a PEM key and Bearer token straddling the 240-char truncation boundary
+    padding = "x" * 215
+    pem_block = (
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQSecretBodyLine123456789\n"
+        "-----END PRIVATE KEY-----"
+    )
+    long_bearer = "Bearer " + ("SecretTokenPart_" * 6)
+
+    captured = await store.capture_tool_failure(
+        tool_name="write_personal_note",
+        outcome="error",
+        args_dict={"content": f"{padding} {pem_block} {long_bearer}"},
+        error_text=f"Validation failed: {padding} {pem_block}\nsecond line detail",
+    )
+    assert captured is not None
+    combined = f"{captured['cue']}\n{captured['lesson']}\n{captured['evidence']}"
+    index_text = (tmp_path / "experience_library" / "INDEX.md").read_text(encoding="utf-8")
+    for text in (combined, index_text):
+        assert "SecretBodyLine123456789" not in text
+        assert "SecretTokenPart_" not in text
+        assert "BEGIN PRIVATE KEY" not in text
+        assert not contains_secret_or_connection_string(text)
+
+    # Concurrent identical captures must deduplicate cleanly without SQLite unique or os.replace errors
+    results = await asyncio.gather(
+        *[
+            store.capture_tool_failure(
+                tool_name="manage_todo_task",
+                outcome="error",
+                args_dict={"action": "add", "due_date": "bad-date"},
+                error_text="Invalid ISO date format",
+            )
+            for _ in range(12)
+        ]
+    )
+    assert all(r is not None for r in results)
+    lessons, counts = await store.list_lessons(domain="tasks")
+    assert len(lessons) == 1
+    assert lessons[0]["hit_count"] == 12
+    assert counts["pending"] == 2
+    assert (tmp_path / "experience_library" / "INDEX.md").is_file()
+
+
+async def test_risk_gate_suppresses_experience_capture_for_secret_and_private_turns(
+    tmp_path: Path,
+) -> None:
+    from app.security.access_policy import Principal
+    from app.security.risk_gate import RiskGateMiddleware
+
+    store = ExperienceStore(tmp_path / "ai_agent.db")
+
+    async def _raise_val() -> None:
+        raise ValueError("Invalid argument with private context")
+
+    # 1. secret_input_detected -> suppressed
+    gate_secret = RiskGateMiddleware(
+        user=Principal.from_user_id("owner"),
+        session_id="sess-secret",
+        secret_input_detected=True,
+        experience_store=store,
+    )
+    await gate_secret.process(_DummyCtx("manage_todo_task", {"title": "secret"}), _raise_val)
+
+    # 2. private_data_tainted -> suppressed
+    gate_private = RiskGateMiddleware(
+        user=Principal.from_user_id("owner"),
+        session_id="sess-private",
+        experience_store=store,
+    )
+    gate_private.private_data_tainted = True
+    await gate_private.process(_DummyCtx("manage_todo_task", {"title": "salary 999"}), _raise_val)
+
+    # 3. companion_private_tainted -> suppressed
+    gate_companion = RiskGateMiddleware(
+        user=Principal.from_user_id("owner"),
+        session_id="sess-comp-priv",
+        experience_store=store,
+    )
+    gate_companion.companion_private_tainted = True
+    await gate_companion.process(_DummyCtx("manage_todo_task", {"title": "private msg"}), _raise_val)
+
+    lessons, counts = await store.list_lessons()
+    assert lessons == []
+    assert counts["total"] == 0
+
+
+def test_chat_stream_auto_captures_and_handles_toolless_fallback_and_runtime_dir(
+    tmp_path: Path,
+) -> None:
+    import json
+
+    import chromadb
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from app.core.config import Settings
+    from app.main import create_app
+
+    # Copy prompts into custom runtime_dir with a unique marker in PLANNER.md
+    repo_prompts = Path(__file__).resolve().parents[1] / "prompts"
+    custom_prompts = tmp_path / "runtime" / "prompts"
+    custom_prompts.mkdir(parents=True)
+    for fname in ("SOUL.md", "TOOL_GUIDANCE.md", "PLANNER.md", "REVIEWER.md"):
+        content = (repo_prompts / fname).read_text(encoding="utf-8")
+        if fname == "PLANNER.md":
+            content += "\n<!-- STREAM_PLANNER_CUSTOM_MARKER_77 -->\n"
+        (custom_prompts / fname).write_text(content, encoding="utf-8")
+
+    observed_systems: list[str] = []
+
+    def _sse_text(text: str) -> httpx.Response:
+        sse = (
+            f'data: {{"id":"s","object":"chat.completion.chunk","created":1,'
+            f'"model":"ai-agent-llm","choices":[{{"index":0,"delta":{{"role":"assistant","content":{json.dumps(text, ensure_ascii=False)}}},"finish_reason":null}}]}}\n\n'
+            'data: {"id":"s","object":"chat.completion.chunk","created":1,'
+            '"model":"ai-agent-llm","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    def _sse_tool_call(name: str, args: dict[str, object]) -> httpx.Response:
+        deltas = [
+            {
+                "index": 0,
+                "id": "tc_stream_1",
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+            }
+        ]
+        sse = (
+            f'data: {{"id":"s","object":"chat.completion.chunk","created":1,'
+            f'"model":"ai-agent-llm","choices":[{{"index":0,"delta":{{"role":"assistant","tool_calls":{json.dumps(deltas, ensure_ascii=False)}}},"finish_reason":null}}]}}\n\n'
+            'data: {"id":"s","object":"chat.completion.chunk","created":1,'
+            '"model":"ai-agent-llm","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n'
+            "data: [DONE]\n\n"
+        )
+        return httpx.Response(200, headers={"Content-Type": "text/event-stream"}, content=sse.encode("utf-8"))
+
+    def _mock_llm(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content.decode("utf-8"))
+        msgs = payload["messages"]
+        sys_txt = "\n".join(str(m.get("content", "")) for m in msgs if m.get("role") == "system")
+        observed_systems.append(sys_txt)
+        stream_flag = bool(payload.get("stream"))
+        last = msgs[-1]
+
+        if "PlannerAgent" in sys_txt:
+            plan_json = json.dumps({"goal": "Test plan", "steps": [{"step_id": 1, "action": "Check"}]}, ensure_ascii=False)
+            return _sse_text(plan_json) if stream_flag else httpx.Response(
+                200,
+                json={
+                    "id": "c-plan",
+                    "object": "chat.completion",
+                    "created": 1,
+                    "model": "ai-agent-llm",
+                    "choices": [{"index": 0, "finish_reason": "stop", "message": {"role": "assistant", "content": plan_json}}],
+                },
+            )
+        if "ReviewerAgent" in sys_txt:
+            return _sse_text("Plan reviewed OK.")
+
+        if last.get("role") == "tool":
+            return _sse_text("Handled tool error.")
+
+        user_txt = str(last.get("content", ""))
+        if "stream_traversal_trigger" in user_txt:
+            return _sse_tool_call("read_sandbox_file", {"path": "../../.env"})
+        return _sse_text("Streamed answer OK.")
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        _env_file=None,
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "workspace_sandbox",
+        ALLOWED_INGEST_DIRS=str(data_dir / "knowledge_uploads"),
+        aegis_runtime_dir=str(tmp_path / "runtime"),
+    )
+    app = create_app(
+        settings=settings,
+        chat_client=_make_stub_chat_client(_mock_llm),
+        chroma_client=chromadb.EphemeralClient(),
+        embed_fn=_const_embed,
+        enable_scheduler=False,
+    )
+
+    with TestClient(app) as client:
+        # 1. SSE chat_stream auto-captures non-transient tool denial as pending lesson
+        res_err = client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Please run stream_traversal_trigger on sandbox", "mode": "fast"},
+        )
+        assert res_err.status_code == 200
+        assert "event: done" in res_err.text
+        pending = client.get(
+            "/api/v1/owner/experience/lessons",
+            params={"status": "pending"},
+        ).json()["lessons"]
+        assert len(pending) == 1
+        assert pending[0]["tool_name"] == "read_sandbox_file"
+        assert pending[0]["source"] == "auto_tool_error"
+
+        # 2. Seed an active knowledge lesson, disable tool_calling_supported, and invoke toolless lookup via /stream
+        #    (verifies no UnboundLocalError on web_policy and active lesson injection works)
+        client.post(
+            "/api/v1/owner/experience/lessons",
+            json={
+                "domain": "knowledge",
+                "cue": "deployment manual lookup",
+                "lesson": "Always cite deployment manual section numbers accurately.",
+                "status": "active",
+            },
+        )
+        app.state.tool_calling_supported = False
+        observed_systems.clear()
+        res_toolless = client.post(
+            "/api/v1/chat/stream",
+            json={
+                "message": "Please search the deployment manual and summarize our internal rollback policy for production?",
+                "mode": "plan",
+            },
+        )
+        assert res_toolless.status_code == 200
+        assert "event: done" in res_toolless.text
+        assert any("deployment manual section numbers" in s for s in observed_systems)
+
+        # 3. Re-enable tool_calling_supported and verify mode='plan' in /stream loads configured_root PLANNER.md
+        app.state.tool_calling_supported = True
+        observed_systems.clear()
+        res_plan = client.post(
+            "/api/v1/chat/stream",
+            json={"message": "Create a quick checklist for this week", "mode": "plan"},
+        )
+        assert res_plan.status_code == 200
+        assert "event: done" in res_plan.text
+        assert any("STREAM_PLANNER_CUSTOM_MARKER_77" in s for s in observed_systems)
+
+
+

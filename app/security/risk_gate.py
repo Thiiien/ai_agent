@@ -774,6 +774,9 @@ class RiskGateMiddleware(FunctionMiddleware):
             self.untrusted_web_tainted
             or self.untrusted_external_tainted
             or self.session_has_untrusted_external_data
+            or self.secret_input_detected
+            or self.private_data_tainted
+            or self.companion_private_tainted
         ):
             return
         try:

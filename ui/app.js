@@ -4837,6 +4837,13 @@ function bindExperienceEvents() {
   $("chat-lesson-modal")?.addEventListener("click", (e) => {
     if (e.target === $("chat-lesson-modal")) closeChatLessonModal();
   });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    const modal = $("chat-lesson-modal");
+    if (modal && !modal.classList.contains("hidden")) {
+      closeChatLessonModal();
+    }
+  });
 
   $("chat-lesson-form")?.addEventListener("submit", async (e) => {
     e.preventDefault();

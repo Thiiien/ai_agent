@@ -46,7 +46,9 @@ if TYPE_CHECKING:
 
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_CLIENT_INFO = {"name": "aegis-assistant-core", "version": "1.0"}
-_STDIO_STREAM_LIMIT_BYTES = 4 * 1024 * 1024
+_STDIO_STREAM_LIMIT_BYTES = 16 * 1024 * 1024
+_MAX_SCREENSHOT_B64_CHARS = 7_000_000
+_B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/=\r\n]+$")
 _STDERR_TAIL_LINES = 40
 _STDERR_LINE_MAX_CHARS = 240
 _CMD_SHIM_SUFFIXES = frozenset({".cmd", ".bat"})
@@ -169,6 +171,20 @@ def normalize_mcp_arguments(tool_name: str, arguments: Mapping[str, Any]) -> dic
         if "timeout_ms" in args and args["timeout_ms"] is not None:
             out["timeout_ms"] = int(args["timeout_ms"])
         return out
+    if tool_name == "desktop_screenshot":
+        out = {}
+        win_id = str(args.get("window_id") or "").strip()
+        app_name = str(args.get("app") or "").strip()
+        # Never forward output_path so the PC worker never writes arbitrary host paths.
+        if win_id:
+            out["window_id"] = win_id
+        elif app_name:
+            out["app"] = app_name
+        elif "screen" in args and args["screen"] is not None:
+            out["screen"] = int(args["screen"])
+        else:
+            out["screen"] = 0
+        return out
     if tool_name == "desktop_snapshot":
         allowed = {
             "app",
@@ -289,6 +305,10 @@ def _pick_ambiguous_window_id(mcp_result: Any) -> str:
             return str(cand["id"]).strip()
     first = candidates[0]
     return str(first.get("id") or "").strip() if isinstance(first, Mapping) else ""
+
+
+def _has_non_ascii(text: str) -> bool:
+    return any(ord(ch) > 127 for ch in text)
 
 
 def _is_stale_or_missing_ref_error(exc: Exception) -> bool:
@@ -639,10 +659,37 @@ class AgentDesktopMCPClient:
             err_text = sanitize_desktop_text(" ".join(parts).strip()) or "Desktop tool returned an error."
             raise DesktopError(err_text)
 
+        content = raw_result.get("content")
+        if isinstance(content, list):
+            image_blocks = [
+                item
+                for item in content
+                if isinstance(item, Mapping)
+                and item.get("type") == "image"
+                and isinstance(item.get("data"), str)
+                and item["data"].strip()
+            ]
+            if image_blocks:
+                first_img = image_blocks[0]
+                meta: Any = raw_result.get("structuredContent")
+                if meta is None:
+                    text_blocks = [
+                        str(item.get("text") or "")
+                        for item in content
+                        if isinstance(item, Mapping) and item.get("type") == "text"
+                    ]
+                    if text_blocks:
+                        parsed = parse_json_container(text_blocks[0])
+                        meta = parsed if parsed is not None else "\n".join(text_blocks)
+                return {
+                    "image_base64": str(first_img["data"]).strip(),
+                    "mime_type": str(first_img.get("mimeType") or "image/png").strip() or "image/png",
+                    "metadata": meta,
+                }
+
         if "structuredContent" in raw_result and raw_result["structuredContent"] is not None:
             return raw_result["structuredContent"]
 
-        content = raw_result.get("content")
         if isinstance(content, list):
             text_blocks = [
                 str(item.get("text") or "")
@@ -787,6 +834,42 @@ class AgentDesktopMCPClient:
             raise post_err
         return find_editable_text_ref(snap_payload)
 
+    async def _type_or_set_value_unlocked(
+        self,
+        config: DesktopConfig,
+        *,
+        ref_val: str,
+        text: str,
+        base_args: Mapping[str, Any],
+        deadline: float,
+    ) -> tuple[Any, str]:
+        """Prefer UIA desktop_set_value for non-ASCII (e.g. Vietnamese) text because SendInput drops diacritics."""
+        if _has_non_ascii(text):
+            set_val_args: dict[str, Any] = {
+                k: v
+                for k, v in base_args.items()
+                if k not in ("text", "interval_ms", "clear_first", "submit")
+            }
+            set_val_args["ref"] = ref_val
+            set_val_args["ref_id"] = ref_val
+            set_val_args["value"] = text
+            try:
+                payload = await self._invoke_tool_unlocked(
+                    config, "desktop_set_value", set_val_args, deadline=deadline
+                )
+                return payload, "desktop_set_value"
+            except (DesktopPolicyError, DesktopTimeoutError, DesktopUnavailableError):
+                raise
+            except DesktopError as exc:
+                if _is_stale_or_missing_ref_error(exc):
+                    raise
+                # Fall back to desktop_type when the target control does not support UIA ValuePattern.
+        type_args = {**base_args, "ref": ref_val, "ref_id": ref_val, "text": text}
+        payload = await self._invoke_tool_unlocked(
+            config, "desktop_type", type_args, deadline=deadline
+        )
+        return payload, "desktop_type"
+
     async def _invoke_text_entry_unlocked(
         self,
         config: DesktopConfig,
@@ -797,6 +880,21 @@ class AgentDesktopMCPClient:
         call_gen: int,
         deadline: float,
     ) -> Any:
+        async def _dispatch(resolved: str, current_args: Mapping[str, Any]) -> Any:
+            if clean_tool == "desktop_type":
+                payload, _ = await self._type_or_set_value_unlocked(
+                    config,
+                    ref_val=resolved,
+                    text=str(current_args.get("text") or ""),
+                    base_args=current_args,
+                    deadline=deadline,
+                )
+                return payload
+            invoke_args = {**current_args, "ref": resolved, "ref_id": resolved}
+            return await self._invoke_tool_unlocked(
+                config, clean_tool, invoke_args, deadline=deadline
+            )
+
         ref_val = extract_element_ref(args_dict)
         if not ref_val:
             resolved_ref = await self._resolve_editable_ref_unlocked(
@@ -811,14 +909,9 @@ class AgentDesktopMCPClient:
                 raise DesktopError(
                     f"Could not find an editable text field in target application{app_hint}."
                 )
-            invoke_args = {**args_dict, "ref": resolved_ref, "ref_id": resolved_ref}
-            return await self._invoke_tool_unlocked(
-                config, clean_tool, invoke_args, deadline=deadline
-            )
+            return await _dispatch(resolved_ref, args_dict)
         try:
-            return await self._invoke_tool_unlocked(
-                config, clean_tool, args_dict, deadline=deadline
-            )
+            return await _dispatch(ref_val, args_dict)
         except DesktopError as exc:
             if not _is_stale_or_missing_ref_error(exc):
                 raise
@@ -835,10 +928,7 @@ class AgentDesktopMCPClient:
                     f"Reference '{ref_val}' was stale or not found and no editable text field "
                     f"could be located in target application{app_hint}."
                 ) from exc
-            retry_args = {**args_dict, "ref": resolved_ref, "ref_id": resolved_ref}
-            return await self._invoke_tool_unlocked(
-                config, clean_tool, retry_args, deadline=deadline
-            )
+            return await _dispatch(resolved_ref, args_dict)
 
     async def _launch_with_text_unlocked(
         self,
@@ -891,20 +981,21 @@ class AgentDesktopMCPClient:
             else {"launch_result": raw_payload}
         )
         if resolved_ref:
-            type_args: dict[str, Any] = {
-                "ref": resolved_ref,
-                "ref_id": resolved_ref,
-                "text": launch_text,
-            }
+            base_entry_args: dict[str, Any] = {}
             if effective_target:
-                type_args["app"] = effective_target
+                base_entry_args["app"] = effective_target
             try:
-                type_payload = await self._invoke_tool_unlocked(
-                    config, "desktop_type", type_args, deadline=deadline
+                type_payload, entry_tool = await self._type_or_set_value_unlocked(
+                    config,
+                    ref_val=resolved_ref,
+                    text=launch_text,
+                    base_args=base_entry_args,
+                    deadline=deadline,
                 )
                 self._assert_not_aborted(call_gen)
                 launch_summary["text_typed"] = True
                 launch_summary["target_ref"] = resolved_ref
+                launch_summary["text_entry_tool"] = entry_tool
                 launch_summary["type_result"] = type_payload
             except DesktopPolicyError:
                 raise
@@ -993,6 +1084,29 @@ class AgentDesktopMCPClient:
             self._last_active_app = new_active
             if post_err is not None:
                 raise post_err
+
+        if (
+            clean_tool == "desktop_screenshot"
+            and isinstance(raw_payload, Mapping)
+            and isinstance(raw_payload.get("image_base64"), str)
+        ):
+            raw_b64 = raw_payload["image_base64"].strip()
+            if not raw_b64 or len(raw_b64) > _MAX_SCREENSHOT_B64_CHARS or not _B64_CHARS_RE.fullmatch(raw_b64):
+                raise DesktopError("Screenshot payload exceeded size limit or contained invalid base64 data.")
+            safe_meta = sanitize_desktop_output(
+                raw_payload.get("metadata"), max_output_chars=self.max_output_chars
+            )
+            safe_mime = sanitize_desktop_text(str(raw_payload.get("mime_type") or "image/png"))[:64] or "image/png"
+            return {
+                "tool": clean_tool,
+                "ok": True,
+                "result": {
+                    "image_base64": raw_b64,
+                    "mime_type": safe_mime,
+                    "metadata": safe_meta,
+                },
+                "truncated": False,
+            }
 
         sanitized = sanitize_desktop_output(raw_payload, max_output_chars=self.max_output_chars)
         was_truncated = (

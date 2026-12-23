@@ -23,7 +23,7 @@ from app.security.access_policy import OWNER_USER_ID
 from app.security.receipts import ReceiptLedger
 
 router = APIRouter(prefix="/api/v1/desktop-node", tags=["desktop-node-relay"])
-MAX_WS_FRAME_CHARS = 1_048_576
+MAX_WS_FRAME_CHARS = 8_388_608
 
 
 async def _apply_node_health_frame(

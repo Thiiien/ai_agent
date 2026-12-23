@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
@@ -186,6 +187,50 @@ def _build_workflow_context(loaded: LoadedSession, profile_ctx: str) -> str:
         recent_lines = "\n".join(f"- {m['role']}: {m['text'][:300]}" for m in prior)
         blocks.append(f"## Ngữ cảnh gần nhất trong phiên\n{recent_lines}")
     return "\n\n".join(blocks)
+
+
+_DESKTOP_SCREENSHOT_URL_RE = re.compile(
+    r"/api/v1/owner/desktop/screenshots/dshot_[a-f0-9]{12}\.png"
+)
+
+
+def _missing_desktop_screenshot_markdown(
+    session: Any,
+    gate: RiskGateMiddleware,
+    reply_text: str,
+) -> str:
+    """Guarantee a captured desktop_screenshot link appears in the reply even if a small local LLM drops it."""
+    if not any(c.tool_name == "desktop_screenshot" and c.outcome == "executed" for c in gate.calls):
+        return ""
+    msgs = getattr(session, "state", {}).get("in_memory", {}).get("messages", [])
+    shot_url = ""
+    for msg in reversed(msgs):
+        if getattr(msg, "role", None) != "tool":
+            continue
+        for item in getattr(msg, "contents", None) or ():
+            res = getattr(item, "result", None)
+            if isinstance(res, str):
+                m = _DESKTOP_SCREENSHOT_URL_RE.search(res)
+                if m:
+                    shot_url = m.group(0)
+                    break
+        if shot_url:
+            break
+    if not shot_url or shot_url in reply_text:
+        return ""
+    return f"\n\n![Ảnh chụp màn hình]({shot_url})"
+
+
+def _append_suffix_to_last_assistant_message(session: Any, suffix: str) -> None:
+    if not suffix:
+        return
+    msgs = getattr(session, "state", {}).get("in_memory", {}).get("messages", [])
+    for msg in reversed(msgs):
+        if getattr(msg, "role", None) == "assistant":
+            contents = getattr(msg, "contents", None)
+            if isinstance(contents, list):
+                contents.append(suffix)
+            return
 
 
 def _persist_turn_taint_state(session: Any, gate: RiskGateMiddleware) -> None:
@@ -690,6 +735,12 @@ async def chat_sync(
                 request.app.state.tool_calling_supported = False
                 reply_text = await _run_toolless_fallback_sync()
 
+        if gate.pending_approval is None:
+            shot_suffix = _missing_desktop_screenshot_markdown(loaded.session, gate, reply_text)
+            if shot_suffix:
+                reply_text += shot_suffix
+                _append_suffix_to_last_assistant_message(loaded.session, shot_suffix)
+
         if rolling_mw.compacted:
             compact_agent_session_history(
                 loaded.session,
@@ -1083,7 +1134,16 @@ async def chat_stream(
                                 yield _format_sse("token", {"text": tail_chunk})
                             if not emitted_tokens and gate.pending_approval is None:
                                 fallback_chunk = sanitize_reply_text("", user_message=safe_message)
+                                emitted_tokens.append(fallback_chunk)
                                 yield _format_sse("token", {"text": fallback_chunk})
+                            if gate.pending_approval is None:
+                                shot_suffix = _missing_desktop_screenshot_markdown(
+                                    loaded.session, gate, "".join(emitted_tokens)
+                                )
+                                if shot_suffix:
+                                    emitted_tokens.append(shot_suffix)
+                                    _append_suffix_to_last_assistant_message(loaded.session, shot_suffix)
+                                    yield _format_sse("token", {"text": shot_suffix})
 
                         while gate.sse_events:
                             ev_name, ev_data = gate.sse_events.pop(0)

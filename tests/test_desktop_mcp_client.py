@@ -356,9 +356,9 @@ async def test_stdio_jsonrpc_lifecycle_timeout_and_crash_recovery(
 async def test_curated_tool_allowlist_and_app_allowlist_enforcement(
     tmp_path: Path, mock_mcp_script: Path
 ) -> None:
-    assert len(CURATED_OBSERVATION_TOOLS) == 4
+    assert len(CURATED_OBSERVATION_TOOLS) == 5
     assert len(CURATED_ACTION_TOOLS) == 7
-    assert len(CURATED_DESKTOP_TOOLS) == 11
+    assert len(CURATED_DESKTOP_TOOLS) == 12
 
     assert is_app_allowed("Notepad", ["notepad.exe"]) is True
     assert is_app_allowed("notepad.exe", ["Notepad"]) is True
@@ -375,7 +375,7 @@ async def test_curated_tool_allowlist_and_app_allowlist_enforcement(
         assert rt_full["full_control_mode"] is True
 
         # Non-curated tools are STILL rejected immediately in full-control mode
-        for bad_tool in ("desktop_exec", "desktop_screenshot", "shell_exec", "unknown_tool", ""):
+        for bad_tool in ("desktop_exec", "desktop_drag", "shell_exec", "unknown_tool", ""):
             with pytest.raises(DesktopPolicyError, match="not allowed"):
                 await client.call_tool(bad_tool)
 
@@ -742,7 +742,7 @@ async def test_missing_binary_diagnostics_and_disabled_probe_status(
         assert rt["enabled"] is False
         assert rt["binary_available"] is False
         assert rt["process_running"] is False
-        assert len(rt["curated_observation_tools"]) == 4
+        assert len(rt["curated_observation_tools"]) == 5
         assert len(rt["curated_action_tools"]) == 7
 
         probe_missing = await missing_client.probe_status()
@@ -1231,7 +1231,8 @@ async def test_auto_resolve_editable_ref_and_launch_with_text(tmp_path: Path) ->
         with pytest.raises(DesktopPolicyError, match="not in Owner's"):
             await client.call_tool("desktop_type", {"text": "Blocked", "app": "Calculator"})
 
-        # 2. Single-approval desktop_launch(..., text=...) retries until window appears and types text
+        # 2. Single-approval desktop_launch(..., text=...) retries until window appears and uses
+        # desktop_set_value for Vietnamese/non-ASCII text so Windows SendInput never garbles diacritics
         res_launch = await client.call_tool(
             "desktop_launch",
             {"app": "SlowNotepad", "text": "Chuẩn bị làm việc A"},
@@ -1241,7 +1242,27 @@ async def test_auto_resolve_editable_ref_and_launch_with_text(tmp_path: Path) ->
         assert launch_data["ok"] is True
         assert launch_data["text_typed"] is True
         assert launch_data["target_ref"].endswith(":e5")
-        assert launch_data["type_result"]["args"]["text"] == "Chuẩn bị làm việc A"
+        assert launch_data["text_entry_tool"] == "desktop_set_value"
+        assert launch_data["type_result"]["action"] == "desktop_set_value"
+        assert launch_data["type_result"]["args"]["value"] == "Chuẩn bị làm việc A"
+
+        # Vietnamese desktop_type also routes to desktop_set_value losslessly
+        res_vi_type = await client.call_tool(
+            "desktop_type",
+            {"text": "Xin chào tiếng Việt", "app": "Notepad"},
+        )
+        assert res_vi_type["ok"] is True
+        assert res_vi_type["result"]["action"] == "desktop_set_value"
+        assert res_vi_type["result"]["args"]["value"] == "Xin chào tiếng Việt"
+
+        # Pure ASCII desktop_launch(..., text=...) continues using desktop_type directly
+        res_ascii_launch = await client.call_tool(
+            "desktop_launch",
+            {"app": "Notepad", "text": "Plain ASCII task"},
+        )
+        assert res_ascii_launch["result"]["text_typed"] is True
+        assert res_ascii_launch["result"]["text_entry_tool"] == "desktop_type"
+        assert res_ascii_launch["result"]["type_result"]["args"]["text"] == "Plain ASCII task"
 
         # 3. Full-control mode (empty allowlist): app with no editable field behaves clearly
         await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
@@ -1498,5 +1519,123 @@ async def test_review_hardening_secret_guard_ref_conflict_stale_ref_timeout_and_
             {"app": "Notepad", "ref": "@s_ok:e5", "value": "X\x00Y\x1b\n\tZ"},
         )
         assert set_ctrl["result"]["args"]["value"] == "XY\n\tZ"
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_desktop_screenshot_mcp_image_extraction_and_vietnamese_fallback(tmp_path: Path) -> None:
+    import base64
+    from app.desktop.mcp_client import normalize_mcp_arguments
+
+    # 1. Strict argument normalization for desktop_screenshot strips output_path & defaults screen=0
+    assert normalize_mcp_arguments("desktop_screenshot", {"output_path": "C:\\evil.png"}) == {"screen": 0}
+    assert normalize_mcp_arguments("desktop_screenshot", {"app": "Notepad", "output_path": "/tmp/x"}) == {
+        "app": "Notepad"
+    }
+    assert normalize_mcp_arguments("desktop_screenshot", {"window_id": "w_1", "app": "Notepad"}) == {
+        "window_id": "w_1"
+    }
+
+    png_bytes = b"\x89PNG\r\n\x1a\n" + b"A" * 8000
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+    assert len(b64_png) > 6000  # larger than max_output_chars to prove screenshot base64 is NOT truncated
+
+    script_code = textwrap.dedent(
+        f"""\
+        import json, sys
+
+        B64_PNG = {b64_png!r}
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+            sys.stdout.flush()
+
+        for raw in sys.stdin:
+            raw = raw.strip()
+            if not raw:
+                continue
+            msg = json.loads(raw)
+            req_id = msg.get("id")
+            method = msg.get("method")
+            if method == "initialize":
+                send({{"jsonrpc": "2.0", "id": req_id, "result": {{"protocolVersion": "2024-11-05"}}}})
+            elif method == "tools/call":
+                params = msg.get("params") or {{}}
+                name = params.get("name")
+                args = params.get("arguments") or {{}}
+                if name == "desktop_screenshot":
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{
+                            "structuredContent": {{"format": "png", "width": 1920, "height": 1080}},
+                            "content": [
+                                {{"type": "text", "text": json.dumps({{"ok": True, "data": {{"width": 1920, "height": 1080}}}})}},
+                                {{"type": "image", "mimeType": "image/png", "data": B64_PNG}},
+                            ],
+                            "isError": False,
+                        }},
+                    }})
+                elif name == "desktop_set_value":
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{
+                            "content": [{{"type": "text", "text": "ACTION_NOT_SUPPORTED: ValuePattern unavailable"}}],
+                            "isError": True,
+                        }},
+                    }})
+                elif name == "desktop_type":
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{
+                            "content": [{{"type": "text", "text": json.dumps({{"fallback": True, "args": args}}, ensure_ascii=False)}}],
+                            "isError": False,
+                        }},
+                    }})
+        """
+    )
+    script = tmp_path / "shot_and_fallback_mcp.py"
+    script.write_text(script_code, encoding="utf-8")
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "sandbox",
+        agent_desktop_binary=sys.executable,
+        agent_desktop_call_timeout_seconds=5.0,
+        agent_desktop_max_output_chars=1000,
+    )
+    store = DesktopConfigStore(data_dir / "ai_agent.db", settings=settings)
+    client = AgentDesktopMCPClient(store, settings=settings, mcp_args=(str(script),))
+    try:
+        # 2. Full-control mode (empty allowlist): desktop_screenshot preserves full >6KB base64 intact
+        await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
+        shot_res = await client.call_tool("desktop_screenshot", {"screen": 0})
+        assert shot_res["ok"] is True
+        assert shot_res["truncated"] is False
+        assert shot_res["result"]["image_base64"] == b64_png
+        assert shot_res["result"]["mime_type"] == "image/png"
+        assert shot_res["result"]["metadata"]["width"] == 1920
+
+        # 3. Non-ASCII desktop_type falls back cleanly to desktop_type when control rejects desktop_set_value
+        fb_res = await client.call_tool(
+            "desktop_type",
+            {"ref": "@s1:e1", "text": "Tiếng Việt fallback", "app": "Notepad"},
+        )
+        assert fb_res["ok"] is True
+        assert fb_res["result"]["fallback"] is True
+        assert fb_res["result"]["args"]["text"] == "Tiếng Việt fallback"
+
+        # 4. Non-empty allowlist requires an explicit allowlisted app for desktop_screenshot
+        await store.update_config(enabled=True, allowed_apps=["Notepad"], updated_by="owner")
+        with pytest.raises(DesktopPolicyError, match="requires an explicit allowlisted"):
+            await client.call_tool("desktop_screenshot", {"screen": 0})
+        with pytest.raises(DesktopPolicyError, match="not in Owner's"):
+            await client.call_tool("desktop_screenshot", {"app": "Calculator"})
+        scoped_shot = await client.call_tool("desktop_screenshot", {"app": "Notepad"})
+        assert scoped_shot["result"]["image_base64"] == b64_png
     finally:
         await client.aclose()

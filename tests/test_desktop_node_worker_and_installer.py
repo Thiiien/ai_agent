@@ -986,6 +986,26 @@ async def test_e2e_worker_launch_with_text_and_auto_resolve_type_over_websocket(
 
                 if name == "desktop_status":
                     payload = {"driver": "uia", "healthy": True}
+                elif name == "desktop_screenshot":
+                    import base64
+                    png_bytes = (
+                        b"\\x89PNG\\r\\n\\x1a\\n"
+                        b"\\x00\\x00\\x00\\rIHDR\\x00\\x00\\x00\\x01\\x00\\x00\\x00\\x01\\x08\\x02\\x00\\x00\\x00\\x90wS\\xde"
+                        b"\\x00\\x00\\x00\\x0cIDATx\\x9cc\\xf8\\xcf\\xc0\\x00\\x00\\x03\\x01\\x01\\x00\\x18\\xdd\\x8d\\xb0"
+                        b"\\x00\\x00\\x00\\x00IEND\\xaeB`\\x82"
+                    )
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {
+                            "content": [
+                                {"type": "text", "text": json.dumps({"ok": True, "data": {"width": 1920, "height": 1080}})},
+                                {"type": "image", "mimeType": "image/png", "data": base64.b64encode(png_bytes).decode("ascii")},
+                            ],
+                            "isError": False,
+                        },
+                    })
+                    continue
                 elif name == "desktop_snapshot":
                     app_name = str(args.get("app") or "Notepad")
                     payload = {
@@ -1079,6 +1099,7 @@ async def test_e2e_worker_launch_with_text_and_auto_resolve_type_over_websocket(
         )
 
         # 1. Single-call desktop_launch(app="Notepad", text="Chuẩn bị làm việc A") over WebSocket
+        # Vietnamese/non-ASCII text automatically uses desktop_set_value so Windows SendInput never garbles diacritics
         launch_res = await hub.call_tool(
             "desktop_launch",
             {"app": "Notepad", "text": "Chuẩn bị làm việc A"},
@@ -1088,7 +1109,26 @@ async def test_e2e_worker_launch_with_text_and_auto_resolve_type_over_websocket(
         assert launch_res["result"]["ok"] is True
         assert launch_res["result"]["text_typed"] is True
         assert launch_res["result"]["target_ref"] == "@s_ws:e5"
-        assert launch_res["result"]["type_result"]["arguments"]["text"] == "Chuẩn bị làm việc A"
+        assert launch_res["result"]["text_entry_tool"] == "desktop_set_value"
+        assert launch_res["result"]["type_result"]["action"] == "desktop_set_value"
+        assert launch_res["result"]["type_result"]["arguments"]["value"] == "Chuẩn bị làm việc A"
+
+        # 1b. End-to-end desktop_screenshot over WebSocket saves PNG file & strips base64
+        shot_res = await hub.call_tool(
+            "desktop_screenshot",
+            {"app": "Notepad"},
+            node_id=creds.node_id,
+        )
+        assert shot_res["ok"] is True
+        assert shot_res["result"]["format"] == "png"
+        assert shot_res["result"]["width"] == 1920
+        assert shot_res["result"]["height"] == 1080
+        assert "image_base64" not in shot_res["result"]
+        shot_id = shot_res["result"]["screenshot_id"]
+        assert shot_res["result"]["screenshot_url"] == f"/api/v1/owner/desktop/screenshots/{shot_id}.png"
+        saved_png = hub.desktop_screenshots_dir / f"{shot_id}.png"
+        assert saved_png.is_file()
+        assert saved_png.read_bytes().startswith(b"\x89PNG\r\n\x1a\n")
 
         # 2. Omitted-ref desktop_type over WebSocket auto-resolves Notepad editor
         type_res = await hub.call_tool(

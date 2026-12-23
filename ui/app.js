@@ -425,6 +425,73 @@ async function renderExistingChatSession(sessionId) {
   box.scrollTop = box.scrollHeight;
 }
 
+const DESKTOP_SCREENSHOT_TOKEN_RE =
+  /!\[([^\]]*)\]\((\/api\/v1\/owner\/desktop\/screenshots\/dshot_[a-f0-9]{12}\.png)\)|(\/api\/v1\/owner\/desktop\/screenshots\/dshot_[a-f0-9]{12}\.png)/g;
+
+async function loadAuthenticatedScreenshot(containerEl, url, altText) {
+  const statusEl = document.createElement("div");
+  statusEl.className = "small muted";
+  statusEl.textContent = "Đang tải ảnh chụp màn hình...";
+  containerEl.appendChild(statusEl);
+  try {
+    const headers = {};
+    if (state.token) headers["Authorization"] = `Bearer ${state.token}`;
+    const resp = await fetch(url, { headers });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const blob = await resp.blob();
+    const objUrl = URL.createObjectURL(blob);
+    statusEl.remove();
+    const link = document.createElement("a");
+    link.href = objUrl;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.title = "Nhấn để mở ảnh toàn màn hình";
+    const img = document.createElement("img");
+    img.className = "chat-screenshot-img";
+    img.src = objUrl;
+    img.alt = altText || "Ảnh chụp màn hình Desktop Node";
+    link.appendChild(img);
+    containerEl.appendChild(link);
+    const box = $("chat-messages");
+    if (box) box.scrollTop = box.scrollHeight;
+  } catch {
+    statusEl.textContent = "Không thể tải ảnh chụp màn hình (cần quyền Owner trực tiếp hoặc ảnh đã hết hạn).";
+  }
+}
+
+function renderChatMessageText(contentEl, text, { allowScreenshots = true } = {}) {
+  const raw = String(text ?? "");
+  contentEl.textContent = "";
+  if (!allowScreenshots) {
+    contentEl.textContent = raw;
+    return;
+  }
+  DESKTOP_SCREENSHOT_TOKEN_RE.lastIndex = 0;
+  let lastIdx = 0;
+  let matched = false;
+  let m;
+  while ((m = DESKTOP_SCREENSHOT_TOKEN_RE.exec(raw)) !== null) {
+    matched = true;
+    if (m.index > lastIdx) {
+      contentEl.appendChild(document.createTextNode(raw.slice(lastIdx, m.index)));
+    }
+    const altText = m[1] || "Ảnh chụp màn hình";
+    const shotUrl = m[2] || m[3];
+    const wrap = document.createElement("div");
+    wrap.className = "chat-screenshot-wrap";
+    contentEl.appendChild(wrap);
+    loadAuthenticatedScreenshot(wrap, shotUrl, altText);
+    lastIdx = m.index + m[0].length;
+  }
+  if (!matched) {
+    contentEl.textContent = raw;
+    return;
+  }
+  if (lastIdx < raw.length) {
+    contentEl.appendChild(document.createTextNode(raw.slice(lastIdx)));
+  }
+}
+
 function appendChatBubble(role, text) {
   const box = $("chat-messages");
   const empty = box.querySelector(".empty-state");
@@ -434,7 +501,7 @@ function appendChatBubble(role, text) {
   div.className = `msg ${role === "user" ? "msg-user" : "msg-assistant"}`;
   const contentEl = document.createElement("div");
   contentEl.className = "msg-text";
-  contentEl.textContent = text;
+  renderChatMessageText(contentEl, text, { allowScreenshots: role !== "user" });
   div.appendChild(contentEl);
   box.appendChild(div);
   box.scrollTop = box.scrollHeight;
@@ -542,7 +609,7 @@ async function sendChatMessage(message) {
         actAsUser: state.actAsUser,
       });
       state.chatSessionId = res.session_id;
-      contentEl.textContent = res.reply;
+      renderChatMessageText(contentEl, res.reply, { allowScreenshots: true });
       attachTurnMeta(bubble, {
         mode: res.execution_mode,
         tools: res.tool_calls,
@@ -595,6 +662,7 @@ async function streamChatTurn(body, bubble, contentEl) {
 
   contentEl.textContent = "Đang xử lý yêu cầu...";
   let hasRealToken = false;
+  let streamedText = "";
   const reader = resp.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -606,7 +674,9 @@ async function streamChatTurn(body, bubble, contentEl) {
         contentEl.textContent = "";
         hasRealToken = true;
       }
-      contentEl.textContent += payload.text || "";
+      const chunk = payload.text || "";
+      streamedText += chunk;
+      contentEl.textContent = streamedText;
       $("chat-messages").scrollTop = $("chat-messages").scrollHeight;
     } else if (eventName === "stage") {
       attachTurnMeta(bubble, { stageNote: `stage: ${payload.stage}`, tools: liveTools });
@@ -637,6 +707,9 @@ async function streamChatTurn(body, bubble, contentEl) {
       attachInlineApprovalCard(bubble, payload);
     } else if (eventName === "done") {
       state.chatSessionId = payload.session_id;
+      if (hasRealToken) {
+        renderChatMessageText(contentEl, streamedText, { allowScreenshots: true });
+      }
       attachTurnMeta(bubble, {
         mode: payload.execution_mode,
         tools: payload.tool_calls || liveTools,

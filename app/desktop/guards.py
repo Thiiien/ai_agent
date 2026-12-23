@@ -18,6 +18,7 @@ CURATED_OBSERVATION_TOOLS: tuple[str, ...] = (
     "desktop_list_apps",
     "desktop_list_windows",
     "desktop_snapshot",
+    "desktop_screenshot",
 )
 CURATED_ACTION_TOOLS: tuple[str, ...] = (
     "desktop_launch",
@@ -323,6 +324,20 @@ def enforce_app_policy_pre(
         raise DesktopPolicyError(
             f"Desktop tool '{tool_name}' requires an explicit allowlisted 'app' or a ref from an allowlisted snapshot."
         )
+
+    if tool_name == "desktop_screenshot":
+        if not restrict_apps:
+            return target_app
+        if not target_app:
+            raise DesktopPolicyError(
+                "Desktop tool 'desktop_screenshot' requires an explicit allowlisted 'app' "
+                "when Owner's allowed_apps allowlist is configured."
+            )
+        if not is_app_allowed(target_app, allowed_apps):
+            raise DesktopPolicyError(
+                f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
+            )
+        return target_app
 
     if tool_name == "desktop_snapshot":
         if not restrict_apps:

@@ -57,7 +57,7 @@ def build_desktop_tools(
     *,
     settings: Settings | None = None,
 ) -> list[Any]:
-    """Build the 11 curated Owner-only desktop automation tools routed through DesktopNodeHub."""
+    """Build the 12 curated Owner-only desktop automation tools routed through DesktopNodeHub."""
     _require_desktop_owner(user)
 
     max_chars = (
@@ -107,11 +107,27 @@ def build_desktop_tools(
             ) from exc
 
         result = resp.get("result")
-        raw_body = (
-            result
-            if isinstance(result, str)
-            else json.dumps(result, ensure_ascii=False)
-        )
+        if (
+            tool_name == "desktop_screenshot"
+            and isinstance(result, dict)
+            and isinstance(result.get("screenshot_url"), str)
+        ):
+            shot_url = str(result["screenshot_url"])
+            w = result.get("width")
+            h = result.get("height")
+            size_bytes = result.get("bytes")
+            dims = f"{w}x{h}" if w and h else "PNG"
+            size_note = f", {size_bytes} bytes" if isinstance(size_bytes, int) else ""
+            raw_body = (
+                f"Đã chụp ảnh màn hình thành công ({dims}{size_note}).\n"
+                f"Ảnh chụp màn hình: ![Ảnh chụp màn hình]({shot_url})"
+            )
+        else:
+            raw_body = (
+                result
+                if isinstance(result, str)
+                else json.dumps(result, ensure_ascii=False)
+            )
         body = truncate_tool_output(raw_body, limit=max_chars)
         if tool_name in DESKTOP_OBSERVATION_TOOL_NAMES:
             return (
@@ -124,7 +140,7 @@ def build_desktop_tools(
             )
         return body
 
-    # --- Curated Observation Tools (4, LOW Risk Tier) ---
+    # --- Curated Observation Tools (5, LOW Risk Tier) ---
 
     @tool(
         description=(
@@ -206,6 +222,40 @@ def build_desktop_tools(
         if max_depth is not None:
             payload["max_depth"] = int(max_depth)
         return await _invoke_desktop("desktop_snapshot", payload, node_id=node_id)
+
+    @tool(
+        description=(
+            "Chụp ảnh màn hình thật (PNG) của máy tính PC hiện tại hoặc của một ứng dụng đang mở "
+            "trên Desktop Node (chỉ dành riêng cho Owner; tự động kích hoạt Taint Lock hai chiều). "
+            "Luôn dùng công cụ này khi Owner yêu cầu chụp ảnh màn hình thay vì desktop_snapshot."
+        )
+    )
+    async def desktop_screenshot(
+        app: Annotated[
+            str,
+            Field(description="Tên ứng dụng cụ thể cần chụp ảnh cửa sổ (tùy chọn; bỏ trống để chụp toàn màn hình)"),
+        ] = "",
+        screen: Annotated[
+            int | None,
+            Field(description="Chỉ số màn hình cần chụp (mặc định 0 là màn hình chính, tùy chọn)", ge=0, le=16),
+        ] = None,
+        window_id: Annotated[
+            str,
+            Field(description="Mã cửa sổ cụ thể cần chụp (tùy chọn)"),
+        ] = "",
+        node_id: Annotated[
+            str | None,
+            Field(description="Mã Desktop Node đích khi có nhiều máy tính đang trực tuyến (tùy chọn)"),
+        ] = None,
+    ) -> str:
+        payload: dict[str, Any] = {}
+        if app.strip():
+            payload["app"] = app.strip()
+        if window_id.strip():
+            payload["window_id"] = window_id.strip()
+        if screen is not None:
+            payload["screen"] = int(screen)
+        return await _invoke_desktop("desktop_screenshot", payload, node_id=node_id)
 
     # --- Curated Interaction Tools (7, HIGH Risk Tier — always require Owner Approval Request) ---
 
@@ -488,6 +538,7 @@ def build_desktop_tools(
             desktop_list_apps,
             desktop_list_windows,
             desktop_snapshot,
+            desktop_screenshot,
         )
     ]
     action_tools = [

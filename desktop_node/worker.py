@@ -577,6 +577,7 @@ class DesktopNodeWorker:
                         open_timeout=10,
                         ping_interval=20,
                         ping_timeout=20,
+                        max_size=8_388_608,
                     ) as ws:
                         backoff = self.reconnect_initial_seconds
                         logger.info(

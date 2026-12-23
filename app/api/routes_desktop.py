@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.api.deps import (
@@ -24,7 +25,7 @@ from app.desktop.guards import (
     is_direct_desktop_owner,
     sanitize_desktop_text,
 )
-from app.desktop.node_hub import DesktopNodeHub
+from app.desktop.node_hub import DESKTOP_SCREENSHOT_ID_RE, DesktopNodeHub
 from app.desktop.node_store import (
     DEFAULT_PAIRING_TTL_SECONDS,
     DesktopNodeStore,
@@ -221,6 +222,34 @@ async def get_desktop_automation_status(
     desktop_hub: DesktopNodeHub = Depends(get_desktop_node_hub),
 ) -> dict[str, Any]:
     return await _build_status_payload(desktop_hub)
+
+
+@router.get("/screenshots/{shot_id}.png")
+async def get_desktop_screenshot_image(
+    shot_id: str,
+    _owner: Principal = Depends(_require_direct_desktop_owner),
+    settings: Settings = Depends(get_settings),
+) -> Response:
+    if not DESKTOP_SCREENSHOT_ID_RE.fullmatch(shot_id):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid desktop screenshot identifier",
+        )
+    base_dir = (Path(settings.data_dir) / "desktop_screenshots").resolve()
+    target = (base_dir / f"{shot_id}.png").resolve()
+    if target.parent != base_dir or not target.is_file():
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Desktop screenshot not found",
+        )
+    return Response(
+        content=target.read_bytes(),
+        media_type="image/png",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
 
 
 @router.get("/nodes")

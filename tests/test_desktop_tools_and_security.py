@@ -268,13 +268,13 @@ async def test_owner_only_tool_construction_risk_tiers_and_disabled_exclusion(
             with pytest.raises(PermissionError, match="Owner"):
                 build_desktop_tools(unauthorized, hub)
 
-        # 2. Owner builds the exact 11 curated tools; none accept caller-supplied user_id
+        # 2. Owner builds the exact 12 curated tools; none accept caller-supplied user_id
         tools = build_desktop_tools(owner, hub, settings=settings)
         by_name = {t.name: t for t in tools}
         assert set(by_name) == CURATED_DESKTOP_TOOLS == DESKTOP_TOOL_NAMES
         assert set(CURATED_OBSERVATION_TOOLS) == DESKTOP_OBSERVATION_TOOL_NAMES
         assert set(CURATED_ACTION_TOOLS) == DESKTOP_ACTION_TOOL_NAMES
-        assert len(tools) == 11
+        assert len(tools) == 12
 
         for name, tool_obj in by_name.items():
             schema = tool_obj.parameters()

@@ -842,9 +842,9 @@ async def test_owner_only_shared_room_and_unattended_routine_invariants_preserve
     alice = Principal.from_user_id("alice")
     impersonated = Principal.from_user_id("alice", impersonated_by=OWNER_USER_ID)
 
-    # 1. Direct Owner receives all 11 tools with optional node_id parameter (and never user_id!)
+    # 1. Direct Owner receives all 12 tools with optional node_id parameter (and never user_id!)
     owner_tools = build_desktop_tools(owner, hub, settings=settings)
-    assert len(owner_tools) == 11
+    assert len(owner_tools) == 12
     assert {t.name for t in owner_tools} == CURATED_DESKTOP_TOOLS
     for t in owner_tools:
         props = t.parameters().get("properties", {})

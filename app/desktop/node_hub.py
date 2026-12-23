@@ -1,9 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import os
+import re
 from collections.abc import Mapping
 from contextlib import suppress
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -38,6 +43,86 @@ if TYPE_CHECKING:
     from app.security.risk_gate import ApprovalStore
 
 _KILL_SOCKET_TIMEOUT_SECONDS = 2.0
+_PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+_MAX_SCREENSHOT_BYTES = 5 * 1024 * 1024
+_MAX_SCREENSHOT_B64_CHARS = 7_000_000
+_MAX_STORED_SCREENSHOTS = 20
+DESKTOP_SCREENSHOT_ID_RE = re.compile(r"^dshot_[a-f0-9]{12}$")
+
+
+def _extract_screenshot_dimensions(metadata: Any) -> tuple[int | None, int | None]:
+    if not isinstance(metadata, Mapping):
+        return None, None
+    w = _coerce_int_or_none(metadata.get("width"))
+    h = _coerce_int_or_none(metadata.get("height"))
+    if w is not None and h is not None:
+        return w, h
+    nested = metadata.get("data")
+    if isinstance(nested, Mapping):
+        return _extract_screenshot_dimensions(nested)
+    return w, h
+
+
+def persist_desktop_screenshot(
+    raw_payload: Any,
+    screenshots_dir: Path,
+    *,
+    max_files: int = _MAX_STORED_SCREENSHOTS,
+) -> dict[str, Any]:
+    """Validate PNG bytes from a desktop_screenshot payload, store atomically, prune old captures, and strip base64."""
+    if not isinstance(raw_payload, Mapping):
+        raise DesktopError("Desktop screenshot returned an invalid payload.")
+    raw_b64 = raw_payload.get("image_base64")
+    if not isinstance(raw_b64, str) or not raw_b64.strip():
+        raise DesktopError("Desktop screenshot response did not include image data.")
+    clean_b64 = raw_b64.strip()
+    if len(clean_b64) > _MAX_SCREENSHOT_B64_CHARS:
+        raise DesktopError("Desktop screenshot image exceeded maximum allowed size (5 MiB).")
+    try:
+        img_bytes = base64.b64decode(clean_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise DesktopError("Desktop screenshot contained invalid base64 image data.") from exc
+    if not img_bytes or len(img_bytes) > _MAX_SCREENSHOT_BYTES:
+        raise DesktopError("Desktop screenshot PNG exceeded maximum allowed size (5 MiB).")
+    if not img_bytes.startswith(_PNG_MAGIC):
+        raise DesktopError("Desktop screenshot payload is not a valid PNG image.")
+
+    screenshots_dir.mkdir(parents=True, exist_ok=True)
+    shot_id = f"dshot_{uuid4().hex[:12]}"
+    target_path = screenshots_dir / f"{shot_id}.png"
+    tmp_path = screenshots_dir / f".{shot_id}.tmp"
+    try:
+        tmp_path.write_bytes(img_bytes)
+        with suppress(OSError):
+            os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, target_path)
+        with suppress(OSError):
+            os.chmod(target_path, 0o600)
+    finally:
+        if tmp_path.exists():
+            with suppress(OSError):
+                tmp_path.unlink()
+
+    # Prune oldest screenshots beyond max_files so disk usage stays bounded.
+    if max_files > 0:
+        existing = sorted(
+            (p for p in screenshots_dir.glob("dshot_*.png") if p.is_file()),
+            key=lambda p: p.stat().st_mtime_ns,
+            reverse=True,
+        )
+        for stale in existing[max_files:]:
+            with suppress(OSError):
+                stale.unlink()
+
+    width, height = _extract_screenshot_dimensions(raw_payload.get("metadata"))
+    return {
+        "screenshot_id": shot_id,
+        "screenshot_url": f"/api/v1/owner/desktop/screenshots/{shot_id}.png",
+        "format": "png",
+        "width": width,
+        "height": height,
+        "bytes": len(img_bytes),
+    }
 
 
 def _coerce_int_or_none(value: Any) -> int | None:
@@ -109,6 +194,11 @@ class DesktopNodeHub:
     @property
     def is_running(self) -> bool:
         return bool(self._connections)
+
+    @property
+    def desktop_screenshots_dir(self) -> Path:
+        base_dir = Path(self.settings.data_dir) if self.settings is not None else Path("data")
+        return base_dir / "desktop_screenshots"
 
     def online_node_ids(self) -> set[str]:
         return set(self._connections.keys())
@@ -395,6 +485,11 @@ class DesktopNodeHub:
                 raise DesktopError(err_msg)
 
             raw_payload = response.get("result")
+            if clean_tool == "desktop_screenshot":
+                raw_payload = persist_desktop_screenshot(
+                    raw_payload,
+                    self.desktop_screenshots_dir,
+                )
 
             new_active, post_err = enforce_snapshot_policy_post(
                 clean_tool,

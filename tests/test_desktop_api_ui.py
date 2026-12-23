@@ -184,7 +184,8 @@ def test_desktop_endpoints_enforce_direct_owner_only_auth_and_default_status(tmp
         assert body["online_node_count"] == 0
         assert body["paired_node_count"] == 0
         assert body["nodes"] == []
-        assert len(body["curated_observation_tools"]) == 4
+        assert len(body["curated_observation_tools"]) == 5
+        assert "desktop_screenshot" in body["curated_observation_tools"]
         assert len(body["curated_action_tools"]) == 7
         assert body["observation_risk_tier"] == "low"
         assert body["action_risk_tier"] == "high"
@@ -1035,3 +1036,100 @@ def test_pair_command_prevents_shell_injection_in_node_name_and_host_header(tmp_
             assert "--server http://127.0.0.1:8001 " in h_cmd
             assert "evil.local" not in h_cmd
             assert '--name "Clean PC"' in h_cmd
+
+
+def test_desktop_screenshot_endpoint_direct_owner_only_and_validation(tmp_path: Path) -> None:
+    import base64
+    from app.desktop.node_hub import persist_desktop_screenshot
+
+    app = _create_desktop_test_app(tmp_path)
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n"
+        b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90wS\xde"
+        b"\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0"
+        b"\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    b64_png = base64.b64encode(png_bytes).decode("ascii")
+
+    with TestClient(app) as client:
+        owner_headers, alice_headers = _bootstrap_owner_and_alice(client)
+        impersonated_headers = {**owner_headers, "X-Act-As-User": "alice"}
+
+        shots_dir = tmp_path / "data" / "desktop_screenshots"
+        saved = persist_desktop_screenshot(
+            {
+                "image_base64": b64_png,
+                "mime_type": "image/png",
+                "metadata": {"ok": True, "data": {"width": 1920, "height": 1080}},
+            },
+            shots_dir,
+            max_files=3,
+        )
+        assert saved["format"] == "png"
+        assert saved["width"] == 1920
+        assert saved["height"] == 1080
+        assert saved["bytes"] == len(png_bytes)
+        assert "image_base64" not in saved
+        shot_url = saved["screenshot_url"]
+        assert shot_url.startswith("/api/v1/owner/desktop/screenshots/dshot_")
+        assert shot_url.endswith(".png")
+
+        # 1. Auth boundary: direct Owner only (401 unauth, 403 non-Owner, 403 impersonated)
+        assert client.get(shot_url).status_code == 401
+        assert client.get(shot_url, headers=alice_headers).status_code == 403
+        assert client.get(shot_url, headers=impersonated_headers).status_code == 403
+
+        # 2. Direct Owner receives exact PNG bytes with no-store & nosniff headers
+        ok_resp = client.get(shot_url, headers=owner_headers)
+        assert ok_resp.status_code == 200
+        assert ok_resp.headers["content-type"].startswith("image/png")
+        assert ok_resp.headers.get("cache-control") == "no-store"
+        assert ok_resp.headers.get("x-content-type-options") == "nosniff"
+        assert ok_resp.content == png_bytes
+
+        # 3. Bad IDs / traversal rejected with 400; missing valid-format ID returns 404
+        assert client.get("/api/v1/owner/desktop/screenshots/not_valid.png", headers=owner_headers).status_code == 400
+        assert client.get("/api/v1/owner/desktop/screenshots/dshot_000000000000.png", headers=owner_headers).status_code == 404
+
+        # 4. Reject non-PNG payloads fail-closed & prune old captures beyond max_files
+        import pytest
+        from app.desktop.guards import DesktopError
+
+        with pytest.raises(DesktopError, match="valid PNG"):
+            persist_desktop_screenshot(
+                {"image_base64": base64.b64encode(b"NOT_A_PNG_PAYLOAD").decode("ascii")},
+                shots_dir,
+            )
+        for _ in range(4):
+            persist_desktop_screenshot({"image_base64": b64_png}, shots_dir, max_files=3)
+        assert len(list(shots_dir.glob("dshot_*.png"))) == 3
+
+        # 5. UI chat screenshot renderer is wired strictly to the Owner screenshot endpoint
+        app_js = (Path(__file__).resolve().parents[1] / "ui" / "app.js").read_text(encoding="utf-8")
+        assert "DESKTOP_SCREENSHOT_TOKEN_RE" in app_js
+        assert "loadAuthenticatedScreenshot" in app_js
+        assert "/api\\/v1\\/owner\\/desktop\\/screenshots\\/dshot_" in app_js
+
+        # 6. Small-LLM safeguard appends screenshot markdown when desktop_screenshot ran and reply omitted URL
+        from types import SimpleNamespace
+        from app.api.routes_chat import _missing_desktop_screenshot_markdown
+
+        fake_session = SimpleNamespace(
+            state={
+                "in_memory": {
+                    "messages": [
+                        SimpleNamespace(
+                            role="tool",
+                            contents=[SimpleNamespace(result=f"Ảnh: ![Ảnh chụp màn hình]({shot_url})")],
+                        )
+                    ]
+                }
+            }
+        )
+        fake_gate = SimpleNamespace(
+            calls=[SimpleNamespace(tool_name="desktop_screenshot", outcome="executed")]
+        )
+        assert _missing_desktop_screenshot_markdown(fake_session, fake_gate, "Đã chụp xong.") == (
+            f"\n\n![Ảnh chụp màn hình]({shot_url})"
+        )
+        assert _missing_desktop_screenshot_markdown(fake_session, fake_gate, f"Xem ảnh {shot_url}") == ""

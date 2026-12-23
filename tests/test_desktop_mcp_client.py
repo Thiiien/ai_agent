@@ -935,6 +935,79 @@ def test_find_editable_text_ref_nested_flat_priority_and_sensitive_exclusion() -
         deep = {"children": [deep]}
     assert find_editable_text_ref(deep) == ""
 
+    # 6. Hardened sensitive identifiers (snake_case, camelCase, subrole, automation_id, Vietnamese, states)
+    hardened_sensitive = {
+        "elements": [
+            {"ref_id": "@s_h:e1", "role": "textbox", "automation_id": "password_input", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e2", "role": "textbox", "name": "PasswordText", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e3", "role": "textfield", "subrole": "AXSecureTextField", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e4", "role": "textbox", "id": "otp_code", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e5", "role": "textbox", "description": "Enter api_token", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e6", "role": "textbox", "name": "Nhập mật khẩu", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e7", "role": "textbox", "name": "SSH passphrase", "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e8", "role": "textbox", "isProtected": True, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e9", "role": "textbox", "states": ["focused", "protected"], "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e10", "role": "textbox", "states": ["password"], "available_actions": ["TypeText"]},
+            # camelCase disabled/readonly/editable and states
+            {"ref_id": "@s_h:e11", "role": "textbox", "isEnabled": False, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e12", "role": "textbox", "isDisabled": True, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e13", "role": "textbox", "readOnly": True, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e14", "role": "textbox", "isReadOnly": True, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e15", "role": "textbox", "editable": False, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e16", "role": "textbox", "is_editable": False, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e17", "role": "textbox", "isEditable": False, "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e18", "role": "textbox", "states": ["disabled"], "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e19", "role": "textbox", "states": ["read_only"], "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e20", "role": "textbox", "states": ["readonly"], "available_actions": ["TypeText"]},
+            {"ref_id": "@s_h:e21", "role": "textbox", "states": ["unavailable"], "available_actions": ["TypeText"]},
+            # Non-editable document advertising only Click/Scroll
+            {"ref_id": "@s_h:e22", "role": "document", "name": "Web page", "available_actions": ["Click", "Scroll"]},
+            # Unlabeled Edit nested inside sensitive or disabled/readonly containers
+            {
+                "role": "group",
+                "name": "Password",
+                "children": [{"ref_id": "@s_h:e23", "role": "edit", "available_actions": ["TypeText"]}],
+            },
+            {
+                "role": "group",
+                "name": "OTP",
+                "children": [{"ref_id": "@s_h:e24", "role": "edit", "available_actions": ["TypeText"]}],
+            },
+            {
+                "role": "panel",
+                "isDisabled": True,
+                "children": [{"ref_id": "@s_h:e25", "role": "edit", "available_actions": ["TypeText"]}],
+            },
+            {
+                "role": "panel",
+                "states": ["read_only"],
+                "children": [{"ref_id": "@s_h:e26", "role": "edit", "available_actions": ["TypeText"]}],
+            },
+        ]
+    }
+    assert find_editable_text_ref(hardened_sensitive) == ""
+
+    # 7. Prefers textarea (tier-2) over an earlier toolbar combobox (tier-4)
+    toolbar_vs_editor = {
+        "role": "window",
+        "name": "Notes",
+        "children": [
+            {"ref_id": "@s_prio:e1", "role": "combobox", "name": "Font family"},
+            {"ref_id": "@s_prio:e2", "role": "textarea", "name": "Document body"},
+        ],
+    }
+    assert find_editable_text_ref(toolbar_vs_editor) == "@s_prio:e2"
+
+    # 8. Window titled with sensitive word still allows non-sensitive child edit
+    window_title_tree = {
+        "role": "window",
+        "name": "Password checklist - Notepad",
+        "children": [
+            {"ref_id": "@s_win:e1", "role": "document", "name": "Text editor", "available_actions": ["TypeText"]},
+        ],
+    }
+    assert find_editable_text_ref(window_title_tree) == "@s_win:e1"
+
 
 AUTO_RESOLVE_MCP_SERVER_CODE = textwrap.dedent(
     """
@@ -1196,5 +1269,234 @@ async def test_auto_resolve_editable_ref_and_launch_with_text(tmp_path: Path) ->
         await client.kill_switch("owner", reason="abort_launch_text")
         with pytest.raises(DesktopPolicyError, match="kill-switch"):
             await asyncio.wait_for(launch_task, timeout=1.5)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_review_hardening_secret_guard_ref_conflict_stale_ref_timeout_and_control_chars(
+    tmp_path: Path,
+) -> None:
+    from app.desktop.guards import DesktopError, sanitize_outbound_desktop_text
+    from app.desktop.mcp_client import _is_stale_or_missing_ref_error, normalize_mcp_arguments
+
+    # 1. APP_NOT_FOUND / WINDOW_NOT_FOUND are NOT misclassified as stale ref errors
+    assert _is_stale_or_missing_ref_error(DesktopError("APP_NOT_FOUND: Notepad not running")) is False
+    assert _is_stale_or_missing_ref_error(DesktopError("WINDOW_NOT_FOUND: no window")) is False
+    assert _is_stale_or_missing_ref_error(DesktopError("REF_NOT_FOUND: @s1:e1")) is True
+    assert _is_stale_or_missing_ref_error(DesktopError("STALE_REF: @s1:e1")) is True
+    assert _is_stale_or_missing_ref_error(DesktopError("ELEMENT_NOT_FOUND: @s1:e1")) is True
+
+    # 2. Outbound control-char sanitizer strips NUL/ESC while preserving \n, \r, \t
+    assert sanitize_outbound_desktop_text("Hello\x00World\x1b[31m\nLine\t2\r\n") == (
+        "HelloWorld[31m\nLine\t2\r\n"
+    )
+
+    # 3. ref vs ref_id conflict smuggling raises DesktopPolicyError in normalize_mcp_arguments
+    with pytest.raises(DesktopPolicyError, match="Conflicting desktop element references"):
+        normalize_mcp_arguments("desktop_click", {"ref": "@s1:e1", "ref_id": "@s2:e9"})
+
+    snap_counter_file = tmp_path / "snap_count.txt"
+    mock_script = tmp_path / "hardening_mock_mcp.py"
+    mock_script.write_text(
+        textwrap.dedent(
+            f"""
+            import json
+            import sys
+            import time
+            from pathlib import Path
+
+            counter_path = Path({str(snap_counter_file)!r})
+
+            def inc_snap():
+                cur = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+                counter_path.write_text(str(cur + 1), encoding="utf-8")
+
+            def send(obj):
+                sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\\n")
+                sys.stdout.flush()
+
+            for raw in sys.stdin:
+                line = raw.strip()
+                if not line:
+                    continue
+                msg = json.loads(line)
+                method = msg.get("method")
+                req_id = msg.get("id")
+                params = msg.get("params") or {{}}
+
+                if method == "initialize":
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{
+                            "protocolVersion": params.get("protocolVersion", "2024-11-05"),
+                            "capabilities": {{"tools": {{}}}},
+                            "serverInfo": {{"name": "hardening-mock", "version": "1.4.1"}},
+                        }},
+                    }})
+                    continue
+                if method == "notifications/initialized":
+                    continue
+                if method != "tools/call":
+                    continue
+
+                name = params.get("name", "")
+                args = params.get("arguments") or {{}}
+
+                if name == "desktop_launch":
+                    payload = {{"command": "launch", "ok": True, "app": args.get("app", "")}}
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{"content": [{{"type": "text", "text": json.dumps(payload)}}], "isError": False}},
+                    }})
+                    continue
+
+                if name == "desktop_snapshot":
+                    inc_snap()
+                    app_name = str(args.get("app") or "")
+                    if app_name.lower() == "hangapp":
+                        time.sleep(2.0)
+                    payload = {{
+                        "command": "snapshot",
+                        "data": {{
+                            "app": app_name or "Notepad",
+                            "tree": {{
+                                "role": "window",
+                                "name": app_name or "Notepad",
+                                "children": [
+                                    {{
+                                        "ref_id": "@s_ok:e5",
+                                        "role": "document",
+                                        "name": "Text editor",
+                                        "available_actions": ["TypeText", "SetValue"],
+                                    }}
+                                ],
+                            }},
+                        }},
+                    }}
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{"content": [{{"type": "text", "text": json.dumps(payload)}}], "isError": False}},
+                    }})
+                    continue
+
+                if name == "desktop_type":
+                    if str(args.get("app") or "").lower() == "appmissing":
+                        send({{
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {{"content": [{{"type": "text", "text": "APP_NOT_FOUND: appmissing is closed"}}], "isError": True}},
+                        }})
+                        continue
+                    if str(args.get("app") or "").lower() == "typefailapp":
+                        send({{
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "result": {{"content": [{{"type": "text", "text": "FOCUS_ERROR: target refused keyboard input"}}], "isError": True}},
+                        }})
+                        continue
+                    payload = {{"action": "desktop_type", "args": args, "ok": True}}
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{"content": [{{"type": "text", "text": json.dumps(payload)}}], "isError": False}},
+                    }})
+                    continue
+
+                if name == "desktop_set_value":
+                    payload = {{"action": "desktop_set_value", "args": args, "ok": True}}
+                    send({{
+                        "jsonrpc": "2.0",
+                        "id": req_id,
+                        "result": {{"content": [{{"type": "text", "text": json.dumps(payload)}}], "isError": False}},
+                    }})
+                    continue
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    data_dir = tmp_path / "data"
+    settings = Settings(
+        data_dir=data_dir,
+        sandbox_dir=data_dir / "sandbox",
+        agent_desktop_binary=sys.executable,
+        agent_desktop_call_timeout_seconds=0.5,
+    )
+    store = DesktopConfigStore(data_dir / "ai_agent.db", settings=settings)
+    client = AgentDesktopMCPClient(
+        store,
+        settings=settings,
+        mcp_args=(str(mock_script),),
+        launch_text_retry_delays=(0.01, 0.01, 0.01, 0.01),
+    )
+    try:
+        await store.update_config(enabled=True, allowed_apps=[], updated_by="owner")
+
+        # 4. Secret Guard blocks desktop_launch(..., text=secret) directly inside AgentDesktopMCPClient
+        with pytest.raises(DesktopPolicyError, match="Secret Guard"):
+            await client.call_tool(
+                "desktop_launch",
+                {"app": "Notepad", "text": "OPENAI_API_KEY=sk-proj-secret1234567890"},
+            )
+
+        # 5. ref vs ref_id conflict smuggling raises DesktopPolicyError before invoking MCP
+        with pytest.raises(DesktopPolicyError, match="Conflicting desktop element references"):
+            await client.call_tool(
+                "desktop_type",
+                {"ref": "@s1:e1", "ref_id": "@s2:e9", "text": "hi", "app": "Notepad"},
+            )
+
+        # 6. APP_NOT_FOUND is NOT misclassified as stale ref (zero snapshot retries)
+        if snap_counter_file.exists():
+            snap_counter_file.unlink()
+        with pytest.raises(DesktopError, match="APP_NOT_FOUND"):
+            await client.call_tool(
+                "desktop_type",
+                {"ref": "@s1:e1", "text": "hi", "app": "AppMissing"},
+            )
+        assert not snap_counter_file.exists()
+
+        # 7. DesktopTimeoutError stops desktop_launch snapshot polling immediately (1 attempt, not 4)
+        with pytest.raises(DesktopTimeoutError, match="timed out"):
+            await client.call_tool(
+                "desktop_launch",
+                {"app": "HangApp", "text": "Should not retry 4 times"},
+            )
+        assert int(snap_counter_file.read_text(encoding="utf-8")) == 1
+
+        # 8. desktop_launch succeeded + follow-up desktop_type error returns text_typed=False + text_entry_error
+        client.call_timeout_seconds = 5.0
+        fail_type_res = await client.call_tool(
+            "desktop_launch",
+            {"app": "TypeFailApp", "text": "Hello"},
+        )
+        assert fail_type_res["ok"] is True
+        assert fail_type_res["result"]["ok"] is True
+        assert fail_type_res["result"]["text_typed"] is False
+        assert fail_type_res["result"]["target_ref"] == "@s_ok:e5"
+        assert "FOCUS_ERROR" in fail_type_res["result"]["text_entry_error"]
+
+        # 9. Outbound NUL/ESC control chars stripped while \n/\t preserved across launch/type/set_value
+        launch_ctrl = await client.call_tool(
+            "desktop_launch",
+            {"app": "Notepad", "text": "Line1\x00\n\tLine2\x1b"},
+        )
+        assert launch_ctrl["result"]["type_result"]["args"]["text"] == "Line1\n\tLine2"
+
+        type_ctrl = await client.call_tool(
+            "desktop_type",
+            {"app": "Notepad", "ref": "@s_ok:e5", "text": "A\x00B\x1b\n\tC"},
+        )
+        assert type_ctrl["result"]["args"]["text"] == "AB\n\tC"
+
+        set_ctrl = await client.call_tool(
+            "desktop_set_value",
+            {"app": "Notepad", "ref": "@s_ok:e5", "value": "X\x00Y\x1b\n\tZ"},
+        )
+        assert set_ctrl["result"]["args"]["value"] == "XY\n\tZ"
     finally:
         await client.aclose()

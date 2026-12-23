@@ -730,6 +730,21 @@ async def test_e2e_desktop_node_pair_relay_probe_guards_kill_switch_and_revoke(
         assert sent_frames[-1]["ok"] is False
         assert sent_frames[-1]["error_code"] == "policy"
 
+        # Omitting allowed_apps MUST fail-closed (never silently fall back to full-control mode)
+        await worker._handle_tool_call(
+            cap_ws,
+            cap_lock,
+            {
+                "type": "desktop_tool_call",
+                "request_id": "req_missing_allowlist",
+                "tool_name": "desktop_launch",
+                "arguments": {"app": "Calculator"},
+            },
+        )
+        assert sent_frames[-1]["ok"] is False
+        assert sent_frames[-1]["error_code"] == "policy"
+        assert "allowed_apps" in (sent_frames[-1]["error"] or "")
+
         # 6. Remote Kill Switch terminates running mock MCP subprocess immediately and stops worker cleanly.
         assert worker.mcp_client.is_running is True
         mcp_proc = worker.mcp_client._proc

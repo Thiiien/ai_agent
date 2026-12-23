@@ -8,7 +8,10 @@ from typing import Any
 
 from app.devices.tools import REDACTED_OTP_TOKEN, redact_notification_otp
 from app.security.access_policy import Principal
-from app.security.secret_guard import redact_inline_secrets
+from app.security.secret_guard import (
+    contains_secret_or_connection_string,
+    redact_inline_secrets,
+)
 
 CURATED_OBSERVATION_TOOLS: tuple[str, ...] = (
     "desktop_status",
@@ -33,6 +36,9 @@ APP_TARGETED_ACTION_TOOLS: frozenset[str] = frozenset(
 )
 REF_ACTION_TOOLS: frozenset[str] = frozenset(
     {"desktop_click", "desktop_type", "desktop_set_value", "desktop_press", "desktop_scroll"}
+)
+DESKTOP_SECRET_BLOCKED_TOOLS: frozenset[str] = frozenset(
+    {"desktop_launch", "desktop_type", "desktop_set_value", "desktop_press"}
 )
 _APP_ARG_KEYS: tuple[str, ...] = (
     "app",
@@ -63,14 +69,18 @@ _SPACED_OTP_RE = re.compile(
     r"\b\d{3}[\s-]\d{3}\b"
 )
 _BEARER_TOKEN_RE = re.compile(r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{16,}")
+_CAMEL_BOUNDARY_1_RE = re.compile(r"([a-z0-9])([A-Z])")
+_CAMEL_BOUNDARY_2_RE = re.compile(r"([A-Z]+)([A-Z][a-z])")
+_META_SEP_RE = re.compile(r"[_-]+")
 _SENSITIVE_PASSWORD_META_RE = re.compile(
-    r"(?i)\b(?:password|passwd|secret|token|api[-_\s]?key)\b"
+    r"(?i)\b(?:password|passwd|pass\s*phrase|secure\s*text\s*field|secret|token|api\s*key|mật\s*khẩu)\b"
 )
 _SENSITIVE_OTP_META_RE = re.compile(
     r"(?i)\b(?:otp|2fa|totp|mfa|passcode|verification|pin)\b"
 )
 _SENSITIVE_META_KEYS: tuple[str, ...] = (
     "role",
+    "subrole",
     "role_description",
     "name",
     "label",
@@ -78,11 +88,18 @@ _SENSITIVE_META_KEYS: tuple[str, ...] = (
     "placeholder",
     "aria_label",
     "type",
+    "automation_id",
+    "id",
+    "description",
 )
+_SENSITIVE_STATES: frozenset[str] = frozenset({"protected", "password"})
+_DISABLED_OR_READONLY_STATES: frozenset[str] = frozenset(
+    {"disabled", "readonly", "unavailable"}
+)
+_TOP_LEVEL_CONTAINER_ROLES: frozenset[str] = frozenset({"window", "application"})
 _PRIMARY_EDITABLE_ROLES: frozenset[str] = frozenset(
     {"textfield", "textarea", "document", "edit", "textbox", "richedit"}
 )
-_FALLBACK_EDITABLE_ROLES: frozenset[str] = _PRIMARY_EDITABLE_ROLES | frozenset({"combobox"})
 _TEXT_ENTRY_ACTIONS: frozenset[str] = frozenset({"typetext", "setvalue"})
 _SENSITIVE_VALUE_KEYS: frozenset[str] = frozenset({"value", "text"})
 _DESKTOP_EXTRA_INJECTION_PATTERNS: tuple[re.Pattern[str], ...] = (
@@ -220,6 +237,21 @@ def extract_snapshot_app(payload: Any) -> str:
     return ""
 
 
+def extract_element_ref(arguments: Mapping[str, Any] | None) -> str:
+    """Return the single element @ref from ``ref``/``ref_id`` or raise on conflicting values."""
+    if not isinstance(arguments, Mapping):
+        return ""
+    raw_ref = arguments.get("ref")
+    raw_ref_id = arguments.get("ref_id")
+    ref = str(raw_ref).strip() if raw_ref is not None else ""
+    ref_id = str(raw_ref_id).strip() if raw_ref_id is not None else ""
+    if ref and ref_id and ref != ref_id:
+        raise DesktopPolicyError(
+            f"Conflicting desktop element references specified: '{ref}' vs '{ref_id}'."
+        )
+    return ref or ref_id
+
+
 def enforce_app_policy_pre(
     tool_name: str,
     arguments: Mapping[str, Any],
@@ -237,7 +269,14 @@ def enforce_app_policy_pre(
     the listed applications.
     """
     tool_name = validate_curated_tool(tool_name)
+    if tool_name in DESKTOP_SECRET_BLOCKED_TOOLS and contains_secret_or_connection_string(
+        json.dumps(dict(arguments), ensure_ascii=False, default=str)
+    ):
+        raise DesktopPolicyError(
+            "Secret Guard blocked desktop arguments containing credentials or connection strings."
+        )
     target_app = extract_target_app(arguments)
+    ref_val = extract_element_ref(arguments)
     restrict_apps = bool(allowed_apps)
 
     if tool_name in APP_TARGETED_ACTION_TOOLS:
@@ -258,10 +297,7 @@ def enforce_app_policy_pre(
             raise DesktopPolicyError(
                 f"Application '{target_app}' is not in Owner's configured desktop allowed_apps."
             )
-        ref_val = arguments.get("ref")
-        if not (isinstance(ref_val, str) and ref_val.strip()):
-            ref_val = arguments.get("ref_id")
-        if isinstance(ref_val, str) and ref_val.strip():
+        if ref_val:
             snap_id = extract_snapshot_id_from_ref(ref_val)
             if snap_id and snap_id in snapshot_apps:
                 snap_app = snapshot_apps[snap_id]
@@ -454,17 +490,65 @@ def sanitize_desktop_text(raw: str) -> str:
     return cleaned
 
 
+def sanitize_outbound_desktop_text(raw: str) -> str:
+    """Strip non-whitespace control chars from outbound desktop text while keeping \\n, \\r, \\t."""
+    text = str(raw or "")
+    if not text:
+        return ""
+    return _CONTROL_NON_WHITESPACE_RE.sub("", text)
+
+
+def _tokenize_meta_text(raw: str) -> str:
+    spaced = _META_SEP_RE.sub(" ", raw)
+    spaced = _CAMEL_BOUNDARY_2_RE.sub(r"\1 \2", spaced)
+    return _CAMEL_BOUNDARY_1_RE.sub(r"\1 \2", spaced)
+
+
+def _normalize_ui_token(raw: Any) -> str:
+    if not isinstance(raw, str):
+        return ""
+    return re.sub(r"[\s_-]+", "", raw.strip().casefold())
+
+
+def _extract_node_states(node: Mapping[str, Any]) -> set[str]:
+    raw_states = node.get("states")
+    states: set[str] = set()
+    if isinstance(raw_states, (list, tuple, set)):
+        for item in raw_states:
+            tok = _normalize_ui_token(item)
+            if tok:
+                states.add(tok)
+    elif isinstance(raw_states, str) and raw_states.strip():
+        for part in re.split(r"[\s,]+", raw_states.strip()):
+            tok = _normalize_ui_token(part)
+            if tok:
+                states.add(tok)
+    return states
+
+
+def _is_explicitly_protected_node(node: Mapping[str, Any]) -> bool:
+    return (
+        node.get("is_password") is True
+        or node.get("isPassword") is True
+        or node.get("is_protected") is True
+        or node.get("isProtected") is True
+    )
+
+
 def _sensitive_node_redaction_token(node: Mapping[str, Any]) -> str | None:
-    if node.get("is_password") is True or node.get("isPassword") is True:
+    if _is_explicitly_protected_node(node):
+        return REDACTED_SECRET_TOKEN
+    if _extract_node_states(node) & _SENSITIVE_STATES:
         return REDACTED_SECRET_TOKEN
     has_otp = False
     for meta_key in _SENSITIVE_META_KEYS:
         raw_meta = node.get(meta_key)
         if not isinstance(raw_meta, str) or not raw_meta.strip():
             continue
-        if _SENSITIVE_PASSWORD_META_RE.search(raw_meta):
+        tokenized = _tokenize_meta_text(raw_meta)
+        if _SENSITIVE_PASSWORD_META_RE.search(tokenized):
             return REDACTED_SECRET_TOKEN
-        if _SENSITIVE_OTP_META_RE.search(raw_meta):
+        if _SENSITIVE_OTP_META_RE.search(tokenized):
             has_otp = True
     return REDACTED_OTP_TOKEN if has_otp else None
 
@@ -473,10 +557,30 @@ def _is_sensitive_node(node: Mapping[str, Any]) -> bool:
     return _sensitive_node_redaction_token(node) is not None
 
 
-def _normalize_ui_token(raw: Any) -> str:
-    if not isinstance(raw, str):
-        return ""
-    return re.sub(r"[\s_-]+", "", raw.strip().casefold())
+def _is_disabled_or_readonly_node(node: Mapping[str, Any], states: set[str]) -> bool:
+    return (
+        node.get("enabled") is False
+        or node.get("is_enabled") is False
+        or node.get("isEnabled") is False
+        or node.get("disabled") is True
+        or node.get("is_disabled") is True
+        or node.get("isDisabled") is True
+        or node.get("readonly") is True
+        or node.get("read_only") is True
+        or node.get("readOnly") is True
+        or node.get("is_readonly") is True
+        or node.get("is_read_only") is True
+        or node.get("isReadOnly") is True
+        or bool(states & _DISABLED_OR_READONLY_STATES)
+    )
+
+
+def _is_explicitly_non_editable(node: Mapping[str, Any]) -> bool:
+    return (
+        node.get("editable") is False
+        or node.get("is_editable") is False
+        or node.get("isEditable") is False
+    )
 
 
 def find_editable_text_ref(snapshot_payload: Any) -> str:
@@ -490,22 +594,25 @@ def find_editable_text_ref(snapshot_payload: Any) -> str:
     tier1 = ""
     tier2 = ""
     tier3 = ""
+    tier4 = ""
 
     def _walk(obj: Any, depth: int) -> None:
-        nonlocal tier1, tier2, tier3
+        nonlocal tier1, tier2, tier3, tier4
         if tier1 or depth > _MAX_SANITIZE_DEPTH:
             return
         if isinstance(obj, Mapping):
-            if obj.get("is_password") is True or obj.get("isPassword") is True:
+            if _is_explicitly_protected_node(obj):
                 return
 
-            disabled = (
-                obj.get("enabled") is False
-                or obj.get("is_enabled") is False
-                or obj.get("disabled") is True
-                or obj.get("readonly") is True
-                or obj.get("read_only") is True
-            )
+            role_norm = _normalize_ui_token(obj.get("role"))
+            states = _extract_node_states(obj)
+            if _is_disabled_or_readonly_node(obj, states):
+                return
+
+            sensitive = _is_sensitive_node(obj)
+            if sensitive and role_norm not in _TOP_LEVEL_CONTAINER_ROLES:
+                return
+
             raw_ref = obj.get("ref_id")
             if not (isinstance(raw_ref, str) and raw_ref.strip()):
                 raw_ref = obj.get("ref")
@@ -515,8 +622,7 @@ def find_editable_text_ref(snapshot_payload: Any) -> str:
                 else ""
             )
 
-            if ref and not disabled and not _is_sensitive_node(obj):
-                role_norm = _normalize_ui_token(obj.get("role"))
+            if ref and not sensitive and not _is_explicitly_non_editable(obj):
                 raw_actions = obj.get("available_actions")
                 if not isinstance(raw_actions, (list, tuple)):
                     raw_actions = obj.get("actions")
@@ -526,15 +632,22 @@ def find_editable_text_ref(snapshot_payload: Any) -> str:
                         tok = _normalize_ui_token(act)
                         if tok:
                             actions_norm.add(tok)
+                has_explicit_actions = bool(actions_norm)
                 has_text_action = bool(actions_norm & _TEXT_ENTRY_ACTIONS)
 
                 if has_text_action and role_norm in _PRIMARY_EDITABLE_ROLES:
                     tier1 = ref
                     return
-                if not tier2 and role_norm in _FALLBACK_EDITABLE_ROLES:
+                if not tier2 and role_norm in _PRIMARY_EDITABLE_ROLES and not has_explicit_actions:
                     tier2 = ref
                 elif not tier3 and has_text_action:
                     tier3 = ref
+                elif (
+                    not tier4
+                    and role_norm == "combobox"
+                    and (not has_explicit_actions or has_text_action)
+                ):
+                    tier4 = ref
 
             for val in obj.values():
                 if tier1:
@@ -549,7 +662,7 @@ def find_editable_text_ref(snapshot_payload: Any) -> str:
                     _walk(item, depth + 1)
 
     _walk(snapshot_payload, 0)
-    return tier1 or tier2 or tier3
+    return tier1 or tier2 or tier3 or tier4
 
 
 def _sanitize_recursive(value: Any, *, key_name: str = "", _depth: int = 0) -> Any:

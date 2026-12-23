@@ -612,6 +612,18 @@ def test_fullstack_relay_pair_ws_tools_multinode_killswitch_revoke_and_receipts(
                     "desktop_launch",
                     {"app": "Code", "exe": "powershell.exe"},
                 )
+            with pytest.raises(DesktopPolicyError, match="Secret Guard"):
+                client.portal.call(
+                    hub.call_tool,
+                    "desktop_launch",
+                    {"app": "Notepad", "text": "OPENAI_API_KEY=sk-proj-secret1234567890"},
+                )
+            with pytest.raises(DesktopPolicyError, match="Conflicting desktop element references"):
+                client.portal.call(
+                    hub.call_tool,
+                    "desktop_click",
+                    {"ref": "@s8f3k2p9:e1", "ref_id": "@s_evil:e9", "app": "Notepad"},
+                )
             assert len(calls1) == calls_before_fc_err
 
             # Restore non-empty allowlist for subsequent restricted-mode assertions

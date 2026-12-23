@@ -3777,6 +3777,12 @@ function renderDesktopPairingCode(res) {
   box.classList.remove("hidden");
 }
 
+function formatDesktopScopeSummary(isFullControl, count) {
+  return isFullControl
+    ? "Toàn quyền mọi ứng dụng trên PC (qua HIGH Approval Request)"
+    : `Giới hạn ${count} ứng dụng trong allowlist`;
+}
+
 function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (!data) return;
 
@@ -3867,11 +3873,7 @@ function renderDesktopStatus(data, { forceFormSync = false } = {}) {
   if (metaEl) {
     const parts = [
       `Desktop Nodes: ${nodesLabel}`,
-      `Phạm vi ứng dụng: ${
-        isFullControl
-          ? "Toàn quyền mọi ứng dụng trên PC (qua HIGH Approval Request)"
-          : `Giới hạn ${allowedAppsList.length} ứng dụng trong allowlist`
-      }`,
+      `Phạm vi ứng dụng: ${formatDesktopScopeSummary(isFullControl, allowedAppsList.length)}`,
     ];
     if (data.last_kill_switch_at) {
       parts.push(`Kill Switch gần nhất: ${formatTime(data.last_kill_switch_at)}`);
@@ -4071,10 +4073,11 @@ function bindDesktopEvents() {
       });
       renderDesktopStatus(saved, { forceFormSync: true });
       const savedAppsCount = Array.isArray(saved.allowed_apps) ? saved.allowed_apps.length : 0;
-      const scopeSummary =
-        savedAppsCount > 0
-          ? `Giới hạn ${savedAppsCount} ứng dụng trong allowlist`
-          : "Toàn quyền mọi ứng dụng trên PC (qua HIGH Approval Request)";
+      const savedFullControl =
+        typeof saved.full_control_mode === "boolean"
+          ? saved.full_control_mode
+          : savedAppsCount === 0;
+      const scopeSummary = formatDesktopScopeSummary(savedFullControl, savedAppsCount);
       setInlineFeedback(
         "desk-config-feedback",
         `Đã lưu cấu hình (${saved.enabled ? "Đang bật" : "Đã tắt"} · ${scopeSummary}) và ghi sổ Receipt.`,

@@ -11,12 +11,14 @@ from app.desktop.guards import (
     CURATED_ACTION_TOOLS,
     CURATED_DESKTOP_TOOLS,
     CURATED_OBSERVATION_TOOLS,
+    DESKTOP_SECRET_BLOCKED_TOOLS,
     DesktopError,
     DesktopPolicyError,
     DesktopTimeoutError,
     DesktopUnavailableError,
     is_direct_desktop_owner,
     sanitize_desktop_text,
+    sanitize_outbound_desktop_text,
 )
 from app.desktop.node_hub import DesktopNodeHub
 from app.security.access_policy import Principal
@@ -26,15 +28,6 @@ from app.tools.notes_files import MAX_TOOL_OUTPUT_CHARS, truncate_tool_output
 DESKTOP_OBSERVATION_TOOL_NAMES: frozenset[str] = frozenset(CURATED_OBSERVATION_TOOLS)
 DESKTOP_ACTION_TOOL_NAMES: frozenset[str] = frozenset(CURATED_ACTION_TOOLS)
 DESKTOP_TOOL_NAMES: frozenset[str] = CURATED_DESKTOP_TOOLS
-
-_DESKTOP_SECRET_BLOCKED_TOOLS: frozenset[str] = frozenset(
-    {
-        "desktop_type",
-        "desktop_set_value",
-        "desktop_press",
-        "desktop_launch",
-    }
-)
 
 
 def _require_desktop_owner(user: Principal) -> None:
@@ -83,7 +76,7 @@ def build_desktop_tools(
         _require_desktop_owner(user)
         args = {k: v for k, v in (arguments or {}).items() if v is not None}
         clean_node_id = node_id.strip() if isinstance(node_id, str) and node_id.strip() else None
-        if tool_name in _DESKTOP_SECRET_BLOCKED_TOOLS and contains_secret_or_connection_string(
+        if tool_name in DESKTOP_SECRET_BLOCKED_TOOLS and contains_secret_or_connection_string(
             json.dumps(args, ensure_ascii=False)
         ):
             raise PermissionError(
@@ -249,8 +242,9 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {"app": app.strip()}
-        if text:
-            payload["text"] = text
+        clean_text = sanitize_outbound_desktop_text(text)
+        if clean_text:
+            payload["text"] = clean_text
         if args:
             payload["args"] = [str(a) for a in args]
         return await _invoke_desktop("desktop_launch", payload, node_id=node_id)
@@ -363,7 +357,7 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {
-            "text": text,
+            "text": sanitize_outbound_desktop_text(text),
             "clear_first": bool(clear_first),
             "submit": bool(submit),
         }
@@ -404,7 +398,7 @@ def build_desktop_tools(
         ] = None,
     ) -> str:
         payload: dict[str, Any] = {
-            "value": value,
+            "value": sanitize_outbound_desktop_text(value),
         }
         if ref.strip():
             payload["ref"] = ref.strip()

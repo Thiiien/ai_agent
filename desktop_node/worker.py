@@ -312,10 +312,10 @@ class DesktopNodeWorker:
 
             if isinstance(raw_allowed, list) and all(isinstance(x, str) for x in raw_allowed):
                 allowed_apps = normalize_allowed_apps(raw_allowed)
-            elif raw_allowed is None:
-                allowed_apps = []
             else:
-                raise DesktopPolicyError("allowed_apps must be a list of application names.")
+                raise DesktopPolicyError(
+                    "allowed_apps must be explicitly provided as a list of application names."
+                )
 
             async with self._exec_lock:
                 self._config_store.set_allowed_apps(allowed_apps)
